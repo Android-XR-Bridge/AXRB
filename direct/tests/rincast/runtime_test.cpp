@@ -63,7 +63,11 @@ PFN_vkGetInstanceProcAddr system_gipa() {
     HMODULE m = LoadLibraryW(L"vulkan-1.dll");
     return m ? reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(m, "vkGetInstanceProcAddr")) : nullptr;
 #else
-    for (const char* name : {"libvulkan.so.1", "libvulkan.dylib", "libMoltenVK.dylib"})
+    if (const char* named = std::getenv("AXRB_VULKAN_LIBRARY"); named && named[0])
+        if (void* m = dlopen(named, RTLD_NOW)) return reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(m, "vkGetInstanceProcAddr"));
+    for (const char* name : {"libvulkan.so.1", "libvulkan.dylib", "libMoltenVK.dylib",
+                             "/opt/homebrew/lib/libMoltenVK.dylib", "/usr/local/lib/libMoltenVK.dylib",
+                             "/opt/homebrew/lib/libvulkan.1.dylib", "/usr/local/lib/libvulkan.1.dylib"})
         if (void* m = dlopen(name, RTLD_NOW)) return reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(m, "vkGetInstanceProcAddr"));
     return nullptr;
 #endif
@@ -239,7 +243,14 @@ struct App {
         std::vector<XrSwapchainImageVulkanKHR> images(n, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR, nullptr, VK_NULL_HANDLE});
         OK(XR(xrEnumerateSwapchainImages)(c.handle, n, &n, reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data())));
         for (const auto& i : images) c.images.push_back(i.image);
-        CHECK(iosurface_of(c.handle, 0) == nullptr);  // there are none here
+        // Shared images are IOSurfaces on macOS; array, static and small ones
+        // are not, and other systems have none.
+        const bool shared = layers == 1 && !(flags & XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT) && width * 2 >= kW && height * 2 >= kH;
+#if defined(__APPLE__)
+        CHECK((iosurface_of(c.handle, 0) != nullptr) == shared);
+#else
+        CHECK(iosurface_of(c.handle, 0) == nullptr);
+#endif
         return c;
     }
     XrResult acquire(Chain& c, XrDuration timeout = XR_INFINITE_DURATION) {

@@ -14,8 +14,15 @@
 #include "keys.h"
 
 #include <charconv>
+#include <cerrno>
+#include <cstdlib>
 #include <string>
+#include <string_view>
 #include <vector>
+
+#if defined(__APPLE__)
+#include <xlocale.h>
+#endif
 
 namespace axrb::hle {
 
@@ -25,6 +32,27 @@ struct ScriptCommand {
     std::string text;
     int key_code = 0;
 };
+
+// Whole-token float parse. Apple's libc++ marks floating std::from_chars
+// unavailable before macOS 26, so Darwin uses strtof_l in the C locale and
+// still requires that the entire token is a number.
+inline bool parse_script_float(std::string_view text, float& value) {
+    if (text.empty()) return false;
+#if defined(__APPLE__)
+    if (text.front() == ' ' || text.front() == '\t' || text.front() == '\n' || text.front() == '\r' || text.front() == '+')
+        return false;
+    const std::string owned(text);
+    char* end = nullptr;
+    errno = 0;
+    const float parsed = strtof_l(owned.c_str(), &end, LC_C_LOCALE);
+    if (end != owned.c_str() + owned.size()) return false;
+    value = parsed;
+    return true;
+#else
+    const auto [p, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+    return ec == std::errc() && p == text.data() + text.size();
+#endif
+}
 
 // False for a line that is no command; `empty` for one without any.
 inline bool parse_script_line(const std::string& line, ScriptCommand& out, bool& empty, std::string& error) {
@@ -78,8 +106,7 @@ inline bool parse_script_line(const std::string& line, ScriptCommand& out, bool&
         } else {
             for (size_t i = 1; i < words.size(); ++i) {
                 float value = 0;
-                auto [p, ec] = std::from_chars(words[i].data(), words[i].data() + words[i].size(), value);
-                if (ec != std::errc() || p != words[i].data() + words[i].size()) {
+                if (!parse_script_float(words[i], value)) {
                     error = "not a number: " + words[i];
                     return false;
                 }

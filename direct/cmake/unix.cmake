@@ -235,7 +235,11 @@ axrb_test(sched SOURCES tests/hle/sched_test.cpp src/threads.cpp src/signals.cpp
 set_tests_properties(sched PROPERTIES TIMEOUT 600 FAIL_REGULAR_EXPRESSION "SCHED_HANG;SCHED_FATAL")
 axrb_test(native-libs SOURCES tests/hle/native_libs_test.cpp src/hle/native_libs.cpp src/log.cpp ${AXRB_PLATFORM_SOURCES} LIBRARIES arun_package)
 axrb_test(container-core SOURCES tests/hle/container_core_test.cpp LIBRARIES axrb-container-core)
-axrb_test(canvas SOURCES tests/canvas/canvas_test.cpp LIBRARIES axrb-canvas ARGUMENTS $<$<NOT:$<BOOL:${APPLE}>>:--basic>)
+if(APPLE)
+  axrb_test(canvas SOURCES tests/canvas/canvas_test.cpp LIBRARIES axrb-canvas)
+else()
+  axrb_test(canvas SOURCES tests/canvas/canvas_test.cpp LIBRARIES axrb-canvas ARGUMENTS --basic)
+endif()
 axrb_test(platform SOURCES tests/hle/platform_test.cpp src/log.cpp ${AXRB_PLATFORM_SOURCES})
 
 # arm64 programs in the runtime, as on Windows.

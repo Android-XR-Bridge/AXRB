@@ -79,9 +79,9 @@ def program(name):
 
 
 def built(directory, name):
-    """A program of a Windows build, of whichever configuration there is."""
+    """A program of a Windows build, of the configuration built last."""
     found = [directory / config / name for config in ("Release", "RelWithDebInfo")]
-    return next((path for path in found if path.exists()), found[0])
+    return max(found, key=lambda path: path.stat().st_mtime if path.exists() else 0)
 
 
 def build_app(name, jdk):

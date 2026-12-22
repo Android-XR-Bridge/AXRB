@@ -14,16 +14,15 @@ streams to. There is no emulator, no Android system image and no SteamVR.
                              └───────────────────────────┘        └──────────────────────┘
 ```
 
-> **State of this port.** It was written and tested on Windows and Linux. The
-> code macOS shares with Linux runs there, also as arm64 code (in QEMU) and with
-> 16 KiB memory pages, up to whole test apps. What only macOS has (Cocoa,
-> CoreAudio, CoreGraphics, Metal, IOSurface, Mach ports, `MAP_JIT`) compiles for
-> arm64 and x86_64 but **has never run on a Mac**. "First run" below goes from
-> the smallest check to the whole chain, so that a failure is easy to place.
+> **Status (December 2026):** built and tested on one Mac, a virtual machine
+> with macOS 26 on arm64. The native tests, the container tests and the RinCast
+> test with Vulkan pass there; the RinCast test with OpenGL ES does not (see
+> "What is missing"). Not tried yet: a real game, a headset, an Intel Mac.
+> "First run" below goes from the smallest test to a game in the headset.
 
 ## What it needs
 
-macOS 13 or later, on Apple Silicon or Intel. 8 GB of memory are enough to
+macOS 13.3 or later, on Apple Silicon or Intel. 8 GB of memory are enough to
 build with `-j3`; without a limit the translator's sources fill them.
 
 ```sh
@@ -72,6 +71,9 @@ the entitlements `com.apple.security.cs.allow-jit` and
 have other signatures).
 
 Useful CMake variables:
+
+The preset targets macOS 13.3 because Apple's libc++ marks floating-point
+`std::to_chars` (used by `std::format`) as available from that release.
 
 | Variable | Meaning |
 |---|---|
@@ -250,6 +252,10 @@ to a process. Dynarmic's arm64 backend is AXRB's patch
   (`AXRB_DIRECT_TRANSLATOR`), the ART-based direct mode, the launcher.
 - Extra projection layers with a pose of their own are corrected for rotation
   only, and hand joints have no velocities.
+- **OpenGL ES in the headset.** ANGLE on Metal has no `GL_OVR_multiview2`,
+  which games draw both eyes with. Vulkan games are not affected.
+- Pictures in a `SurfaceTexture`: ANGLE on Metal has no external textures.
+  Hardware buffers work, as copies.
 - What MoltenVK lacks: geometry shaders, and tessellation in some forms.
 
 ## When something doesn't work

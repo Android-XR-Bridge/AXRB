@@ -10,6 +10,7 @@
 
 #include <mimalloc.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <mutex>
 
@@ -18,7 +19,8 @@ using namespace linux_abi;
 
 namespace {
 
-constexpr uint64_t kHeapSize = 96ull << 30;
+constexpr uint64_t kHeapWanted = 96ull << 30;
+uint64_t g_heap_size = kHeapWanted;
 mi_arena_id_t g_arena{};
 std::once_flag g_heap_once;
 
@@ -42,13 +44,22 @@ void heap_init() {
         mi_option_set(mi_option_arena_eager_commit, 0);
         // mimalloc's arena blocks (and segments) are 32 MiB aligned.
         constexpr uint64_t kAlign = 64ull << 20;
-        int64_t at = address_space().mmap(0, kHeapSize + kAlign, PROT_READ_ | PROT_WRITE_, MAP_PRIVATE_ | MAP_ANONYMOUS_ | MAP_NORESERVE_,
+        // Apple Silicon leaves about 60 GiB below 2^39; keep room for the rest
+        // of the guest and fit the heap into the arena that was reserved.
+        constexpr uint64_t kKeep = 16ull << 30;
+        const uint64_t arena = address_space().arena_end() - address_space().arena_base();
+        g_heap_size = kHeapWanted;
+        if (arena && g_heap_size + kAlign + kKeep > arena) {
+            g_heap_size = arena > kAlign + kKeep ? arena - kAlign - kKeep : arena / 2;
+            g_heap_size &= ~(kAlign - 1);
+        }
+        int64_t at = address_space().mmap(0, g_heap_size + kAlign, PROT_READ_ | PROT_WRITE_, MAP_PRIVATE_ | MAP_ANONYMOUS_ | MAP_NORESERVE_,
                                           nullptr, 0, "[anon:libc_malloc]");
         if (at < 0) fatal("cannot reserve the guest heap");
         const uint64_t start = (static_cast<uint64_t>(at) + kAlign - 1) & ~(kAlign - 1);
         // Committed from mimalloc's point of view: the address space commits
         // pages on first touch.
-        if (!mi_manage_os_memory_ex(reinterpret_cast<void*>(start), kHeapSize, true, false, true, -1, true, &g_arena))
+        if (!mi_manage_os_memory_ex(reinterpret_cast<void*>(start), g_heap_size, true, false, true, -1, true, &g_arena))
             fatal("mimalloc refused the guest heap");
     });
 }

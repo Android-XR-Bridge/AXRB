@@ -14,9 +14,26 @@ namespace axrb::hle {
 // leaves the context's state as it was. Needs a current context.
 void gles_upload(uint32_t* texture, uint32_t width, uint32_t height, const uint8_t* rgba);
 
+// Desktop ANGLE on Metal has neither GL_OES_EGL_image_external nor
+// EGL_KHR_gl_texture_2D_image. There an app's external textures are plain 2D
+// ones: its shaders are rewritten and a buffer's pixels are copied. Everywhere
+// else they stay external, which is what SurfaceTexture (libgles.cpp) binds.
+#ifndef AXRB_GLES_EXTERNAL_AS_2D
+#if defined(__APPLE__)
+#define AXRB_GLES_EXTERNAL_AS_2D 1
+#else
+#define AXRB_GLES_EXTERNAL_AS_2D 0
+#endif
+#endif
+
 constexpr unsigned kEglNativeBuffer = 0x3140;  // EGL_NATIVE_BUFFER_ANDROID
 // An EGLImage with the buffer's pixels; 0 on failure.
 uint64_t gles_buffer_image(uint64_t display, uint64_t buffer);
+// True for an image made from an AHardwareBuffer, including a stand-in when
+// ANGLE cannot make an EGLImage of a GL texture.
+bool gles_buffer_image_is(uint64_t image);
+// Copies the buffer's pixels onto the texture currently bound to `target`.
+bool gles_buffer_image_upload(uint64_t image, unsigned target);
 // To be called when an image becomes a texture's (brings it up to date) and
 // when it is destroyed; both ignore other images.
 void gles_buffer_image_used(uint64_t image);

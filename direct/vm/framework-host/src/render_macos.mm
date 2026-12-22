@@ -530,12 +530,45 @@ struct Graphics::Impl {
 
   static double StrokeWidth(const PaintSpec& p) { return p.stroke_width > 0 ? p.stroke_width : 1.0; }
 
+  // CoreGraphics still covers every touched pixel when antialiasing is off.
+  // Android and the Windows renderer keep a pixel only when its centre is in
+  // the fill or the stroke.
+  void RasterNoAA(NativeBitmap* t, const DrawState& s, CGPathRef path, bool even_odd, const PaintSpec& p) {
+    const int style = (p.flags >> kPaintStyleShift) & 3;
+    const int cap = (p.flags >> kPaintCapShift) & 3, join = (p.flags >> kPaintJoinShift) & 3;
+    const double width = StrokeWidth(p), miter = std::clamp(p.miter, 1.0f, 100.0f);
+    Ref<CGPathRef> stroked;
+    if (style == 1 || style == 2) {
+      stroked = Ref<CGPathRef>(CGPathCreateCopyByStrokingPath(
+          path, nullptr, width, cap == 1 ? kCGLineCapRound : cap == 2 ? kCGLineCapSquare : kCGLineCapButt,
+          join == 1 ? kCGLineJoinRound : join == 2 ? kCGLineJoinBevel : kCGLineJoinMiter, miter));
+    }
+    const CGAffineTransform inverse = CGAffineTransformInvert(Matrix(s.m));
+    CGRect box = CGPathGetBoundingBox(path);
+    if (stroked) box = CGRectUnion(box, CGPathGetBoundingBox(stroked.get()));
+    const DeviceRect area = Touched(t, s, box);
+    const std::uint32_t color = PackColor(p.color, s.alpha);
+    for (int y = area.t; y < area.b; ++y) {
+      std::uint32_t* row = t->Row(y);
+      for (int x = area.l; x < area.r; ++x) {
+        const CGPoint user = CGPointApplyAffineTransform(CGPointMake(x + 0.5, y + 0.5), inverse);
+        const bool filled = (style == 0 || style == 2) && CGPathContainsPoint(path, nullptr, user, even_odd);
+        const bool outlined = stroked && CGPathContainsPoint(stroked.get(), nullptr, user, false);
+        if (filled || outlined) row[x] = Over(color, row[x]);
+      }
+    }
+  }
+
   // Fills and/or strokes `path` per the paint style.
   void Paint(NativeBitmap* t, const DrawState& s, CGPathRef path, bool even_odd, const PaintSpec& p) {
     const CGRect box = CGPathGetBoundingBox(path);
     if (CGRectIsNull(box)) return;  // no point in it
     const int style = (p.flags >> kPaintStyleShift) & 3;
     const bool antialias = (p.flags & kPaintAntiAlias) != 0;
+    if (!antialias && p.shader.empty()) {
+      RasterNoAA(t, s, path, even_odd, p);
+      return;
+    }
     if (style == 0 || style == 2) {
       DrawPainted(t, s, p, box, antialias, [&](CGContextRef c) {
         CGContextAddPath(c, path);

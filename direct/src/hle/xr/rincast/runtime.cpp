@@ -697,10 +697,15 @@ PFN_vkGetInstanceProcAddr system_vulkan() {
         const char* const names[] = {
 #if defined(__APPLE__)
             "libvulkan.dylib", "libvulkan.1.dylib", "@executable_path/libMoltenVK.dylib", "libMoltenVK.dylib",
+            "/opt/homebrew/lib/libMoltenVK.dylib", "/usr/local/lib/libMoltenVK.dylib",
+            "/opt/homebrew/lib/libvulkan.1.dylib", "/usr/local/lib/libvulkan.1.dylib",
 #else
             "libvulkan.so.1", "libvulkan.so",
 #endif
         };
+        if (const char* named = std::getenv("AXRB_VULKAN_LIBRARY"); named && named[0])
+            if (void* m = dlopen(named, RTLD_NOW | RTLD_LOCAL))
+                if (void* f = dlsym(m, "vkGetInstanceProcAddr")) return reinterpret_cast<PFN_vkGetInstanceProcAddr>(f);
         for (const char* name : names)
             if (void* m = dlopen(name, RTLD_NOW | RTLD_LOCAL))
                 if (void* f = dlsym(m, "vkGetInstanceProcAddr")) return reinterpret_cast<PFN_vkGetInstanceProcAddr>(f);

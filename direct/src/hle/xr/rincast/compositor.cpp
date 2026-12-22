@@ -35,6 +35,7 @@ constexpr Format kFormats[] = {
     {VK_FORMAT_R8G8B8A8_UNORM, 0, false},
     {VK_FORMAT_B8G8R8A8_UNORM, 0, false},
     {VK_FORMAT_D32_SFLOAT, 0, true},
+    {VK_FORMAT_X8_D24_UNORM_PACK32, 0, true},
     {VK_FORMAT_D24_UNORM_S8_UINT, 0, true},
     {VK_FORMAT_D32_SFLOAT_S8_UINT, 0, true},
     {VK_FORMAT_D16_UNORM, 0, true},
@@ -43,6 +44,18 @@ const Format* format_of(int64_t vk) {
     for (const Format& f : kFormats)
         if (f.vk == vk) return &f;
     return nullptr;
+}
+
+// Apple GPUs have no D24. Quest apps still ask for GL_DEPTH24_STENCIL8 and
+// GL_DEPTH_COMPONENT24; those images are made as D32.
+VkFormat device_format(VkPhysicalDevice physical, PFN_vkGetPhysicalDeviceFormatProperties get, int64_t vk) {
+    VkFormatProperties can{};
+    get(physical, static_cast<VkFormat>(vk), &can);
+    const VkFormatFeatureFlags depth = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    if ((can.optimalTilingFeatures & depth) == depth) return static_cast<VkFormat>(vk);
+    if (vk == VK_FORMAT_D24_UNORM_S8_UINT) return VK_FORMAT_D32_SFLOAT_S8_UINT;
+    if (vk == VK_FORMAT_X8_D24_UNORM_PACK32) return VK_FORMAT_D32_SFLOAT;
+    return static_cast<VkFormat>(vk);
 }
 // What a shared image of the server's format is on this device: a view that
 // encodes sRGB where the server wants encoded values.
@@ -55,6 +68,7 @@ VkFormat vk_format_of(uint32_t bits) {
 VkImageAspectFlags aspect_of(int64_t format) {
     switch (format) {
     case VK_FORMAT_D32_SFLOAT:
+    case VK_FORMAT_X8_D24_UNORM_PACK32:
     case VK_FORMAT_D16_UNORM: return VK_IMAGE_ASPECT_DEPTH_BIT;
     case VK_FORMAT_D24_UNORM_S8_UINT:
     case VK_FORMAT_D32_SFLOAT_S8_UINT: return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -127,7 +141,8 @@ XrResult Compositor::create_chain(const XrSwapchainCreateInfo& info, const RcaxC
         info.mipCount > 32 || std::max(info.width, info.height) >> (info.mipCount - 1) == 0)
         return XR_ERROR_VALIDATION_FAILURE;
 
-    VkImageCreateInfo image = image_info(format->vk, info.width, info.height, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkImageCreateInfo image = image_info(device_format(vk_.physical, vk_.GetPhysicalDeviceFormatProperties, format->vk), info.width, info.height,
+                                         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     image.mipLevels = info.mipCount;
     image.arrayLayers = info.arraySize * info.faceCount;
     if (info.faceCount == 6) image.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
@@ -138,7 +153,7 @@ XrResult Compositor::create_chain(const XrSwapchainCreateInfo& info, const RcaxC
     image.usage |= format->depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     if (info.usageFlags & XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT) {
         VkFormatProperties can{};
-        vk_.GetPhysicalDeviceFormatProperties(vk_.physical, format->vk, &can);
+        vk_.GetPhysicalDeviceFormatProperties(vk_.physical, image.format, &can);
         if (!(can.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
             // Through a view of another format, if at all.
             if (!(image.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) return XR_ERROR_FEATURE_UNSUPPORTED;
@@ -674,7 +689,14 @@ bool Compositor::start(PFN_vkGetInstanceProcAddr gipa, uint32_t queue_index) {
         vk_.GetPhysicalDeviceFormatProperties(vk_.physical, f.vk, &can);
         const VkFormatFeatureFlags need = f.depth ? VkFormatFeatureFlags{VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT}
                                                   : VkFormatFeatureFlags{VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT};
-        if ((can.optimalTilingFeatures & need) == need) formats_.push_back(f.vk);
+        if ((can.optimalTilingFeatures & need) == need) {
+            formats_.push_back(f.vk);
+        } else if (f.vk == VK_FORMAT_D24_UNORM_S8_UINT || f.vk == VK_FORMAT_X8_D24_UNORM_PACK32) {
+            const VkFormat fallback = device_format(vk_.physical, vk_.GetPhysicalDeviceFormatProperties, f.vk);
+            VkFormatProperties alt{};
+            vk_.GetPhysicalDeviceFormatProperties(vk_.physical, fallback, &alt);
+            if (fallback != static_cast<VkFormat>(f.vk) && (alt.optimalTilingFeatures & need) == need) formats_.push_back(f.vk);
+        }
     }
     for (Work& w : works_) free_.push_back(&w);
     // AXRB_RINCAST_PROBE=<x,y x,y ...>: with 0..1 of each eye's picture, 0,0 at

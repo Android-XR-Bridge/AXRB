@@ -126,10 +126,16 @@ uint64_t gles_buffer_image(uint64_t display, uint64_t address) {
         return 0;
     }
     const int attributes[] = {0x30BC, 0, 0x3038};  // level 0
-    const uint64_t image = eglCreateImageKHR(display, eglGetCurrentContext(), 0x30B1 /* EGL_GL_TEXTURE_2D_KHR */, made.texture, attributes);
+    uint64_t image = eglCreateImageKHR(display, eglGetCurrentContext(), 0x30B1 /* EGL_GL_TEXTURE_2D_KHR */, made.texture, attributes);
     if (!image) {
+#if AXRB_GLES_EXTERNAL_AS_2D
+        // Desktop ANGLE on Metal has no EGL_KHR_gl_texture_2D_image.
+        static std::atomic<uint64_t> fake{1ull << 63};
+        image = fake.fetch_add(1);
+#else
         glDeleteTextures(1, &made.texture);
         return 0;
+#endif
     }
     buffer->acquire_import();
     made.mirror = buffer->add_mirror([changed = made.changed](HardwareBufferHle&) { *changed = true; });
@@ -137,6 +143,39 @@ uint64_t gles_buffer_image(uint64_t display, uint64_t address) {
     std::lock_guard<std::mutex> held(g_lock);
     g_images[image] = std::move(made);
     return image;
+}
+
+bool gles_buffer_image_is(uint64_t image) {
+    std::lock_guard<std::mutex> held(g_lock);
+    return g_images.count(image) != 0;
+}
+
+bool gles_buffer_image_upload(uint64_t image, unsigned) {
+    GL(glGetIntegerv, void, uint32_t, int*);
+    GL(glBindTexture, void, uint32_t, uint32_t);
+    GL(glTexParameteri, void, uint32_t, uint32_t, int);
+    GL(glTexImage2D, void, uint32_t, int, int, int, int, int, uint32_t, uint32_t, const void*);
+    HardwareBufferHle* buffer = nullptr;
+    {
+        std::lock_guard<std::mutex> held(g_lock);
+        const auto it = g_images.find(image);
+        if (it == g_images.end()) return false;
+        buffer = it->second.buffer;
+    }
+    int bound = 0;
+    glGetIntegerv(0x8069, &bound);  // TEXTURE_BINDING_2D; external binds are mapped there
+    if (!bound) return false;
+    const media::PicturePtr picture = buffer->picture();
+    if (!picture) return false;
+    std::vector<uint8_t> rgba(size_t{4} * picture->crop_width * picture->crop_height);
+    media::picture_to_rgba(*picture, rgba.data(), size_t{4} * picture->crop_width, false, false);
+    const PixelState state(PixelState::kUnpack);
+    glBindTexture(kTexture2d, static_cast<uint32_t>(bound));
+    glTexParameteri(kTexture2d, 0x2801, 0x2601);
+    glTexParameteri(kTexture2d, 0x2800, 0x2601);
+    glTexImage2D(kTexture2d, 0, kRgba, static_cast<int>(picture->crop_width), static_cast<int>(picture->crop_height), 0, kRgba, kBytes,
+                 rgba.data());
+    return true;
 }
 
 void gles_buffer_image_used(uint64_t image) {

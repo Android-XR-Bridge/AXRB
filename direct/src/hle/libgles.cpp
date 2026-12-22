@@ -37,6 +37,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -238,11 +239,14 @@ void* host_function(size_t index) {
     return p;
 }
 
+void* own_function(size_t index);  // defined with kOwn
+
 uint64_t command_trampoline(const Command& c) {
     const auto index = static_cast<size_t>(&c - kCommands);
     return host_trampoline(std::string("gles:") + c.name, [index](HostCall& call) {
         const Command& command = kCommands[index];
-        void* function = host_function(index);
+        void* function = own_function(index);
+        if (!function) function = host_function(index);
         if (!function) return call.ret(0);
         Args args(call);
         uint64_t slots[kMaxArguments] = {};
@@ -479,15 +483,25 @@ Handle eglCreateImage_(Handle display, Handle context, unsigned target, uint64_t
     return create_image("eglCreateImage", display, context, target, buffer, attributes);
 }
 unsigned eglDestroyImageKHR_(Handle display, Handle image) {
+    if (gles_buffer_image_is(image) && (image >> 63)) {
+        gles_buffer_image_destroyed(image);
+        return 1;
+    }
     EGL(eglDestroyImageKHR, unsigned, Handle, Handle);
     const unsigned done = eglDestroyImageKHR ? eglDestroyImageKHR(display, image) : 0;
     if (done & 1) gles_buffer_image_destroyed(image);
     return done;
 }
+unsigned host_texture_target(unsigned target) { return AXRB_GLES_EXTERNAL_AS_2D && target == 0x8D65 ? 0x0DE1 : target; }
+
 void glEGLImageTargetTexture2DOES_(unsigned target, Handle image) {
     EGL(glEGLImageTargetTexture2DOES, void, unsigned, Handle);
     gles_buffer_image_used(image);
-    if (glEGLImageTargetTexture2DOES) glEGLImageTargetTexture2DOES(target, image);
+    if (gles_buffer_image_is(image) && (image >> 63)) {
+        gles_buffer_image_upload(image, target);
+        return;
+    }
+    if (glEGLImageTargetTexture2DOES) glEGLImageTargetTexture2DOES(host_texture_target(target), image);
 }
 void glEGLImageTargetTexStorageEXT_(unsigned target, Handle image, const int* attributes) {
     EGL(glEGLImageTargetTexStorageEXT, void, unsigned, Handle, const int*);
@@ -520,11 +534,56 @@ template <auto F>
 constexpr Own own(const char* name) {
     return {name, [](HostLibrary& lib, const char* n) { lib.fn<F>(n); }, reinterpret_cast<void*>(F)};
 }
+#if AXRB_GLES_EXTERNAL_AS_2D
+void glBindTexture_(unsigned target, int texture) {
+    EGL(glBindTexture, void, unsigned, int);
+    if (glBindTexture) glBindTexture(host_texture_target(target), texture);
+}
+void glTexParameteri_(unsigned target, unsigned name, int value) {
+    EGL(glTexParameteri, void, unsigned, unsigned, int);
+    if (glTexParameteri) glTexParameteri(host_texture_target(target), name, value);
+}
+const char* glGetString_(unsigned name) {
+    EGL(glGetString, const char*, unsigned);
+    const char* text = glGetString ? glGetString(name) : nullptr;
+    if (name != 0x1F03 || !text) return text;  // GL_EXTENSIONS
+    static std::string all;
+    all = text;
+    if (all.find("GL_OES_EGL_image_external") == std::string::npos)
+        all += " GL_OES_EGL_image_external GL_OES_EGL_image_external_essl3";
+    return all.c_str();
+}
+void glShaderSource_(unsigned shader, int count, const char* const* strings, const int* lengths) {
+    EGL(glShaderSource, void, unsigned, int, const char* const*, const int*);
+    if (!glShaderSource || count <= 0 || !strings) return;
+    std::vector<std::string> rewritten(static_cast<size_t>(count));
+    std::vector<const char*> pointers(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        rewritten[static_cast<size_t>(i)] = lengths && lengths[i] >= 0 ? std::string(strings[i], static_cast<size_t>(lengths[i]))
+                                                                      : std::string(strings[i] ? strings[i] : "");
+        auto& s = rewritten[static_cast<size_t>(i)];
+        for (const char* from : {"#extension GL_OES_EGL_image_external_essl3 : require", "#extension GL_OES_EGL_image_external : require",
+                                 "#extension GL_OES_EGL_image_external_essl3 : enable", "#extension GL_OES_EGL_image_external : enable"}) {
+            for (size_t at = 0; (at = s.find(from, at)) != std::string::npos;) s.replace(at, std::strlen(from), "");
+        }
+        for (size_t at = 0; (at = s.find("samplerExternalOES", at)) != std::string::npos;) s.replace(at, 18, "sampler2D");
+        pointers[static_cast<size_t>(i)] = s.c_str();
+    }
+    glShaderSource(shader, count, pointers.data(), nullptr);
+}
+#endif
+
 const Own kOwn[] = {
     own<&glDebugMessageCallback_>("glDebugMessageCallback"),
     own<&glDebugMessageCallback_>("glDebugMessageCallbackKHR"),
     own<&glEGLImageTargetTexture2DOES_>("glEGLImageTargetTexture2DOES"),
     own<&glEGLImageTargetTexStorageEXT_>("glEGLImageTargetTexStorageEXT"),
+#if AXRB_GLES_EXTERNAL_AS_2D
+    own<&glBindTexture_>("glBindTexture"),
+    own<&glTexParameteri_>("glTexParameteri"),
+    own<&glGetString_>("glGetString"),
+    own<&glShaderSource_>("glShaderSource"),
+#endif
     own<&eglGetError_>("eglGetError"),
     own<&eglQueryString_>("eglQueryString"),
     own<&eglGetNativeClientBufferANDROID_>("eglGetNativeClientBufferANDROID"),
@@ -552,7 +611,17 @@ const Own kOwn[] = {
     own<&eglDebugMessageControlKHR_>("eglDebugMessageControlKHR"),
     own<&eglGetProcAddress_>("eglGetProcAddress"),
 };
-constexpr size_t kGlesOwn = 4;
+constexpr size_t kGlesOwn = AXRB_GLES_EXTERNAL_AS_2D ? 8 : 4;
+
+void* own_function(size_t index) {
+    static const std::vector<void*> own = [] {
+        std::vector<void*> out(kCount);
+        for (const Own& o : kOwn)
+            if (const Command* c = find_command(o.name)) out[static_cast<size_t>(c - kCommands)] = o.function;
+        return out;
+    }();
+    return index < own.size() ? own[index] : nullptr;
+}
 
 // --- com.axrb.runtime.GlHost -------------------------------------------------------------------
 

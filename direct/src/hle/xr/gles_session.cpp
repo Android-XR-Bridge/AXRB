@@ -114,6 +114,7 @@ bool GlesSession::make_shared(const XrSwapchainCreateInfo& info, Shared* out) {
     GL(glGenTextures, void, int, uint32_t*);
     GL(glBindTexture, void, uint32_t, uint32_t);
     GL(glTexParameteri, void, uint32_t, uint32_t, int);
+    GL(glGetError, uint32_t, void);
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;  // GL_EXT_sRGB_write_control and _decode
     ci.imageType = VK_IMAGE_TYPE_2D;
@@ -128,7 +129,13 @@ bool GlesSession::make_shared(const XrSwapchainCreateInfo& info, Shared* out) {
     glGenTextures(1, &out->name);
     glBindTexture(kTexture2d, out->name);
     if (ci.mipLevels == 1) glEGLImageTargetTexture2DOES(kTexture2d, out->egl);
-    else glEGLImageTargetTexStorageEXT(kTexture2d, out->egl, nullptr);  // all levels
+    else if (glEGLImageTargetTexStorageEXT) glEGLImageTargetTexStorageEXT(kTexture2d, out->egl, nullptr);  // all levels
+    else LOGW("xr", "gles: no glEGLImageTargetTexStorageEXT");
+    if (ci.mipLevels > 1 && glGetError() == 0x502) {
+        // Metal's exported texture may have only the base level.
+        while (glGetError()) {}
+        glEGLImageTargetTexture2DOES(kTexture2d, out->egl);
+    }
     glTexParameteri(kTexture2d, 0x2801, ci.mipLevels > 1 ? 0x2703 : 0x2601);
     glTexParameteri(kTexture2d, 0x2800, 0x2601);
     glTexParameteri(kTexture2d, 0x2802, 0x812F);

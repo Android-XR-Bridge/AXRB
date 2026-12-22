@@ -21,7 +21,7 @@
       "displayName": "The HLE runtime on macOS (docs/macos_build.md)",
       "inherits": "unix",
       "binaryDir": "${sourceDir}/../build/macos",
-      "cacheVariables": { "CMAKE_OSX_DEPLOYMENT_TARGET": "13.0" },
+      "cacheVariables": { "CMAKE_OSX_DEPLOYMENT_TARGET": "13.3" },
       "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Darwin" }
     },
     {

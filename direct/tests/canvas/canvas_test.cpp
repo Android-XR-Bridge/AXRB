@@ -1182,7 +1182,7 @@ int main(int argc, char** argv) {
         const std::string argument = argv[i];
         if (argument == "--basic") basic = true;
         else if (argument == "--out" && i + 1 < argc) out_folder = argv[++i];
-        else names.push_back(argument);
+        else if (!argument.empty()) names.push_back(argument);
     }
     if (!out_folder.empty()) std::filesystem::create_directories(out_folder);
     std::string error;

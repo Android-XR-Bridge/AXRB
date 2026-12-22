@@ -171,6 +171,11 @@ SocketState socket_state(Socket socket) {
     state.writable = (p.revents & POLLOUT) != 0;
     state.hung_up = (p.revents & POLLHUP) != 0;
     state.failed = (p.revents & (POLLERR | POLLNVAL)) != 0;
+#ifdef __APPLE__
+    // Darwin reports a refused connect as POLLHUP without POLLERR. SO_ERROR is
+    // left unread here: reading it would clear the pending error.
+    if (!state.failed && state.hung_up && !state.writable) state.failed = true;
+#endif
     return state;
 }
 
@@ -218,10 +223,11 @@ struct Watcher {
         thread_close(thread_start([](void* self) { static_cast<Watcher*>(self)->run(); }, this, 256 << 10, false, nullptr));
     }
 
-    void changed(uint64_t id) {
+    void changed(uint64_t id, int error) {
         std::lock_guard<std::mutex> held(lock);
-        // A failed connect shows in socket_state and SO_ERROR.
-        if (auto it = watched.find(id); it != watched.end()) (*it->second)(0);
+        // A failed connect shows in socket_state and SO_ERROR. Darwin also
+        // reports that error in a kqueue EV_EOF event's fflags.
+        if (auto it = watched.find(id); it != watched.end()) (*it->second)(error);
     }
 
     [[noreturn]] void run() {
@@ -230,11 +236,16 @@ struct Watcher {
 #ifdef __APPLE__
             struct kevent events[32];
             const int n = kevent(queue, nullptr, 0, events, 32, nullptr);
-            for (int i = 0; i < n; ++i) changed(reinterpret_cast<uint64_t>(events[i].udata));
+            for (int i = 0; i < n; ++i) {
+                int error = 0;
+                if (events[i].flags & EV_ERROR) error = static_cast<int>(events[i].data);
+                else if (events[i].flags & EV_EOF) error = static_cast<int>(events[i].fflags);
+                changed(reinterpret_cast<uint64_t>(events[i].udata), error);
+            }
 #else
             epoll_event events[32];
             const int n = epoll_wait(queue, events, 32, -1);
-            for (int i = 0; i < n; ++i) changed(events[i].data.u64);
+            for (int i = 0; i < n; ++i) changed(events[i].data.u64, 0);
 #endif
         }
     }
