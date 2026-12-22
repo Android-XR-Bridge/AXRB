@@ -1,8 +1,7 @@
 #pragma once
 
 #include "linux.h"
-
-#include <windows.h>
+#include "platform/os.h"
 
 #include <array>
 #include <atomic>
@@ -74,16 +73,42 @@ struct GuestThread {
 
     // Blocking: every interruptible wait sleeps on `event`; anything that can
     // end the wait (a futex wake, data on a pipe, a signal) sets it.
-    HANDLE event = nullptr;
+    os::Event event = nullptr;
     std::atomic<bool> interrupt{false};
     // Set while the thread is blocked in a host call, for diagnostics.
     std::atomic<const char*> blocked_in{nullptr};
 
+    // Translation ahead of execution (jit_warm.cpp). The group of threads that
+    // share this thread's name, -1 until it compiled code.
+    std::atomic<int> jit_group{-1};
+    std::string jit_group_name;  // the owner's copy, to notice a rename
+    // Blocks the thread compiled or first ran since the translator thread took them.
+    struct JitEvent {
+        uint64_t pc;
+        uint32_t fpcr;
+        int16_t group;
+        bool ran_ahead_block;  // compiled ahead, not by the thread
+    };
+    std::mutex jit_events_lock;
+    std::vector<JitEvent> jit_events;
+    // The translator thread's progress through the group's blocks.
+    int jit_warm_group = -1;
+    size_t jit_warm_shared = 0, jit_warm_ready = 0;
+    // How many blocks of its group's profile the thread executed: as the profile
+    // is in the order they were first needed, about how far it got through it.
+    std::atomic<size_t> jit_profile_frontier{0};
+
     // Host side.
-    HANDLE host_thread = nullptr;
-    DWORD host_tid = 0;
+    os::Thread host_thread = nullptr;
+    os::ThreadId host_tid = 0;
     int processor_id = 0;
     int call_depth = 0;  // nested host -> guest calls in progress
+    uint64_t host_calls = 0;  // statistics: host functions called (owner thread only)
+    // Statistics (owner thread only): futex waits, those that slept, the time
+    // slept (performance-counter ticks), wakes sent and wakes that found a waiter.
+    uint64_t futex_waits = 0, futex_sleeps = 0, futex_sleep_ticks = 0, futex_wakes = 0, futex_wake_hits = 0;
+    bool force_run_loop = false;  // the next host call runs from the run loop (RetryInRunLoop)
+    bool in_jit_call = false;     // a host function runs inside translated code (host_call_in_jit)
     bool exited = false;
     int exit_code = 0;
 
@@ -115,6 +140,9 @@ struct Process {
     uint64_t start_stack = 0;  // Initial SP, Linux /proc/<pid>/stat field 28.
     std::vector<uint64_t> auxv;
     std::string package;
+    // The most physical memory guest code is told of (engines pick quality
+    // tiers by it); 0: all of it. A Quest 3's by default.
+    uint64_t memory_cap = 8ull << 30;
 
     // Signal dispositions (index = signal number).
     std::mutex sigaction_lock;
@@ -130,14 +158,17 @@ struct Process {
 };
 
 Process& process();
+// Physical memory as guest code sees it (Process.memory_cap).
+uint64_t guest_total_memory();
+uint64_t guest_free_memory();
 
 // Interruptible blocking. Returns 0 if `ready` became true, -EINTR when a
 // signal must be handled, -ETIMEDOUT on timeout (deadline in QPC ticks, 0 =
 // forever, -1 = poll once).
 int64_t block_until(GuestThread& thread, const std::function<bool()>& ready, int64_t deadline_ticks,
                     const char* why);
-int64_t ticks_now();
-int64_t ticks_per_second();
+using os::ticks_now;
+using os::ticks_per_second;
 int64_t ticks_from_timespec_relative(const linux_abi::ktimespec& ts);
 // A list of threads to wake when some object changes.
 class WaitQueue {
@@ -165,7 +196,6 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled);
 int64_t sys_memory(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled);
 int64_t sys_misc(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled);
 
-GuestThread* find_thread(int tid);
 // Wakes up to `count` guest threads waiting on the futex word at `address`.
 int64_t wake_futex(uint64_t address, int count);
 int64_t wake_futex_bitset(uint64_t address, int count, uint32_t bitset);
@@ -176,11 +206,13 @@ bool fast_syscall(uint64_t* x);
 void register_main_thread(GuestThread* thread);
 void finish_thread(GuestThread& thread);
 int guest_cpu_count();
-// Commits pages of guest mappings on first touch (vectored exception handler).
+// Commits pages of guest mappings on first touch (a vectored exception handler,
+// signal handlers elsewhere). Called again once the Java VM runs, which puts
+// handlers of its own in front.
 void install_fault_handler();
 
 // Host time sources.
-int64_t realtime_ns();
+using os::realtime_ns;
 int64_t monotonic_ns();
 // Calls per syscall number, for the profiler.
 extern std::atomic<uint64_t> g_syscall_counts[512];

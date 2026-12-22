@@ -3,12 +3,13 @@
 #include "cpu.h"
 #include "log.h"
 #include "memory.h"
-
-#include <bcrypt.h>
-#include <windows.h>
-#include <winioctl.h>
+#include "platform/host_fs.h"
+#include "platform/os.h"
+#include "sigmask_wait.h"
+#include "time_math.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <set>
 
@@ -17,34 +18,6 @@ using namespace linux_abi;
 
 // ---------------------------------------------------------------------------
 // Helpers
-
-int64_t errno_from_win32(DWORD error) {
-    switch (error) {
-        case ERROR_FILE_NOT_FOUND:
-        case ERROR_PATH_NOT_FOUND:
-        case ERROR_INVALID_NAME:
-        case ERROR_BAD_PATHNAME:
-        case ERROR_INVALID_DRIVE: return -ENOENT_;
-        case ERROR_ACCESS_DENIED:
-        case ERROR_SHARING_VIOLATION:
-        case ERROR_LOCK_VIOLATION: return -EACCES_;
-        case ERROR_FILE_EXISTS:
-        case ERROR_ALREADY_EXISTS: return -EEXIST_;
-        case ERROR_DIR_NOT_EMPTY: return -ENOTEMPTY_;
-        case ERROR_DIRECTORY: return -ENOTDIR_;
-        case ERROR_DISK_FULL:
-        case ERROR_HANDLE_DISK_FULL: return -ENOSPC_;
-        case ERROR_INVALID_HANDLE: return -EBADF_;
-        case ERROR_NOT_ENOUGH_MEMORY:
-        case ERROR_OUTOFMEMORY: return -ENOMEM_;
-        case ERROR_FILENAME_EXCED_RANGE: return -ENAMETOOLONG_;
-        case ERROR_NOT_SAME_DEVICE: return -EXDEV_;
-        case ERROR_WRITE_PROTECT: return -EROFS_;
-        case ERROR_NOACCESS: return -EFAULT_;
-        case ERROR_BROKEN_PIPE: return -EPIPE_;
-        default: return -EIO_;
-    }
-}
 
 uint64_t inode_for(const std::string& key) {
     // FNV-1a: stable across opens, distinct enough for directory listings.
@@ -55,31 +28,24 @@ uint64_t inode_for(const std::string& key) {
 
 void OpenFile::assign_inode(const std::string& key) { inode_ = inode_for(key); }
 
-static int64_t filetime_to_unix_ns(const FILETIME& ft) {
-    uint64_t t = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
-    return static_cast<int64_t>((t - 116444736000000000ull) * 100);
-}
-
-void fill_stat_from_attributes(kstat& st, const WIN32_FILE_ATTRIBUTE_DATA& data, const std::string& key) {
+static void fill_stat(kstat& st, const os::FileInfo& info, const std::string& key) {
     std::memset(&st, 0, sizeof st);
-    bool dir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     st.st_dev = 0xfd01;
     st.st_ino = inode_for(key);
-    st.st_mode = dir ? (S_IFDIR_ | 0771) : (S_IFREG_ | 0660);
-    st.st_nlink = dir ? 2 : 1;
+    st.st_mode = info.directory ? (S_IFDIR_ | 0771) : (S_IFREG_ | 0660);
+    st.st_nlink = info.links;
     st.st_uid = process().uid;
     st.st_gid = process().gid;
-    st.st_size = dir ? 4096 : static_cast<int64_t>((static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow);
+    st.st_size = info.directory ? 4096 : static_cast<int64_t>(info.size);
     st.st_blksize = 4096;
     st.st_blocks = (st.st_size + 511) / 512;
-    int64_t m = filetime_to_unix_ns(data.ftLastWriteTime), a = filetime_to_unix_ns(data.ftLastAccessTime),
-            c = filetime_to_unix_ns(data.ftCreationTime);
+    const int64_t m = info.modified_ns, a = info.accessed_ns, c = std::max(info.modified_ns, info.created_ns);
     st.st_mtime_sec = m / 1000000000;
     st.st_mtime_nsec = static_cast<uint64_t>(m % 1000000000);
     st.st_atime_sec = a / 1000000000;
     st.st_atime_nsec = static_cast<uint64_t>(a % 1000000000);
-    st.st_ctime_sec = std::max(m, c) / 1000000000;
-    st.st_ctime_nsec = static_cast<uint64_t>(std::max(m, c) % 1000000000);
+    st.st_ctime_sec = c / 1000000000;
+    st.st_ctime_nsec = static_cast<uint64_t>(c % 1000000000);
 }
 
 static void fill_simple_stat(kstat& st, uint32_t mode, int64_t size, uint64_t ino) {
@@ -126,53 +92,22 @@ int64_t OpenFile::pwrite_host(const void*, uint64_t, uint64_t) { return -ENODEV_
 // ---------------------------------------------------------------------------
 // HostFile
 
-HostFile::HostFile(HANDLE handle, std::wstring host_path, bool directory, bool read_only)
+HostFile::HostFile(os::File handle, std::wstring host_path, bool directory, bool read_only)
     : handle_(handle), host_path_(std::move(host_path)), directory_(directory), read_only_(read_only) {}
 
 HostFile::~HostFile() {
-    if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
-}
-
-// Regular files are opened for overlapped I/O: Windows serializes every
-// read and write on a synchronous handle, and engines read one package file
-// from several threads at once. Each call still waits for its own transfer.
-static int64_t transfer(HANDLE handle, bool write, void* buf, uint64_t len, uint64_t offset) {
-    struct Event {
-        HANDLE handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        ~Event() { if (handle) CloseHandle(handle); }
-    };
-    thread_local Event event;
-    uint64_t done = 0;
-    while (done < len) {
-        OVERLAPPED ov{};
-        uint64_t at = offset + done;
-        ov.Offset = static_cast<DWORD>(at);
-        ov.OffsetHigh = static_cast<DWORD>(at >> 32);
-        ov.hEvent = event.handle;
-        DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(len - done, 64ull << 20)), moved = 0;
-        uint8_t* data = static_cast<uint8_t*>(buf) + done;
-        BOOL ok = write ? WriteFile(handle, data, chunk, nullptr, &ov) : ReadFile(handle, data, chunk, nullptr, &ov);
-        if (ok || GetLastError() == ERROR_IO_PENDING) ok = GetOverlappedResult(handle, &ov, &moved, TRUE);
-        if (!ok) {
-            DWORD error = GetLastError();
-            if (!write && error == ERROR_HANDLE_EOF) break;
-            return done ? static_cast<int64_t>(done) : errno_from_win32(error);
-        }
-        done += moved;
-        if (write ? !moved : moved < chunk) break;
-    }
-    return static_cast<int64_t>(done);
+    if (handle_ != os::kNoFile) os::file_close(handle_);
 }
 
 int64_t HostFile::pread_host(void* buf, uint64_t len, uint64_t offset) {
     if (directory_) return -EISDIR_;
-    return transfer(handle_, false, buf, len, offset);
+    return os::file_read(handle_, buf, len, offset);
 }
 
 int64_t HostFile::pwrite_host(const void* buf, uint64_t len, uint64_t offset) {
     if (directory_) return -EISDIR_;
     if (read_only_) return -EBADF_;
-    return transfer(handle_, true, const_cast<void*>(buf), len, offset);
+    return os::file_write(handle_, buf, len, offset);
 }
 
 int64_t HostFile::read(GuestThread& t, uint64_t buf, uint64_t len) {
@@ -184,11 +119,7 @@ int64_t HostFile::read(GuestThread& t, uint64_t buf, uint64_t len) {
 
 int64_t HostFile::write(GuestThread& t, uint64_t buf, uint64_t len) {
     std::lock_guard<std::mutex> held(lock_);
-    if (status_flags & O_APPEND_) {
-        LARGE_INTEGER size{};
-        GetFileSizeEx(handle_, &size);
-        position_ = size.QuadPart;
-    }
+    if (status_flags & O_APPEND_) position_ = os::file_size(handle_);
     int64_t wrote = pwrite(t, buf, len, position_);
     if (wrote > 0) position_ += wrote;
     return wrote;
@@ -221,17 +152,14 @@ int64_t HostFile::lseek(int64_t offset, int whence) {
                 base = 0;
                 break;
             }
-            LARGE_INTEGER size{};
-            GetFileSizeEx(handle_, &size);
-            base = size.QuadPart;
+            base = os::file_size(handle_);
             break;
         }
         case 3:   // SEEK_DATA
         case 4: { // SEEK_HOLE: no sparse files, data everywhere
-            LARGE_INTEGER size{};
-            GetFileSizeEx(handle_, &size);
-            if (offset >= size.QuadPart) return -ENXIO_;
-            position_ = whence == 3 ? offset : size.QuadPart;
+            const int64_t size = os::file_size(handle_);
+            if (offset >= size) return -ENXIO_;
+            position_ = whence == 3 ? offset : size;
             return position_;
         }
         default: return -EINVAL_;
@@ -243,17 +171,9 @@ int64_t HostFile::lseek(int64_t offset, int whence) {
 }
 
 int64_t HostFile::stat(kstat& st) {
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(handle_, &info)) return errno_from_win32(GetLastError());
-    WIN32_FILE_ATTRIBUTE_DATA data{};
-    data.dwFileAttributes = info.dwFileAttributes;
-    data.ftCreationTime = info.ftCreationTime;
-    data.ftLastAccessTime = info.ftLastAccessTime;
-    data.ftLastWriteTime = info.ftLastWriteTime;
-    data.nFileSizeHigh = info.nFileSizeHigh;
-    data.nFileSizeLow = info.nFileSizeLow;
-    fill_stat_from_attributes(st, data, path_);
-    st.st_nlink = info.nNumberOfLinks;
+    os::FileInfo info;
+    if (int64_t e = os::file_info(handle_, info)) return e;
+    fill_stat(st, info, path_);
     if (read_only_) {
         st.st_uid = st.st_gid = 0;
         st.st_mode = directory_ ? (S_IFDIR_ | 0755) : (S_IFREG_ | 0644);
@@ -266,21 +186,11 @@ void HostFile::load_directory() {
     entries_.push_back({".", DT_DIR_, inode_for(path_)});
     entries_.push_back({"..", DT_DIR_, inode_for(Vfs::normalize(path_, ".."))});
     std::set<std::string> seen;
-    WIN32_FIND_DATAW found{};
-    std::wstring pattern = host_path_ + (host_path_.back() == L'\\' ? L"*" : L"\\*");
-    HANDLE search = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &found, FindExSearchNameMatch, nullptr,
-                                     FIND_FIRST_EX_LARGE_FETCH);
-    if (search != INVALID_HANDLE_VALUE) {
-        do {
-            std::wstring wname = found.cFileName;
-            if (wname == L"." || wname == L"..") continue;
-            std::string name = unescape_component(wname);
-            uint8_t type = (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? DT_DIR_ : DT_REG_;
-            entries_.push_back({name, type, inode_for(path_ + "/" + name)});
-            seen.insert(name);
-        } while (FindNextFileW(search, &found));
-        FindClose(search);
-    }
+    os::list_directory(host_path_, [&](const std::wstring& host_name, bool directory) {
+        std::string name = unescape_component(host_name);
+        entries_.push_back({name, static_cast<uint8_t>(directory ? DT_DIR_ : DT_REG_), inode_for(path_ + "/" + name)});
+        seen.insert(std::move(name));
+    });
     for (auto& [name, type] : vfs().virtual_children(path_))
         if (!seen.count(name)) entries_.push_back({name, type, inode_for(path_ + "/" + name)});
     listed_ = true;
@@ -332,14 +242,11 @@ int64_t HostFile::getdents64(uint64_t buf, uint64_t len) {
 int64_t HostFile::truncate(int64_t length) {
     if (directory_) return -EISDIR_;
     if (read_only_) return -EROFS_;
-    FILE_END_OF_FILE_INFO info{};
-    info.EndOfFile.QuadPart = length;
-    if (!SetFileInformationByHandle(handle_, FileEndOfFileInfo, &info, sizeof info)) return errno_from_win32(GetLastError());
-    return 0;
+    return os::file_resize(handle_, static_cast<uint64_t>(length));
 }
 
 int64_t HostFile::sync() {
-    if (!directory_ && !read_only_) FlushFileBuffers(handle_);
+    if (!directory_ && !read_only_) os::file_sync(handle_);
     return 0;
 }
 
@@ -347,9 +254,7 @@ int64_t HostFile::fallocate(int mode, int64_t offset, int64_t length) {
     if (mode != 0 && mode != 1) return -EOPNOTSUPP_;  // only plain and KEEP_SIZE
     if (read_only_) return -EBADF_;
     if (mode == 1) return 0;
-    LARGE_INTEGER size{};
-    GetFileSizeEx(handle_, &size);
-    if (offset + length > size.QuadPart) return truncate(offset + length);
+    if (offset + length > os::file_size(handle_)) return truncate(offset + length);
     return 0;
 }
 
@@ -445,7 +350,7 @@ int64_t DeviceFile::read(GuestThread&, uint64_t buf, uint64_t len) {
     }
     if (kind_ == "urandom" || kind_ == "random") {
         std::vector<uint8_t> bytes(static_cast<size_t>(std::min<uint64_t>(len, 1 << 20)));
-        BCryptGenRandom(nullptr, bytes.data(), static_cast<ULONG>(bytes.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+        os::random_bytes(bytes.data(), bytes.size());
         if (!guest_write(buf, bytes.data(), bytes.size())) return -EFAULT_;
         return static_cast<int64_t>(bytes.size());
     }
@@ -800,16 +705,13 @@ int64_t EpollFile::wait(GuestThread& t, uint64_t events, int max, int64_t deadli
     };
     // Register with everything watched so readiness changes wake us.
     std::vector<std::shared_ptr<OpenFile>> watched;
-    std::vector<HANDLE> handles;
     {
         std::lock_guard<std::mutex> held(lock_);
         for (auto& [fd, in] : interests_)
             if (auto file = in.file.lock()) watched.push_back(file);
     }
-    for (auto& file : watched) {
+    for (auto& file : watched)
         if (auto* q = file->wait_queue()) q->add(&t);
-        if (HANDLE h = file->readiness_event()) handles.push_back(h);
-    }
     int64_t r = 0;
     if (!collect()) {
         if (deadline == -1) r = -ETIMEDOUT_;
@@ -817,7 +719,6 @@ int64_t EpollFile::wait(GuestThread& t, uint64_t events, int max, int64_t deadli
     }
     for (auto& file : watched)
         if (auto* q = file->wait_queue()) q->remove(&t);
-    (void)handles;
     if (r == -EINTR_) return r;
     if (ready.empty()) return 0;
     if (!guest_write(events, ready.data(), ready.size() * sizeof(kepoll_event))) return -EFAULT_;
@@ -837,10 +738,13 @@ FdTable& fds() {
     return table;
 }
 
+// Descriptors are below this; the table never grows past it.
+static constexpr int kMaxFds = 65536;
+
 int FdTable::install(std::shared_ptr<OpenFile> file, bool cloexec, int minimum) {
     std::lock_guard<std::mutex> held(lock_);
     for (size_t fd = static_cast<size_t>(std::max(0, minimum));; ++fd) {
-        if (fd >= 65536) return static_cast<int>(-EMFILE_);
+        if (fd >= static_cast<size_t>(kMaxFds)) return static_cast<int>(-EMFILE_);
         if (fd >= files_.size()) {
             files_.resize(fd + 1);
             cloexec_.resize(fd + 1);
@@ -854,7 +758,7 @@ int FdTable::install(std::shared_ptr<OpenFile> file, bool cloexec, int minimum) 
 }
 
 int FdTable::install_at(int fd, std::shared_ptr<OpenFile> file, bool cloexec) {
-    if (fd < 0 || fd >= 65536) return static_cast<int>(-EBADF_);
+    if (fd < 0 || fd >= kMaxFds) return static_cast<int>(-EBADF_);
     std::shared_ptr<OpenFile> old;
     {
         std::lock_guard<std::mutex> held(lock_);
@@ -960,13 +864,13 @@ int64_t stat_path(const std::string& path, bool follow, kstat& st) {
     if (e) return e;
     switch (r.kind) {
         case Resolved::Host: {
-            WIN32_FILE_ATTRIBUTE_DATA data{};
-            if (!GetFileAttributesExW(r.host.c_str(), GetFileExInfoStandard, &data)) return errno_from_win32(GetLastError());
-            fill_stat_from_attributes(st, data, r.guest);
+            os::FileInfo info;
+            if (int64_t error = os::path_info(r.host, info)) return error;
+            fill_stat(st, info, r.guest);
             if (r.read_only) {
                 // Read-only mounts are the system image: root-owned, as on a device.
                 st.st_uid = st.st_gid = 0;
-                st.st_mode = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? (S_IFDIR_ | 0755) : (S_IFREG_ | 0644);
+                st.st_mode = info.directory ? (S_IFDIR_ | 0755) : (S_IFREG_ | 0644);
             }
             return 0;
         }
@@ -1014,33 +918,22 @@ int64_t open_path(GuestThread&, const std::string& path, uint32_t flags, uint32_
             break;
         }
         case Resolved::Host: {
-            DWORD attributes = GetFileAttributesW(r.host.c_str());
-            bool exists = attributes != INVALID_FILE_ATTRIBUTES;
-            bool directory = exists && (attributes & FILE_ATTRIBUTE_DIRECTORY);
+            bool directory = false;
+            const bool exists = os::path_exists(r.host, &directory);
             if ((flags & O_DIRECTORY_) && exists && !directory) return -ENOTDIR_;
             if (directory && access != O_RDONLY_) return -EISDIR_;
             if (r.read_only && (wants_write || (!exists && (flags & O_CREAT_)))) return exists ? -EROFS_ : (flags & O_CREAT_) ? -EROFS_ : -ENOENT_;
             if (!exists && !(flags & O_CREAT_)) return -ENOENT_;
             if (exists && (flags & O_CREAT_) && (flags & O_EXCL_)) return -EEXIST_;
-            DWORD desired = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-            if (access == O_RDONLY_ || access == O_RDWR_) desired |= GENERIC_READ;
-            if (access == O_WRONLY_ || access == O_RDWR_) desired |= GENERIC_WRITE;
-            if (flags & O_PATH_) desired = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-            DWORD disposition = OPEN_EXISTING;
-            if (flags & O_CREAT_) disposition = (flags & O_EXCL_) ? CREATE_NEW : (flags & O_TRUNC_) ? OPEN_ALWAYS : OPEN_ALWAYS;
-            else if ((flags & O_TRUNC_) && access != O_RDONLY_) disposition = TRUNCATE_EXISTING;
-            DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-            DWORD flags_and_attributes = FILE_ATTRIBUTE_NORMAL | (directory ? FILE_FLAG_BACKUP_SEMANTICS : FILE_FLAG_OVERLAPPED);
-            HANDLE h = CreateFileW(r.host.c_str(), desired, share, nullptr, disposition, flags_and_attributes, nullptr);
-            if (h == INVALID_HANDLE_VALUE) {
-                DWORD error = GetLastError();
-                if (error == ERROR_PATH_NOT_FOUND) return -ENOENT_;
-                return errno_from_win32(error);
-            }
-            if ((flags & O_CREAT_) && (flags & O_TRUNC_) && access != O_RDONLY_ && exists) {
-                FILE_END_OF_FILE_INFO eof{};
-                SetFileInformationByHandle(h, FileEndOfFileInfo, &eof, sizeof eof);
-            }
+            os::OpenHow how;
+            how.read = !(flags & O_PATH_) && (access == O_RDONLY_ || access == O_RDWR_);
+            how.write = !(flags & O_PATH_) && (access == O_WRONLY_ || access == O_RDWR_);
+            how.create = (flags & O_CREAT_) != 0;
+            how.exclusive = (flags & O_EXCL_) != 0;
+            how.truncate = (flags & O_TRUNC_) != 0;
+            how.directory = directory;
+            os::File h;
+            if (int64_t error = os::file_open(r.host, how, h)) return error;
             auto file = std::make_shared<HostFile>(h, r.host, directory, r.read_only);
             out = file;
             break;
@@ -1091,29 +984,11 @@ static int64_t remove_path(const std::string& path, bool directory) {
     if (e) return e;
     if (r.kind != Resolved::Host) return -EACCES_;
     if (r.read_only) return -EROFS_;
-    DWORD attributes = GetFileAttributesW(r.host.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES) return -ENOENT_;
-    bool is_dir = attributes & FILE_ATTRIBUTE_DIRECTORY;
+    bool is_dir = false;
+    if (!os::path_exists(r.host, &is_dir)) return -ENOENT_;
     if (directory && !is_dir) return -ENOTDIR_;
     if (!directory && is_dir) return -EISDIR_;
-    if (is_dir) {
-        if (!RemoveDirectoryW(r.host.c_str())) return errno_from_win32(GetLastError());
-        return 0;
-    }
-    // POSIX semantics: the name goes away now, open handles keep working.
-    HANDLE h = CreateFileW(r.host.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return errno_from_win32(GetLastError());
-    FILE_DISPOSITION_INFO_EX info{FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS |
-                                  FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE};
-    BOOL ok = SetFileInformationByHandle(h, FileDispositionInfoEx, &info, sizeof info);
-    if (!ok) {
-        FILE_DISPOSITION_INFO legacy{TRUE};
-        ok = SetFileInformationByHandle(h, FileDispositionInfo, &legacy, sizeof legacy);
-    }
-    DWORD error = GetLastError();
-    CloseHandle(h);
-    return ok ? 0 : errno_from_win32(error);
+    return is_dir ? os::remove_empty_directory(r.host) : os::remove_file(r.host);
 }
 
 static int64_t rename_path(const std::string& from, const std::string& to, uint32_t flags) {
@@ -1125,32 +1000,15 @@ static int64_t rename_path(const std::string& from, const std::string& to, uint3
     if (a.kind != Resolved::Host || b.kind != Resolved::Host) return -EXDEV_;
     if (a.read_only || b.read_only) return -EROFS_;
     if (a.mount != b.mount) return -EXDEV_;
-    const uint32_t RENAME_NOREPLACE = 1;
-    DWORD attributes = GetFileAttributesW(a.host.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES) return -ENOENT_;
-    DWORD target_attributes = GetFileAttributesW(b.host.c_str());
-    if (target_attributes != INVALID_FILE_ATTRIBUTES && (flags & RENAME_NOREPLACE)) return -EEXIST_;
-    if (target_attributes != INVALID_FILE_ATTRIBUTES && (target_attributes & FILE_ATTRIBUTE_DIRECTORY) &&
-        (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
-        RemoveDirectoryW(b.host.c_str());  // only succeeds when empty, as Linux requires
-    }
-    HANDLE h = CreateFileW(a.host.c_str(), DELETE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return errno_from_win32(GetLastError());
-    std::vector<uint8_t> buffer(sizeof(FILE_RENAME_INFO) + b.host.size() * sizeof(wchar_t) + 16);
-    auto* info = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
-    info->Flags = FILE_RENAME_FLAG_POSIX_SEMANTICS | ((flags & RENAME_NOREPLACE) ? 0 : FILE_RENAME_FLAG_REPLACE_IF_EXISTS);
-    info->RootDirectory = nullptr;
-    info->FileNameLength = static_cast<DWORD>(b.host.size() * sizeof(wchar_t));
-    std::memcpy(info->FileName, b.host.data(), info->FileNameLength);
-    BOOL ok = SetFileInformationByHandle(h, FileRenameInfoEx, info, static_cast<DWORD>(buffer.size()));
-    DWORD error = GetLastError();
-    CloseHandle(h);
-    if (!ok) {
-        if (MoveFileExW(a.host.c_str(), b.host.c_str(), (flags & RENAME_NOREPLACE) ? 0 : MOVEFILE_REPLACE_EXISTING)) return 0;
-        return errno_from_win32(error);
-    }
-    return 0;
+    const uint32_t kNoReplace = 1;
+    const bool replace = !(flags & kNoReplace);
+    bool from_directory = false, to_directory = false;
+    if (!os::path_exists(a.host, &from_directory)) return -ENOENT_;
+    const bool target = os::path_exists(b.host, &to_directory);
+    if (target && !replace) return -EEXIST_;
+    // Only succeeds when empty, as Linux requires.
+    if (target && to_directory && from_directory) os::remove_empty_directory(b.host);
+    return os::rename_path(a.host, b.host, replace);
 }
 
 static int64_t poll_files(GuestThread& t, uint64_t fds_addr, uint64_t count, int64_t deadline) {
@@ -1188,6 +1046,95 @@ static int64_t poll_files(GuestThread& t, uint64_t fds_addr, uint64_t count, int
     if (r == -EINTR_) return r;
     if (count && !guest_write(fds_addr, polls.data(), polls.size() * sizeof(kpollfd))) return -EFAULT_;
     return ready_count;
+}
+
+// select(): waits for the descriptors below n that the three sets (read,
+// write, exceptional; each may be absent) name. Like Linux, n is limited to
+// the size of the descriptor table, where nothing above can be open, and a
+// named descriptor that is not open fails the call.
+static int64_t select_files(GuestThread& t, int n, const uint64_t sets[3], int64_t deadline) {
+    if (n < 0) return -EINVAL_;
+    n = std::min(n, kMaxFds);
+    const size_t words = (static_cast<size_t>(n) + 63) / 64;
+    std::vector<uint64_t> bits[3], out[3];
+    for (int s = 0; s < 3; ++s) {
+        bits[s].assign(words, 0);
+        if (sets[s] && words && !guest_read(sets[s], bits[s].data(), words * 8)) return -EFAULT_;
+        // The last word's bits from n on are not part of the set.
+        if (n % 64) bits[s].back() &= (1ull << (n % 64)) - 1;
+    }
+    struct Selected {
+        int fd;
+        std::shared_ptr<OpenFile> file;
+    };
+    std::vector<Selected> selected;
+    for (size_t w = 0; w < words; ++w)
+        for (uint64_t named = bits[0][w] | bits[1][w] | bits[2][w]; named; named &= named - 1) {
+            const int fd = static_cast<int>(w * 64) + std::countr_zero(named);
+            auto file = fds().get(fd);
+            if (!file) return -EBADF_;
+            selected.push_back({fd, std::move(file)});
+        }
+    int count = 0;
+    auto check = [&] {
+        count = 0;
+        for (int s = 0; s < 3; ++s) out[s].assign(words, 0);
+        for (const Selected& e : selected) {
+            const uint32_t mask = e.file->poll_mask();
+            const size_t w = static_cast<size_t>(e.fd) / 64;
+            const uint64_t bit = 1ull << (e.fd % 64);
+            const bool got[3] = {(mask & (POLLIN_ | POLLHUP_ | POLLERR_)) != 0, (mask & (POLLOUT_ | POLLERR_)) != 0,
+                                 (mask & POLLPRI_) != 0};
+            for (int s = 0; s < 3; ++s)
+                if ((bits[s][w] & bit) && got[s]) {
+                    out[s][w] |= bit;
+                    ++count;
+                }
+        }
+        return count > 0;
+    };
+    for (const Selected& e : selected)
+        if (auto* q = e.file->wait_queue()) q->add(&t);
+    int64_t r = 0;
+    if (!check() && deadline != -1) r = block_until(t, check, deadline, "select");
+    for (const Selected& e : selected)
+        if (auto* q = e.file->wait_queue()) q->remove(&t);
+    if (r == -EINTR_) return r;
+    for (int s = 0; s < 3; ++s)
+        if (sets[s] && words && !guest_write(sets[s], out[s].data(), words * 8)) return -EFAULT_;
+    return count;
+}
+
+// Whether delivering `signal` runs a handler or ends the process, i.e. is
+// not dropped as ignored (deliver_signals's rule).
+static bool pending_signal_delivers(int signal) {
+    uint64_t handler;
+    {
+        std::lock_guard<std::mutex> held(process().sigaction_lock);
+        handler = process().actions[signal].handler;
+    }
+    return signal_delivers(handler, signal);
+}
+
+// The signal mask argument of ppoll, pselect6 and epoll_pwait: installs the
+// set at `address` (none: the mask stays) for the wait `temporary` covers.
+static int64_t install_wait_sigmask(TemporarySigmask<GuestThread>& temporary, uint64_t address, uint64_t size) {
+    if (!address) return 0;
+    if (size != kSigsetBytes) return -EINVAL_;
+    uint64_t mask;
+    if (!guest_read(address, &mask, sizeof mask)) return -EFAULT_;
+    temporary.install(mask);
+    return 0;
+}
+
+// The relative timespec timeout at `address` (none: wait forever) as a
+// block_until deadline.
+static int64_t wait_deadline(uint64_t address, int64_t& deadline) {
+    deadline = 0;
+    if (!address) return 0;
+    ktimespec ts;
+    if (!guest_read(address, &ts, sizeof ts)) return -EFAULT_;
+    return relative_deadline(ts.tv_sec, ts.tv_nsec, ticks_now(), ticks_per_second(), deadline) ? 0 : -EINVAL_;
 }
 
 int64_t sys_files(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
@@ -1262,9 +1209,8 @@ int64_t sys_files(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled)
             Resolved r;
             if (int e = vfs().resolve(path, true, r)) return e;
             if (r.kind != Resolved::Host) return -EEXIST_;
-            if (r.read_only) return GetFileAttributesW(r.host.c_str()) != INVALID_FILE_ATTRIBUTES ? -EEXIST_ : -EROFS_;
-            if (!CreateDirectoryW(r.host.c_str(), nullptr)) return errno_from_win32(GetLastError());
-            return 0;
+            if (r.read_only) return os::path_exists(r.host) ? -EEXIST_ : -EROFS_;
+            return os::make_directory(r.host);
         }
         case 35: {  // unlinkat
             std::string path;
@@ -1287,11 +1233,10 @@ int64_t sys_files(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled)
             st.f_type = 0xef53;  // ext4
             st.f_bsize = 4096;
             st.f_frsize = 4096;
-            ULARGE_INTEGER avail{}, total{}, free_bytes{};
-            GetDiskFreeSpaceExW(nullptr, &avail, &total, &free_bytes);
-            st.f_blocks = total.QuadPart / 4096;
-            st.f_bfree = free_bytes.QuadPart / 4096;
-            st.f_bavail = avail.QuadPart / 4096;
+            const os::DiskSpace disk = os::disk_space();
+            st.f_blocks = disk.total / 4096;
+            st.f_bfree = disk.free / 4096;
+            st.f_bavail = disk.available / 4096;
             st.f_files = 1 << 22;
             st.f_ffree = 1 << 21;
             st.f_namelen = 255;
@@ -1445,73 +1390,22 @@ int64_t sys_files(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled)
             return written;
         }
         case 72: {  // pselect6
-            int n = fd_arg(0);
-            uint64_t sets[3] = {a[1], a[2], a[3]};
-            std::vector<uint64_t> bits[3];
-            size_t words = static_cast<size_t>((n + 63) / 64);
-            for (int s = 0; s < 3; ++s) {
-                bits[s].assign(words, 0);
-                if (sets[s] && words && !guest_read(sets[s], bits[s].data(), words * 8)) return -EFAULT_;
-            }
-            int64_t deadline = 0;
-            if (a[4]) {
-                ktimespec ts;
-                if (!guest_read(a[4], &ts, sizeof ts)) return -EFAULT_;
-                deadline = (ts.tv_sec == 0 && ts.tv_nsec == 0) ? -1 : ticks_now() + ticks_from_timespec_relative(ts);
-            }
-            std::vector<std::shared_ptr<OpenFile>> files(static_cast<size_t>(n));
-            for (int fd = 0; fd < n; ++fd)
-                for (int s = 0; s < 3; ++s)
-                    if (bits[s][fd / 64] & (1ull << (fd % 64))) files[fd] = fds().get(fd);
-            std::vector<uint64_t> out[3];
-            int count = 0;
-            auto check = [&] {
-                count = 0;
-                for (int s = 0; s < 3; ++s) out[s].assign(words, 0);
-                for (int fd = 0; fd < n; ++fd) {
-                    if (!files[fd]) continue;
-                    uint32_t mask = files[fd]->poll_mask();
-                    bool want[3] = {(bits[0][fd / 64] >> (fd % 64)) & 1, (bits[1][fd / 64] >> (fd % 64)) & 1,
-                                    (bits[2][fd / 64] >> (fd % 64)) & 1};
-                    bool got[3] = {(mask & (POLLIN_ | POLLHUP_ | POLLERR_)) != 0, (mask & (POLLOUT_ | POLLERR_)) != 0,
-                                   (mask & POLLPRI_) != 0};
-                    for (int s = 0; s < 3; ++s)
-                        if (want[s] && got[s]) {
-                            out[s][fd / 64] |= 1ull << (fd % 64);
-                            ++count;
-                        }
-                }
-                return count > 0;
-            };
-            for (auto& f : files)
-                if (f)
-                    if (auto* q = f->wait_queue()) q->add(&t);
-            int64_t r = 0;
-            if (!check() && deadline != -1) r = block_until(t, check, deadline, "select");
-            for (auto& f : files)
-                if (f)
-                    if (auto* q = f->wait_queue()) q->remove(&t);
-            if (r == -EINTR_) return r;
-            for (int s = 0; s < 3; ++s)
-                if (sets[s] && words) guest_write(sets[s], out[s].data(), words * 8);
-            return count;
+            int64_t deadline;
+            if (int64_t e = wait_deadline(a[4], deadline)) return e;
+            // The sixth argument points at {const sigset_t* set; size_t size}.
+            uint64_t sigset[2] = {0, 0};
+            if (a[5] && !guest_read(a[5], sigset, sizeof sigset)) return -EFAULT_;
+            TemporarySigmask<GuestThread> temporary(t);
+            if (int64_t e = install_wait_sigmask(temporary, sigset[0], sigset[1])) return e;
+            const uint64_t sets[3] = {a[1], a[2], a[3]};
+            return temporary.finish(select_files(t, fd_arg(0), sets, deadline), -EINTR_, pending_signal_delivers);
         }
         case 73: {  // ppoll
-            int64_t deadline = 0;
-            if (a[2]) {
-                ktimespec ts;
-                if (!guest_read(a[2], &ts, sizeof ts)) return -EFAULT_;
-                deadline = (ts.tv_sec == 0 && ts.tv_nsec == 0) ? -1 : ticks_now() + ticks_from_timespec_relative(ts);
-            }
-            uint64_t old_mask = t.sigmask;
-            if (a[3]) {
-                uint64_t mask;
-                if (!guest_read(a[3], &mask, 8)) return -EFAULT_;
-                t.sigmask = mask & ~((1ull << (SIGKILL_ - 1)) | (1ull << (SIGSTOP_ - 1)));
-            }
-            int64_t r = poll_files(t, a[0], a[1], deadline);
-            if (a[3] && r != -EINTR_) t.sigmask = old_mask;
-            return r;
+            int64_t deadline;
+            if (int64_t e = wait_deadline(a[2], deadline)) return e;
+            TemporarySigmask<GuestThread> temporary(t);
+            if (int64_t e = install_wait_sigmask(temporary, a[3], a[4])) return e;
+            return temporary.finish(poll_files(t, a[0], a[1], deadline), -EINTR_, pending_signal_delivers);
         }
         case 78: {  // readlinkat
             std::string path;
@@ -1596,18 +1490,15 @@ int64_t sys_files(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled)
             return ep->ctl(static_cast<int>(a[1]), fd_arg(2), &event);
         }
         case 22: {  // epoll_pwait
-            auto ep = std::dynamic_pointer_cast<EpollFile>(fds().get(fd_arg(0)));
-            if (!ep) return -EINVAL_;
+            // Like Linux, the mask is checked (and installed) before the descriptor.
+            TemporarySigmask<GuestThread> temporary(t);
+            if (int64_t e = install_wait_sigmask(temporary, a[4], a[5])) return e;
+            auto file = fds().get(fd_arg(0));
+            auto ep = std::dynamic_pointer_cast<EpollFile>(file);
+            if (!ep) return temporary.finish(file ? -EINVAL_ : -EBADF_, -EINTR_, pending_signal_delivers);
             int timeout = static_cast<int>(a[3]);
             int64_t deadline = timeout < 0 ? 0 : timeout == 0 ? -1 : ticks_now() + static_cast<int64_t>(timeout) * ticks_per_second() / 1000;
-            uint64_t old_mask = t.sigmask;
-            if (a[4]) {
-                uint64_t mask;
-                if (guest_read(a[4], &mask, 8)) t.sigmask = mask;
-            }
-            int64_t r = ep->wait(t, a[1], static_cast<int>(a[2]), deadline);
-            if (a[4] && r != -EINTR_) t.sigmask = old_mask;
-            return r;
+            return temporary.finish(ep->wait(t, a[1], static_cast<int>(a[2]), deadline), -EINTR_, pending_signal_delivers);
         }
         case 291: {  // statx
             std::string path;
@@ -1644,13 +1535,10 @@ int64_t sys_files(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled)
         case 279: {  // memfd_create
             std::string name;
             guest_string(a[0], name, 256);
-            wchar_t dir[MAX_PATH], file_name[MAX_PATH];
-            GetTempPathW(MAX_PATH, dir);
-            GetTempFileNameW(dir, L"amf", 0, file_name);
-            HANDLE h = CreateFileW(file_name, GENERIC_READ | GENERIC_WRITE | DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                   nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OVERLAPPED, nullptr);
-            if (h == INVALID_HANDLE_VALUE) return -ENOMEM_;
-            auto file = std::make_shared<HostFile>(h, file_name, false, false);
+            os::File h;
+            std::wstring host;
+            if (int64_t error = os::file_temporary(h, host)) return error;
+            auto file = std::make_shared<HostFile>(h, host, false, false);
             file->set_guest_path("/memfd:" + name + " (deleted)");
             file->status_flags = O_RDWR_;
             return fds().install(file, (a[1] & 1) != 0);

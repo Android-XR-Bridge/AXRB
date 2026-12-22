@@ -1,0 +1,1427 @@
+# Direct mode, HLE runtime (replacement design)
+
+Status: in progress (started 2026-10-29). Replaces the ART-based direct mode
+described in `direct_mode.md` once the test games run on it.
+
+The runtime is a general one: ordinary Android apps run in a window, and what
+belongs to headsets is a module (`hle/xr`) used for the apps that need it.
+`windows_container.md` describes that division, the `axrb-container` command,
+display, input and OpenGL ES. This page covers how code is run, and the games.
+
+It describes the runtime on Windows, where all measurements here were made. The
+same runtime builds for macOS, where games go to a headset through RinCast
+instead of a PC's OpenXR runtime: `macos_build.md` has the build, the differences
+and what is missing there.
+
+## Why
+
+Today's direct mode translates *all* of Android: linker64, bionic, the whole
+framework and ART itself, which runs interpreted (`-Xint`, no boot image).
+Only a small part of a frame is the game's own code; the rest is translated
+system code. OpenXR goes through AXRB's arm64 runtime, the GPU-share layer, D3D11
+shared textures and a socket to `axrb-host.exe`. Games also need OVRPort, because
+Meta's libraries (Platform SDK loader, VrApi, the Oculus XR plugin's device check,
+Meta XR Audio telemetry) fail off Quest hardware.
+
+The HLE runtime translates only the game's own ARM libraries (`lib/arm64-v8a`,
+including Meta's `libOVRPlugin.so`). Everything below them is host code in
+`axrb-direct.exe`:
+
+| Guest import | Provided by |
+|---|---|
+| `libc.so`, `libm.so`, `libdl.so`, `liblog.so`, `libz.so` | host functions (`direct/src/hle/libc_*.cpp`); file, socket, time and memory calls reuse the existing Linux system-call layer (`files.cpp`, `net.cpp`, `memory.cpp`, `threads.cpp`) |
+| the dynamic linker | `hle/loader.cpp`: loads ELF64 AArch64 shared objects from the APK, resolves imports against host libraries and loaded guest libraries |
+| Java (`classes*.dex`) | the desktop JVM (HotSpot, `jvm.dll`) in the same process. DEX is converted to JVM class files at install time; the Android framework is AXRB's own Java code (`direct/framework`, grown from Androitainer's framework) |
+| `JNIEnv`/`JavaVM` for guest code | guest-visible function tables whose entries are host thunks into HotSpot's JNI (`hle/jvm.cpp`, `hle/jni_guest.cpp`) |
+| `libvulkan.so` | host thunks straight to the Windows Vulkan loader (identity-mapped memory: structures pass unchanged) |
+| `libopenxr_loader.so` (APK copy included; XR module) | host thunks to the PC's OpenXR runtime (`hle/xr/libopenxr.cpp`, `openxr_loader.dll`); no arm64 runtime, no socket, no GPU-share copy |
+| an OpenXR loader under another name, or linked into the game (XR module) | the game's loader runs translated and finds `libaxrb_openxr_runtime.so`, the same host functions as an OpenXR runtime (see "Meta's libraries without OVRPort") |
+| `libvrapi.so` (XR module) | VrApi, the interface of Quest games before OpenXR, on the PC's OpenXR runtime (`hle/xr/libvrapi.cpp`, `vrapi_*`) |
+| libc, libm and libz functions none of the above has | `libaxrb_extra.so`, guest code the loader searches last: the NDK's static bionic and zlib objects and `direct/guest/libc/extra.c` |
+| `libovrplatformloader.so` (XR module) | the Platform SDK implemented on the host (`hle/xr/libovrplatform.cpp`). The entitlement request always succeeds; nothing checks it against a Meta account |
+| `libandroid.so`, `libaaudio.so`, `libOpenSLES.so`, `libmediandk.so`, `libEGL.so`, `libGLES*.so` | host implementations (existing WASAPI audio, Media Foundation codecs; OpenGL ES through the host's ANGLE, `hle/libgles.cpp`) |
+
+This removes the need for OVRPort for games on OpenXR and on VrApi: nothing of Meta's that
+checks for Quest hardware runs except OVRPlugin, which only sees the host
+OpenXR runtime and the device identity AXRB reports.
+
+## Host calls
+
+Every exported host function gets a guest stub (`movz/movk x16, id; svc #1;
+ret`, existing in `cpu.cpp`). Calls that never call back into guest code and
+never end the thread run *inside* the translated code (Dynarmic's `CallSVC`
+callback), without leaving `Jit::Run`. The others halt the JIT and run from
+the run loop, where `call_guest` can re-enter.
+
+The `svc #1` of a stub is translated as a direct host call where the function
+runs inside translated code (`UserCallbacks::DirectSupervisorCall`,
+`cpu.cpp`): the translated block calls `direct_host_call` with the function's
+table entry, instead of the general supervisor callback that reads the number
+from `x16` and looks everything up. `HostCall` reads and writes the guest's
+registers where the translator keeps them (`HostCall::Registers`), and a
+function made with `bind<>` is called through a plain function pointer, not
+through `std::function`. The smallest host function in the microbenchmarks
+(`ffs`) went from 4.0 to 3.2 ns a call, `sinf` from 30 to 7.6 and
+`syscall(SYS_getppid)`, which also passes the gate below, from 33 to 24.
+`AXRB_DIRECT_HOST_CALLS=0` sends every call through the supervisor callback
+again; so do `AXRB_DIRECT_TRACE=hle` and `AXRB_DIRECT_CALL_STATS=1`, which count
+and log there.
+
+A function that runs inside translated code can still send single calls to the
+run loop, in two ways (`cpu.h`):
+
+- It throws `RetryInRunLoop` before it has changed anything. The call is
+  undone and the stub runs again from the run loop: an exception and a second
+  supervisor call.
+- It has a gate (`set_host_call_gate`): a function asked before each call,
+  with the call's registers and nothing else done. If it says no, the call goes
+  to the run loop as it is; the host function has not started. A gate must be
+  cheap, must not throw and decides on the registers alone.
+
+`syscall` has a gate (`syscall_gate`, `hle/libc_sys.cpp`). From `x0` (the
+number) and `x2` (for `futex`, the operation) it keeps in translated code the
+calls that never block and never deliver signals: `futex` with `FUTEX_WAKE` or
+`FUTEX_WAKE_BITSET`, `process_vm_readv`/`writev`, `getpid`, `getppid`,
+`gettid`, the four user and group ids, `clock_gettime`, `clock_getres`,
+`gettimeofday`, `prctl`, `set_tid_address`, `set_robust_list` and
+`sched_yield`. Every other call, every other futex operation included (waits,
+requeues, wake-op, PI), runs from the run loop. `syscall_` keeps its own check
+with `RetryInRunLoop`; with the gate set it is never taken.
+
+What the gate changed in the counts:
+
+- Calls per frame (the frame-rate log line, `AXRB_DIRECT_CALL_STATS=1`, and
+  with them `compare.py`'s check of the work per frame) count the calls of
+  functions that run inside translated code, each time the supervisor call
+  arrives there. A call that is retried arrives
+  twice and counts twice; a call its gate refuses counts once. A thread that
+  makes blocking `syscall()` calls every frame therefore shows fewer calls per
+  frame with the gate than a build without it shows for the same work, and a
+  comparison of such builds can fail the calls check for that reason alone.
+- `AXRB_DIRECT_TRACE=hle` logs a gated call once, from whichever side runs it.
+
+The test is `syscall-gate` and `syscall-gate-digitalis` in the build
+(`direct/tests/hle/syscall_gate_test.cpp`, an arm64 library run under each
+translator): the calls of both kinds, futex wakes from translated code against
+waits in the run loop, and signals around both. Its last line gives the number
+of `syscall()` calls it made, which with
+`AXRB_DIRECT_TRACE=hle AXRB_DIRECT_TRACE_ONLY=libc.so:syscall` is the number of
+trace lines from that library (a call started twice would have two).
+
+Of the builds measured in this document only `audit-dispatch` has the gate;
+`audit-loader` and everything older replay such calls. What the replays came
+to, from the calls per frame of the comparison of those two builds ("Measured:
+`audit-loader` against `audit-dispatch`" below; medians, the same in all three
+rounds to within 5 calls):
+
+| Game | Thread | `audit-loader` | `audit-dispatch` | Difference |
+|---|---|---|---|---|
+| North Star | main | 973 | 913 | -60 (-6.2 %) |
+| North Star | render (few windows) | 987.5 | 983 | -4.5 (-0.5 %) |
+| Batman | main | 946 | 906 | -40 (-4.2 %) |
+| Batman | render | 799 | 787 | -12 (-1.5 %) |
+| Pinball | main | 8293 | 8288.5 | -4.5 (-0.05 %) |
+| Pinball | render | 9139 | 9150.5 | +11.5 (+0.1 %) |
+
+A replayed call counted twice, so the difference is the number of `syscall()`
+calls per frame that were started in translated code, undone and run again:
+about 60 on North Star's main thread, 40 and 12 on Batman's two threads, none
+that shows in Pinball. This is by difference only. The runs did not set
+`AXRB_DIRECT_CALL_STATS`, so there is no count per function, and nothing else
+in the two builds is known to change the number of calls. The differences are
+inside `compare.py`'s tolerance of 10 %, so the comparisons stand.
+
+### The libc companion
+
+Small functions that games call all the time run as guest code
+(`direct/guest/libc/companion.c`): a translated call of a few instructions is
+cheaper than any host call. It hands over to the host where that is faster:
+
+| Function | In guest code up to |
+|---|---|
+| `memcpy`, `memmove`, `memset` | 128 bytes, without loops: overlapping 16-byte pieces from both ends, all loaded before any is stored |
+| `memcmp`, `bcmp` | 32 bytes |
+| `memchr` | 16 bytes |
+| `strlen` | 128 bytes, a word at a time |
+| `strcmp`, `strncmp`, `strchr`, `strcpy` | any length, a word at a time |
+
+The word-at-a-time functions read past a string's end but never into the next
+page. These limits used to be 256 bytes, so a build from before counts fewer
+host calls per frame for the same work (North Star's main thread 926 against
+1512 with the new companion), which `compare.py` reports as different work.
+Compare two runtimes with the same companion beside both.
+
+## Loader: `dlopen(NULL)`
+
+`dlopen(NULL)` returns the handle of the main program (`hle/dl_api.h`): not
+null, not `RTLD_DEFAULT` or `RTLD_NEXT`, and no library's. `dlsym` on it
+searches the global group, as bionic does for the executable's handle. It used
+to return 0 with no `dlerror` message. Rust's libloading (`Library::this()`)
+takes that for a failure it cannot name and panics with `this should never
+fail: DlOpenUnknown`. Meta's Haptics SDK (`libhaptics_sdk.so`, in Batman:
+Arkham Shadow) does this on its `HapticsBackground` thread, so the thread died
+at start and no haptic clip of the game played. With the handle the thread
+logs `Background thread ready to receive messages`.
+
+Not verified: that a clip reaches a controller. The runs here are headless, and
+the null OpenXR runtime only notes `xrApplyHapticFeedback` in its log. The HLE
+runtime now offers `XR_FB_haptic_pcm` and `XR_FB_haptic_amplitude_envelope`
+itself (below). The SDK's telemetry still fails to
+start (`com/oculus/os/UnifiedTelemetryLogger`), which it logs and survives.
+Test: `dl-api` (`direct/tests/hle/dl_api_test.cpp`, over a fake loader).
+
+Arguments follow AAPCS64: `hle/abi.h` turns a C++ signature into reads of
+x0-x7, v0-v7 and stack slots, including variadic calls (`printf`) and `va_list`.
+`long double` is IEEE binary128 on AArch64 and is converted at the boundary.
+
+## Threads and TLS
+
+A guest thread is a host thread with its own Dynarmic Jit (unchanged).
+`pthread_*` is host code; mutexes, condition variables and `pthread_once` are
+futex words in the guest's own objects, so statically initialised objects work.
+TPIDR_EL0 points at a bionic-compatible TLS slot array (slot 1 = thread, slot 5 =
+stack guard) followed by static ELF TLS of the loaded libraries. JVM threads
+that call native code become guest threads on first use.
+
+## OpenXR extensions the runtime answers itself
+
+Some extensions Quest games expect are offered to the game even when the PC's
+OpenXR runtime lacks them (the table is `xrframe::kEmulatedExtensions` in
+`hle/xr/xr_frame.h`). An extension the PC runtime has is passed through.
+
+| Extension | Without the PC runtime's help |
+|---|---|
+| `XR_FB_foveation`, `XR_FB_foveation_configuration`, `XR_FB_swapchain_update_state`, `XR_FB_space_warp`, `XR_META_recommended_layer_resolution` | as before |
+| `XR_FB_haptic_amplitude_envelope`, `XR_FB_haptic_pcm` | played as a row of `XrHapticVibration`s of 20 ms, each with the strength of its part of the effect (`hle/xr/haptic_player.h`). The waveform inside a step is lost |
+| `XR_FB_hand_tracking_aim` | aim pose and pinches computed from the joints; needs the PC's `XR_EXT_hand_tracking` |
+| `XR_FB_color_space` | Rec. 709 and unmanaged; choosing one changes no colours |
+| `XR_FB_display_refresh_rate` | one rate, the one frames are paced at |
+| `XR_EXT_performance_settings` | hints are checked and ignored |
+| `XR_FB_hand_tracking_mesh`, `XR_FB_hand_tracking_capsules`, `XR_EXT_hand_tracking_data_source` | AXRB's own hand shape around the tracked joints (`hle/xr/hand_shape.h`); needs the PC's `XR_EXT_hand_tracking`. A hand model rigged to Meta's mesh does not fit it exactly |
+| `XR_EXT_hand_tracking` | listed, but the system reports no support and creating a tracker fails with `XR_ERROR_FEATURE_UNSUPPORTED` |
+| `XR_KHR_android_surface_swapchain`, `XR_FB_android_surface_swapchain_create`, `XR_FB_swapchain_update_state_android_surface` | a swapchain whose pictures come from an Android `Surface`: video, the `Canvas`, OpenGL ES or Vulkan |
+| `XR_KHR_composition_layer_cylinder`, `_equirect`, `_equirect2`, `_cube`, `_color_scale_bias`, `XR_FB_composition_layer_alpha_blend`, `_image_layout`, `_settings`, `_secure_content` | see "Layers" |
+| `XR_KHR_opengl_es_enable` | see "OpenGL ES" |
+| `XR_FB_passthrough` and its companions, `XR_FB_spatial_entity*`, `XR_FB_scene`, `XR_FB_scene_capture`, `XR_META_spatial_entity_discovery` | see "Mixed reality" |
+
+The property structures of Meta's extensions that a game chains to
+`xrGetSystemProperties` and that the PC runtime does not know are answered with
+"not supported" (`kSystemReports` in `hle/xr/meta_extensions.h`). They used to
+keep whatever the game's memory held.
+
+With `AXRB_XR_BACKEND=rincast` (the default on macOS) there is no PC runtime: the
+OpenXR runtime for RinCast in `hle/xr/rincast` takes its place under the same
+table. It needs RinCast's streamer for macOS; on Windows it is there for tests
+(`direct/tests/rincast`).
+
+Groups can be withheld to see what a game does without them:
+
+- `AXRB_XR_ABSENT_FEATURES=0`: `XR_EXT_hand_tracking` is not listed when the PC
+  runtime lacks it.
+- `AXRB_XR_LAYERS=0`: no layer kinds or `Surface` swapchains of AXRB's own.
+- `AXRB_XR_MIXED_REALITY=0`: no passthrough, anchors or scene of AXRB's own.
+- `AXRB_XR_SPACEWARP=0`: `XR_FB_space_warp` is not offered.
+- `AXRB_XR_RECOMMENDED_RESOLUTION=0`: `XR_META_recommended_layer_resolution`
+  is not offered. By default it is: OVRPlugin asks every frame what resolution
+  the runtime recommends for the eye layer and logs an error each time the
+  extension is missing. A PC runtime that has the extension answers itself;
+  otherwise the answer is "no recommendation", which leaves the game's
+  resolution as it is.
+
+## Meta's libraries without OVRPort
+
+What OVRPort is used for, and what does it here:
+
+| Need | In the HLE runtime |
+|---|---|
+| the Khronos or Meta OpenXR loader in the APK | replaced by file name (`libopenxr_loader.so`, `libopenxr_forwardloader.so`), also when loaded by path |
+| a loader with another name or linked into the game | works as on Android: it asks the runtime broker content provider, loads the library named there and calls `xrNegotiateLoaderRuntimeInterface`. The provider is `com.axrb.xr.OpenXrRuntimeBroker`; the library is `libaxrb_openxr_runtime.so` |
+| Platform SDK loader | replaced (`libovrplatformloader.so`) |
+| Quest device checks | the Quest 3 profile |
+| Meta's OpenXR extensions | the table above |
+| VrApi | `libvrapi.so` on OpenXR, see "VrApi" |
+| games on OpenGL ES | `XR_KHR_opengl_es_enable` through ANGLE, see "OpenGL ES" |
+| video and other layers | see "Layers" |
+| passthrough, anchors, the scan of the room | see "Mixed reality" |
+| permission questions, the headset's keyboard, system dialogs | permissions of the manifest are granted; text fields and dialogs open a window on the desktop |
+
+Written from public documents only: the Khronos OpenXR specification, reference
+pages and headers (`third_party/openxr-headers`), and Meta's developer
+documentation. No Meta binary and no OVRPort code was looked into.
+
+VrApi comes from Meta's reference pages for SDK 1.16, 1.23 and v14, which the
+Internet Archive keeps.
+
+### Layers
+
+A layer kind the PC's runtime has is passed through. The others are drawn by
+AXRB into a projection layer or a quad of its own at the place where the game
+put them in the order of layers (`hle/xr/layers.cpp`): cylinder, equirect (both
+versions), cube, colour scale and bias, custom blend factors, flipped images.
+They are drawn at the eyes' recommended resolution, which is the limit of
+their sharpness.
+
+Video: `MediaPlayer`, `MediaCodec` (Java and NDK) and `AMediaExtractor` decode
+through Media Foundation into the `Surface` of such a swapchain, a
+`SurfaceTexture` or an `ImageReader`, each picture at its time
+(`hle/media/*`). Hardware buffers go to Vulkan and OpenGL ES.
+
+Not there: DRM-protected video (`MediaDrm` reports that no scheme is
+supported), encoders, HLS and DASH in `MediaPlayer` (players that parse them
+themselves, as ExoPlayer does, only need `MediaCodec`), metadata tags, and the
+rotation a file asks for. A changed playback speed changes the pitch. Formats
+depend on the codecs Windows has installed (HEVC and AV1 come from the Store).
+
+### OpenGL ES
+
+ANGLE runs on the Vulkan device the PC's OpenXR runtime asks for, and the
+swapchain's images are imported into it (`hle/angle_vulkan.cpp`,
+`hle/xr/gles_session.cpp`). AXRB does not ship ANGLE (`windows_container.md`,
+"OpenGL ES"): **without its two DLLs, games on OpenGL ES do not start.** Depth
+layers are not passed on, and multiview rendering is not multisampled.
+
+### VrApi
+
+Vulkan and OpenGL ES, swapchains, all layer types, controllers, hands,
+haptics, boundary and performance calls. Differences from a headset:
+
+- A projected layer counts as the eyes' picture if it covers more than a
+  tangent of 1.1; smaller ones become a quad for each eye. The offset of cube
+  layers is ignored.
+- Apps for versions before 1.19 see the profile of an Oculus Go. No such game
+  was available to test it.
+- `vrapi_ShowSystemUI` with the question whether to quit ends the app without
+  asking.
+- The hand skeleton and mesh are AXRB's own.
+- Functions of later SDKs without a public reference return 0. The log names
+  them.
+
+### Mixed reality
+
+A PC headset seldom shows its surroundings to programs. Passthrough layers
+then show the runtime's own see-through mode if it has one
+(`XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND`), otherwise a plain colour
+(`AXRB_XR_PASSTHROUGH_COLOR=rrggbb`). It is offered to games whose manifest
+asks for it; `AXRB_XR_PASSTHROUGH=1` offers it to all.
+
+Anchors are kept per app in `axrb-anchors.txt` in the app's data directory.
+The scanned room is an empty one: floor, ceiling, four walls and their mesh,
+as large as the play area and at least 3 x 3 m (`AXRB_XR_ROOM=WxDxH` in metres).
+Meta's public pages do not say how the axes of a plane point; AXRB has +Z
+into the room and +Y up on walls. **This is an assumption** and could turn
+things a game hangs on a wall.
+
+Not there: environment depth and raycasts, furniture, the boundary's
+visibility, sharing anchors with other people, and body, face and eye tracking
+beyond what the PC's runtime has.
+
+### Text and dialogs
+
+A headset app has no window on the desktop. A text field that asks for the
+keyboard opens "Type here" (`display_show_keyboard`), which takes the PC's
+keys. Any other dialog is asked in a Windows dialog with its texts and a button
+for each view that can be clicked (`DesktopQuestion.java`, `question.cpp`).
+The answer clicks the view. Both appear on the desktop, not in the headset:
+use the headset's desktop view.
+
+### Java
+
+`direct/framework/java` has the classes games and their plugins use most:
+databases (over Windows' SQLite), JSON, `android.system.Os`, services and
+broadcasts within the app, `ParcelFileDescriptor`, signing certificates as in
+the APK, media, and code loaded at run time as DEX (converted when it is first
+loaded and cached). Android's remaining public API is generated
+(`direct/framework/tools/ApiStubs.java`): such members exist and do nothing,
+except that a matching pair of `setX` and `getX` keeps its value. The first use
+of each is logged as `not implemented, did nothing`: **look for this line first
+when a game misses something.**
+
+`WebView` exists, but every page fails to load as without a network. Services
+that ask for a process of their own run in the app's. Android's other apps and
+Google Play services do not exist.
+
+Tools: `direct/converter/tools/FrameworkGaps.java` lists what a converted app
+refers to and the framework lacks; `direct/framework/tools/VerifyClasses.java`
+loads every class of `framework.jar`.
+
+The microphone is the PC's default one for apps with the permission;
+`AXRB_MICROPHONE=0` is silence and `tone` a test tone.
+
+### What is missing
+
+- What only Meta's servers or a real headset can answer: attestation,
+  leaderboards, achievements, matchmaking, purchases, friends.
+- Hand tracking where the PC's runtime has none.
+- The Java Platform SDK (`com.meta.horizon.platform`).
+- Split APKs, cameras, MIDI, OpenMAX AL, mounting OBB files, starting other
+  programs, SQLite functions in Java that aggregate.
+- The launcher still starts the ART-based direct mode and asks for a patched
+  APK. The HLE runtime starts through `axrb-container` or `run_game.py`.
+
+Tests: `meta-extensions` and `xr-frame` in ctest, and
+
+```
+python direct/tests/xr/test_xr.py
+```
+
+which runs arm64 guest code against the null runtime: library names,
+negotiation, extensions, haptics, hands, Platform SDK messages, every layer
+kind by its pixels, video, OpenGL ES, VrApi with both graphics interfaces,
+mixed reality, text entry and dialogs, and an app that
+carries its own Khronos loader under another name (skipped without the loader's
+AAR, `AXRB_OPENXR_LOADER_AAR`).
+
+## Native library cache
+
+The HLE loader maps extracted copies of the APK's arm64 libraries, kept per
+version of the libraries (`hle/native_libs.h`):
+
+```
+<data>\hle-cache\<package>\lib-<fingerprint>\<library>
+<data>\hle-cache\<package>\lib-<fingerprint>.complete
+```
+
+The fingerprint is the one the translation profile is named after (names,
+sizes and CRC-32s of the libraries), so an updated app never meets files of
+another version: neither a library that kept its size nor one the update
+removed. A library is written beside the folder and renamed into it, and the
+`.complete` file is written last. Without it everything is extracted again;
+with it a start reads only that file and the sizes of the libraries. Folders of
+other versions, and the unversioned `lib` folder of earlier builds, are left
+alone: nothing removes them.
+
+## Translator
+
+Upstream Dynarmic (0BSD) with AXRB's own patches (`direct/patches`), all AXRB's
+own work. In place: in-JIT host calls (above), the fast paths below, strict
+exclusive stores and inline LSE atomics. Written but off unless asked for:
+per-site indirect-branch caches and blocks that continue behind an
+unconditional `B` ("Translator options that are off" below). Not done: keeping
+hot guest registers in host registers across blocks (removing the stores that a
+later block repeats would save 0.7 to 1.3 % of the main threads' instructions).
+
+### Fast paths (`direct/patches/dynarmic-z-fast-paths.patch`)
+
+Historical figures, noted while the first of these paths were written:
+main-thread CPU time per frame went from 4.4 to 3.4 ms in North Star, 3.9 to
+3.0 ms in Batman: Arkham Shadow and 5.9 to 5.2 ms in Pinball FX VR (game
+thread; its render thread 5.7 to 5.2 ms). No report backs them, and the builds,
+settings, machine and number of runs behind them are not recorded, so by the
+rule under "Comparing two builds or settings" they are a record of what was
+seen, not a speed claim. What paired runs measured since is in the "Measured"
+sections below.
+
+- Register values are forwarded inside a block across widths: a 64-bit read of
+  a register a 32-bit instruction wrote is the zero-extended value, not a load
+  from the guest state (likewise S/D/Q vector registers).
+- `cbz`/`cbnz`/`tbz`/`tbnz` end a block with a test and one conditional jump
+  (they made a byte, stored it in the stack frame and compared it there).
+- Exclusive and acquire loads are ordinary loads (a locked `xadd` of zero cost
+  about 20 cycles each); `DMB` is a locked `or` instead of `mfence`. With the
+  global monitor, the HLE runtime's default ("Exclusive stores" below), an
+  exclusive load also records its address's reservation epoch (two more plain
+  loads and stores, no lock).
+- The HLE runtime's heap does not tag pointers, so translated code does not
+  clear address tags (`set_top_byte_ignore(false)`; a tagged address faults and
+  takes the memory callbacks, which clear the tag). With guest memory at host
+  addresses no base register is needed either: two more registers for the
+  allocator. `AXRB_DIRECT_TBI=1` restores the masking.
+- `[base + constant]` is the load's or store's own addressing mode, and
+  `base + index * {2, 4, 8}` one `lea`.
+- NaN results follow the host (`AXRB_DIRECT_FAST_FP`, default 1): ARM's choice
+  of NaN cost a test and a branch after every floating-point operation, a fifth
+  of the time of Burst-compiled vector code. Arithmetic results are unchanged.
+  `=0` is exact, `=2` also takes the host's reciprocal estimates.
+- Guest calls and returns are host calls and returns (`guest_call_stack`,
+  `AXRB_DIRECT_CALL_STACK`, on in the HLE runtime): `BL`/`BLR` push the guest
+  return address and `call`; `RET` compares its target with the top entry and
+  executes `ret`, which the processor predicts like native code. The entries
+  live below the JIT's frame (`rbp` is the frame pointer now; host calls
+  reserve their home space below the entries). A return that matches no call
+  (longjmp, an unwinding exception) looks at the next entries and otherwise is
+  an ordinary indirect branch; leaving the JIT, a full stack and a write to
+  FPCR empty the stack. Two cases were wrong and are fixed (in `audit-dispatch`,
+  not in the Dynarmic tree as it was for the audit build):
+  - The code cache is emptied when it fills up, which happens inside a block
+    lookup that compiles. The entries of the guest calls in progress then held
+    host return addresses into code that was gone or replaced, and their
+    returns would have gone there. `ClearCache` now sets a flag
+    (`guest_call_stack_stale`) that the code behind every lookup tests: if it
+    is set, the guest call stack is dropped down to its bottom entry before the
+    lookup's result is used, and the pending returns become ordinary indirect
+    branches. Only permanent code runs between the emptying and the drop.
+  - The bottom entry, which no call pushed, has the guest address ~0 and had
+    the host return address 0: a guest `RET` to ~0 matched it and returned to
+    host address 0. Its host return address is now permanent code that pushes
+    the entry again and dispatches the return like any branch, which ends in
+    the exception for no code at ~0, as `BR` and `BLR` to ~0 do.
+
+  Test: `jitfuzz.exe indirect-evict` ("Other tools" below).
+- The indirect-branch dispatch tests for a halt, so a loop made of indirect
+  branches alone can be interrupted. So does the return dispatch that is used
+  when the guest call stack is off (`AXRB_DIRECT_CALL_STACK=0`, and the ART
+  path): only links to earlier addresses tested, so a loop closed by a return
+  to an address no call of the loop pushed could not be interrupted.
+- `block_side_exits` (`AXRB_DIRECT_BLOCK_EXITS=<n>`, default 0): a block
+  continues behind up to n conditional branches forwards, which become side
+  exits. No gain was measured on a Zen 5 (it forwards stored values to loads
+  without latency, so reloading guest registers at a block's start is nearly
+  free there); kept for processors where that is not so.
+- Translated code is laid out for the processor's instruction fetch, which is
+  what limits Unity's main threads. What a block rarely runs (memory fallbacks,
+  slow paths, exits that are not linked yet) goes to a cold region, the second
+  half of the code cache. Links between blocks are one plain jump, and a block
+  that is translated right after the one that jumps to it follows it without
+  any. The guest state register points 0x80 into the state, so X0 to X30 are
+  within a signed byte of it and their loads and stores are 4 bytes long.
+- Condition flags that every path behind a block sets again before reading them
+  are not stored (`omit_dead_flags`, `frontend/A64/nzcv_liveness.cpp`): a
+  compare and branch is a compare and a branch. The code behind the block is
+  looked at when the block is translated, and anything it does not know counts
+  as a reader. The words looked at are recorded by page
+  (`A64EmitX64::dependents`), so that a change to them retranslates the block.
+  They are not in the map of the blocks' own ranges: Unreal has functions in
+  which thousands of blocks share an exit, and there every new block copied the
+  set of all others (Pinball FX VR started 24 s later). What a debugger or a
+  signal handler sees in PSTATE can be older than the last instruction that set
+  flags. `AXRB_DIRECT_DEAD_FLAGS=1` stores them all; the ART-based mode always
+  does.
+- A 32-bit value is not zero-extended again when the host instruction that made
+  it has done so (`IsZeroExtendedInGpr`).
+- Scalar and vector code keeps values in XMM registers: 32- and 64-bit
+  floating-point loads and stores go straight to and from them, AVX's
+  three-operand forms replace copies, `FMLA` picks the FMA form whose
+  overwritten operand is no longer needed, and upper bits that are known to be
+  zero, or that nobody reads, are not cleared again. `Identity` nodes left by
+  the IR passes are removed first: they hid most of these cases.
+- `FRECPE` of single precision (scalar and vector) is computed in place: the
+  exact ARM estimate, not the host's. Zeroes, subnormals, infinities, NaNs and
+  results that would be subnormal go to the old routine.
+- Fused multiply-adds take the fast path with host NaNs too
+  (`AXRB_DIRECT_FAST_FP`, above): the sign and payload of a NaN result can
+  differ from ARM's, as for the other operations.
+- `LDXR`; one `ADD`, `SUB`, `AND`, `BIC`, `ORR`, `ORN`, `EOR` or `EON`; `STXR`;
+  `CBNZ` back is translated as the LSE instruction that does the same
+  (`exclusive_loops_as_atomics`): one locked host instruction instead of two
+  and the reservation. IL2CPP's write barrier and most reference counts are
+  such loops. "Exclusive loops" below. `AXRB_DIRECT_ATOMIC_LOOPS=0` turns it
+  off.
+
+### Translator options that are off
+
+Both are off unless the variable is set, in the launcher and the tools as
+well, and they stay off: the one comparison made, both together in Batman,
+shows no clear difference in any metric ("The two options, on against off"
+below). Neither has been measured on its own, in another game or with another
+count. `audit-dispatch` is the first measured build that contains their code;
+`audit-loader` and older do not. They apply to Dynarmic only.
+
+`AXRB_DIRECT_SITE_DISPATCH=1` (`indirect_branch_site_cache`; only a first
+character `1` turns it on). Every indirect branch (`BR`, `BLR`) keeps the
+target it last went to and that target's translation in memory of its own, and
+jumps there itself (with the guest call stack, calls) while the target stays
+the same.
+
+- For: a few instructions and an indirect jump the processor predicts for that
+  branch alone, in place of the lookup in the dispatch table all branches
+  share.
+- Against: a branch whose target changes pays the failed comparison, the
+  common lookup and the write of the new target each time, which is more than
+  the lookup alone; a virtual call that alternates between targets is that
+  case. Every indirect branch carries its own memory and more host code.
+- Tests: jitfuzz with `--new-env FUZZ_SITES=1`, with and without
+  `--new-env FUZZ_CALLS=1`, and `jitfuzz.exe indirect`, which includes the
+  cases of `jitfuzz.exe indirect-evict` (a code cache emptied under guest
+  calls, branches to ~0; "Other tools" below);
+  `jitfuzz.exe indirect-bench [ITERATIONS]` is a microbenchmark, not a
+  frame-time figure.
+
+`AXRB_DIRECT_BLOCK_JUMPS=<n>` (`A64::TranslationOptions::block_follow_jumps`;
+unset, 0 or not a number: off; at most 64). A block continues at the target of
+an unconditional `B` up to n times, when the target is forwards, at most 256
+bytes away and on the page of the `B`. Never backwards (no loop inside a
+block), never `BL`, not while single-stepping and not past the block's
+instruction limit (`AXRB_DIRECT_BLOCK_SIZE`, 64).
+
+- For: the instructions behind the jump use the values the block already
+  holds instead of reading the guest state again, and the link between two
+  blocks goes away.
+- Against: the code behind a jump is translated into every block that jumps
+  to it, and again as a block of its own when something else branches there:
+  more host code and more time translating. A block's range runs to its last
+  instruction and includes the bytes jumped over, so a write to those
+  invalidates the block too. Blocks get longer, and a halt takes effect at a
+  block's end.
+- The translator reads the variable itself, once per process, for every
+  embedder that leaves the count at 0; `cpu.cpp` leaves it at 0. It therefore
+  also applies to the ART-based mode and to any test that links Dynarmic, which
+  is why the tests below remove it from their environment.
+- Tests: `jit-block-jumps` and `jit-block-jumps-cycles` in the build (target
+  `axrb-jit-block-jumps-test`, `direct/tests/jit_block_jumps.cpp`). The
+  translator alone (which `B` is followed, the block's range, values carried
+  across the jump), then random programs of forward branches and programs that
+  rewrite their own code, run in child processes with the option off and on
+  and with side exits off and on: final states, tick counts, exception
+  addresses and single-stepped runs must be identical, and the option must have
+  merged blocks. The second test sets `JUMPS_CYCLES=1`, which runs all of it
+  with cycle counting (AXRB Direct runs without).
+  `ctest --test-dir build/direct -C Release -R jit-block-jumps`.
+
+### Exclusive stores (`LDXR`/`STXR` and their variants)
+
+Two ways to decide whether an exclusive store succeeds (`cpu.cpp`):
+
+- Strict, the global monitor: every exclusive store by another thread to the
+  address fails the pending one, also when the value is the loaded one again
+  (ABA).
+- Unsafe (`Unsafe_IgnoreGlobalMonitor`): a host compare-and-swap against the
+  value the paired exclusive load saw. Atomic and cheaper, but it succeeds when
+  other threads changed the value and restored it in between. Code relies on
+  that store failing: a lock-free free list pops with
+  `ldaxr x0, [head]; ldr x1, [x0]; stlxr w2, x1, [head]`, and with the head
+  popped and pushed back in between, `x1` is a node that is no longer the next
+  one. Unity's allocator has this sequence.
+
+Defaults: strict in the HLE runtime, unsafe in the ART-based mode (unchanged
+there). `configure_hle_cpu` sets the HLE default together with the guest call
+stack; neither depends on Top Byte Ignore, and `AXRB_DIRECT_TBI=1` changes the
+address masking and nothing else.
+
+`AXRB_DIRECT_STRICT_EXCLUSIVE=0` is the opt-out (unsafe in the HLE runtime, to
+measure what the monitor costs; a game may then corrupt its lock-free
+structures), `=1` turns the monitor on in the ART-based mode. Only the first
+character is read; anything else is the default. The log says which is in use, once: `exclusive stores: global
+monitor` or `compare-and-swap only (ABA unnoticed)`.
+
+Reservation epochs: upstream's monitor takes one lock around every exclusive
+load and store and ends the other threads' reservations by visiting every
+thread's slot at each store. Here there is no lock all threads share. Each
+address hashes to one of 4096 slots, a 64-bit counter in a cache line of its
+own, whose lowest bit says that a store is in progress:
+
+- An exclusive load records the counter (without that bit) and then reads the
+  value. It writes nothing shared; what it records is in a cache line of its
+  own thread.
+- An exclusive store sets the bit with one compare-and-swap that requires the
+  counter to be the recorded one. Any other value fails the store: another
+  store has passed, or is passing. With the slot held it stores the value with
+  the compare-and-swap against the loaded one (plain stores and LSE atomics do
+  not take the slot), and releases the slot: the next counter if it stored,
+  which ends everybody else's reservation of the address, the recorded one if
+  not.
+
+Nobody waits for a slot: a store that finds it held fails, which the
+architecture allows, and the guest's loop comes back. The counters never return
+to a value, so a value changed and restored by exclusive stores is noticed
+(ABA). Two addresses that share a slot only make a store fail that could have
+succeeded. The x64 backend uses this for A64 with the monitor on, in the
+translated code and in the callbacks (`ExclusiveMonitor::ReadAndMark` and
+`DoExclusiveOperation` do the same steps, so a pair may load inline and store
+through a callback, as after a fault at an address without memory, which runs
+the callback with the slot held). A32 and the unsafe mode are as upstream;
+their stores through the callbacks take the lock and advance the slot too.
+
+Limitations of strict:
+
+- Plain stores: a store that is not exclusive ends no reservation. Another
+  value written that way fails the pending store, because the value is compared
+  as well, but a plain store of another value followed by one of the loaded
+  value (plain ABA) goes unnoticed. An ARM processor fails that store.
+- LSE atomics: likewise. An LSE atomic is a host atomic instruction the monitor
+  does not see, so an A-B-A sequence of LSE atomics on a word goes unnoticed by
+  an exclusive pair on it. See `AXRB_DIRECT_HLE_LSE` and "Exclusive loops"
+  below.
+- Aliases: a reservation is on a guest virtual address. A store through another
+  mapping of the same memory is not associated with it. Not tested, nor is an
+  address that differs in its tag only.
+- Cost: a pair is two locked instructions instead of one, and a few plain
+  ones. `exclusive-bench` ("Other tools" below), 12 logical processors, ns per
+  `ldaxr`/`add`/`stlxr` increment, threads on a counter each: 8.5 to 16 from 1
+  to 12 threads (unsafe: 4.4 to 10; with the lock this replaced: 48 with one
+  thread, 1700 with 8, 3200 with 12). All threads on one counter, which no
+  program does for long: 1100 with 8 threads (unsafe 255, the lock 6600); two
+  cache lines travel between the threads instead of one. The effect on a
+  game's frame time has not been measured in paired runs.
+- Slots: 4096 cache lines (256 KiB). Addresses that share one fail each
+  other's stores when they are stored to at the same time, and a thread that
+  is descheduled between taking a slot and releasing it (a few instructions,
+  or a callback after a fault) fails every store to the slot's addresses until
+  it runs again; the guests' loops spin meanwhile, as they would on a lock.
+
+Tests: jitfuzz `exclusive` and `exclusive-stress` ("Other tools" below).
+
+### Inline LSE atomics
+
+The ARMv8.1 atomics are translated; upstream Dynarmic leaves them to the
+interpreter (`fallback.cpp`), which meant leaving the translated code for
+every one.
+
+- `CAS`, `SWP` and `LD<op>` (`LDADD`, `LDCLR`, `LDEOR`, `LDSET`, `LDSMAX`,
+  `LDSMIN`, `LDUMAX`, `LDUMIN`), in all four sizes (8 to 64 bits) and all
+  acquire/release variants, are one host atomic instruction on guest memory
+  when fastmem is in use (x64 backend): `lock cmpxchg` for `CAS`, `xchg` for
+  `SWP`, `lock xadd` for `LDADD`, and for the others a load and a
+  `lock cmpxchg` that is repeated while another thread changed the value. The
+  acquire/release variants are the same code: a locked instruction is a full
+  barrier.
+- `CASP` (register pairs) is still interpreted.
+- Without fastmem, or when the host instruction faults (a tagged address while
+  tags are not cleared, an unmapped or protected page), the operation runs in
+  `UserCallbacks::MemoryAtomicCompareSwap*` / the fetch-and-operate callback
+  (`cpu.cpp`), atomically as well. A real fault raised from there reports the
+  pc of the block, not of the instruction: the precise instruction is not
+  known in a memory callback (as for loads and stores).
+
+The guest is not told about them by default. Code built with
+`-moutline-atomics` (the NDK's default) asks once per library whether the CPU
+has LSE (`getauxval(AT_HWCAP)`) and then runs every atomic operation either as
+one LSE instruction or as an exclusive pair; unasked, it takes the pairs, which
+under the strict monitor are the expensive ones. `AXRB_DIRECT_HLE_LSE=1`
+(exactly `1`) advertises LSE in `AT_HWCAP`, `ID_AA64ISAR0_EL1` and
+`/proc/cpuinfo`, in the HLE runtime on Dynarmic only (`AXRB_DIRECT_TRANSLATOR`
+unset or `dynarmic`); the ART-based mode and Digitalis never advertise it. The
+log then has `advertising the LSE atomics to the guest`.
+
+Why it is opt-in:
+
+- Mixed code. Libraries that use exclusive pairs whatever the CPU says (inline
+  atomics, `-mno-outline-atomics`) then share words with
+  libraries that use LSE atomics, and a pair does not notice an A-B-A sequence
+  of LSE atomics on its word (above). No test covers that mix.
+- `CASP` is interpreted, so code that uses it leaves the translated code each
+  time.
+- No game has been measured or played through with it; a gain in frame time is
+  expected from the cost of the pairs, not shown.
+
+Tests: jitfuzz's class `lse` and `lse-stress` ("Other tools" below). Their
+effect on frame time was not measured on its own; they are part of the audit
+build measured below.
+
+### Exclusive loops
+
+A compiler without LSE writes an atomic read-modify-write as
+
+    L: ldxr x9, [x8] ; orr x9, x9, x10 ; stxr w11, x9, [x8] ; cbnz w11, L
+
+In the profiles of the unchanged build, 5.6 % of the samples of North Star's
+main thread and 10.8 % of Batman's lay at the locked instructions of exclusive
+pairs; one such loop, IL2CPP's write barrier, had 2.3 % and 3.8 %. The
+translator recognises the loop (`TranslatorVisitor::ExclusiveLoop`) and
+translates it as `LDADD`, `LDCLR`, `LDEOR` or `LDSET`, whatever the registers
+hold afterwards included (the status register is 0). Anything that is not
+exactly this, an operand the loop itself changes, a shifted operand, another
+instruction in between, stays a pair.
+
+What it gives up: such a store does not end the reservations of other guest
+threads, as with the LSE instructions ("Inline LSE atomics" above). Another
+thread's pair then compares values only, so it does not notice arithmetic that
+was undone in the meantime (A-B-A) on its word. Code whose correctness depends
+on that is a lock-free list whose head is popped with a pair; list heads are
+changed by loops with a load or store of the node in between, which are not
+recognised, and by exchanges, which are left alone for this reason.
+
+The libc companion uses LSE instructions itself (`-march=armv8-a+lse`): its
+mutexes and read-write locks compare values, and nobody else touches those
+words except the runtime's own host functions, which use host atomics.
+
+Tests: jitfuzz with `--env FUZZ_ONLY=atomic --new-env FUZZ_LOOPS=1`, and
+`lse-stress` with `FUZZ_LOOPS=1` (recognised loops, unrecognised ones and LSE
+instructions on the same counter).
+
+### Measured: the audit build
+
+Paired runs with `compare.py`, label `audit2-ab`; the reports are
+`out/hle/compare/{northstar,manta,pinball}-audit2-ab/report.json`.
+
+These runs predate strict exclusive stores: both builds are older than the
+HLE runtime's default of the global monitor, so the figures say nothing about
+the current default, and no paired comparison of strict against unsafe is
+recorded here.
+
+- A, "before": `out/hle/exe/audit-before/axrb-direct.exe`, SHA-256
+  `0ff18928cac02024b973753b65decd62faa8b9b2b38f2ac323a55081c912c2e3`.
+- B, "audit-integ2": `out/hle/exe/audit-integ2/axrb-direct.exe`, SHA-256
+  `3c3042bdc9f867f70d0a3c9ef38b20e30122f8c116e994f0bb86625eea1665d0`.
+- Headless (null OpenXR runtime, `--hz 20000`), translation ahead of execution
+  off, three paired rounds per game, each game left in the scene it starts in:
+  North Star 60 s, Batman 70 s (2 windows skipped each), Pinball 95 s (5
+  skipped). All three comparisons are valid; calls per frame agree within
+  1.3 % and the XR images are the same on both sides in every round.
+
+Medians of A and B; the change is the median of the three per-round ratios
+B/A, with its 95 % interval:
+
+| Game | Metric | A | B | Change | Interval | Verdict |
+|---|---|---|---|---|---|---|
+| North Star | `main_ms` | 3.08 | 2.99 | -1.3 % | 0.950 to 1.019 | no clear difference |
+| North Star | `process_ms` | 10.61 | 10.54 | +2.5 % | 0.964 to 1.077 | no clear difference |
+| North Star | fps | 274.8 | 277.0 | +0.4 % | 0.973 to 1.023 | no clear difference |
+| Batman | `main_ms` | 2.80 | 2.73 | -2.5 % | 0.914 to 1.015 | no clear difference |
+| Batman | `process_ms` | 6.73 | 6.25 | -4.5 % | 0.899 to 0.986 | no clear difference |
+| Batman | fps | 296.5 | 307.1 | +3.6 % | 1.008 to 1.055 | no clear difference |
+| Pinball | `main_ms` | 4.92 | 4.75 | -3.3 % | 0.949 to 0.993 | no clear difference |
+| Pinball | `process_ms` | 16.66 | 16.22 | -2.7 % | 0.945 to 1.007 | no clear difference |
+| Pinball | fps | 177.9 | 180.2 | +1.6 % | 1.008 to 1.035 | no clear difference |
+
+The result is no clear gain: every metric of every game is
+`no clear difference`. Most changes point B's way by a few percent, but none
+exceeds the noise between runs of one side (2.5 to 11 %), and in North Star
+the rounds do not agree in direction. These runs support no multiple of any
+kind.
+
+What they do not cover:
+
+- Start scenes only, with a fixed pose; no gameplay, no loading, no headset.
+- North Star's render thread was among the five busiest threads in round 3
+  only, so its work per frame was checked on the main thread in rounds 1 and 2.
+- The halt test at returns with the guest call stack off (above) was added
+  after `audit-integ2` was built: neither side has it, and the current build
+  has not been compared against either.
+- Strict exclusive stores and reservation epochs, for the same reason.
+
+### Measured: `audit-before` against `audit-loader`
+
+Label `audit-loader-ab`. A here is `audit-before`, an older build than the A
+of the next section, and the two sets of figures do not chain. Three reports
+stand:
+
+- `out/hle/compare/northstar-audit-loader-ab/report.json`
+- `out/hle/compare/manta-audit-loader-ab-rerun/report.json`
+- `out/hle/compare/pinball-audit-loader-ab/report.json`
+
+`out/hle/compare/manta-audit-loader-ab/report.json` is invalid and counts for
+nothing: in round 3 the run of A produced no XR frames (the game did not get
+that far in 70 s; the log does not say why), so no window was common to all
+runs. All six runs were made again under the label `audit-loader-ab-rerun`;
+Batman's figures below are from that.
+
+- A, "before": `out/hle/exe/audit-before/axrb-direct.exe`, SHA-256
+  `0ff18928cac02024b973753b65decd62faa8b9b2b38f2ac323a55081c912c2e3` (the A of
+  the audit build above).
+- B, "audit-loader": `out/hle/exe/audit-loader/axrb-direct.exe`, SHA-256
+  `7cac2bc40522e2f166603f12e8cd9db417ad4dff38e50e5709983d6a931ceda6`. It has
+  everything up to the `dlopen(NULL)` handle: the audit build's changes, strict
+  exclusive stores with reservation epochs (the HLE default), the profiler's
+  sampling rate. It has neither `syscall`'s gate nor the two translator options
+  that are off.
+- Same setup as the audit build: headless, `--hz 20000`, translation ahead of
+  execution off, default settings on both sides, three paired rounds, start
+  scenes. North Star 60 s, Batman 70 s (2 windows skipped each), Pinball 95 s
+  (5 skipped); 8, 9 and 11 windows per run compared. Calls per frame agree
+  within 0.4 % in every round and the XR images are the same on both sides. No
+  run logged a guest exception.
+
+| Game | Metric | A | B | Change | Interval | Noise | Verdict |
+|---|---|---|---|---|---|---|---|
+| North Star | `main_ms` | 2.895 | 2.88 | -0.5 % | 0.974 to 1.024 | 1.2 % | no clear difference |
+| North Star | `process_ms` | 10.225 | 9.60 | -5.3 % | 0.903 to 0.988 | 7.0 % | no clear difference |
+| North Star | fps | 287.95 | 290.55 | +0.9 % | 0.990 to 1.020 | 1.4 % | no clear difference |
+| Batman | `main_ms` | 2.59 | 2.77 | +7.0 % | 1.041 to 1.098 | 4.3 % | B worse |
+| Batman | `process_ms` | 6.04 | 6.20 | +2.7 % | 0.974 to 1.060 | 8.0 % | no clear difference |
+| Batman | fps | 314.7 | 299.8 | -4.7 % | 0.944 to 0.957 | 2.8 % | B worse |
+| Pinball | `main_ms` | 4.50 | 4.54 | +1.5 % | 0.985 to 1.029 | 2.6 % | no clear difference |
+| Pinball | `process_ms` | 15.64 | 15.05 | -2.2 % | 0.935 to 1.007 | 4.8 % | no clear difference |
+| Pinball | fps | 189.2 | 189.1 | -0.2 % | 0.992 to 1.007 | 2.6 % | no clear difference |
+
+The result: no gain in any game, and Batman is slower on B. Its main thread
+takes 7 % more CPU time per frame and it makes 4.7 % fewer frames, in all three
+rounds. North Star and Pinball show no clear difference in any metric.
+
+What these runs do and do not say:
+
+- B differs from A in everything listed above at once, so they do not say which
+  change costs Batman its 7 %. Strict exclusive stores are the first suspect and
+  nothing more: `manta-audit-strict-ab` (A against the build with strict stores
+  and without the `dlopen(NULL)` handle, `audit-strict`) is invalid, as is
+  `manta-manta-haptic-cost` (`audit-strict` against `audit-loader`). In one
+  round of each, the `audit-strict` side did other work per frame: about 6000
+  calls on the main thread where the other runs have about 950, which the
+  second report names as a loop of guest exceptions ("One run" below; the
+  first was made before that check). No valid report isolates either change in
+  Batman.
+- In Batman the sides do not do the same work outside the two threads the
+  check looks at. On A the Haptics SDK's background thread panics at start
+  (`DlOpenUnknown`); on B it runs. Calls per frame of the main and render
+  threads agree, and `process_ms` shows no clear difference, but the comparison
+  cannot tell what that thread adds.
+- North Star's render thread was among the five busiest threads in few
+  windows, so its work per frame was checked on the main thread only.
+- Start scenes with a fixed pose; no gameplay, no loading, no headset. One
+  machine.
+- The current tree is newer than B (`syscall`'s gate, the fixes to the guest
+  call stack, the two options). It is compared against B in the next section,
+  not against A.
+
+### Measured: `audit-loader` against `audit-dispatch`
+
+What the changes since `audit-loader` add, at default settings; label
+`dispatch-default`. Three reports stand:
+
+- `out/hle/compare/northstar-dispatch-default/report.json`
+- `out/hle/compare/manta-dispatch-default/report.json`
+- `out/hle/compare/pinball-dispatch-default-rerun/report.json`
+
+`out/hle/compare/pinball-dispatch-default/report.json` is invalid and counts
+for nothing. In round 1 the run of A was in another scene: it never made the
+2566x786 swapchain every other Pinball run has, its main thread made 2126
+calls per frame where the others make about 8290, its render thread 487
+instead of about 9130, and it ran at 909.5 fps with 0.63 ms of main-thread time
+per frame against about 190 fps and 4.5 ms. As a single run it passed (XR
+frames, enough windows, no exception loop); the comparison's checks of the
+images and of the calls per frame refused it. Why the game stayed in that
+scene is not known. All six runs were made again under the label
+`dispatch-default-rerun`, which is valid without warnings; Pinball's figures
+below are from that.
+
+- A, "audit-loader": `out/hle/exe/audit-loader/axrb-direct.exe`, SHA-256
+  `7cac2bc40522e2f166603f12e8cd9db417ad4dff38e50e5709983d6a931ceda6` (the B of
+  the section above). This is not `audit-before`: the baseline of the two
+  earlier comparisons is a different, older build, and nothing here is
+  measured against it.
+- B, "audit-dispatch": `out/hle/exe/audit-dispatch/axrb-direct.exe`, SHA-256
+  `9c1ed3b4a628cebe63f60619b38d14a06d3d7e77d87152953d05ce586c97c27e`. On top of
+  A it has `syscall`'s gate ("Host calls" above), the two fixes to the guest
+  call stack (a cache emptied under guest calls, returns to ~0) and the code of
+  the two translator options, which are off.
+- Same setup as before: headless, `--hz 20000`, translation ahead of execution
+  off, default settings on both sides (only `AXRB_NULLXR_LOG=1`), three paired
+  rounds, start scenes. North Star 60 s, Batman 70 s (2 windows skipped each),
+  Pinball 95 s (5 skipped); 8, 9 and 10 windows per run compared. The XR images
+  are the same on both sides in every round. Calls per frame differ by up to
+  6.3 % on the main threads of North Star and Batman, always B below A, which
+  is the replayed `syscall()` calls A counts twice (the table under "Host
+  calls"); in Pinball they agree within 0.3 %.
+
+| Game | Metric | A | B | Change | Interval | Noise | Verdict |
+|---|---|---|---|---|---|---|---|
+| North Star | `main_ms` | 2.93 | 2.77 | -6.8 % | 0.910 to 0.968 | 3.9 % | B better |
+| North Star | `process_ms` | 10.205 | 9.28 | -9.1 % | 0.851 to 0.952 | 6.3 % | B better |
+| North Star | fps | 285.0 | 302.05 | +6.6 % | 1.048 to 1.086 | 3.8 % | B better |
+| Batman | `main_ms` | 2.82 | 2.54 | -9.3 % | 0.885 to 0.931 | 8.5 % | B better |
+| Batman | `process_ms` | 6.41 | 5.19 | -16.6 % | 0.794 to 0.858 | 6.9 % | B better |
+| Batman | fps | 298.2 | 320.5 | +7.5 % | 1.065 to 1.084 | 4.0 % | B better |
+| Pinball | `main_ms` | 4.425 | 4.515 | 0.0 % | 0.974 to 1.023 | 5.3 % | no clear difference |
+| Pinball | `process_ms` | 15.21 | 15.23 | +0.1 % | 0.986 to 1.039 | 1.7 % | no clear difference |
+| Pinball | fps | 188.65 | 191.65 | +1.3 % | 1.005 to 1.019 | 4.0 % | no clear difference |
+
+The result: B is better than A in North Star and Batman in every metric, in
+all three rounds, and no different in Pinball. Per frame the process uses 9 %
+less CPU time in North Star and 17 % less in Batman, and the two games make
+6.6 % and 7.5 % more frames.
+
+What these runs do and do not say:
+
+- They are increments over `audit-loader`, not over `audit-before`. The
+  section above has Batman's main thread 7 % slower on `audit-loader` than on
+  `audit-before`, so part of Batman's gain here may only take that back.
+  Ratios from two comparisons with different rounds are not multiplied, and no
+  comparison of `audit-before` (or of the ART-based mode) with
+  `audit-dispatch` is recorded in this document.
+- B differs from A in several things at once, so they do not prove which one
+  helps. The gate is the candidate, and the pattern fits it: the two games
+  whose threads replayed `syscall()` calls every frame gained, and Pinball,
+  which shows no replays, did not. The fixes to the guest call stack add one
+  test of a flag behind each block lookup.
+- North Star's render thread was among the five busiest threads in few
+  windows (1 to 4 per run), so its work per frame was checked on the main
+  thread only; the report warns of that.
+- Start scenes with a fixed pose; no gameplay, no loading, no headset. One
+  machine.
+
+#### The two options, on against off
+
+Label `dispatch-options`,
+`out/hle/compare/manta-dispatch-options/report.json`: Batman, both sides
+`audit-dispatch`, B with `AXRB_DIRECT_SITE_DISPATCH=1` and
+`AXRB_DIRECT_BLOCK_JUMPS=4`. Same setup; valid without warnings, 9 windows per
+run, calls per frame within 0.5 %, the same XR images.
+
+| Metric | A (off) | B (on) | Change | Interval | Noise | Verdict |
+|---|---|---|---|---|---|---|
+| `main_ms` | 2.62 | 2.56 | 0.0 % | 0.959 to 1.031 | 4.6 % | no clear difference |
+| `process_ms` | 5.29 | 5.26 | -0.4 % | 0.951 to 1.036 | 2.5 % | no clear difference |
+| fps | 317.8 | 319.2 | +0.7 % | 0.998 to 1.012 | 0.7 % | no clear difference |
+
+No clear uplift: every interval includes 1 and no change exceeds the noise.
+The options stay off. The run covers both options together, one game and one
+count of followed jumps; it does not say what either does alone, in North Star
+or Pinball, or to the time a game takes to start (more host code to
+translate), and it shows no harm either.
+
+What did not matter on this processor, measured: the number of loads and stores
+of guest registers as such. What did: instructions per guest instruction, locked
+instructions, NaN checks and returns.
+
+### Measured: `perf-base` against `final`
+
+What the performance pass of 2026-12-22 adds, at default settings: direct host
+calls and the companion ("Host calls" above), and the code layout, dead flags,
+floating-point, `FRECPE` and exclusive-loop paths ("Fast paths"). Reports that
+stand (label `final2-oldlibc`):
+
+- `out/hle/compare/northstar-final2-oldlibc/report.json`
+- `out/hle/compare/manta-final2-oldlibc/report.json`
+- `out/hle/compare/pinball-final2-oldlibc/report.json`
+
+A is `out/hle/exe/perf-base/axrb-direct.exe`, SHA-256
+`b039f1eada7772250b8a6b8a5fd6b697acfb31c2619916c8c6777bdfb0acff37` (the tree
+of 2026-12-21). B is `out/hle/exe/final/axrb-direct.exe`, SHA-256
+`348a14446e4510cac3805019476a93530364c6a48dac121d7906f07a6b7b73ff`, which also
+has the container work done meanwhile (`windows_container.md`). Ryzen 5 9600X,
+RTX 5070 Ti, Windows 11; null OpenXR runtime at 20000 Hz, three rounds in
+alternating order, the checks and statistics of `compare.py`. Each run waited
+until other programs used less than 1.8 cores; they used 0.4 to 2.1 during the
+runs. Both sides have the old companion, so that the calls per frame can be
+compared: they are within 1 %, and the XR images are the same.
+
+| Game | Metric | A | B | Change | Interval (B/A) | Noise |
+|---|---|---|---|---|---|---|
+| North Star | fps | 310.6 | 460.3 | +47.0 % | 1.442 to 1.494 | 10.3 % |
+| | `main_ms` | 2.63 | 1.61 | -38.8 % | 0.596 to 0.662 | 14.3 % |
+| | `process_ms` | 9.21 | 5.98 | -32.2 % | 0.628 to 0.713 | 8.0 % |
+| Batman | fps | 309.3 | 482.3 | +56.1 % | 1.547 to 1.579 | 1.2 % |
+| | `main_ms` | 2.63 | 1.55 | -41.2 % | 0.562 to 0.609 | 3.8 % |
+| | `process_ms` | 5.56 | 3.47 | -37.6 % | 0.601 to 0.652 | 4.3 % |
+| Pinball | fps | 186.0 | 279.5 | +49.8 % | 1.472 to 1.564 | 4.0 % |
+| | `main_ms` | 4.58 | 2.90 | -35.7 % | 0.602 to 0.662 | 6.5 % |
+| | `process_ms` | 15.27 | 9.95 | -33.3 % | 0.617 to 0.677 | 6.9 % |
+
+As shipped, with the new companion in B (label `final2`; the reports are marked
+invalid because of the companion's calls, "The libc companion" above): fps
++48.3 %, +53.9 % and +57.6 %, `main_ms` -37.5 %, -41.9 % and -39.0 %, in the
+same order. The first frame-rate line comes after 10.8 s instead of 11.4
+(North Star), 13.7 instead of 14.3 (Batman) and 17.2 instead of 17.0 (Pinball).
+
+Which part brings how much, from builds of the stages run in turn in North Star
+(three rounds, other programs using 1 to 3.5 cores, which slows the old build
+more than the new one; no report was kept, so an indication rather than a
+measurement by the rules below; `main_ms` relative to `perf-base`): code
+layout 0.64, dead flags as well 0.55, direct host calls and the floating-point
+paths as well 0.50, `FRECPE` and exclusive loops as well 0.49. The new
+companion made no difference to frame times beyond the noise.
+
+Limits: start scenes with a fixed pose, no gameplay and no headset, one
+machine. The frame rates are not what a headset shows; the CPU time per frame is
+what carries over ("Headless numbers and headset numbers" below).
+
+### Changing Dynarmic (`third_party/dynarmic`, `direct/patches`)
+
+`third_party/` is not in the repository; what is committed are the patches in
+`direct/patches`. `scripts/build/direct_deps.ps1` fetches the pinned Dynarmic and
+brings `third_party/dynarmic` to the pinned sources plus all
+`dynarmic-*.patch`, in name order except that `dynarmic-arm64-host.patch`, the
+backend for Apple Silicon, comes last. `scripts/build/direct_deps.sh` does the
+same on macOS and Linux, but never carries changes over to new patches: it
+leaves a tree that has any alone. Both first apply the patches to the pinned
+sources in a scratch index, so a patch that does not apply fails before any file
+is touched. They then compare the working tree with that result and only write
+when what the tree holds is accounted for. `direct_deps.ps1`:
+
+| The tree holds | What happens |
+|---|---|
+| the pinned sources plus the patches | nothing |
+| the pinned sources | the patches are applied |
+| what an earlier patch set made and nothing else (the tree recorded in `.axrb-patches`) | updated to the current patches |
+| changes of its own, patches unchanged | left alone, with a warning that lists the files; `-Strict` fails instead |
+| changes of its own, and the patches changed since | the changes are saved to `out/deps/dynarmic-local-<UTC time>.patch` and tried on top of the new patches in an index. If they apply, the tree is updated and keeps them (with a warning); if not, the script fails and the tree is unchanged. `-Strict` refuses before anything is written |
+| something else, with no record of the patches it was made from | the script fails; the tree is unchanged |
+
+Changes made in `third_party/dynarmic` are never discarded, except with
+`-ResetDynarmic`: that makes the tree the pinned sources plus the patches again,
+after saving what it held to `out/deps/dynarmic-local-<UTC time>.patch` (a patch
+to the pinned sources). An earlier version of this document said the tree is
+rebuilt from the pinned sources whenever the set of patches changes; it is not.
+
+Working on the translator:
+
+1. Edit `third_party/dynarmic` and build. `scripts/build/direct_deps.ps1`
+   without `-Strict` warns that the tree differs and keeps it.
+2. Test (`direct/tests/jitfuzz`, below) and measure (below).
+3. `python direct/tools/hle/make_dynarmic_patch.py` rewrites
+   `direct/patches/dynarmic-z-fast-paths.patch` as the difference between the
+   tree and the pinned sources with the earlier patches, then checks that the
+   pinned sources plus all patches reproduce the tree (exit code 1 if not). It
+   looks at files under `src/` only: a change elsewhere in the tree does not get
+   into the patch. Changes to the arm64 backend belong in the other patch:
+   `make_dynarmic_patch.py arm64-host`. `direct/tests/jit_arm64/run.sh` tests that
+   backend in QEMU.
+4. `scripts/build/direct_deps.ps1 -Strict` passes only if the tree is exactly the
+   pinned sources plus `direct/patches`, and records the patch set and its tree
+   in `.axrb-patches`. Run it before committing `direct/patches`.
+
+`powershell -NoProfile -ExecutionPolicy Bypass -File tests/integration/test_direct_deps.ps1`
+tests these cases against a throwaway repository in the temp directory.
+
+### Translation ahead of execution (experimental, off)
+
+`direct/src/jit_warm.cpp` (described for the ART path in `direct_mode.md`) can
+run in the HLE runtime: translator threads compile blocks into the translators
+of guest threads while those run. It is off unless asked for, and neither the
+launcher nor the tools below ask for it.
+
+- On: `axrb-direct --hle-jit-warm ...` or `AXRB_DIRECT_HLE_JIT_WARM=1`. The
+  variable set to anything else turns it off even with the option;
+  `AXRB_DIRECT_JIT_WARM=0` turns it off as well.
+- What is compiled ahead: a block two threads of the same name (digits ignored)
+  executed, for the others of that name; and the blocks recorded in earlier
+  runs, in the order they were first needed.
+- The profile is `<data>\jit-profiles\<package>-<fingerprint>.hle.axrbjit`
+  (`.hle.digitalis.axrbjit` with Digitalis). The fingerprint is made of the
+  names, sizes and CRC-32s of the APK's arm64 libraries, so another version of
+  the game starts a new profile. If the libraries cannot be identified, a
+  warning is logged and there is no profile, only the sharing between threads
+  of one run.
+- `AXRB_DIRECT_JIT_THREADS=<n>` sets the number of translator threads (default:
+  one per four logical processors, at most three; below normal priority).
+  Statistics are logged as `I/jit` every 30 seconds, or every
+  `AXRB_DIRECT_JIT_REPORT=<seconds>`, then also per thread name.
+
+Limitations:
+
+- Only settled code is recorded or compiled ahead: file-backed mappings that are
+  executable and no longer writable (the HLE loader keeps a library's code
+  writable until it is relocated). Code a game generates or patches is
+  translated when it runs, as without the option.
+- A first run has no profile; only the sharing between threads applies.
+- The translator threads use processor time of their own. It is part of
+  `process_ms` below, not of `main_ms`.
+- Its effect on the HLE runtime has not been measured. What it is meant to
+  shorten are stalls while a game starts and loads; the comparisons below leave
+  out the first measurement windows and so do not show that. Judge it from the
+  `I/jit` lines (blocks translated while running and the milliseconds that
+  took) and the first windows of `direct.log`, with and without the option, and
+  check that the steady-state numbers do not get worse:
+  `python direct/tools/hle/compare.py northstar --label warm --b-env AXRB_DIRECT_HLE_JIT_WARM=1 --skip 2`.
+  Every run of a comparison starts from a copy of `out/hle/data/<game>`, so
+  both sides see the profile that directory holds and no run adds to it.
+
+## Measuring
+
+Paths are relative to the repository. `python` stands for a Python 3.9 or
+later (on Windows the `python.exe` on the path can be the Microsoft Store
+placeholder, which runs nothing: use `py -3` then); `bench.sh` runs in Git
+Bash and finds a Python itself. Results go to `out/hle`.
+
+### The headless OpenXR runtime (`direct/tools/nullxr`)
+
+A fixed headset and two controllers, Vulkan swapchains whose images nobody
+shows. Games run their whole XR loop against it without SteamVR or a headset.
+It is not a conformant runtime: it implements what Unity's and Unreal's Quest
+plugins use.
+
+```
+cmake -S direct/tools/nullxr -B build/nullxr
+cmake --build build/nullxr --config Release
+ctest --test-dir build/nullxr -C Release
+```
+
+It needs the Vulkan headers that configuring `direct` puts into
+`build/direct/vulkan-headers`. The test (`nullxr_test.cpp`: object lifetime,
+swapchain image order, frame pacing, actions, and a pass over the real Vulkan
+driver when there is one) runs against the library just built. A program uses
+the runtime with `XR_RUNTIME_JSON=build/nullxr/Release/axrb_nullxr.json`.
+Settings: `AXRB_NULLXR_HZ=<rate>` (pace of `xrWaitFrame`, default 90),
+`AXRB_NULLXR_SIZE=<w>x<h>` (recommended eye image size, default 2064x2208),
+`AXRB_NULLXR_HIDE=<name,...>` (extensions it does not list),
+`AXRB_NULLXR_HANDS=1` (adds `XR_EXT_hand_tracking`, both hands pinching),
+`AXRB_NULLXR_SEE_THROUGH=1` (adds the see-through blend mode),
+`AXRB_NULLXR_PROBE=<x,y ...>` (logs the pixels of every layer at these places),
+`AXRB_NULLXR_LOG=1` (notes on stderr, among them every haptic command).
+
+`run_game.py` also sets `AXRB_XR_FREERUN=<hz>`. With it the HLE runtime paces
+the frames itself and `xrWaitFrame`, `xrBeginFrame` and `xrEndFrame` do not
+reach the OpenXR runtime, so `AXRB_NULLXR_HZ` paces nothing in those runs.
+Frames are due on a grid of 1/hz, and a frame that is late waits one more
+period. At 20000 Hz that is 50 microseconds, so that setting measures
+throughput.
+
+### Headless numbers and headset numbers
+
+A headless run measures what the game and AXRB cost in CPU time per frame and
+how many frames they could produce: the pose never changes, frames are not
+submitted and nothing composites them. That suits the comparison of two builds,
+where both sides must do the same work per frame and nothing else may set the
+pace.
+
+It does not say what a headset shows. There the PC's runtime paces
+`xrWaitFrame` at the display's rate, frames are submitted and composited, and
+the scene follows the head. An uncapped headless frame rate is not a frame
+rate anyone will see, and a headless result does not replace a run in the
+headset. `run_game.py GAME --real-xr` runs against the PC's active OpenXR
+runtime (SteamVR) and shows the frames; `--hz` does not apply, and the frame
+rate is the one that runtime allows, so read `main_ms` and `process_ms`.
+`compare.py` cannot start such runs: ones made with `run_game.py --real-xr`
+can be compared with `--a-runs` and `--b-runs`, and a headset run against a
+headless one is refused.
+
+### Seated Batman sessions in SteamVR
+
+If Unity repeatedly reports an invalid transform for `TrackedHeadset/Camera`
+and SteamVR reports a low headset height, check the physical floor calibration
+first. For a seated session, `AXRB_XR_FLOOR_LIFT_M` raises the tracked height
+in STAGE and LOCAL_FLOOR spaces. It leaves VIEW and LOCAL unchanged.
+The offset stays fixed while you move. It defaults to zero and accepts positive
+metres up to 1.6. A virtual offset also changes where the floor appears.
+Stay seated and keep the physical play area clear.
+
+For example, with a measured height of 0.71 m and a target of 1.61 m:
+
+```powershell
+py direct/tools/hle/run_game.py manta --real-xr --seconds 3600 --label seated --env AXRB_XR_FLOOR_LIFT_M=0.90
+```
+
+The runner rejects measurements with 100 or more invalid tracked-camera
+transform messages. Frame submissions can continue through a black screen.
+
+### One run: `run_game.py`
+
+```
+python direct/tools/hle/run_game.py northstar --check
+python direct/tools/hle/run_game.py northstar --label try1 --seconds 80 --hz 20000
+```
+
+Games: `northstar`, `manta` (Batman: Arkham Shadow), `pinball` (Pinball FX VR),
+read from `~/Downloads/AXRB-Emulatorless`. `--check` lists the files a run
+needs (APK, OBB, runtime, framework, converter, companion library, null OpenXR
+runtime, JDK 21) as `ok` or `MISSING` and exits 1 if one is missing.
+
+The runtime logs one line per 5-second window: frames per second, CPU
+milliseconds per frame of the process and of the guest threads, and the five
+busiest threads with their calls into the runtime per frame. A run writes
+`out/hle/runs/<game>-<label>/` (`direct.log`, `out.txt`, `err.txt`,
+`command.txt`, `summary.json`) and prints a one-line JSON summary last: the
+medians over the measured windows of `fps`, `main_ms` (the game's main thread),
+`process_ms` and `guest_ms`.
+
+The exit code is 0 only for a valid measurement. A run fails (`"ok": false`,
+reasons in `"failures"`, exit code 1) when
+
+- the game exited before the time was up,
+- it produced no XR frames, or none in the last `--stall-seconds` (15),
+- fewer than `--min-windows` (3) windows are left after `--skip` (2),
+- one place in the guest logged an exception 1000 times or more (a guest
+  exception loop).
+
+The last one exists because a game whose scripts throw every frame keeps
+rendering: its frame times look valid while they measure a broken scene.
+Batman did that in single rounds of two comparisons, with about 6000 calls per
+frame on its main thread where its other runs have about 950. `run_game.py`
+reads `direct.log` as it grows and counts error lines that start with an
+exception or error type (`E/Unity(4243): NullReferenceException: ...`) by type
+and first stack frame. The failure names the two commonest places and the line
+of the log where each first appears; `summary.json` has the total and the
+three commonest places as `guest_exceptions` whenever anything was thrown.
+Limits: only the first 512 distinct places are told apart (later ones are
+counted in the total and never taken for one place); an exception the game
+catches without logging, or logs in another form, is not seen; and fewer than
+1000 from one place pass, whatever the length of the run. Runs made before
+this check have no such field, and `compare.py --a-runs` does not read their
+logs again.
+
+Warnings do not fail a run but say what a number is worth: the main thread was
+not among the five busiest in some windows (`main_ms` missing or from fewer
+windows), a measured window is longer than 7.5 s (a stall), the frame rate
+reached 97 % of `--hz` (it is capped: compare CPU time, not fps), or `AXRB_*`
+settings were inherited from the environment (`--clean-env` drops them;
+`--env K=V` sets one). `summary.json` also records the runtime's SHA-256, the
+settings and the data directory.
+
+Other options: `--profile` (`AXRB_DIRECT_PROFILE` into the run directory),
+`--fresh-data`, `--data DIR`, `--exe PATH`.
+
+### The three games: `bench.sh`
+
+```
+bash direct/tools/hle/bench.sh --check
+bash direct/tools/hle/bench.sh LABEL
+BENCH_GAMES="pinball:130" bash direct/tools/hle/bench.sh LABEL --skip 5
+```
+
+`--check` runs `run_game.py --check` for each game and exits 1 if anything is
+missing; run it first. `bench.sh LABEL` runs North Star for 80 s, Batman for
+110 s and Pinball for 130 s at `--hz 20000` and prints each summary line;
+further options go to `run_game.py`. A failed game's line starts with
+`FAILED(<code>)` and the script exits 1. `BENCH_GAMES` selects games and
+seconds, `PY` the Python to use (exit code 2 if none works).
+
+### Comparing two builds or settings: `compare.py`
+
+Two single runs do not make a comparison: runs of the same build differ, and a
+side that renders less looks faster. `compare.py` runs both sides in turn (A B,
+B A, A B: `--rounds`, default 3), each run from its own copy of
+`out/hle/data/<game>` and without inherited `AXRB_*` settings, and accepts the
+result only if
+
+- every run is a valid measurement (above),
+- all runs have the same time, frame pacing, number of skipped windows and
+  OpenXR runtime, and agree in `AXRB_XR_FREERUN`, `AXRB_NULLXR_HZ`,
+  `AXRB_NULLXR_SIZE`, `AXRB_XR_SPACEWARP` and `XR_RUNTIME_JSON` (these cannot
+  be given per side),
+- at least `--min-windows` (6) windows are common to all runs after the skip;
+  the same window numbers are compared on both sides,
+- both sides did the same work per frame, checked for every pair of runs
+  (round) and not for the rounds pooled, so one round in another scene cannot
+  hide behind the others:
+  - the main and render threads' calls into the runtime per frame agree within
+    `--calls-tolerance` (10 %);
+  - the game rendered into the same images. New runs set `AXRB_NULLXR_LOG=1`
+    on both sides, and the null OpenXR runtime notes every swapchain it makes
+    in `err.txt`. Format, size, samples, layers, images per swapchain and the
+    number of swapchains must agree. The settings alone do not prove that: a
+    game may choose another eye image size than the one recommended. New runs
+    without these notes are invalid; for existing runs (`--a-runs`) it is a
+    warning. The report lists the images per round as `xr_images`.
+
+Otherwise it prints `INVALID: <reason>` and exits 1; the exit code is 0 for any
+valid comparison, whichever side wins. Per metric it prints both medians, the
+ratio B/A (the median over the rounds), a 95 % bootstrap interval and `noise`
+(how far runs of one side differ). The verdict is `B better` or `B worse` only
+if all rounds agree in direction, the interval excludes 1 and the change
+exceeds the noise; otherwise it is `no clear difference`. Warnings: a capped
+frame rate, windows with a stall, and both sides being the same runtime with
+the same settings (that measures noise only, which checks the setup). The
+report is `out/hle/compare/<game>-<label>/report.json`.
+
+Skipped windows (5 s each): 2 for North Star and Batman, 5 for Pinball. The
+default is 2, so Pinball needs `--skip 5`. If it then has fewer than 6 common
+windows, raise `--seconds`.
+
+A baseline, kept before changing anything (the runtime loads
+`openxr_loader.dll` from beside it):
+
+```
+mkdir -p out/hle/exe/base
+cp build/direct/Release/axrb-direct.exe build/direct/Release/openxr_loader.dll out/hle/exe/base/
+
+# after the change and a rebuild: A is the baseline, B the new build
+python direct/tools/hle/compare.py northstar --label change1 --a-exe out/hle/exe/base/axrb-direct.exe --b-exe build/direct/Release/axrb-direct.exe --skip 2
+python direct/tools/hle/compare.py manta     --label change1 --a-exe out/hle/exe/base/axrb-direct.exe --b-exe build/direct/Release/axrb-direct.exe --skip 2
+python direct/tools/hle/compare.py pinball   --label change1 --a-exe out/hle/exe/base/axrb-direct.exe --b-exe build/direct/Release/axrb-direct.exe --skip 5
+```
+
+A setting instead of a build (both sides the default
+`build/direct/Release/axrb-direct.exe`):
+
+```
+python direct/tools/hle/compare.py northstar --label exits4 --b-env AXRB_DIRECT_BLOCK_EXITS=4 --skip 2
+```
+
+Runs that exist already, by label (the same number per side):
+
+```
+python direct/tools/hle/compare.py manta --label opt --a-runs base1,base2 --b-runs opt1,opt2 --skip 2
+```
+
+For runs made before `summary.json` recorded pacing and settings it warns that
+those cannot be checked.
+
+A speed claim in this document or in a commit message needs a valid comparison
+behind it: the game, the metric and the report. `no clear difference` is a
+result too, and a single round is reported as not confirmed.
+
+`python -m unittest discover -s direct/tools/hle/tests -v` tests `run_game.py`,
+`compare.py` and `bench.sh` without running a game.
+
+### Other tools
+
+- `AXRB_DIRECT_PROFILE=<file>` (`run_game.py --profile`): the sampling
+  profiler takes 250 samples a second by default; `AXRB_DIRECT_PROFILE_HZ=<n>`
+  sets 1 to 1000 (the system timer's resolution), and anything else gives the
+  default. It used to sample as fast as a 1 ms sleep allowed. Each interval is
+  moved by up to a quarter either way so that sampling cannot stay in step with
+  the game's frames. A sample weighs the CPU time its thread used since that
+  thread's previous sample, so the report is in milliseconds of CPU whatever
+  the rate; a higher rate resolves more addresses and slows the game more. The
+  report's second line gives the rate and what sampling cost (one recorded
+  profile of Batman with `AXRB_DIRECT_PROFILE_JIT=1`: threads suspended for
+  3.6 s in all over 30 s, most of it searching a translator for the sampled
+  block). A profiled run is not a measurement: do not compare its frame times.
+  Test: `profiler-support`.
+- `direct/tools/hle/jit_analyze.py PROFILE.txt` (with `AXRB_DIRECT_PROFILE_JIT=1`):
+  time by kind of host instruction and the hottest blocks, disassembled beside
+  their guest code.
+- `direct/tests/jitfuzz`: random A64 programs (integer, memory with faulting
+  accesses, branches, calls, exclusives, FP, ASIMD, and class `lse`: LSE
+  atomics, RCPC accesses, counter reads) run on the pinned upstream Dynarmic
+  and on AXRB's tree; `run.py` reports programs whose final state differs. Run
+  it after every change to the translator, in each mode
+  (`--new-env FUZZ_TBI=0 --new-env FUZZ_CALLS=1 --new-env FUZZ_EXITS=4`).
+  `--new-env FUZZ_FLAGS=1` omits dead flags and `--new-env FUZZ_LOOPS=1` turns
+  exclusive loops into atomics, as the HLE runtime does; `--env FUZZ_ONLY=`
+  takes a list of classes, of which `flags` and `lanes` (values that go through
+  parts of vector registers) are for those paths. `--orig-build DIR` and
+  `--new-build DIR` name the two build folders.
+  Upstream does not translate class `lse`: there, and wherever AXRB's tree
+  leaves one to the interpreter, a model in `jitfuzz.cpp` executes them, so
+  that class compares the translation with the model. A side that exits with 4
+  ran a program it could not interrupt; the seed counts as failed.
+- `build/jitfuzz-new/Release/jitfuzz.exe lse-stress [THREADS] [ITERATIONS]`
+  (default 4 and 200000): the differential test runs one thread, so it cannot
+  show a lost update. Here threads, each with its own translator, update the
+  same memory with the translated atomics (an `ldadd` counter, a `cas`
+  counter, a `swp` lock and a counter under it, `ldset`/`ldclr` bits,
+  `ldumax`, `ldsmin`, `ldeor`); it prints each final value as `ok` or `WRONG`
+  and exits 1 if an update was lost. Built against a Dynarmic without the
+  atomics it says so and exits 0.
+- The exclusive accesses between guest threads, same executable. `MODE` is
+  `strict` (the default, as the HLE runtime), `strict-callbacks` (the monitor
+  with every exclusive access through the memory callbacks) or `unsafe`;
+  `FUZZ_EXCLUSIVE=<mode>` selects it for the random programs and `lse-stress`,
+  whose results do not depend on it.
+  - `jitfuzz.exe exclusive [MODE]`: two guest threads interleaved in a fixed
+    order. One loads exclusively, the other does nothing, stores another value,
+    or changes the value and restores it with exclusive pairs (ABA), and the
+    first one's store must succeed, fail and fail. Must pass in `strict` and
+    `strict-callbacks`; fails in `unsafe`, which is the point. The same ABA
+    with plain stores is reported, not judged: no mode notices it. Also checks
+    pairs at an address without memory (the callbacks) and a store without a
+    load.
+  - `jitfuzz.exe exclusive-stress [MODE] [THREADS] [ITERATIONS]`: a lock-free
+    stack popped and pushed with exclusive pairs, as allocators do; fails if a
+    node is lost or handed out twice.
+  - `FUZZ_EXCLUSIVE_MIX=1` with `strict`, for the three above: every second
+    guest thread goes through the callbacks and the others stay inline, on one
+    monitor.
+  - `jitfuzz.exe exclusive-asm [MODE] [BYTES]`: prints the host code of one
+    exclusive pair.
+  - `jitfuzz.exe exclusive-bench [MODE] [THREADS] [ITERATIONS]`: nanoseconds
+    per `LDAXR`/`STLXR` increment, to compare the modes. A microbenchmark, not
+    a frame-time figure.
+- `jitfuzz.exe indirect-evict`: the two cases of the guest call stack that
+  were wrong, alone (they are part of `jitfuzz.exe indirect` too), for each
+  combination of per-site entries and guest call stack, with and without cycle
+  counting. It prints `indirect-evict <mode> passed` or `FAILED` per
+  combination.
+  - A code cache sized so that it is emptied while 1500 nested guest calls
+    (`BL` and `BLR`) are in progress, whose returns come afterwards: with no
+    room beyond the emptying threshold (every compiled block empties it), 16
+    KiB and 96 KiB, each with and without a second thread halting the
+    translator every millisecond and asking for the code cache's use
+  (`CodeCacheUsed`). Result, stack pointer, link register and
+    final pc must be right, and the cache must have been emptied at least 12
+    times in the three rounds. `FUZZ_STATS=1` prints how often it was emptied,
+    `FUZZ_EVICT_CACHE=<bytes>` sets the cache's size.
+  - `BR`, `BLR`, `RET` and a `RET` inside a call, each to ~0: each must end in
+    the exception for no code with the pc at ~0, and the translator must run
+    ordinary code afterwards.
+- `jitfuzz.exe flags-code`: blocks that leave their flags out. The code behind
+  them changes so that the flags matter, and back, and is invalidated in three
+  ways; and 8000 blocks with a common exit must not take longer each to
+  translate than the first ones did.
+- `direct/tools/hle/microbench.py RUNTIME [OTHER]`: what single operations
+  cost (host calls, libc functions, locks, loops), in one runtime or in two in
+  turn. It compiles `direct/tests/hle/hle_bench.cpp` with the NDK. Not
+  frame-time figures.
+- `AXRB_DIRECT_FUTEX_STATS=1`, `AXRB_DIRECT_CALL_STATS=1`: futex sleeps/wakes
+  and host calls per frame in the frame-rate log line.
+
+## Milestones
+
+1. Loader + host libc/libm/libdl/liblog, threads; NDK-built guest tests pass.
+2. HotSpot embedding, DEX conversion, framework build, JNI bridge; a
+   NativeActivity test APK and Unity's Java startup run.
+3. Vulkan and OpenXR host thunks; a game renders in SteamVR.
+4. Audio, input, OVRPlatform, VrApi; launcher switches to the new runtime and
+   stops requiring OVRPort; the ART path, binder, props and the GPU-share bridge
+   are removed.
+5. Translator work; performance comparison against the previous direct mode.

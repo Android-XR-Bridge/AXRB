@@ -9,6 +9,7 @@
 #if defined(_WIN32)
 #include <windows.h>
 #else
+#include <pthread.h>
 #include <sched.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -87,7 +88,12 @@ private:
 
     // The CPU the main thread (the thread group leader) last ran on: field 39
     // of its stat line, counted after the parenthesised command name.
-#if defined(_WIN32)
+#if defined(__APPLE__)
+    // The scheduler keeps utility work off the performance cores while they
+    // are busy; threads cannot be pinned.
+    static void avoid_main_thread() {}
+    static void lower_priority() { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0); }
+#elif defined(_WIN32)
     // Windows schedules lower-priority threads around the game's own; no
     // per-job affinity is needed.
     static void avoid_main_thread() {}

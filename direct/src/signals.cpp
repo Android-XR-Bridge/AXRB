@@ -2,15 +2,14 @@
 #include "kernel.h"
 #include "log.h"
 #include "memory.h"
+#include "sigmask_wait.h"
 
-#include <windows.h>
 
+#include <bit>
 #include <cstring>
 
 namespace axrb {
 using namespace linux_abi;
-
-GuestThread* find_thread(int tid);
 
 namespace {
 
@@ -34,9 +33,11 @@ constexpr uint64_t kFrameSize = kUcontextOffset + kUcMcontext + kScReserved + 40
 constexpr uint64_t kFrameRecord = (kFrameSize + 15) & ~15ull;
 constexpr uint64_t kFrameTotal = kFrameRecord + 16;
 
-bool default_ignored(int signal) {
-    return signal == SIGCHLD_ || signal == SIGURG_ || signal == SIGWINCH_ || signal == SIGCONT_;
-}
+// sigmask_wait.h states the rule on what is ignored in plain numbers.
+static_assert(kSignalDefault == SIG_DFL_ && kSignalIgnore == SIG_IGN_);
+static_assert(ignored_by_default(SIGCHLD_) && ignored_by_default(SIGCONT_) && ignored_by_default(SIGURG_) &&
+              ignored_by_default(SIGWINCH_));
+static_assert(kUnblockable == kUnblockableSignals);
 
 uint64_t sigreturn_trampoline() {
     static uint64_t address = [] {
@@ -61,9 +62,7 @@ uint64_t sigreturn_trampoline() {
     dump_thread_state(thread, why);
     log_flush();
     process().exiting = true;
-    TerminateProcess(GetCurrentProcess(), 128 + signal);
-    for (;;) {
-    }
+    os::exit_process(128 + signal);
 }
 
 // Pushes a frame for `signal` onto the thread's stack and points it at the
@@ -138,6 +137,21 @@ ksigaction action_for(int signal) {
     return action;
 }
 
+// Sends `signal` to the thread `tid` (signal 0 with `probe`: only whether it
+// exists). The caller itself needs no lookup. Another thread is signalled with
+// the thread table locked: a thread leaves the table (finish_thread) before
+// its translator, its event and its record go, so the target lasts until it
+// has been kicked. Lock order: threads_lock, then the target's signal_lock
+// (a leaf: nothing is taken under it); nothing takes threads_lock under either.
+int64_t send_signal_to(GuestThread& self, int tid, int signal, const ksiginfo& info, bool probe) {
+    if (tid == self.tid) return probe && !signal ? 0 : send_signal(self, signal, info);
+    std::lock_guard<std::mutex> held(process().threads_lock);
+    auto it = process().threads.find(tid);
+    if (it == process().threads.end()) return -ESRCH_;
+    if (probe && !signal) return 0;
+    return send_signal(*it->second, signal, info);
+}
+
 }  // namespace
 
 bool deliver_signals(GuestThread& thread) {
@@ -147,10 +161,17 @@ bool deliver_signals(GuestThread& thread) {
         {
             std::lock_guard<std::mutex> held(thread.signal_lock);
             uint64_t ready = thread.pending.load() & ~thread.sigmask;
-            if (!ready) return false;
-            unsigned long index;
-            _BitScanForward64(&index, ready);
-            signal = static_cast<int>(index) + 1;
+            if (!ready) {
+                // No handler runs after all (the signals a wait under a
+                // temporary mask ended for are ignored by now): nothing else
+                // would bring the caller's mask back.
+                if (thread.restore_sigmask) {
+                    thread.sigmask = thread.saved_sigmask;
+                    thread.restore_sigmask = false;
+                }
+                return false;
+            }
+            signal = std::countr_zero(ready) + 1;
             bool more = false;
             bool found = false;
             for (auto it = thread.pending_info.begin(); it != thread.pending_info.end();) {
@@ -172,11 +193,8 @@ bool deliver_signals(GuestThread& thread) {
             if (!more) thread.pending.fetch_and(~bit(signal));
         }
         ksigaction action = action_for(signal);
-        if (action.handler == SIG_IGN_) continue;
-        if (action.handler == SIG_DFL_) {
-            if (default_ignored(signal)) continue;
-            die_of(thread, signal, info);
-        }
+        if (!signal_delivers(action.handler, signal)) continue;
+        if (action.handler == SIG_DFL_) die_of(thread, signal, info);
         push_frame(thread, signal, info, action);
         return true;
     }
@@ -187,7 +205,7 @@ int64_t send_signal(GuestThread& target, int signal, const ksiginfo& info) {
     if (signal == SIGKILL_) {
         LOGI("signal", "SIGKILL: terminating");
         log_flush();
-        TerminateProcess(GetCurrentProcess(), 128 + SIGKILL_);
+        os::exit_process(128 + SIGKILL_);
     }
     {
         std::lock_guard<std::mutex> held(target.signal_lock);
@@ -210,14 +228,37 @@ void raise_fault(GuestThread& thread, int signal, int code, uint64_t address) {
         LOGE("signal", "unhandled synchronous signal %d at %s", signal, describe_address(get_pc(thread)).c_str());
         die_of(thread, signal, info);
     }
-    LOGW("signal", "thread %d: signal %d (code %d, addr %llx) at %s -> guest handler", thread.tid, signal, code,
-         (unsigned long long)address, describe_address(get_pc(thread)).c_str());
+    LOGW("signal", "thread %d: signal %d (code %d, addr %llx) at %s (lr %s) -> guest handler", thread.tid, signal, code,
+         (unsigned long long)address, describe_address(get_pc(thread)).c_str(), describe_address(get_reg(thread, 30)).c_str());
 #ifdef AXRB_ARM_SERVICE_EMBEDDED
     LOGW("signal", "ARM bridge fault caller %s",describe_address(get_reg(thread,30)).c_str());
     MEMORY_BASIC_INFORMATION mbi{};VirtualQuery(reinterpret_cast<void*>(address),&mbi,sizeof mbi);
     LOGW("signal", "ARM bridge fault memory base=%p size=%llx state=%lx protection=%lx sp=%llx",mbi.BaseAddress,(unsigned long long)mbi.RegionSize,mbi.State,mbi.Protect,(unsigned long long)get_sp(thread));
 #endif
     push_frame(thread, signal, info, action);
+}
+
+// Drops the thread's ready (pending, not blocked) signals that are ignored,
+// as delivering them would. True if a ready signal is left: one whose
+// delivery runs a handler or ends the process.
+static bool discard_ignored_signals(GuestThread& thread) {
+    // The dispositions first: nothing is taken under signal_lock.
+    uint64_t ignored = 0;
+    {
+        std::lock_guard<std::mutex> held(process().sigaction_lock);
+        for (int signal = 1; signal <= NSIG_; ++signal)
+            if (!signal_delivers(process().actions[signal].handler, signal)) ignored |= bit(signal);
+    }
+    std::lock_guard<std::mutex> held(thread.signal_lock);
+    const uint64_t ready = thread.pending.load() & ~thread.sigmask;
+    if (const uint64_t drop = ready & ignored) {
+        for (auto it = thread.pending_info.begin(); it != thread.pending_info.end();) {
+            const bool dropped = it->si_signo >= 1 && it->si_signo <= NSIG_ && (drop & bit(it->si_signo));
+            it = dropped ? thread.pending_info.erase(it) : it + 1;
+        }
+        thread.pending.fetch_and(~drop);
+    }
+    return (ready & ~ignored) != 0;
 }
 
 static int64_t sigreturn(GuestThread& thread) {
@@ -305,10 +346,20 @@ int64_t sys_signals(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handle
         case 133: {  // rt_sigsuspend(mask)
             uint64_t mask;
             if (!guest_read(a[0], &mask, 8)) return -EFAULT_;
-            t.saved_sigmask = t.sigmask;
-            t.restore_sigmask = true;
+            // Only a signal whose delivery runs a handler (or ends the
+            // process) ends the wait. An ignored one is consumed here, under
+            // the temporary mask, and the wait goes on: left pending it would
+            // end every further wait at once, and returning for it would
+            // leave the temporary mask with no handler frame to restore the
+            // caller's. With a handler due, the mask stays for it to run
+            // under; its frame records the caller's, which sigreturn installs.
+            const uint64_t old = t.sigmask;
             t.sigmask = mask & ~kUnblockable;
-            block_until(t, [] { return false; }, 0, "sigsuspend");
+            do {
+                block_until(t, [] { return false; }, 0, "sigsuspend");
+            } while (!discard_ignored_signals(t));
+            t.saved_sigmask = old;
+            t.restore_sigmask = true;
             return -EINTR_;
         }
         case 137: {  // rt_sigtimedwait(set, info, timeout, size)
@@ -326,9 +377,7 @@ int64_t sys_signals(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handle
                 std::lock_guard<std::mutex> held(t.signal_lock);
                 uint64_t ready = t.pending.load() & set;
                 if (!ready) return false;
-                unsigned long index;
-                _BitScanForward64(&index, ready);
-                got = static_cast<int>(index) + 1;
+                got = std::countr_zero(ready) + 1;
                 bool more = false, found = false;
                 for (auto it = t.pending_info.begin(); it != t.pending_info.end();) {
                     if (it->si_signo == got) {
@@ -385,17 +434,17 @@ int64_t sys_signals(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handle
             info.si_code = SI_USER_;
             info.fields.kill.pid = process().pid;
             info.fields.kill.uid = process().uid;
-            // Process-directed: the first thread not blocking it.
+            if (signal < 0 || signal > NSIG_) return -EINVAL_;
+            // Process-directed: the first thread not blocking it. The table
+            // stays locked until the target has been kicked (send_signal_to).
             GuestThread* target = nullptr;
-            {
-                std::lock_guard<std::mutex> held(process().threads_lock);
-                for (auto& [tid, thread] : process().threads)
-                    if (!(thread->sigmask & bit(signal))) {
-                        target = thread;
-                        break;
-                    }
-                if (!target && !process().threads.empty()) target = process().threads.begin()->second;
-            }
+            std::lock_guard<std::mutex> held(process().threads_lock);
+            for (auto& [tid, thread] : process().threads)
+                if (!(thread->sigmask & bit(signal))) {
+                    target = thread;
+                    break;
+                }
+            if (!target && !process().threads.empty()) target = process().threads.begin()->second;
             if (!target) return -ESRCH_;
             return send_signal(*target, signal, info);
         }
@@ -404,15 +453,12 @@ int64_t sys_signals(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handle
             int tid = static_cast<int>(nr == 130 ? a[0] : a[1]);
             int signal = static_cast<int>(nr == 130 ? a[1] : a[2]);
             if (nr == 131 && static_cast<int>(a[0]) != process().pid) return -ESRCH_;
-            GuestThread* target = tid == t.tid ? &t : find_thread(tid);
-            if (!target) return -ESRCH_;
-            if (!signal) return 0;
             ksiginfo info{};
             info.si_signo = signal;
             info.si_code = SI_TKILL_;
             info.fields.kill.pid = process().pid;
             info.fields.kill.uid = process().uid;
-            return send_signal(*target, signal, info);
+            return send_signal_to(t, tid, signal, info, true);
         }
         case 138:    // rt_sigqueueinfo(pid, sig, info)
         case 240: {  // rt_tgsigqueueinfo(tgid, tid, sig, info)
@@ -420,9 +466,7 @@ int64_t sys_signals(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handle
             ksiginfo info{};
             if (!guest_read(nr == 138 ? a[2] : a[3], &info, sizeof info)) return -EFAULT_;
             info.si_signo = signal;
-            GuestThread* target = nr == 240 ? find_thread(static_cast<int>(a[1])) : &t;
-            if (!target) return -ESRCH_;
-            return send_signal(*target, signal, info);
+            return send_signal_to(t, nr == 240 ? static_cast<int>(a[1]) : t.tid, signal, info, false);
         }
         case 102: case 103: return -ENOSYS_;  // getitimer, setitimer
         default:

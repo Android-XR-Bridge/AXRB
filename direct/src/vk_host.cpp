@@ -4,9 +4,12 @@
 // Guest and host share memory and structure layouts, so a command is the host
 // driver's function called with the guest's arguments. What differs is the
 // platform, and that is translated here:
-//   - Android surfaces (ANativeWindow) become Win32 surfaces on a desktop window,
-//     and VK_KHR_android_surface is offered in place of VK_KHR_win32_surface;
-//   - Windows-only extensions are hidden, guest layers are not loaded;
+//   - Android surfaces (ANativeWindow) become surfaces on a desktop window (Win32,
+//     or a CAMetalLayer on macOS), and VK_KHR_android_surface is offered in place
+//     of the host's surface extension;
+//   - extensions of the host's platform are hidden, guest layers are not loaded;
+//   - macOS: Vulkan is MoltenVK, which only reports itself to instances and
+//     devices that know of VK_KHR_portability_subset. That is asked for here;
 //   - guest allocation callbacks and debug callbacks (guest code) are dropped.
 
 #include "vk_host.h"
@@ -14,20 +17,28 @@
 #include "cpu.h"
 #include "log.h"
 #include "ndk.h"
+#include "platform/os.h"
 #include "window.h"
 
 #define VK_NO_PROTOTYPES 1
+#define VK_ENABLE_BETA_EXTENSIONS 1  // VK_KHR_portability_subset
+#if defined(_WIN32)
 #define VK_USE_PLATFORM_WIN32_KHR 1
+#elif defined(__APPLE__)
+#define VK_USE_PLATFORM_METAL_EXT 1
+#endif
 #define VK_USE_PLATFORM_ANDROID_KHR 1
 #include <vulkan/vulkan.h>
 
+#include "spirv_init.h"
 #include "vk_texture.h"
-
-#include <windows.h>
 
 #include <algorithm>
 #include <atomic>
+#include <functional>
+#include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <string>
 #include <type_traits>
@@ -45,6 +56,9 @@ struct VkCommand {
     const char* name;
     Level level;
     Invoke invoke;
+    uint32_t arity;   // parameters
+    uint32_t floats;  // bit i: parameter i is a float (an s register in AAPCS64)
+    uint32_t narrow;  // bit i: parameter i is a 32-bit integer
 };
 
 template <typename T>
@@ -109,16 +123,69 @@ std::mutex g_instances_lock;
 std::vector<VkInstance> g_instances;
 std::atomic<bool> g_android_surface{false};
 std::atomic<uint64_t> g_fake_handles{0x0a0b0000};
+std::mutex g_devices_lock;
+std::map<uint64_t, uint64_t> g_physical_devices;
+std::map<uint64_t, std::vector<std::pair<uint32_t, uint32_t>>> g_queue_families;  // of each device: family, queues
+std::vector<VkExtensionProperties> g_emulated;
+bool (*g_window_lookup)(uint64_t, int32_t*, int32_t*) = nullptr;
+void* (*g_window_host)(uint64_t, int32_t, int32_t) = nullptr;
+
+// What the host's window surfaces are made with.
+#if defined(_WIN32)
+constexpr const char* kHostSurfaceExtension = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
+#elif defined(__APPLE__)
+constexpr const char* kHostSurfaceExtension = VK_EXT_METAL_SURFACE_EXTENSION_NAME;
+#else
+constexpr const char* kHostSurfaceExtension = VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME;
+#endif
+#if defined(__APPLE__)
+constexpr bool kPortability = true;
+#else
+constexpr bool kPortability = false;
+#endif
+
+// Where the host's Vulkan may be, in the order it is looked for.
+// AXRB_VULKAN_LIBRARY names another one.
+std::vector<std::wstring> vulkan_libraries() {
+    std::vector<std::wstring> out;
+    if (const std::wstring own = os::environment(L"AXRB_VULKAN_LIBRARY"); !own.empty()) out.push_back(own);
+#if defined(_WIN32)
+    out.push_back(L"vulkan-1.dll");
+#elif defined(__APPLE__)
+    const std::wstring program = os::program_directory(), sdk = os::environment(L"VULKAN_SDK");
+    std::vector<std::wstring> directories{program, program + L"../Frameworks/"};
+    if (!sdk.empty()) directories.push_back(sdk + L"/lib/");
+    directories.push_back(L"/opt/homebrew/lib/");
+    directories.push_back(L"/usr/local/lib/");
+    // The Android emulator's MoltenVK, for whoever has the SDK (with ANGLE, see hle/libgles.cpp).
+    for (const wchar_t* variable : {L"ANDROID_SDK_ROOT", L"ANDROID_HOME"})
+        if (const std::wstring android = os::environment(variable); !android.empty()) directories.push_back(android + L"/emulator/lib64/vulkan/");
+    directories.push_back(os::environment(L"HOME") + L"/Library/Android/sdk/emulator/lib64/vulkan/");
+    // MoltenVK itself needs no manifest of an installed driver, as the loader does.
+    for (const wchar_t* name : {L"libMoltenVK.dylib", L"libvulkan.1.dylib"})
+        for (const std::wstring& directory : directories) out.push_back(directory + name);
+#else
+    out.push_back(L"libvulkan.so.1");
+#endif
+    return out;
+}
 
 bool load_loader() {
     std::call_once(g_load_once, [] {
-        HMODULE m = LoadLibraryW(L"vulkan-1.dll");
-        if (!m) {
-            LOGE("vulkan", "vulkan-1.dll is not installed: the guest has no GPU");
+        std::string error;
+        for (const std::wstring& path : vulkan_libraries()) {
+            void* library = os::library_open(path, &error);
+            if (!library) continue;
+            g_gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(os::library_symbol(library, "vkGetInstanceProcAddr"));
+            if (!g_gipa) continue;
+            LOGI("vulkan", "host Vulkan loader ready (%ls, %u guest commands)", path.c_str(), kCount);
             return;
         }
-        g_gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(m, "vkGetInstanceProcAddr"));
-        LOGI("vulkan", "host Vulkan loader ready (%u guest commands)", kCount);
+#if defined(__APPLE__)
+        LOGE("vulkan", "no Vulkan: install MoltenVK (brew install molten-vk) or the Android emulator, which has one, or name it with AXRB_VULKAN_LIBRARY");
+#else
+        LOGE("vulkan", "no Vulkan is installed: the guest has no GPU (%s)", error.c_str());
+#endif
     });
     return g_gipa != nullptr;
 }
@@ -143,11 +210,20 @@ void* resolve(uint32_t id) {
     return fn;
 }
 
+// kCount if the guest's headers do not have the command.
+uint32_t command_index(const char* name) {
+    for (uint32_t i = 0; i < kCount; ++i) {
+        if (std::strcmp(kCommands[i].name, name) == 0) return i;
+    }
+    return kCount;
+}
+
+// By name: a search of the whole table. Commands called while a game renders
+// or loads keep their index instead (see CreateShaderModule).
 template <typename F>
 F command(const char* name) {
-    for (uint32_t i = 0; i < kCount; ++i) {
-        if (std::strcmp(kCommands[i].name, name) == 0) return reinterpret_cast<F>(resolve(i));
-    }
+    const uint32_t id = command_index(name);
+    if (id < kCount) return reinterpret_cast<F>(resolve(id));
     return host_proc<F>(any_instance(), name);
 }
 
@@ -187,11 +263,18 @@ VkResult fill(const std::vector<T>& items, uint32_t* count, T* out) {
     return n < items.size() ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
-bool windows_only(const char* name) {
+// Extensions no Android app knows what to do with: the host platform's.
+bool host_only(const char* name) {
+    if (std::strcmp(name, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) == 0) return true;
+#if defined(_WIN32)
     return std::strstr(name, "win32") != nullptr || std::strstr(name, "WIN32") != nullptr ||
            std::strcmp(name, VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME) == 0 ||
-           std::strcmp(name, "VK_NV_acquire_winrt_display") == 0 ||
-           std::strcmp(name, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) == 0;
+           std::strcmp(name, "VK_NV_acquire_winrt_display") == 0;
+#else
+    for (const char* part : {"metal", "MVK", "portability", "xcb", "xlib", "wayland", "headless", "VK_KHR_display", "direct_mode_display", "acquire_"})
+        if (std::strstr(name, part)) return true;
+    return false;
+#endif
 }
 
 std::vector<VkExtensionProperties> host_instance_extensions() {
@@ -233,12 +316,12 @@ uint64_t EnumerateInstanceExtensionProperties(const uint64_t* a) {
     if (layer != nullptr) return result(VK_ERROR_LAYER_NOT_PRESENT);
     std::vector<VkExtensionProperties> visible;
     for (const auto& e : host_instance_extensions()) {
-        if (std::strcmp(e.extensionName, VK_KHR_WIN32_SURFACE_EXTENSION_NAME) == 0) {
+        if (std::strcmp(e.extensionName, kHostSurfaceExtension) == 0) {
             VkExtensionProperties android{};
             std::strcpy(android.extensionName, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
             android.specVersion = VK_KHR_ANDROID_SURFACE_SPEC_VERSION;
             visible.push_back(android);
-        } else if (!windows_only(e.extensionName)) {
+        } else if (!host_only(e.extensionName)) {
             visible.push_back(e);
         }
     }
@@ -253,11 +336,11 @@ uint64_t EnumerateLayerProperties(const uint64_t* a, int count_index) {
 uint64_t EnumerateInstanceLayerProperties(const uint64_t* a) { return EnumerateLayerProperties(a, 0); }
 uint64_t EnumerateDeviceLayerProperties(const uint64_t* a) { return EnumerateLayerProperties(a, 1); }
 
-uint64_t CreateInstance(const uint64_t* a) {
-    auto* info = arg<const VkInstanceCreateInfo*>(a[0]);
-    auto* out = arg<VkInstance*>(a[2]);
-    auto create = host_proc<PFN_vkCreateInstance>(VK_NULL_HANDLE, "vkCreateInstance");
-    if (!create) return result(VK_ERROR_INITIALIZATION_FAILED);
+// The guest's instance create info for the host (Android surface -> the host's,
+// extensions the host lacks dropped, no layers or debug callbacks), created
+// through `create`: the host vkCreateInstance, or an XR runtime's.
+VkResult create_instance_with(const VkInstanceCreateInfo* info, const std::function<VkResult(const VkInstanceCreateInfo*)>& create,
+                              VkInstance* out) {
     const auto available = host_instance_extensions();
     VkInstanceCreateInfo ci = *info;
     std::vector<const char*> extensions;
@@ -266,16 +349,22 @@ uint64_t CreateInstance(const uint64_t* a) {
         const char* name = info->ppEnabledExtensionNames[i];
         if (std::strcmp(name, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME) == 0) {
             android_surface = true;
-            name = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
+            name = kHostSurfaceExtension;
         }
         if (!has_extension(available, name)) {
             LOGW("vulkan", "instance extension %s is not available on the host GPU: not enabled", name);
             continue;
         }
-        extensions.push_back(name);
+        if (std::find_if(extensions.begin(), extensions.end(), [&](const char* e) { return std::strcmp(e, name) == 0; }) == extensions.end())
+            extensions.push_back(name);
     }
     for (uint32_t i = 0; i < info->enabledLayerCount; ++i) {
         LOGI("vulkan", "guest layer %s is not loaded", info->ppEnabledLayerNames[i]);
+    }
+    // Without it a loader keeps MoltenVK's devices to itself.
+    if (has_extension(available, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) && kPortability) {
+        extensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+        ci.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
     }
     ci.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
     ci.ppEnabledExtensionNames = extensions.data();
@@ -284,7 +373,7 @@ uint64_t CreateInstance(const uint64_t* a) {
     ChainFilter filter(&ci.pNext, {VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
                                    VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT});
     const VkApplicationInfo* app = info->pApplicationInfo;
-    const VkResult r = create(&ci, nullptr, out);
+    const VkResult r = create(&ci);
     LOGI("vulkan", "vkCreateInstance(%s, api %u.%u, %u extensions) = %d", app && app->pApplicationName ? app->pApplicationName : "?",
          app ? VK_API_VERSION_MAJOR(app->apiVersion) : 1, app ? VK_API_VERSION_MINOR(app->apiVersion) : 0,
          ci.enabledExtensionCount, r);
@@ -295,7 +384,15 @@ uint64_t CreateInstance(const uint64_t* a) {
         }
         if (android_surface) g_android_surface.store(true);
     }
-    return result(r);
+    return r;
+}
+
+uint64_t CreateInstance(const uint64_t* a) {
+    auto* info = arg<const VkInstanceCreateInfo*>(a[0]);
+    auto* out = arg<VkInstance*>(a[2]);
+    auto create = host_proc<PFN_vkCreateInstance>(VK_NULL_HANDLE, "vkCreateInstance");
+    if (!create) return result(VK_ERROR_INITIALIZATION_FAILED);
+    return result(create_instance_with(info, [&](const VkInstanceCreateInfo* ci) { return create(ci, nullptr, out); }, out));
 }
 
 uint64_t DestroyInstance(const uint64_t* a) {
@@ -316,9 +413,62 @@ uint64_t EnumerateDeviceExtensionProperties(const uint64_t* a) {
     if (layer != nullptr) return result(VK_ERROR_LAYER_NOT_PRESENT);
     std::vector<VkExtensionProperties> visible;
     for (const auto& e : host_device_extensions(pd)) {
-        if (!windows_only(e.extensionName)) visible.push_back(e);
+        if (!host_only(e.extensionName)) visible.push_back(e);
     }
+    for (const auto& e : g_emulated)
+        if (!has_extension(visible, e.extensionName)) visible.push_back(e);
     return result(fill(visible, count, props));
+}
+
+VkResult create_device_with(VkPhysicalDevice pd, const VkDeviceCreateInfo* info,
+                            const std::function<VkResult(const VkDeviceCreateInfo*)>& create, VkDevice* out) {
+    const auto available = host_device_extensions(pd);
+    VkDeviceCreateInfo ci = *info;
+    std::vector<const char*> extensions;
+    for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
+        const char* name = info->ppEnabledExtensionNames[i];
+        if (!has_extension(available, name) && has_extension(g_emulated, name)) continue;
+        if (!has_extension(available, name)) {
+            LOGW("vulkan", "device extension %s is not available on the host GPU: not enabled", name);
+            continue;
+        }
+        extensions.push_back(name);
+        TRACE("vulkan", "device extension %s", name);
+    }
+    ci.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
+    ci.ppEnabledExtensionNames = extensions.data();
+    ci.enabledLayerCount = 0;
+    ci.ppEnabledLayerNames = nullptr;
+    const VkInstance instance = any_instance();
+    // Required of whoever uses a device that lists it. What the device lacks
+    // of Vulkan the guest is not told; what it can do of the rest is enabled.
+    VkPhysicalDevicePortabilitySubsetFeaturesKHR portability{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR};
+    if (kPortability && has_extension(available, VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME)) {
+        extensions.push_back(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);
+        ci.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
+        ci.ppEnabledExtensionNames = extensions.data();
+        if (auto query = command<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")) {
+            VkPhysicalDeviceFeatures2 all{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &portability};
+            query(pd, &all);
+            portability.pNext = const_cast<void*>(ci.pNext);
+            ci.pNext = &portability;
+        }
+    }
+    vktex::DeviceFeatures features;
+    vktex::prepare_device(instance, pd, ci, features);
+    const VkResult r = create(&ci);
+    vktex::finish_device(instance, pd, ci, features, r, r == VK_SUCCESS ? *out : VK_NULL_HANDLE);
+    if (r == VK_SUCCESS) {
+        std::lock_guard<std::mutex> lock(g_devices_lock);
+        g_physical_devices[reinterpret_cast<uint64_t>(*out)] = reinterpret_cast<uint64_t>(pd);
+        auto& families = g_queue_families[reinterpret_cast<uint64_t>(*out)];
+        families.clear();
+        for (uint32_t i = 0; i < info->queueCreateInfoCount; ++i)
+            if (!info->pQueueCreateInfos[i].flags) families.emplace_back(info->pQueueCreateInfos[i].queueFamilyIndex, info->pQueueCreateInfos[i].queueCount);
+    }
+    LOGI("vulkan", "vkCreateDevice(%u queue families, %u extensions) = %d", ci.queueCreateInfoCount,
+         ci.enabledExtensionCount, r);
+    return r;
 }
 
 uint64_t CreateDevice(const uint64_t* a) {
@@ -327,30 +477,7 @@ uint64_t CreateDevice(const uint64_t* a) {
     auto* out = arg<VkDevice*>(a[3]);
     auto create = command<PFN_vkCreateDevice>("vkCreateDevice");
     if (!create) return result(VK_ERROR_INITIALIZATION_FAILED);
-    const auto available = host_device_extensions(pd);
-    VkDeviceCreateInfo ci = *info;
-    std::vector<const char*> extensions;
-    for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
-        const char* name = info->ppEnabledExtensionNames[i];
-        if (!has_extension(available, name)) {
-            LOGW("vulkan", "device extension %s is not available on the host GPU: not enabled", name);
-            continue;
-        }
-        extensions.push_back(name);
-        LOGI("vulkan", "device extension %s", name);
-    }
-    ci.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
-    ci.ppEnabledExtensionNames = extensions.data();
-    ci.enabledLayerCount = 0;
-    ci.ppEnabledLayerNames = nullptr;
-    const VkInstance instance = any_instance();
-    vktex::DeviceFeatures features;
-    vktex::prepare_device(instance, pd, ci, features);
-    const VkResult r = create(pd, &ci, nullptr, out);
-    vktex::finish_device(instance, pd, ci, features, r, r == VK_SUCCESS ? *out : VK_NULL_HANDLE);
-    LOGI("vulkan", "vkCreateDevice(%u queue families, %u extensions) = %d", ci.queueCreateInfoCount,
-         ci.enabledExtensionCount, r);
-    return result(r);
+    return result(create_device_with(pd, info, [&](const VkDeviceCreateInfo* ci) { return create(pd, ci, nullptr, out); }, out));
 }
 
 uint64_t CreateAndroidSurfaceKHR(const uint64_t* a) {
@@ -358,21 +485,42 @@ uint64_t CreateAndroidSurfaceKHR(const uint64_t* a) {
     auto* info = arg<const VkAndroidSurfaceCreateInfoKHR*>(a[1]);
     auto* out = arg<VkSurfaceKHR*>(a[3]);
     const uint64_t address = reinterpret_cast<uintptr_t>(info->window);
-    NativeWindow* window = native_window(address);
-    if (window == nullptr) {
-        LOGE("vulkan", "vkCreateAndroidSurfaceKHR: %llx is not an ANativeWindow", static_cast<unsigned long long>(address));
-        return result(VK_ERROR_NATIVE_WINDOW_IN_USE_KHR);
-    }
     int32_t width = 0, height = 0;
-    native_window_size(window, &width, &height);
-    HWND hwnd = host_window_for(address, width, height);
+    if (g_window_lookup) {
+        if (!g_window_lookup(address, &width, &height)) {
+            LOGE("vulkan", "vkCreateAndroidSurfaceKHR: %llx is not an ANativeWindow", static_cast<unsigned long long>(address));
+            return result(VK_ERROR_NATIVE_WINDOW_IN_USE_KHR);
+        }
+    } else {
+#ifdef _WIN32  // the ART mode's windows
+        NativeWindow* window = native_window(address);
+        if (window == nullptr) {
+            LOGE("vulkan", "vkCreateAndroidSurfaceKHR: %llx is not an ANativeWindow", static_cast<unsigned long long>(address));
+            return result(VK_ERROR_NATIVE_WINDOW_IN_USE_KHR);
+        }
+        native_window_size(window, &width, &height);
+#endif
+    }
+    void* const window = g_window_host ? g_window_host(address, width, height) : host_window_for(address, width, height);
+#if defined(_WIN32)
     auto create = host_proc<PFN_vkCreateWin32SurfaceKHR>(instance, "vkCreateWin32SurfaceKHR");
-    if (!hwnd || !create) return result(VK_ERROR_INITIALIZATION_FAILED);
+    if (!window || !create) return result(VK_ERROR_INITIALIZATION_FAILED);
     VkWin32SurfaceCreateInfoKHR ci{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
     ci.hinstance = GetModuleHandleW(nullptr);
-    ci.hwnd = hwnd;
+    ci.hwnd = static_cast<HWND>(window);
+#elif defined(__APPLE__)
+    auto create = host_proc<PFN_vkCreateMetalSurfaceEXT>(instance, "vkCreateMetalSurfaceEXT");
+    if (!window || !create) return result(VK_ERROR_INITIALIZATION_FAILED);
+    VkMetalSurfaceCreateInfoEXT ci{VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT};
+    ci.pLayer = static_cast<const CAMetalLayer*>(window);
+#else  // no desktop
+    (void)window;
+    auto create = host_proc<PFN_vkCreateHeadlessSurfaceEXT>(instance, "vkCreateHeadlessSurfaceEXT");
+    if (!create) return result(VK_ERROR_INITIALIZATION_FAILED);
+    VkHeadlessSurfaceCreateInfoEXT ci{VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT};
+#endif
     const VkResult r = create(instance, &ci, nullptr, out);
-    LOGI("vulkan", "android surface %dx%d -> win32 surface: %d", width, height, r);
+    LOGI("vulkan", "android surface %dx%d -> host surface: %d", width, height, r);
     return result(r);
 }
 
@@ -383,6 +531,26 @@ uint64_t CreateFakeHandle(const uint64_t* a, int out_index) {
 
 uint64_t CreateDebugUtilsMessengerEXT(const uint64_t* a) { return CreateFakeHandle(a, 3); }
 uint64_t CreateDebugReportCallbackEXT(const uint64_t* a) { return CreateFakeHandle(a, 3); }
+
+// Gives the shader's uninitialized variables a zero initializer (spirv_init.h).
+uint64_t CreateShaderModule(const uint64_t* a) {
+    auto device = arg<VkDevice>(a[0]);
+    auto* info = arg<const VkShaderModuleCreateInfo*>(a[1]);
+    auto* out = arg<VkShaderModule*>(a[3]);
+    // Thousands of modules while a game loads: the command's index is found once.
+    static const uint32_t id = command_index("vkCreateShaderModule");
+    auto create = reinterpret_cast<PFN_vkCreateShaderModule>(id < kCount ? resolve(id) : nullptr);
+    if (!create) return result(VK_ERROR_INITIALIZATION_FAILED);
+    const std::vector<uint32_t> code = spirv::zero_initialize(info->pCode, info->codeSize / 4);
+    if (code.empty()) return result(create(device, info, nullptr, out));
+    VkShaderModuleCreateInfo ci = *info;
+    ci.codeSize = code.size() * 4;
+    ci.pCode = code.data();
+    static std::atomic<uint32_t> patched{0};
+    if (patched.fetch_add(1) < 8) LOGI("vulkan", "shader module: zero-initialized its undefined values");
+    return result(create(device, &ci, nullptr, out));
+}
+
 uint64_t Nothing(const uint64_t*) { return 0; }
 uint64_t ExtensionNotPresent(const uint64_t*) { return result(VK_ERROR_EXTENSION_NOT_PRESENT); }
 
@@ -396,6 +564,7 @@ void install_overrides() {
         {"vkEnumerateDeviceExtensionProperties", EnumerateDeviceExtensionProperties},
         {"vkCreateDevice", CreateDevice},
         {"vkCreateAndroidSurfaceKHR", CreateAndroidSurfaceKHR},
+        {"vkCreateShaderModule", CreateShaderModule},
         {"vkCreateDebugUtilsMessengerEXT", CreateDebugUtilsMessengerEXT},
         {"vkDestroyDebugUtilsMessengerEXT", Nothing},
         {"vkSubmitDebugUtilsMessageEXT", Nothing},
@@ -430,7 +599,7 @@ PFN_vkVoidFunction texture_lookup(VkInstance instance, const char* name) {
 bool supported(uint32_t id, uint64_t handle, uint32_t level) {
     const char* name = kCommands[id].name;
     if (std::strcmp(name, "vkCreateAndroidSurfaceKHR") == 0) return g_android_surface.load();
-    if (std::strstr(name, "AndroidHardwareBuffer") != nullptr) return false;
+    if (std::strstr(name, "AndroidHardwareBuffer") != nullptr) return has_extension(g_emulated, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
     if (g_overrides[id] && level == kInstance) return true;
     if (level == kInstance) {
         return host_proc<void*>(reinterpret_cast<VkInstance>(handle), name) != nullptr;
@@ -441,6 +610,9 @@ bool supported(uint32_t id, uint64_t handle, uint32_t level) {
 
 }  // namespace
 
+#if !defined(_WIN32)
+bool vulkan_prepare_gpu_share() { return false; }  // eye images are IOSurfaces
+#else
 bool vulkan_prepare_gpu_share() {
     wchar_t value[MAX_PATH]{};
     if (GetEnvironmentVariableW(L"AXRB_GPU_SHARE", value, MAX_PATH) && std::wcscmp(value, L"0") == 0) return false;
@@ -468,6 +640,70 @@ bool vulkan_prepare_gpu_share() {
     LOGI("vulkan", "GPU-share layer from %ls", dir.c_str());
     return true;
 }
+#endif
+
+uint32_t vulkan_command_count() { return kCount; }
+const char* vulkan_command_name(uint32_t id) { return id < kCount ? kCommands[id].name : nullptr; }
+uint32_t vulkan_command_arity(uint32_t id) { return id < kCount ? kCommands[id].arity : 0; }
+uint32_t vulkan_command_floats(uint32_t id) { return id < kCount ? kCommands[id].floats : 0; }
+uint32_t vulkan_command_narrow(uint32_t id) { return id < kCount ? kCommands[id].narrow : 0; }
+int vulkan_command_id(const char* name) {
+    const uint32_t id = command_index(name);
+    return id < kCount ? static_cast<int>(id) : -1;
+}
+uint64_t vulkan_call(uint32_t id, const uint64_t* args) {
+    if (id >= kCount) return result(VK_ERROR_INITIALIZATION_FAILED);
+    TRACE("vulkan", "%s", kCommands[id].name);
+    if (g_overrides[id]) return g_overrides[id](args);
+    void* fn = resolve(id);
+    if (!fn) {
+        LOGE("vulkan", "%s is not available on the host", kCommands[id].name);
+        return result(VK_ERROR_EXTENSION_NOT_PRESENT);
+    }
+    return kCommands[id].invoke(fn, args);
+}
+bool vulkan_supported(uint32_t id, uint64_t handle, uint32_t level) { return id < kCount && supported(id, handle, level); }
+void set_android_window_lookup(bool (*lookup)(uint64_t, int32_t*, int32_t*)) { g_window_lookup = lookup; }
+void set_android_window_host(void* (*host)(uint64_t, int32_t, int32_t)) { g_window_host = host; }
+
+int32_t vulkan_create_instance_with(const void* guest_info, const std::function<int32_t(const void*)>& create, uint64_t* out) {
+    return create_instance_with(static_cast<const VkInstanceCreateInfo*>(guest_info),
+                                [&](const VkInstanceCreateInfo* ci) { return static_cast<VkResult>(create(ci)); },
+                                reinterpret_cast<VkInstance*>(out));
+}
+int32_t vulkan_create_device_with(uint64_t physical_device, const void* guest_info, const std::function<int32_t(const void*)>& create,
+                                  uint64_t* out) {
+    return create_device_with(reinterpret_cast<VkPhysicalDevice>(physical_device), static_cast<const VkDeviceCreateInfo*>(guest_info),
+                              [&](const VkDeviceCreateInfo* ci) { return static_cast<VkResult>(create(ci)); },
+                              reinterpret_cast<VkDevice*>(out));
+}
+uint64_t vulkan_physical_device(uint64_t device) {
+    std::lock_guard<std::mutex> lock(g_devices_lock);
+    const auto it = g_physical_devices.find(device);
+    return it == g_physical_devices.end() ? 0 : it->second;
+}
+bool vulkan_find_queue(uint64_t device, uint64_t queue, uint32_t* family, uint32_t* index) {
+    const auto get = command<PFN_vkGetDeviceQueue>("vkGetDeviceQueue");
+    std::lock_guard<std::mutex> lock(g_devices_lock);
+    const auto it = g_queue_families.find(device);
+    if (!get || it == g_queue_families.end()) return false;
+    for (const auto& [f, count] : it->second)
+        for (uint32_t i = 0; i < count; ++i) {
+            VkQueue found = VK_NULL_HANDLE;
+            get(reinterpret_cast<VkDevice>(device), f, i, &found);
+            if (queue && reinterpret_cast<uint64_t>(found) != queue) continue;
+            *family = f, *index = i;
+            return true;
+        }
+    return false;
+}
+void emulate_vulkan_device_extension(const char* name, uint32_t version) {
+    VkExtensionProperties e{};
+    std::strncpy(e.extensionName, name, sizeof e.extensionName - 1);
+    e.specVersion = version;
+    if (!has_extension(g_emulated, name)) g_emulated.push_back(e);
+}
+void* vulkan_host_get_instance_proc_addr() { return load_loader() ? reinterpret_cast<void*>(g_gipa) : nullptr; }
 
 void vulkan_init() {
     vktex::init(texture_lookup);

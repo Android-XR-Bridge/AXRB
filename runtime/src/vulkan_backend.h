@@ -33,6 +33,21 @@ namespace axrb::runtime {
 struct VulkanSwapchain {
     std::array<VkImage, 3> images{};
     std::array<VkDeviceMemory, 3> memory{};
+    // One 2D image per array layer instead of a layered image (OpenGL ES on
+    // ANGLE: an imported Vulkan image is a GL texture of one layer).
+    bool perLayer = false;
+    std::array<std::array<VkImage, 4>, 3> layerImages{};
+    std::array<std::array<VkDeviceMemory, 4>, 3> layerMemory{};
+    // The layout each image (layer) is in between frames: color attachment,
+    // or what ANGLE left it in when the application released it.
+    mutable std::array<std::array<VkImageLayout, 4>, 3> layouts{};
+    // OpenGL ES content: row 0 is the bottom row of the image.
+    bool bottomUp = false;
+    VkImageCreateInfo createInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    VkImage image(uint32_t index, uint32_t layer) const { return perLayer ? layerImages[index][layer] : images[index]; }
+    uint32_t base_layer(uint32_t layer) const { return perLayer ? 0 : layer; }
+    uint32_t barrier_layers() const { return perLayer ? 1 : layers; }
+    VkImageLayout& layout(uint32_t index, uint32_t layer) const { return layouts[index][perLayer ? layer : 0]; }
     VkImage surfaceImage = VK_NULL_HANDLE;
     VkDeviceMemory surfaceMemory = VK_NULL_HANDLE;
     // CPU-produced surface frames (no Android hardware buffers): RGBA staging.
@@ -81,6 +96,12 @@ public:
     bool active() const { return device_ != VK_NULL_HANDLE; }
     static VkPhysicalDevice choose_device(VkInstance instance);
     bool initialize(const XrGraphicsBindingVulkanKHR& binding);
+    // The queue is shared with another user (ANGLE), who serializes access.
+    void set_queue_lock(void (*lock)(void*), void (*unlock)(void*), void* context) {
+        lockQueue_ = lock; unlockQueue_ = unlock; queueLockContext_ = context;
+    }
+    // Swapchain images for OpenGL ES (perLayer: one image per layer).
+    XrResult create_for_gles(VulkanSwapchain& sc, const XrSwapchainCreateInfo& info, VkFormat format, bool perLayer);
     void shutdown();
     std::vector<int64_t> formats() const;
     XrResult create(VulkanSwapchain& sc, const XrSwapchainCreateInfo& info);
@@ -97,9 +118,14 @@ private:
     bool batchInFlight_ = false, batchFailed_ = false;
     uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags flags);
     bool allocate_image(VkImage& image, VkDeviceMemory& memory, VkFormat format,
-                        uint32_t width, uint32_t height, uint32_t layers, VkImageUsageFlags usage, uint32_t mips = 1);
+                        uint32_t width, uint32_t height, uint32_t layers, VkImageUsageFlags usage, uint32_t mips = 1,
+                        VkImageCreateInfo* created = nullptr);
     bool begin();
     bool finish(bool defer = false);
+    void wait_queue_idle();
+    void (*lockQueue_)(void*) = nullptr;
+    void (*unlockQueue_)(void*) = nullptr;
+    void* queueLockContext_ = nullptr;
     bool wait_copy();
     std::unique_ptr<FramePublisher> publisher_;
     void barrier(VkImage image, uint32_t layers, VkImageLayout before, VkImageLayout after,

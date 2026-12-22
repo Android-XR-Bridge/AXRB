@@ -25,7 +25,7 @@ class OpenFile;  // files.h
 // same byte, so structures with pointers inside (Vulkan, OpenXR, JNI) cross
 // the boundary unchanged. Linux mappings live inside one large reservation
 // (the arena) and are committed lazily, page run by page run, on first touch:
-// the vectored exception handler commits (and, for file mappings, reads)
+// the host's fault handler (kernel.cpp) commits (and, for file mappings, reads)
 // pages of a mapping the guest is entitled to access.
 struct Vma {
     uint64_t start = 0;
@@ -59,7 +59,7 @@ public:
     void set_brk_base(uint64_t base);
     void name_range(uint64_t addr, uint64_t length, const std::string& name);
 
-    // Called by the vectored exception handler. True if the fault was a
+    // Called by the host's fault handler. True if the fault was a
     // first touch of a mapping and the access may be retried.
     bool handle_fault(uint64_t address, bool write, bool execute);
 
@@ -73,6 +73,9 @@ public:
     // already complete: the translator fetches guest code this way.
     bool read_complete(uint64_t addr, void* out, size_t len);
 
+    // Writes to present pages whatever their protection (breakpoints).
+    bool patch(uint64_t addr, const void* data, size_t len);
+
     std::string maps_text() const;
     uint64_t mapped_bytes() const;
     void for_each(const std::function<void(const Vma&)>& visit) const;
@@ -85,7 +88,25 @@ private:
     bool range_free_locked(uint64_t start, uint64_t end) const;
     void split_locked(uint64_t at);
     bool fill_locked(const Vma& vma, uint64_t start, uint64_t end, const uint8_t* content = nullptr);
+    // Makes the absent pages of [start, end), which lies in one mapping, present.
+    // 1: done, 0: the mapping changed meanwhile, look again, -1: failed.
+    int fill(std::unique_lock<std::shared_mutex>& held, uint64_t start, uint64_t end);
+    // After [start, end) of a mapping became new or accessible: see memory.cpp.
+    void settle_locked(const Vma& vma, uint64_t start, uint64_t end, bool anywhere = false);
+#ifdef _WIN32
     int fill_file(std::unique_lock<std::shared_mutex>& held, uint64_t start, uint64_t end);
+#else
+    struct Part {
+        uint64_t start, end;
+        uint32_t prot;
+        std::shared_ptr<OpenFile> file;
+        uint64_t offset;
+        bool operator==(const Part&) const = default;
+    };
+    std::vector<Part> usable_parts_locked(uint64_t start, uint64_t end) const;
+    static void settle_page(const Part& part, uint64_t page);
+    int fill_granules(std::unique_lock<std::shared_mutex>* held, uint64_t start, uint64_t end);
+#endif
     bool owns_range(uint64_t start, uint64_t end) const;
 
     uint64_t base_ = 0, end_ = 0;
@@ -107,7 +128,5 @@ bool guest_write(uint64_t addr, const void* data, size_t len);
 bool guest_string(uint64_t addr, std::string& out, size_t max = 65536);
 template <class T>
 inline T* gptr(uint64_t addr) { return reinterpret_cast<T*>(untag(addr)); }
-
-uint32_t host_protection(uint32_t prot);
 
 }  // namespace axrb

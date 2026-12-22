@@ -14,10 +14,35 @@ public:
     Dynarmic::HaltReason Run();
     void HaltExecution(Dynarmic::HaltReason reason);
     void InvalidateCacheRange(uint64_t address, size_t length);
+    // Translation ahead of execution, on another thread (see jit_warm.h).
+    using PrecompileResult = Dynarmic::A64::Jit::PrecompileResult;
+    PrecompileResult Precompile(uint64_t pc, uint32_t fpcr, size_t min_free) {
+        if (dynarmic_) return dynarmic_->Precompile(pc, fpcr, min_free);
+        switch (digitalis::precompile(digitalis_, pc)) {  // keyed by pc alone
+            case digitalis::Ahead::Compiled: return PrecompileResult::Compiled;
+            case digitalis::Ahead::Present: return PrecompileResult::Present;
+            default: return PrecompileResult::Full;
+        }
+    }
+    size_t CodeCacheUsed() const { return dynarmic_ ? dynarmic_->CodeCacheUsed() : digitalis::code_bytes(digitalis_); }
+    // Dynarmic: the block containing host code (profilers; the thread is stopped).
+    bool HostCodeBlock(const void* code, uint64_t& guest_pc, uint64_t& start, uint32_t& bytes) const {
+        const void* begin = nullptr;
+        size_t size = 0;
+        if (!dynarmic_ || !dynarmic_->HostCodeBlock(code, guest_pc, begin, size)) return false;
+        start = reinterpret_cast<uint64_t>(begin);
+        bytes = static_cast<uint32_t>(size);
+        return true;
+    }
     uint64_t GuestPCForHostCode(const void* code) const;
     uint64_t GuestPCForHostCodeResumed(const void* code, bool* optimized, uint64_t* start = nullptr, uint32_t* bytes = nullptr) const;
     uint64_t GetRegister(size_t i) const { return dynarmic_ ? dynarmic_->GetRegister(i) : registers_.x[i]; }
     void SetRegister(size_t i, uint64_t v) { if (dynarmic_) dynarmic_->SetRegister(i, v); else registers_.x[i] = v; }
+    // The registers themselves, at addresses that never change: X0 to X30, SP,
+    // and V0 to V31 as pairs of halves. For host functions (HostCall).
+    uint64_t* register_file() { return dynarmic_ ? dynarmic_->RegisterFile() : registers_.x; }
+    uint64_t* stack_pointer() { return dynarmic_ ? dynarmic_->RegisterFile() + 31 : &registers_.sp; }
+    uint64_t* vector_file() { return dynarmic_ ? dynarmic_->VectorFile() : &registers_.v[0][0]; }
     std::array<uint64_t, 31> GetRegisters() const;
     void SetRegisters(const std::array<uint64_t, 31>& values);
     Vec128 GetVector(size_t i) const;

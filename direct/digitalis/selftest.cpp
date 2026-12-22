@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -225,6 +226,62 @@ int main() try {
     }
     clear_cache(engine);
     VirtualFree(targets, 0, MEM_RELEASE);
+    {
+        // Translation ahead of execution on another thread while the owner runs,
+        // invalidates and rewrites code: N regions of add x0,#1; subs x1,#1;
+        // b.eq exit; b next(i), a permutation, and exit: svc #2.
+        constexpr uint32_t N = 4000;
+        auto* chain = static_cast<uint32_t*>(VirtualAlloc(nullptr, N * 16 + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        const uint64_t base = reinterpret_cast<uint64_t>(chain), exit_pc = base + N * 16;
+        chain[N * 4] = 0xd4000041;
+        for (uint32_t i = 0; i < N; ++i) {
+            const uint64_t pc = base + i * 16, next = base + ((i * 7919ull + 1) % N) * 16;
+            chain[i * 4] = 0x91000400;
+            chain[i * 4 + 1] = 0xf1000421;
+            chain[i * 4 + 2] = 0x54000000 | ((uint32_t((int64_t(exit_pc) - int64_t(pc + 8)) / 4) & 0x7ffff) << 5);
+            chain[i * 4 + 3] = 0x14000000 | (uint32_t((int64_t(next) - int64_t(pc + 12)) / 4) & 0x3ffffff);
+        }
+        static std::atomic<uint64_t> ran_ahead{0};
+        Callbacks callbacks{nullptr, read, write};
+        callbacks.ran_ahead = [](void*, uint64_t) { ran_ahead.fetch_add(1); };
+        auto* owner = create(callbacks);
+        std::atomic<bool> stop{false};
+        std::atomic<uint64_t> ahead{0};
+        std::thread helper([&] {
+            uint64_t r = 12345;
+            while (!stop.load()) {
+                r = r * 6364136223846793005ull + 1442695040888963407ull;
+                const uint64_t pc = base + ((r >> 33) % N) * 16 + ((r >> 20) & 1) * 12;
+                if (precompile(owner, pc) == Ahead::Compiled) ahead.fetch_add(1);
+            }
+        });
+        uint64_t r = 777;
+        unsigned runs = 0;
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        for (; std::chrono::steady_clock::now() < until; ++runs) {
+            r = r * 6364136223846793005ull + 1442695040888963407ull;
+            const uint64_t steps = 1 + (r >> 40) % 20000;
+            registers = {};
+            registers.x[1] = steps;
+            registers.pc = base + ((r >> 20) % N) * 16;
+            do result = run(owner, &registers, 1u << 30); while (result.reason == Stop::Yield);
+            assert(result.reason == Stop::Svc && result.immediate == 2 && registers.x[0] == steps);
+            if (runs % 7 == 0) invalidate_cache(owner, base + ((r >> 8) % N) * 16, 16 * (1 + (r >> 50) % 64));
+            if (runs % 101 == 0) {
+                // An instruction rewritten (to itself) with its invalidation, as code changes would.
+                const uint32_t at = uint32_t((r >> 12) % N);
+                chain[at * 4] = 0x91000400;
+                invalidate_cache(owner, base + at * 16, 16);
+            }
+        }
+        stop = true;
+        helper.join();
+        assert(ahead.load() && ran_ahead.load());
+        std::printf("DIGITALIS_AHEAD_SELFTEST_PASS runs=%u ahead=%llu ran=%llu\n", runs,
+                    (unsigned long long)ahead.load(), (unsigned long long)ran_ahead.load());
+        destroy(owner);
+        VirtualFree(chain, 0, MEM_RELEASE);
+    }
     std::printf("DIGITALIS_WINDOWS_SELFTEST_PASS jit=%llu interpreted=%llu\n",
         (unsigned long long)translated_blocks(engine), (unsigned long long)interpreted_instructions(engine));
     destroy(engine);

@@ -1,7 +1,12 @@
 #include "arun/zip_reader.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
+#else
+#include "sha256.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -9,8 +14,6 @@
 #include <format>
 
 #include "arun/log.h"
-
-#pragma comment(lib, "bcrypt.lib")
 
 namespace arun::pkg {
 
@@ -396,6 +399,7 @@ Result<std::vector<std::uint8_t>> ZipReader::Extract(const ZipEntry& entry) cons
 }
 
 Result<std::string> ZipReader::Sha256Hex() const {
+#ifdef _WIN32
   BCRYPT_ALG_HANDLE alg = nullptr;
   if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0))) {
     return Err(ReasonCode::kHostOsError, "BCryptOpenAlgorithmProvider(SHA256) failed");
@@ -408,6 +412,9 @@ Result<std::string> ZipReader::Sha256Hex() const {
   if (!BCRYPT_SUCCESS(st)) {
     return Err(ReasonCode::kHostOsError, "BCryptHash(SHA256) failed");
   }
+#else
+  const auto digest = Sha256(bytes_);
+#endif
 
   static constexpr char kDigits[] = "0123456789abcdef";
   std::string hex;

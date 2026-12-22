@@ -115,6 +115,8 @@ public final class AppProcess {
                 watchdog.setDaemon(true);
                 watchdog.start();
             }
+            android.os.LocaleList locales = HostLocales.apply();
+            System.out.println("AXRB_AOSP_LOCALES " + locales.toLanguageTags());
             Reflect.set(Class.forName("android.view.ThreadedRenderer"), "sRendererEnabled", false);
             HostServices services = new HostServices();
             services.install();
@@ -134,6 +136,7 @@ public final class AppProcess {
             initial.screenHeightDp = 540;
             initial.smallestScreenWidthDp = 540;
             initial.orientation = Configuration.ORIENTATION_LANDSCAPE;
+            initial.setLocales(locales);
             Reflect.call(configuration, "setConfiguration", initial);
             Reflect.call(configuration, "setCompatConfiguration", initial);
             System.out.println("AXRB_AOSP_CONTEXT " + context);

@@ -1,0 +1,585 @@
+package axrb.test.platform;
+
+import android.app.Activity;
+import android.app.UiModeManager;
+import android.content.BroadcastReceiver;
+import android.content.ComponentName;
+import android.content.ContentValues;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.ServiceConnection;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.res.Configuration;
+import android.database.Cursor;
+import android.database.DatabaseUtils;
+import android.database.sqlite.SQLiteConstraintException;
+import android.database.sqlite.SQLiteDatabase;
+import android.database.sqlite.SQLiteException;
+import android.database.sqlite.SQLiteOpenHelper;
+import android.database.sqlite.SQLiteQueryBuilder;
+import android.database.sqlite.SQLiteStatement;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
+import android.media.MediaDrm;
+import android.media.UnsupportedSchemeException;
+import android.os.Bundle;
+import android.os.ConditionVariable;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.ParcelFileDescriptor;
+import android.os.storage.StorageManager;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructPollfd;
+import android.system.StructStat;
+import android.text.Html;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.TextUtils;
+import android.util.Log;
+import android.webkit.CookieManager;
+import android.webkit.MimeTypeMap;
+import android.webkit.URLUtil;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import java.io.File;
+import java.io.FileDescriptor;
+import java.io.FileOutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.util.Arrays;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+import org.json.JSONStringer;
+import org.json.JSONTokener;
+
+/** The parts of Android's Java API that are more than a call to nowhere. Each area reports "ok" or what went wrong. */
+public class MainActivity extends Activity {
+    private interface Test {
+        void run() throws Exception;
+    }
+
+    static void report(String name, Object value) {
+        Log.i("Test", "RESULT " + name + "=" + value);
+    }
+
+    private static void test(String name, Test test) {
+        try {
+            test.run();
+            report(name, "ok");
+        } catch (Throwable e) {
+            final StackTraceElement[] trace = e.getStackTrace();
+            String where = "";
+            for (StackTraceElement t : trace) {
+                if (!t.getClassName().startsWith("axrb.test") || t.getMethodName().equals("same")) continue;
+                where = t.getMethodName() + ":" + t.getLineNumber();
+                break;
+            }
+            report(name, e + " at " + where);
+            Log.e("Test", name, e);
+        }
+    }
+
+    private static void same(Object got, Object want) {
+        if (got == null ? want != null : !got.equals(want)) throw new AssertionError("got <" + got + ">, want <" + want + ">");
+    }
+
+    private static void fails(Class<? extends Throwable> how, Test test) {
+        try {
+            test.run();
+        } catch (Throwable e) {
+            if (!how.isInstance(e)) throw new AssertionError("threw " + e, e);
+            return;
+        }
+        throw new AssertionError("did not throw " + how);
+    }
+
+    private static boolean recreated;
+
+    @Override
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        if (recreated) {
+            report("recreated", state != null ? state.getString("kept") : "no state");
+            report("retained", getLastNonConfigurationInstance());
+            finish();
+            return;
+        }
+        new Thread(() -> {
+            test("json", this::json);
+            test("sqlite", this::sqlite);
+            test("sqlite_helper", this::helper);
+            test("sqlite_threads", this::threads);
+            test("sqlite_errors", this::errors);
+            test("os_files", this::files);
+            test("os_sockets", this::sockets);
+            test("text", this::text);
+            test("services", this::services);
+            test("broadcasts", this::broadcasts);
+            test("managers", this::managers);
+            test("package", this::packages);
+            test("web", this::web);
+            test("plugin", this::plugin);
+            recreated = true;
+            runOnUiThread(this::recreate);
+        }).start();
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putString("kept", "yes");
+    }
+
+    @Override
+    public Object onRetainNonConfigurationInstance() {
+        return "object";
+    }
+
+    // ------------------------------------------------------------------------------
+
+    private void json() throws Exception {
+        final JSONObject o = new JSONObject("{\"a\":1,\"b\":[true,null,2.5,\"x\\u0041\\n\"],\"c\":{\"d\":\"1234567890123\"},\"e\":'single'}");
+        same(o.getInt("a"), 1);
+        same(o.getJSONArray("b").getString(3), "xA\n");
+        same(o.getJSONArray("b").isNull(1), true);
+        same(o.getJSONArray("b").getDouble(2), 2.5);
+        same(o.getJSONObject("c").getLong("d"), 1234567890123L);
+        same(o.optString("none", "other"), "other");
+        same(o.optInt("e", 7), 7);
+        same(o.has("e") && !o.has("f"), true);
+        fails(JSONException.class, () -> o.getInt("none"));
+        fails(JSONException.class, () -> new JSONObject("{\"a\":"));
+        fails(JSONException.class, () -> new JSONArray("{}"));
+        fails(JSONException.class, () -> o.put("nan", Double.NaN));
+        final JSONObject out = new JSONObject().put("s", "a\"/\\\u0001").put("n", 3.0).put("l", 5L).put("z", JSONObject.NULL).put("gone", null);
+        same(out.toString(), "{\"s\":\"a\\\"\\/\\\\\\u0001\",\"n\":3,\"l\":5,\"z\":null}");
+        same(new JSONObject(out.toString()).getString("s"), "a\"/\\\u0001");
+        same(new JSONArray(Arrays.asList(1, "b")).toString(), "[1,\"b\"]");
+        same(new JSONObject().put("a", new JSONArray().put(1)).toString(2), "{\n  \"a\": [\n    1\n  ]\n}");
+        same(new JSONStringer().object().key("k").array().value(1).value("v").endArray().endObject().toString(), "{\"k\":[1,\"v\"]}");
+        same(new JSONTokener("0x10 ").nextValue(), 16);
+        same(new JSONObject().accumulate("m", 1).accumulate("m", 2).toString(), "{\"m\":[1,2]}");
+    }
+
+    private void sqlite() throws Exception {
+        deleteDatabase("own.db");
+        final SQLiteDatabase db = openOrCreateDatabase("own.db", 0, null);
+        same(db.getPath(), getDatabasePath("own.db").getPath());
+        db.execSQL("CREATE TABLE t (_id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, score REAL, data BLOB)");
+        final ContentValues v = new ContentValues();
+        v.put("name", "Ünï 😀");
+        v.put("score", 1.5);
+        v.put("data", new byte[] {1, 0, 2});
+        same(db.insert("t", null, v), 1L);
+        same(db.insert("t", null, v), -1L);  // not unique
+        same(db.insertWithOnConflict("t", null, v, SQLiteDatabase.CONFLICT_IGNORE), -1L);
+        same(db.replace("t", null, v) > 1, true);
+        db.execSQL("INSERT INTO t (name, score) VALUES (?, ?)", new Object[] {"b", 3});
+        try (Cursor c = db.query("t", null, "name <> ?", new String[] {"b"}, null, null, "_id")) {
+            same(c.getCount(), 1);
+            same(Arrays.toString(c.getColumnNames()), "[_id, name, score, data]");
+            same(c.isBeforeFirst() && c.moveToFirst() && c.isLast(), true);
+            same(c.getString(c.getColumnIndexOrThrow("name")), "Ünï 😀");
+            same(c.getDouble(2), 1.5);
+            same(c.getString(2), "1.5");
+            same(Arrays.toString(c.getBlob(3)), "[1, 0, 2]");
+            same(c.getType(3), Cursor.FIELD_TYPE_BLOB);
+            same(c.moveToNext(), false);
+            fails(RuntimeException.class, () -> c.getInt(0));
+        }
+        db.beginTransaction();
+        try {
+            final SQLiteStatement insert = db.compileStatement("INSERT INTO t (name, score) VALUES (?, ?)");
+            for (int i = 0; i < 2000; i++) {
+                insert.bindString(1, "n" + i);
+                insert.bindLong(2, i);
+                same(insert.executeInsert() > 0, true);
+            }
+            insert.close();
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+        same(DatabaseUtils.queryNumEntries(db, "t"), 2002L);
+        // Rolled back, by a nested one that was not successful.
+        db.beginTransaction();
+        db.delete("t", null, null);
+        db.beginTransaction();
+        db.endTransaction();
+        db.setTransactionSuccessful();
+        db.endTransaction();
+        same(DatabaseUtils.longForQuery(db, "SELECT count(*) FROM t WHERE score >= ?", new String[] {"1990"}), 10L);  // The column makes it a number.
+        same(DatabaseUtils.longForQuery(db, "SELECT count(*) FROM t WHERE score >= CAST(? AS REAL)", new String[] {"1990"}), 10L);
+        v.clear();
+        v.put("score", 0);
+        same(db.update("t", v, "name LIKE ?", new String[] {"n199_"}), 10);
+        same(db.delete("t", "score = 0", null), 11);
+        same(DatabaseUtils.stringForQuery(db, "SELECT group_concat(name, '+') FROM (SELECT name FROM t WHERE name IN ('b', 'n5') ORDER BY name COLLATE LOCALIZED DESC)", null), "n5+b");
+        final SQLiteQueryBuilder q = new SQLiteQueryBuilder();
+        q.setTables("t");
+        q.appendWhere("score > 1");
+        same(q.buildQuery(new String[] {"name"}, "score < 4", null, null, "name", "2"), "SELECT name FROM t WHERE (score > 1) AND (score < 4) ORDER BY name LIMIT 2");
+        // Another file, by its Android path.
+        db.execSQL("ATTACH DATABASE '" + getDatabasePath("second.db").getPath() + "' AS second");
+        db.execSQL("CREATE TABLE IF NOT EXISTS second.s (x)");
+        same(getDatabasePath("second.db").isFile(), true);
+        same(db.isDatabaseIntegrityOk(), true);
+        same(db.enableWriteAheadLogging() && db.isWriteAheadLoggingEnabled(), true);
+        db.close();
+        same(db.isOpen(), false);
+        fails(IllegalStateException.class, () -> db.rawQuery("SELECT 1", null).getCount());
+        same(Arrays.asList(databaseList()).containsAll(Arrays.asList("own.db", "second.db")), true);
+        same(deleteDatabase("own.db") && !getDatabasePath("own.db").exists(), true);
+        try (SQLiteDatabase memory = SQLiteDatabase.create(null)) {
+            same(DatabaseUtils.stringForQuery(memory, "SELECT sqlite_version()", null).startsWith("3."), true);
+        }
+    }
+
+    private static final class Helper extends SQLiteOpenHelper {
+        final StringBuilder calls = new StringBuilder();
+
+        Helper(Context context, int version) {
+            super(context, "helper.db", null, version);
+        }
+
+        @Override
+        public void onCreate(SQLiteDatabase db) {
+            calls.append("create ");
+            db.execSQL("CREATE TABLE h (x)");
+            db.execSQL("INSERT INTO h VALUES (42)");
+        }
+
+        @Override
+        public void onUpgrade(SQLiteDatabase db, int from, int to) {
+            calls.append(from).append('>').append(to).append(' ');
+            db.execSQL("ALTER TABLE h ADD COLUMN y DEFAULT 'new'");
+        }
+
+        @Override
+        public void onOpen(SQLiteDatabase db) {
+            calls.append("open");
+        }
+    }
+
+    private void helper() throws Exception {
+        deleteDatabase("helper.db");
+        final Helper one = new Helper(this, 1);
+        same(DatabaseUtils.longForQuery(one.getWritableDatabase(), "SELECT x FROM h", null), 42L);
+        same(one.getReadableDatabase() == one.getWritableDatabase(), true);
+        same(one.calls.toString(), "create open");
+        one.close();
+        final Helper two = new Helper(this, 3);
+        same(DatabaseUtils.stringForQuery(two.getReadableDatabase(), "SELECT y FROM h", null), "new");
+        same(two.calls.toString(), "1>3 open");
+        two.close();
+        fails(SQLiteException.class, () -> new Helper(this, 2).getWritableDatabase());
+        // A file that is no database is replaced.
+        try (FileOutputStream out = new FileOutputStream(getDatabasePath("helper.db"))) {
+            out.write("this is no database, but it is long enough to be looked at by the library".getBytes());
+        }
+        final Helper three = new Helper(this, 1);
+        same(DatabaseUtils.longForQuery(three.getWritableDatabase(), "SELECT x FROM h", null), 42L);
+        three.close();
+    }
+
+    /** A transaction keeps other threads out. */
+    private void threads() throws Exception {
+        final SQLiteDatabase db = SQLiteDatabase.create(null);
+        db.execSQL("CREATE TABLE n (x)");
+        db.execSQL("INSERT INTO n VALUES (0)");
+        final Thread[] all = new Thread[4];
+        for (int t = 0; t < all.length; t++) {
+            all[t] = new Thread(() -> {
+                for (int i = 0; i < 100; i++) {
+                    db.beginTransaction();
+                    try {
+                        final long x = DatabaseUtils.longForQuery(db, "SELECT x FROM n", null);
+                        db.execSQL("UPDATE n SET x = " + (x + 1));
+                        db.setTransactionSuccessful();
+                    } finally {
+                        db.endTransaction();
+                    }
+                }
+            });
+            all[t].start();
+        }
+        for (Thread t : all) t.join();
+        same(DatabaseUtils.longForQuery(db, "SELECT x FROM n", null), 400L);
+        db.close();
+    }
+
+    private void errors() throws Exception {
+        final SQLiteDatabase db = SQLiteDatabase.create(null);
+        db.execSQL("CREATE TABLE u (x NOT NULL)");
+        fails(SQLiteConstraintException.class, () -> db.execSQL("INSERT INTO u VALUES (NULL)"));
+        try {
+            db.rawQuery("SELECT missing FROM u", null);
+            throw new AssertionError("compiled");
+        } catch (SQLiteException e) {
+            same(e.getMessage(), "no such column: missing, while compiling: SELECT missing FROM u (code 1)");
+        }
+        fails(IllegalArgumentException.class, () -> db.rawQuery("SELECT * FROM u", new String[] {"too many"}));
+        fails(IllegalStateException.class, db::endTransaction);
+        fails(SQLiteException.class, () -> SQLiteDatabase.openDatabase("/data/none/x.db", null, SQLiteDatabase.OPEN_READONLY));
+        db.close();
+    }
+
+    // ------------------------------------------------------------------------------
+
+    private void files() throws Exception {
+        final String path = getFilesDir() + "/os.txt";
+        final FileDescriptor fd = Os.open(path, OsConstants.O_RDWR | OsConstants.O_CREAT | OsConstants.O_TRUNC, 0600);
+        same(Os.write(fd, "hello world".getBytes(), 0, 11), 11);
+        same(Os.lseek(fd, 6, OsConstants.SEEK_SET), 6L);
+        final byte[] word = new byte[8];
+        same(Os.read(fd, word, 1, 7), 5);
+        same(new String(word, 1, 5), "world");
+        Os.ftruncate(fd, 5);
+        same(Os.fstat(fd).st_size, 5L);
+        Os.close(fd);
+        final StructStat stat = Os.stat(path);
+        same(OsConstants.S_ISREG(stat.st_mode) && !OsConstants.S_ISDIR(stat.st_mode), true);
+        same(Math.abs(stat.st_mtime - System.currentTimeMillis() / 1000) < 60, true);
+        Os.rename(path, path + "2");
+        try {
+            Os.stat(path);
+            throw new AssertionError("still there");
+        } catch (ErrnoException e) {
+            same(e.errno, OsConstants.ENOENT);
+            same(e.getMessage(), "stat failed: ENOENT (No such file or directory)");
+        }
+        Os.remove(path + "2");
+        Os.setenv("AXRB_JAVA", "wörd", true);
+        same(Os.getenv("AXRB_JAVA"), "wörd");
+        Os.setenv("AXRB_JAVA", "no", false);
+        same(Os.getenv("AXRB_JAVA"), "wörd");
+        same(Arrays.asList(Os.environ()).contains("AXRB_JAVA=wörd"), true);
+        Os.unsetenv("AXRB_JAVA");
+        same(Os.getenv("AXRB_JAVA"), null);
+        same(Os.getpid(), android.os.Process.myPid());
+        same(Os.sysconf(OsConstants._SC_PAGESIZE) >= 4096, true);
+        same(Os.uname().machine, "aarch64");
+        same(Os.statvfs("/data").f_blocks > 0, true);
+        // A pipe between Java's streams.
+        final ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
+        final StructPollfd poll = new StructPollfd();
+        poll.fd = pipe[0].getFileDescriptor();
+        poll.events = (short) OsConstants.POLLIN;
+        same(Os.poll(new StructPollfd[] {poll}, 0), 0);
+        final byte[] big = new byte[200000];
+        for (int i = 0; i < big.length; i++) big[i] = (byte) (i * 7);
+        new Thread(() -> {
+            try (FileOutputStream out = new ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])) {
+                out.write(big);
+            } catch (Exception e) {
+                Log.e("Test", "pipe", e);
+            }
+        }).start();
+        try (ParcelFileDescriptor.AutoCloseInputStream in = new ParcelFileDescriptor.AutoCloseInputStream(pipe[0])) {
+            same(Arrays.equals(in.readAllBytes(), big), true);
+        }
+    }
+
+    private void sockets() throws Exception {
+        final InetAddress local = InetAddress.getByName("127.0.0.1");
+        final FileDescriptor server = Os.socket(OsConstants.AF_INET, OsConstants.SOCK_STREAM, 0);
+        Os.bind(server, local, 0);
+        Os.listen(server, 1);
+        final int port = ((InetSocketAddress) Os.getsockname(server)).getPort();
+        final FileDescriptor client = Os.socket(OsConstants.AF_INET, OsConstants.SOCK_STREAM, 0);
+        Os.connect(client, local, port);
+        final InetSocketAddress peer = new InetSocketAddress(0);
+        final FileDescriptor accepted = Os.accept(server, peer);
+        same(peer.getAddress(), local);
+        Os.write(client, new byte[] {1, 2, 3}, 0, 3);
+        final byte[] got = new byte[3];
+        same(Os.read(accepted, got, 0, 3), 3);
+        same(got[2], (byte) 3);
+        for (FileDescriptor fd : new FileDescriptor[] {client, accepted, server}) Os.close(fd);
+        same(Os.inet_pton(OsConstants.AF_INET, "example.com"), null);
+    }
+
+    private void text() throws Exception {
+        final Object mark = new Object();
+        final SpannableStringBuilder b = new SpannableStringBuilder("one two");
+        b.setSpan(mark, 4, 7, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        b.insert(0, "zero ");
+        same(b.getSpanStart(mark) + "-" + b.getSpanEnd(mark), "9-12");
+        b.append("!");
+        same(b.getSpanEnd(mark), 12);
+        same(((Spanned) b.subSequence(9, 13)).getSpans(0, 1, Object.class).length, 1);
+        b.delete(5, 12);
+        same(b.getSpanStart(mark), -1);
+        same(b.toString(), "zero !");
+        same(Html.fromHtml("<b>Hi</b> &amp; <i>you</i><br>x &#65;&#x42;  <p>end</p>", 0).toString(), "Hi & you\nx AB \n\nend\n\n");
+        same(Html.escapeHtml("<a & \u00fc>"), "&lt;a &amp; &#252;&gt;");
+        same(TextUtils.expandTemplate("^2 and ^1", "a", "b").toString(), "b and a");
+        same(TextUtils.indexOf("abcabc", 'c', 3), 5);
+    }
+
+    // ------------------------------------------------------------------------------
+
+    private void services() throws Exception {
+        final CountDownLatch connected = new CountDownLatch(1);
+        final IBinder[] binder = new IBinder[1];
+        final ServiceConnection connection = new ServiceConnection() {
+            @Override
+            public void onServiceConnected(ComponentName name, IBinder service) {
+                binder[0] = service;
+                connected.countDown();
+            }
+
+            @Override
+            public void onServiceDisconnected(ComponentName name) {}
+        };
+        final Intent count = new Intent("axrb.test.COUNT").setPackage(getPackageName());
+        same(startService(new Intent(count).putExtra("word", "a")).getClassName(), Counter.class.getName());
+        same(bindService(new Intent(this, Counter.class), connection, BIND_AUTO_CREATE), true);
+        same(connected.await(5, TimeUnit.SECONDS), true);
+        startService(new Intent(count).putExtra("word", "b"));
+        same(((Counter.Local) binder[0]).service().getPackageName(), getPackageName());
+        same(stopService(count), true);  // but it is still bound
+        settle();
+        same(Counter.events.toString(), "create start1:a bind start2:b ");
+        unbindService(connection);
+        settle();
+        same(Counter.events.toString(), "create start1:a bind start2:b unbind destroy");
+        fails(IllegalArgumentException.class, () -> unbindService(connection));
+        same(bindService(new Intent("other.app.SERVICE").setPackage("other.app"), connection, BIND_AUTO_CREATE), false);
+        same(startService(new Intent("other.app.SERVICE").setPackage("other.app")), null);
+        for (int i = 1; i <= 3; i++) startForegroundService(new Intent(this, Worker.class).putExtra("n", i));
+        for (int i = 0; i < 100 && !Worker.events.toString().endsWith("destroy"); i++) Thread.sleep(20);
+        final String thread = "IntentService[worker] ";
+        same(Worker.events.toString(), thread + "1 " + thread + "2 " + thread + "3 destroy");
+    }
+
+    /** Waits for what is in the main thread's queue. */
+    private void settle() throws Exception {
+        for (int i = 0; i < 3; i++) {
+            final ConditionVariable done = new ConditionVariable();
+            new Handler(getMainLooper()).post(done::open);
+            same(done.block(5000), true);
+        }
+    }
+
+    private void broadcasts() throws Exception {
+        final StringBuffer seen = new StringBuffer();
+        final BroadcastReceiver receiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                seen.append(context == MainActivity.this ? "" : "?").append(intent.getIntExtra("n", 0)).append(isOrderedBroadcast() ? "o " : " ");
+                if (isOrderedBroadcast()) setResultData(getResultData() + " registered");
+            }
+        };
+        final IntentFilter filter = new IntentFilter("axrb.test.PLAIN");
+        filter.addAction("axrb.test.ORDERED");
+        registerReceiver(receiver, filter);
+        sendBroadcast(new Intent("axrb.test.PLAIN").putExtra("n", 1));
+        sendBroadcast(new Intent("axrb.test.OTHER").putExtra("n", 2));
+        settle();
+        same(seen.toString(), "1 ");
+        final CountDownLatch last = new CountDownLatch(1);
+        final String[] data = new String[1];
+        sendOrderedBroadcast(new Intent("axrb.test.ORDERED").setPackage(getPackageName()).putExtra("n", 3), null, new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                data[0] = getResultData();
+                last.countDown();
+            }
+        }, null, RESULT_OK, "start", null);
+        same(last.await(5, TimeUnit.SECONDS), true);
+        same(data[0], "start declared registered");
+        unregisterReceiver(receiver);
+        fails(IllegalArgumentException.class, () -> unregisterReceiver(receiver));
+        sendBroadcast(new Intent("axrb.test.PLAIN").putExtra("n", 4));
+        settle();
+        same(seen.toString(), "1 3o ");
+    }
+
+    private void managers() throws Exception {
+        final AudioManager audio = getSystemService(AudioManager.class);
+        final AudioFocusRequest request = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN).build();
+        same(audio.requestAudioFocus(request), AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
+        same(audio.abandonAudioFocusRequest(request), AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
+        same(getSystemService(UiModeManager.class).getCurrentModeType(), Configuration.UI_MODE_TYPE_NORMAL);
+        final StorageManager storage = getSystemService(StorageManager.class);
+        same(storage.getAllocatableBytes(storage.getUuidForPath(getFilesDir())) > 1 << 20, true);
+        for (String name : new String[] {KEYGUARD_SERVICE, MEDIA_SESSION_SERVICE, DOWNLOAD_SERVICE, USB_SERVICE}) same(getSystemService(name) != null, true);
+        same(getSystemService("no such service"), null);
+        final UUID widevine = new UUID(0xEDEF8BA979D64ACEL, 0xA3C827DCD51D21EDL);
+        same(MediaDrm.isCryptoSchemeSupported(widevine), false);
+        fails(UnsupportedSchemeException.class, () -> new MediaDrm(widevine));
+        same(createDeviceProtectedStorageContext() != null && getApplicationContext().getMainExecutor() != null, true);
+    }
+
+    private void packages() throws Exception {
+        final PackageManager pm = getPackageManager();
+        final PackageInfo info = pm.getPackageInfo(getPackageName(),
+                PackageManager.GET_SERVICES | PackageManager.GET_RECEIVERS | PackageManager.GET_SIGNING_CERTIFICATES);
+        same(info.services.length + " " + info.receivers.length, "2 1");
+        same(info.signingInfo.getApkContentsSigners().length, 0);  // The test's APK is not signed.
+        same(pm.getServiceInfo(new ComponentName(this, Counter.class), 0).name, Counter.class.getName());
+        fails(PackageManager.NameNotFoundException.class, () -> pm.getServiceInfo(new ComponentName(this, "No"), 0));
+        fails(PackageManager.NameNotFoundException.class, () -> pm.getPackageInfo("com.oculus.nothing", 0));
+        same(pm.queryIntentServices(new Intent("axrb.test.COUNT"), 0).size(), 1);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void plugin() throws Exception {
+        final byte[] code;
+        try (java.io.InputStream in = getAssets().open("plugin.dex")) {
+            code = in.readAllBytes();
+        }
+        final File file = new File(getCodeCacheDir(), "plugin.dex");
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            out.write(code);
+        }
+        for (ClassLoader loader : new ClassLoader[] {new dalvik.system.DexClassLoader(file.getPath(), null, null, getClassLoader()),
+                new dalvik.system.InMemoryDexClassLoader(java.nio.ByteBuffer.wrap(code), getClassLoader())}) {
+            final Class<?> plugin = loader.loadClass("axrb.plugin.Plugin");
+            same(plugin.getClassLoader(), loader);
+            same(((java.util.function.Supplier<String>) plugin.getDeclaredConstructor().newInstance()).get(), "from the plugin");
+        }
+        fails(ClassNotFoundException.class, () -> getClassLoader().loadClass("axrb.plugin.Plugin"));
+    }
+
+    private void web() throws Exception {
+        final StringBuffer events = new StringBuffer();
+        final CountDownLatch finished = new CountDownLatch(1);
+        runOnUiThread(() -> {
+            final WebView view = new WebView(this);
+            view.getSettings().setJavaScriptEnabled(true);
+            events.append(view.getSettings().getJavaScriptEnabled()).append(' ');
+            view.setWebViewClient(new WebViewClient() {
+                @Override
+                public void onReceivedError(WebView v, WebResourceRequest request, WebResourceError error) {
+                    events.append(request.getUrl().getHost()).append(error.getErrorCode()).append(' ');
+                }
+
+                @Override
+                public void onPageFinished(WebView v, String url) {
+                    events.append("finished");
+                    finished.countDown();
+                }
+            });
+            view.loadUrl("https://example.com/page");
+        });
+        same(finished.await(5, TimeUnit.SECONDS), true);
+        same(events.toString(), "true example.com-6 finished");
+        same(MimeTypeMap.getSingleton().getMimeTypeFromExtension(MimeTypeMap.getFileExtensionFromUrl("https://a.b/c.PNG?d=e.f")), "image/png");
+        same(URLUtil.guessFileName("https://a.b/c/file.bin?x", null, null), "file.bin");
+        same(URLUtil.isNetworkUrl("ftp://x") || !URLUtil.isHttpsUrl("HTTPS://x"), false);
+        CookieManager.getInstance().setCookie("https://a.b/", "k=v; path=/");
+        same(CookieManager.getInstance().getCookie("https://a.b/"), "k=v");
+    }
+}

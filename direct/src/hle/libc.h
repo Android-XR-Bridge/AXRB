@@ -1,0 +1,118 @@
+#pragma once
+// Shared pieces of the host libc (libc_*.cpp).
+
+#include "hle.h"
+#include "loader.h"
+
+#include "../kernel.h"
+#include "../linux.h"
+#include "../platform/host_fs.h"
+#include "../platform/os.h"
+#include "../vfs.h"
+
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace axrb::hle::libc {
+
+using u64 = uint64_t;
+using i64 = int64_t;
+
+inline GuestThread& self() { return *current_thread(); }
+
+// errno lives below the thread pointer (TP-16), next to bionic's slot -1.
+inline int* errno_location(GuestThread& t) { return reinterpret_cast<int*>(t.tpidr - 16); }
+inline void set_errno(int value) { *errno_location(self()) = value; }
+inline int get_errno() { return *errno_location(self()); }
+
+// A Linux system call made for the guest: the result, or -1 with errno set.
+inline i64 sys(u64 nr, u64 a0 = 0, u64 a1 = 0, u64 a2 = 0, u64 a3 = 0, u64 a4 = 0, u64 a5 = 0) {
+    const i64 r = do_syscall(self(), nr, a0, a1, a2, a3, a4, a5);
+    if (r < 0 && r > -4096) {
+        set_errno(static_cast<int>(-r));
+        return -1;
+    }
+    return r;
+}
+// The same returning -errno (pthread-style results are the positive errno).
+inline i64 sys_raw(u64 nr, u64 a0 = 0, u64 a1 = 0, u64 a2 = 0, u64 a3 = 0, u64 a4 = 0, u64 a5 = 0) {
+    return do_syscall(self(), nr, a0, a1, a2, a3, a4, a5);
+}
+
+template <u64 NR, class R, class... A>
+R syscall_fn(A... a) {
+    return static_cast<R>(sys(NR, static_cast<u64>(a)...));
+}
+// Exports `name` as the system call NR with parameter types A (int arguments
+// are sign-extended, as the kernel expects).
+template <u64 NR, class R, class... A>
+void syscall_export(HostLibrary& lib, const char* name) {
+    lib.fn<&syscall_fn<NR, R, A...>>(name);
+}
+
+// The guest heap (mimalloc in a guest arena).
+void heap_init();
+void* gmalloc(size_t size);
+void* gcalloc(size_t count, size_t size);
+void* grealloc(void* p, size_t size);
+void gfree(void* p);
+void* gmemalign(size_t align, size_t size);
+size_t gusable(void* p);
+char* gstrdup(const char* s);
+
+// Environment (environ is a guest array of guest strings).
+const char* env_get(const char* name);
+// setenv; unsetenv without a value. -1 with errno set on failure.
+int env_set(const char* name, const char* value, bool overwrite);
+// sysconf.
+int64_t system_limit(int name);
+void env_init(const std::vector<std::string>& env);
+u64 environ_address();
+
+// Process exit: atexit handlers, stdio flush, then the process ends.
+[[noreturn]] void process_exit(int code);
+void flush_all_streams();
+
+// Per-thread pthread state (libc_pthread.cpp).
+struct ThreadInfo;
+ThreadInfo* thread_info(GuestThread& t);
+// Sets up TLS (slots, errno, static TLS) for a new guest thread; returns TP.
+u64 create_thread_area(int tid);
+// Makes the calling host thread (a JVM thread calling a guest native) a
+// guest thread: TLS, a guest stack, a translator.
+GuestThread* adopt_current_thread();
+// The main thread's guest pthread_t etc.
+void init_main_thread(GuestThread& t, u64 stack_base, u64 stack_size);
+
+// Registration (each file).
+void register_libc_memory(HostLibrary& lib);
+void register_libc_string(HostLibrary& lib);
+void register_libc_stdio(HostLibrary& lib);
+void register_libc_sys(HostLibrary& lib);
+void register_libc_pthread(HostLibrary& lib);
+void register_libc_misc(HostLibrary& lib);
+void register_libc_time(HostLibrary& lib);
+void register_libc_net(HostLibrary& lib);
+void register_libc_wchar(HostLibrary& lib);
+void register_libdl(HostLibrary& lib);
+
+// System properties (__system_property_get) and AT_HWCAP.
+void set_property(const std::string& name, const std::string& value);
+std::string get_property(const std::string& name);
+u64 getauxval_hwcap();
+u64 getauxval_hwcap2();
+
+// strftime for wcsftime (tm is a guest struct tm).
+size_t strftime_for_wide(char* out, size_t max, const char* fmt, u64 tm);
+
+// strerror's text.
+std::string error_string(int e);
+
+// printf-family formatting into a host string (libc_format.cpp).
+std::string format(const char* fmt, ArgSource& args);
+// scanf-family parsing of a string; returns the conversion count or -1 (EOF).
+int scan(const char* input, const char* fmt, ArgSource& args, size_t* consumed = nullptr);
+
+}  // namespace axrb::hle::libc

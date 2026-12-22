@@ -149,8 +149,27 @@ export class QuestStore {
     if (!builds.length) throw new Error('Meta returned no downloadable Android versions for this app.');
     return builds;
   }
-  async plan(id, binaryId) {
+  // The devices each version is tagged for (Meta codenames such as EUREKA),
+  // by binary ID; a version without tags maps to []. Only versions of this app.
+  async devices(id, binaryIds) {
     id = appId(id);
+    const result = {}, queue = [...binaryIds];
+    const worker = async () => {
+      for (let binaryId; (binaryId = queue.shift()) !== undefined;) {
+        const node = (await this.query('24072064135771905', { binaryID: String(binaryId) })).data?.node;
+        if (String(node?.id) !== String(binaryId) || String(node?.binary_application?.id) !== id) throw new Error('Meta did not return device information for this version.');
+        result[binaryId] = Array.isArray(node.targeted_devices) ? node.targeted_devices.filter(d => typeof d === 'string') : [];
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, queue.length) }, worker));
+    return result;
+  }
+  // `optional` lists the IDs of files Meta does not mark as required (language
+  // packs, extra voice-overs, ...) to download as well; every optional file is
+  // reported in `plan.optional` either way.
+  async plan(id, binaryId, { optional = [] } = {}) {
+    id = appId(id);
+    const wanted = new Set(optional.map(String));
     const builds = await this.builds(id);
     const selected = binaryId ? builds.find(b => String(b.id) === String(binaryId)) : builds[0];
     if (!selected) throw new Error('Choose an available Quest build.');
@@ -161,16 +180,23 @@ export class QuestStore {
     if (Number(binary.asset_files?.count || 0) > assets.length) throw new Error('Meta returned an incomplete asset list. Download was not started.');
     const files = [{ id: String(binary.id), name: 'base.apk', uri: binary.uri, size: Number(binary.size || 0), kind: 'apk' }];
     if (binary.obb_binary?.id) files.push({ id: String(binary.obb_binary.id), name: binary.obb_binary.file_name, uri: binary.obb_binary.uri, size: Number(binary.obb_binary.size || 0), kind: 'obb' });
+    const extras = [];
     for (const asset of assets) {
       // Optional store DLC is handled separately by the entitlement-checked add-on flow.
-      if (asset.is_required === false || asset.iap_item) continue;
+      if (asset.iap_item) continue;
       if (!asset.file_name) throw new Error('Meta omitted a content filename. Download was not started.');
       if (files.some(f => (asset.id && f.id === String(asset.id)) || f.name === asset.file_name)) continue;
-      files.push({ id: asset.id ? String(asset.id) : '', name: asset.file_name, uri: asset.uri,
-        size: Number(asset.size || 0), kind: asset.file_name.endsWith('.obb') ? 'obb' : 'asset' });
+      const file = { id: asset.id ? String(asset.id) : '', name: asset.file_name, uri: asset.uri,
+        size: Number(asset.size || 0), kind: asset.file_name.endsWith('.obb') ? 'obb' : 'asset' };
+      if (asset.is_required !== false) { files.push(file); continue; }
+      if (!/^\d+$/.test(file.id) || extras.some(f => f.name === file.name)) continue;
+      extras.push({ ...file, type: asset.asset_file_type === 'LANGUAGE_PACK' ? 'language' : 'optional' });
     }
+    const unknown = [...wanted].filter(fileId => !extras.some(f => f.id === fileId));
+    if (unknown.length) throw new Error('Some selected optional files are not part of this version anymore. Choose them again.');
+    files.push(...extras.filter(f => wanted.has(f.id)).map(({ type, ...file }) => file));
     return { appId: id, binaryId: String(binary.id), package: binary.package_name,
-      version: binary.version || '', files };
+      version: binary.version || '', files, optional: extras.map(({ uri, ...file }) => file) };
   }
   async dlc(id) {
     const result = await this.query('3853229151363174', { id: appId(id), first: 200, last: null, after: null, before: null, forward: true });

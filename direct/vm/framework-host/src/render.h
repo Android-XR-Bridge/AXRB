@@ -1,5 +1,7 @@
-// Rendering for the framework host: Direct2D over WIC bitmaps, text through
-// DirectWrite, image decoding and encoding through WIC. Internal to
+// Rendering for the framework host. Windows: Direct2D over WIC bitmaps, text
+// through DirectWrite, image decoding and encoding through WIC (render.cc).
+// macOS: CoreGraphics, CoreText and ImageIO (render_macos.mm). Linux: a small
+// software renderer for tests (render_linux.cc). Internal to
 // arun_framework_host.
 //
 // Every pixel buffer -- the window's surface and every android.graphics.Bitmap
@@ -13,8 +15,6 @@
 // Error propagation: false/nullptr plus an error string.
 #pragma once
 
-#include <windows.h>
-
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -26,6 +26,11 @@
 #include <tuple>
 #include <unordered_set>
 #include <vector>
+
+// Macros of <windows.h>, which would rename Graphics::DrawText and DrawState in
+// the files that include it before this header.
+#undef DrawState
+#undef DrawText
 
 namespace arun::fw {
 
@@ -68,12 +73,12 @@ struct FontMetrics {
 
 class Graphics {
  public:
-  // The process's graphics; nullptr (with `error`) if Direct2D is unavailable.
+  // The process's graphics; nullptr (with `error`) if the system's are unavailable.
   static Graphics* Get(std::string* error);
 
   // --- bitmaps -------------------------------------------------------------
   NativeBitmap* CreateBitmap(int width, int height, bool has_alpha, std::string* error);
-  // Decodes any image WIC can read. `max_w`/`max_h` > 0 scale the result to
+  // Decodes any image the system can read. `scale_w`/`scale_h` > 0 scale the result to
   // exactly that size (density scaling, inSampleSize).
   NativeBitmap* Decode(std::span<const std::uint8_t> bytes, int scale_w, int scale_h, std::string* error);
   // Image size without decoding pixels; false if not an image.
@@ -103,6 +108,10 @@ class Graphics {
   bool EraseColor(NativeBitmap* b, std::uint32_t argb);
   // Opaque top-down 0xAARRGGBB copy (window presentation).
   bool CopyOpaque(NativeBitmap* b, std::vector<std::uint32_t>* out);
+  // Premultiplied top-down 0xAARRGGBB copies as stored: the whole bitmap out,
+  // and pixels of the bitmap's size (`stride` in pixels) in.
+  bool CopyPixels(NativeBitmap* b, std::vector<std::uint32_t>* out);
+  bool StorePixels(NativeBitmap* b, const std::uint32_t* in, int stride);
   // format: 0 JPEG, 1 PNG. Empty on failure.
   std::vector<std::uint8_t> Encode(NativeBitmap* b, int format, int quality, std::string* error);
   std::string WritePng(NativeBitmap* b, const std::filesystem::path& path);

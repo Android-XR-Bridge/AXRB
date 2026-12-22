@@ -358,7 +358,6 @@ Result<std::unique_ptr<ResourceTable>> ResourceTable::Load(std::span<const std::
     }
   }
   if (!have_pool) return Malformed("no value string pool");
-  if (t->packages_.empty()) return Malformed("no package");
   return t;
 }
 

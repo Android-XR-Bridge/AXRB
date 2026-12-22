@@ -1,0 +1,40 @@
+package java.io;
+
+/**
+ * What java.io has to know about the host: macOS or Linux. Paths are written
+ * the guest's way there, so only the runtime can tell a host path from one of
+ * the guest's (AxrbPaths.isHostPath). (javabase-windows has the same class for
+ * Windows.)
+ */
+final class AxrbHost {
+    static final char PATH_SEPARATOR = ':';
+
+    private static final FileSystem UNIX = new UnixFileSystem();
+
+    private AxrbHost() {}
+
+    static FileSystem fileSystem() {
+        return UNIX;
+    }
+
+    /** A path of the JDK, the runtime or a mounted directory; every path until the guest's are mapped. */
+    static boolean isHost(String path) {
+        return !AxrbPaths.enabled || (path.startsWith("/") && AxrbPaths.isHostPath(path));
+    }
+
+    static String normalize(String path) {
+        return UNIX.normalize(path);
+    }
+
+    static int prefixLength(String path) {
+        return UNIX.prefixLength(path);
+    }
+
+    static boolean isAbsolute(String path) {
+        return path.startsWith("/");
+    }
+
+    static String fromURIPath(String path) {
+        return UNIX.fromURIPath(path);
+    }
+}

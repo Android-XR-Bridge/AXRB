@@ -1,0 +1,688 @@
+// What src/platform promises of the host's operating system. The same checks
+// run on Windows, macOS and Linux; with AXRB_DIRECT_PAGE_GRANULE=16384 the page
+// tests see a 4 KiB host the way Apple Silicon is.
+#include "platform/atomics.h"
+#include "platform/faults.h"
+#include "platform/host_fs.h"
+#include "platform/os.h"
+#include "platform/pages.h"
+#include "platform/sockets.h"
+#include "platform/text.h"
+
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace axrb;
+
+namespace {
+
+std::atomic<int> failures{0};
+#define CHECK(condition) \
+    do { \
+        if (!(condition)) { \
+            ++failures; \
+            std::printf("FAIL line %d: %s\n", __LINE__, #condition); \
+            std::fflush(stdout); \
+        } \
+    } while (0)
+
+constexpr int64_t kMs = 1'000'000;
+int64_t now_ns() { return static_cast<int64_t>(static_cast<double>(os::ticks_now()) * 1e9 / static_cast<double>(os::ticks_per_second())); }
+
+void test_time() {
+    CHECK(os::ticks_per_second() > 1'000'000);
+    int64_t start = now_ns();
+    os::sleep_ms(20);
+    CHECK(now_ns() - start >= 19 * kMs);
+    // A frame's pacing needs waits that end soon after they should.
+    int64_t late = 0;
+    for (int i = 0; i < 20; ++i) {
+        start = now_ns();
+        os::sleep_ns(2 * kMs);
+        const int64_t over = now_ns() - start - 2 * kMs;
+        CHECK(over > -kMs);
+        late = i ? std::min(late, over) : over;
+    }
+    CHECK(late < 2 * kMs);
+    const int64_t since_1970 = os::realtime_ns() / 1'000'000'000;
+    CHECK(since_1970 > 1'700'000'000 && since_1970 < 4'000'000'000);
+    const int64_t cpu = os::thread_cpu_ns();
+    volatile uint64_t sink = 0;
+    for (start = now_ns(); now_ns() - start < 60 * kMs;)
+        for (int i = 0; i < 1000; ++i) sink = sink + static_cast<uint64_t>(i);
+    CHECK(os::thread_cpu_ns() - cpu > 10 * kMs);
+    const int64_t before_sleep = os::thread_cpu_ns();
+    os::sleep_ms(60);
+    CHECK(os::thread_cpu_ns() - before_sleep < 30 * kMs);
+}
+
+void test_events() {
+    const os::Event automatic = os::event_create(), manual = os::event_create(true), set = os::event_create(false, true);
+    CHECK(!os::event_wait(automatic, 0));
+    os::event_set(automatic);
+    os::event_set(automatic);
+    CHECK(os::event_wait(automatic, 0));   // remembered, once
+    CHECK(!os::event_wait(automatic, 0));  // and used up
+    os::event_set(manual);
+    CHECK(os::event_wait(manual, 0) && os::event_wait(manual, 0));
+    os::event_reset(manual);
+    CHECK(!os::event_wait(manual, 0));
+    CHECK(os::event_wait(set, 0) && !os::event_wait(set, 0));
+    const int64_t start = now_ns();
+    CHECK(!os::event_wait(automatic, 30 * kMs));
+    CHECK(now_ns() - start >= 28 * kMs);
+
+    // Of several the first that is set, and only that one is used up.
+    const os::Event both[] = {automatic, manual, set};
+    os::event_set(set);
+    os::event_set(manual);
+    CHECK(os::wait_any(both, 3, 0) == 1 && os::wait_any(both, 3, 0) == 1);
+    os::event_reset(manual);
+    CHECK(os::wait_any(both, 3, 0) == 2 && os::wait_any(both, 3, 0) == -1);
+
+    // The copy of a handle is the same event, and outlives the original.
+    const os::Event original = os::event_create();
+    const os::Event copy = os::event_duplicate(original);
+    os::event_set(original);
+    os::event_close(original);
+    CHECK(os::event_wait(copy, 0) && !os::event_wait(copy, 0));
+    os::event_close(copy);
+
+    // Every set of an auto-reset event lets exactly one of the waiters through.
+    std::atomic<int> through{0};
+    std::vector<std::thread> waiters;
+    for (int i = 0; i < 6; ++i)
+        waiters.emplace_back([&] {
+            const os::Event any[] = {manual, automatic};
+            if (os::wait_any(any, 2, 20'000 * kMs) == 1) ++through;
+        });
+    for (int i = 0; i < 4; ++i) {
+        os::event_set(automatic);
+        for (int t = 0; t < 5000 && through.load() <= i; ++t) os::sleep_ms(1);
+        CHECK(through.load() == i + 1);
+    }
+    os::event_set(manual);  // the other two
+    for (std::thread& t : waiters) t.join();
+    CHECK(through.load() == 4);
+
+    // No wakeup is lost between two threads that take turns.
+    const os::Event ping = os::event_create(), pong = os::event_create();
+    std::thread partner([&] {
+        for (int i = 0; i < 20000; ++i) {
+            if (!os::event_wait(ping, 20'000 * kMs)) return;
+            os::event_set(pong);
+        }
+    });
+    int turns = 0;
+    for (; turns < 20000; ++turns) {
+        os::event_set(ping);
+        if (!os::event_wait(pong, 20'000 * kMs)) break;
+    }
+    CHECK(turns == 20000);
+    partner.join();
+    for (const os::Event e : {automatic, manual, set, ping, pong}) os::event_close(e);
+}
+
+void test_locks() {
+    os::SharedLock lock;
+    CHECK(lock.try_lock());
+    CHECK(!lock.try_lock());
+    lock.unlock();
+    lock.lock_shared();
+    lock.lock_shared();
+    CHECK(!lock.try_lock());
+    lock.unlock_shared();
+    CHECK(!lock.try_lock());
+    lock.unlock_shared();
+    CHECK(lock.try_lock());
+    std::thread([&] { lock.unlock(); }).join();  // it has no owner
+
+    int64_t a = 0, b = 0;
+    std::atomic<bool> torn{false};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 4; ++i)
+        threads.emplace_back([&, i] {
+            for (int n = 0; n < 20000; ++n) {
+                if ((n + i) % 4 == 0) {
+                    std::lock_guard<os::SharedLock> held(lock);
+                    ++a;
+                    ++b;
+                } else {
+                    std::shared_lock<os::SharedLock> held(lock);
+                    if (a != b) torn = true;
+                }
+            }
+        });
+    for (std::thread& t : threads) t.join();
+    CHECK(!torn && a == 20000 && b == 20000);
+}
+
+struct Started {
+    std::atomic<int> ran{0};
+    os::ThreadId id = 0;
+    bool big_stack = false;
+};
+#ifdef _MSC_VER
+#pragma warning(disable : 4717)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+int use_stack(int depth) {
+    volatile char room[64 << 10];
+    std::memset(const_cast<char*>(room), depth, sizeof room);
+    return depth ? use_stack(depth - 1) + room[100] : room[5];
+}
+
+void test_threads() {
+    Started started;
+    os::ThreadId id = 0;
+    const os::Thread thread = os::thread_start(
+        [](void* p) {
+            auto& s = *static_cast<Started*>(p);
+            os::set_this_thread_name("axrb test");
+            os::this_thread_is_interactive();
+            s.id = os::thread_id();
+            s.big_stack = use_stack(256) != 12345;  // 16 MiB of the 32
+            ++s.ran;
+        },
+        &started, 32u << 20, true, &id);
+    CHECK(thread != nullptr);
+    os::sleep_ms(30);
+    CHECK(started.ran.load() == 0);  // suspended
+    os::thread_resume(thread);
+    os::thread_wait(thread);
+    CHECK(started.ran.load() == 1 && started.big_stack && started.id != os::thread_id());
+#ifdef _WIN32
+    CHECK(started.id == id);
+#endif
+    os::thread_wait(thread);  // it has ended: at once
+    os::thread_close(thread);
+
+    // Closing the handle of a running thread leaves it running.
+    static std::atomic<int> finished{0};
+    for (int i = 0; i < 50; ++i)
+        os::thread_close(os::thread_start([](void*) { ++finished; }, nullptr, 256u << 10, false, nullptr));
+    for (int t = 0; t < 5000 && finished.load() < 50; ++t) os::sleep_ms(1);
+    CHECK(finished.load() == 50);
+
+    const os::Thread self = os::thread_self();
+    volatile uint64_t sink = 0;
+    for (const int64_t start = now_ns(); now_ns() - start < 40 * kMs;) sink = sink + 1;
+    const os::CpuTimes times = os::thread_times(self);
+    CHECK(times.user_ns + times.kernel_ns > 10 * kMs);
+    os::thread_close(self);
+    CHECK(os::processor_count() >= 1);
+
+    // The Dekker pattern with a barrier on one side only (membarrier's use).
+    std::atomic<int> x{0}, y{0};
+    std::atomic<int> round{0}, done{0};
+    int seen_by_other = 0;
+    bool both_missed = false;
+    std::thread fast([&] {
+        for (int i = 1; i <= 2000; ++i) {
+            while (round.load(std::memory_order_acquire) < i) os::cpu_relax();
+            x.store(1, std::memory_order_relaxed);
+            std::atomic_signal_fence(std::memory_order_seq_cst);
+            seen_by_other = y.load(std::memory_order_relaxed);
+            done.store(i, std::memory_order_release);
+        }
+    });
+    for (int i = 1; i <= 2000; ++i) {
+        x.store(0);
+        y.store(0);
+        round.store(i, std::memory_order_release);
+        y.store(1, std::memory_order_relaxed);
+        os::barrier_all_threads();
+        const int seen = x.load(std::memory_order_relaxed);
+        while (done.load(std::memory_order_acquire) < i) os::cpu_relax();
+        if (!seen && !seen_by_other) both_missed = true;
+    }
+    fast.join();
+    CHECK(!both_missed);
+}
+
+void* no_access_pages(size_t bytes) {
+#ifdef _WIN32
+    return VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+#else
+    return mmap(nullptr, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+#endif
+}
+
+void test_faults() {
+    auto* bad = static_cast<char*>(no_access_pages(64 << 10));
+    const uint64_t bad_address = reinterpret_cast<uint64_t>(bad);
+    char good[256] = "hello";
+    CHECK(faults::copy(good + 100, good, 6) && !std::strcmp(good + 100, "hello"));
+    for (const size_t bytes : {1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 33, 64, 100}) {
+        std::vector<char> from(bytes + 2), to(bytes + 2, 'x');
+        for (size_t i = 0; i < from.size(); ++i) from[i] = static_cast<char>(i * 7 + 1);
+        CHECK(faults::copy(to.data() + 1, from.data() + 1, bytes));
+        CHECK(!std::memcmp(to.data() + 1, from.data() + 1, bytes) && to[0] == 'x' && to[bytes + 1] == 'x');
+        CHECK(!faults::copy(to.data(), bad, bytes) && !faults::copy(bad + 5, from.data(), bytes));
+    }
+    CHECK(!faults::copy(good, reinterpret_cast<void*>(16), 8));
+    CHECK(!faults::touch(bad_address, bad_address + 4096, 4096));
+    CHECK(faults::touch(reinterpret_cast<uint64_t>(good), reinterpret_cast<uint64_t>(good) + 256, 64));
+    size_t length = 0;
+    CHECK(faults::string_length(good, 200, &length) && length == 5);
+    CHECK(!faults::string_length(bad, 200, &length));
+
+    uint64_t at = 0;
+    volatile int reached = 0;
+    CHECK(!faults::guarded([&] {
+        reached = 1;
+        *reinterpret_cast<volatile int*>(bad_address + 64) = 1;
+        reached = 2;
+    }, &at));
+    CHECK(reached == 1 && at == bad_address + 64);
+    // One inside another; and the outer one still works after the inner one's fault.
+    bool inner = true;
+    CHECK(!faults::guarded([&] {
+        inner = faults::guarded([&] { (void)*reinterpret_cast<volatile int*>(bad_address); });
+        (void)*reinterpret_cast<volatile int*>(bad_address + 128);
+    }, &at));
+    CHECK(!inner && at == bad_address + 128);
+    // In many threads at once, many times over.
+    std::vector<std::thread> threads;
+    std::atomic<int> caught{0};
+    for (int i = 0; i < 4; ++i)
+        threads.emplace_back([&] {
+            for (int n = 0; n < 2000; ++n) caught += !faults::guarded([&] { *reinterpret_cast<volatile char*>(bad_address + static_cast<uint64_t>(n)) = 1; });
+        });
+    for (std::thread& t : threads) t.join();
+    CHECK(caught.load() == 8000);
+}
+
+void test_atomics() {
+    alignas(16) uint64_t cell[2] = {5, 6};
+    const uint64_t at = reinterpret_cast<uint64_t>(cell);
+    CHECK(atomics::compare_exchange(at, 5, 0x1122334455667788, 8) == 5 && cell[0] == 0x1122334455667788);
+    CHECK(atomics::compare_exchange(at, 5, 9, 8) == 0x1122334455667788);
+    CHECK(atomics::compare_exchange(at, 0x88, 0xff, 1) == 0x88 && cell[0] == 0x11223344556677ff);
+    CHECK(atomics::compare_exchange(at + 2, 0x5566, 0xabcd, 2) == 0x5566 && cell[0] == 0x11223344abcd77ff);
+    CHECK(atomics::exchange(at + 4, 0xdeadbeef, 4) == 0x11223344 && cell[0] == 0xdeadbeefabcd77ff);
+    uint64_t expected[2] = {1, 2};
+    CHECK(!atomics::compare_exchange_pair(at, expected, 7, 8) && expected[0] == cell[0] && expected[1] == 6);
+    CHECK(atomics::compare_exchange_pair(at, expected, 7, 8) && cell[0] == 7 && cell[1] == 8);
+    atomics::store(at, 0x1234, 2);
+    CHECK(atomics::load(at, 2) == 0x1234 && atomics::load(at, 8) == 0x1234);
+}
+
+bool readable(uint64_t address) {
+    return faults::guarded([&] { (void)*reinterpret_cast<volatile char*>(address); });
+}
+bool writable(uint64_t address) {
+    return faults::guarded([&] { *reinterpret_cast<volatile char*>(address) = *reinterpret_cast<volatile char*>(address); });
+}
+
+void test_pages() {
+    using pages::Access;
+    uint64_t base = 0, end = 0;
+    CHECK(pages::reserve(uint64_t{1} << 37, uint64_t{1} << 38, base, end));
+    CHECK(end - base >= (uint64_t{32} << 30));
+    constexpr uint64_t P = pages::kGuestPage;
+    auto byte = [](uint64_t at) -> volatile char& { return *reinterpret_cast<volatile char*>(at); };
+    CHECK(!pages::present(base) && !readable(base) && !readable(end - 1));
+#ifdef _WIN32
+    CHECK(pages::commit(base, base + 4 * P) && pages::present(base + 3 * P) && !pages::present(base + 4 * P));
+    CHECK(byte(base + P) == 0 && writable(base));
+    pages::protect(base, base + P, Access::Read);
+    CHECK(pages::access(base) == Access::Read && readable(base) && !writable(base) && writable(base + P));
+    pages::release(base, base + 4 * P);
+    CHECK(!pages::present(base) && !readable(base));
+#else
+    const uint64_t G = pages::granule();
+    CHECK(G >= P && G % static_cast<uint64_t>(sysconf(_SC_PAGESIZE)) == 0);
+    // Zeros in two granules.
+    CHECK(pages::publish(base, base + 2 * G, {{base, base + 2 * G, Access::Write}}, nullptr));
+    CHECK(pages::present(base) && pages::present(base + 2 * G - P) && !pages::present(base + 2 * G));
+    CHECK(byte(base + G + 5) == 0 && writable(base) && writable(base + 2 * G - 1) && !readable(base + 2 * G));
+    byte(base) = 'a';
+    byte(base + 2 * G - 1) = 'z';
+    pages::protect(base, base + G, Access::Read);
+    CHECK(readable(base) && !writable(base) && writable(base + G) && pages::access(base) == Access::Read);
+    pages::protect(base, base + G, Access::None);
+    CHECK(!readable(base) && pages::present(base));
+    pages::protect(base, base + G, Access::Write);
+    CHECK(byte(base) == 'a');
+
+    // Content that comes with its access, and pages left out of a granule.
+    const uint64_t c = base + 8 * G;
+    std::vector<uint8_t> content(3 * G);
+    for (size_t i = 0; i < content.size(); ++i) content[i] = static_cast<uint8_t>(i / P + i);
+    CHECK(pages::publish(c, c + 3 * G, {{c, c + G, Access::Read}, {c + G, c + 2 * G, Access::Write}, {c + 2 * G, c + 2 * G + P, Access::Read}},
+                         content.data()));
+    CHECK(!std::memcmp(reinterpret_cast<void*>(c), content.data(), 2 * G + P));
+    CHECK(!writable(c) && writable(c + G) && !writable(c + 2 * G));
+    CHECK(pages::present(c + 2 * G) && (G == P || !pages::present(c + 2 * G + P)) && !readable(c - 1) && !readable(c + 3 * G));
+
+    if (G > P) {
+        // A page that joins others of its granule; the widest access holds for all of them.
+        pages::publish_page(c + 2 * G + P, Access::Write, [](uint8_t* page) { std::memset(page, 0x42, P); });
+        CHECK(pages::present(c + 2 * G + P) && byte(c + 2 * G + P) == 0x42 && byte(c + 2 * G + 2 * P - 1) == 0x42);
+        CHECK(writable(c + 2 * G + P) && byte(c + 2 * G) == static_cast<char>(content[2 * G]));
+        // Releasing it leaves its neighbour as it was, and read-only again.
+        pages::release(c + 2 * G + P, c + 2 * G + 2 * P);
+        CHECK(!pages::present(c + 2 * G + P) && pages::present(c + 2 * G) && readable(c + 2 * G) && !writable(c + 2 * G));
+        CHECK(byte(c + 2 * G + 7) == static_cast<char>(content[2 * G + 7]));
+        // The last page takes the granule with it.
+        pages::release(c + 2 * G, c + 2 * G + P);
+        CHECK(!readable(c + 2 * G));
+    }
+    std::string runs;
+    pages::for_each_run(base, base + 4 * G, [&](uint64_t from, uint64_t to, bool present) {
+        runs += std::to_string((from - base) / G) + "-" + std::to_string((to - base) / G) + (present ? "p " : "a ");
+    });
+    CHECK(runs == "0-2p 2-4a ");
+    // Released memory is zeros when it comes back.
+    pages::release(base, base + 2 * G);
+    CHECK(!pages::present(base) && !readable(base));
+    CHECK(pages::publish(base, base + G, {{base, base + G, Access::Write}}, nullptr) && byte(base) == 0);
+
+    // First touch: the handler is asked, makes the page present, and the access goes on.
+    static uint64_t touched_start;
+    touched_start = base + 32 * G;
+    faults::install([](uint64_t address, bool) {
+        if (address < touched_start || address >= touched_start + 64 * pages::granule()) return false;
+        static os::SharedLock lock;
+        std::lock_guard<os::SharedLock> held(lock);
+        const uint64_t home = pages::granule_down(address);
+        return pages::present(home) || pages::publish(home, home + pages::granule(), {{home, home + pages::granule(), Access::Write}}, nullptr);
+    });
+    std::vector<std::thread> threads;
+    std::atomic<int> sum{0};
+    for (int t = 0; t < 4; ++t)
+        threads.emplace_back([&, t] {
+            for (uint64_t i = 0; i < 64; ++i) {
+                auto* word = reinterpret_cast<std::atomic<int>*>(touched_start + i * G + 64);
+                word->fetch_add(t + 1);
+            }
+        });
+    for (std::thread& t : threads) t.join();
+    for (uint64_t i = 0; i < 64; ++i) sum += reinterpret_cast<std::atomic<int>*>(touched_start + i * G + 64)->load();
+    CHECK(sum.load() == 64 * 10);
+    char from_kernel_copy[8] = "abc";
+    CHECK(faults::copy(reinterpret_cast<void*>(base + 40 * G + 512), from_kernel_copy, 8) && !faults::copy(from_kernel_copy, reinterpret_cast<void*>(base + 200 * G), 4));
+#endif
+}
+
+void test_code() {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    constexpr uint32_t first[] = {0x528000e0, 0xd65f03c0}, second[] = {0x52800120, 0xd65f03c0};  // mov w0, #7 / #9; ret
+#else
+    constexpr uint8_t first[] = {0xb8, 7, 0, 0, 0, 0xc3}, second[] = {0xb8, 9, 0, 0, 0, 0xc3};  // mov eax, 7 / 9; ret
+#endif
+    void* code = os::code_allocate(65536);
+    CHECK(code != nullptr);
+    if (!code) return;
+    os::write_code(code, first, sizeof first);
+    CHECK(reinterpret_cast<int (*)()>(code)() == 7);
+    os::write_code(code, second, sizeof second);
+    CHECK(reinterpret_cast<int (*)()>(code)() == 9);
+    int elsewhere = 0;
+    std::thread([&] { elsewhere = reinterpret_cast<int (*)()>(code)(); }).join();
+    CHECK(elsewhere == 9);
+}
+
+std::wstring operator/(const std::wstring& a, const wchar_t* b) { return a + os::kSeparator + b; }
+
+void test_files() {
+    const std::wstring root = os::temporary_directory() + L"axrb platform t\u00e4st " + std::to_wstring(os::process_id());
+    std::error_code ec;
+    std::filesystem::remove_all(os::fs_path(root), ec);
+    os::make_directories(root / L"a" / L"b");
+    bool directory = false;
+    CHECK(os::path_exists(root / L"a" / L"b", &directory) && directory);
+    // Either separator, as the runtime's own paths have both.
+    CHECK(os::path_exists(root + L"\\a/b"));
+    CHECK(os::make_directory(root / L"a") == -17);  // EEXIST
+
+    const std::wstring path = root / L"file \u4e2d.bin";
+    os::File file = os::kNoFile, again = os::kNoFile;
+    os::OpenHow how;
+    how.read = true;
+    CHECK(os::file_open(path, how, file) == -2);  // ENOENT
+    how.write = how.create = true;
+    CHECK(os::file_open(path, how, file) == 0);
+    CHECK(os::file_write(file, "0123456789", 10, 0) == 10 && os::file_write(file, "XY", 2, 12) == 2);
+    CHECK(os::file_size(file) == 14);
+    char text[32] = {};
+    CHECK(os::file_read(file, text, 32, 0) == 14 && !std::memcmp(text, "0123456789\0\0XY", 14));
+    CHECK(os::file_read(file, text, 32, 14) == 0 && os::file_read(file, text, 4, 3) == 4 && !std::memcmp(text, "3456", 4));
+    CHECK(os::file_resize(file, 5) == 0 && os::file_size(file) == 5);
+    how.exclusive = true;
+    CHECK(os::file_open(path, how, again) == -17);
+    os::FileInfo info;
+    CHECK(os::file_info(file, info) == 0 && info.size == 5 && !info.directory && info.links == 1);
+    CHECK(info.modified_ns / 1'000'000'000 > 1'700'000'000);
+    CHECK(os::path_info(root, info) == 0 && info.directory);
+    // Removed and renamed while it is open; the handle keeps working.
+    CHECK(os::rename_path(path, root / L"renamed", false) == 0 && !os::path_exists(path));
+    CHECK(os::write_file_atomically(root / L"temp", root / L"other", "other", 5));
+    CHECK(os::rename_path(root / L"other", root / L"renamed", false) == -17);
+    CHECK(os::rename_path(root / L"other", root / L"renamed", true) == 0);
+    CHECK(os::file_read(file, text, 5, 0) == 5 && !std::memcmp(text, "01234", 5));
+    std::string content;
+    CHECK(os::read_file(root / L"renamed", 100, content) && content == "other");
+    CHECK(!os::read_file(root / L"renamed", 4, content));
+    CHECK(os::remove_file(root / L"renamed") == 0 && !os::path_exists(root / L"renamed"));
+    CHECK(os::remove_file(root / L"renamed") == -2);
+    os::file_close(file);
+    CHECK(os::write_file_atomically(root / L"temp", root / L"a" / L"one", "1", 1));
+    CHECK(!os::path_exists(root / L"temp"));
+    CHECK(os::remove_empty_directory(root / L"a") == -39);  // ENOTEMPTY
+    std::string names;
+    os::list_directory(root / L"a", [&](const std::wstring& name, bool is_directory) { names += narrow(name) + (is_directory ? "/;" : ";"); });
+    CHECK(names == "b/;one;" || names == "one;b/;");
+    std::wstring temporary;
+    CHECK(os::file_temporary(file, temporary) == 0 && os::file_write(file, "x", 1, 0) == 1);
+    os::file_close(file);
+    CHECK(!os::path_exists(temporary));
+    CHECK(os::full_path(root / L"a" / L".." / L"q") == os::full_path(root / L"q"));
+    if (std::FILE* f = os::open_stdio(root / L"stdio", "wb")) {
+        std::fputs("text", f);
+        std::fclose(f);
+    }
+    CHECK(os::read_file(root / L"stdio", 100, content) && content == "text");
+    const os::DiskSpace space = os::disk_space();
+    CHECK(space.total > 0 && space.free <= space.total && space.available <= space.total);
+    std::filesystem::remove_all(os::fs_path(root), ec);
+    CHECK(!os::path_exists(root));
+}
+
+// A socket and its watch, as net.cpp has them.
+struct Watched {
+    os::Socket socket = os::kNoSocket;
+    std::atomic<int> changes{0}, connect_error{0};
+    std::optional<os::SocketWatch> watch;
+
+    Watched() = default;
+    explicit Watched(int type) {
+        CHECK(os::socket_open(AF_INET, type, 0, socket) == 0);
+        start();
+    }
+    ~Watched() { close(); }
+    void start() {
+        watch.emplace(socket, [this](int error) {
+            if (error) connect_error = error;
+            ++changes;
+        });
+    }
+    void close() {
+        watch.reset();
+        if (socket != os::kNoSocket) os::socket_close(socket);
+        socket = os::kNoSocket;
+    }
+    // Until the watch reported something and `done` holds.
+    template <class F>
+    bool wait(F&& done) {
+        for (const int64_t start = now_ns(); now_ns() - start < 5000 * kMs; os::sleep_ms(1))
+            if (changes.load() && done(os::socket_state(socket))) return true;
+        return false;
+    }
+};
+
+void test_sockets() {
+    os::sockets_init();
+    sockaddr_storage address{};
+    os::set_address_family(address, AF_INET);
+    auto& in = reinterpret_cast<sockaddr_in&>(address);
+    in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    os::AddressLength length = sizeof in;
+    sockaddr_storage from{};
+    os::AddressLength from_length = 0;
+    char one[2], rest[8];
+    const os::SocketBuffer into[] = {{one, 2}, {rest, 8}};
+    {
+        Watched listener(SOCK_STREAM), client(SOCK_STREAM);
+        os::Socket accepted = os::kNoSocket;
+        CHECK(bind(listener.socket, reinterpret_cast<sockaddr*>(&in), length) == 0 && listen(listener.socket, 4) == 0);
+        CHECK(getsockname(listener.socket, reinterpret_cast<sockaddr*>(&in), &length) == 0 && in.sin_port != 0);
+        CHECK(os::socket_accept(listener.socket, accepted, from, from_length) == -11);  // EAGAIN
+        listener.changes = client.changes = 0;
+        const int64_t e = os::socket_connect(client.socket, reinterpret_cast<sockaddr*>(&in), sizeof in);
+        CHECK(e == 0 || e == -115);  // EINPROGRESS
+        CHECK(listener.wait([](os::SocketState s) { return s.readable; }));
+        CHECK(client.wait([](os::SocketState s) { return s.writable && !s.failed; }));
+        CHECK(os::socket_accept(listener.socket, accepted, from, from_length) == 0 && from.ss_family == AF_INET);
+        Watched server;
+        server.socket = accepted;
+        server.start();
+        CHECK(os::socket_receive(server.socket, into, 2, 0, nullptr, nullptr, nullptr) == -11);
+        server.changes = 0;
+        char hello[] = "hel", low[] = "lo";
+        const os::SocketBuffer parts[] = {{hello, 3}, {low, 2}};
+        CHECK(os::socket_send(client.socket, parts, 2, 0, nullptr, 0) == 5);
+        CHECK(server.wait([&](os::SocketState s) { return s.readable && os::socket_available(server.socket) == 5; }));
+        CHECK(os::socket_receive(server.socket, into, 2, 0, nullptr, nullptr, nullptr) == 5 && !std::memcmp(one, "he", 2) &&
+              !std::memcmp(rest, "llo", 3));
+        CHECK(os::socket_receive(server.socket, into, 2, 0, nullptr, nullptr, nullptr) == -11);
+        server.changes = 0;
+        CHECK(os::socket_shutdown(client.socket, false, true) == 0);
+        CHECK(server.wait([](os::SocketState s) { return s.readable || s.hung_up; }));
+        CHECK(os::socket_receive(server.socket, into, 2, 0, nullptr, nullptr, nullptr) == 0);  // the end
+    }
+    {
+        // Nobody listens there any more: the connection is refused, and that arrives.
+        Watched client(SOCK_STREAM);
+        client.changes = 0;
+        int64_t e = os::socket_connect(client.socket, reinterpret_cast<sockaddr*>(&in), sizeof in);
+        if (e == -115) {
+            CHECK(client.wait([&](os::SocketState s) { return s.failed || client.connect_error.load(); }));
+            int error = client.connect_error.load();
+            os::AddressLength size = sizeof error;
+            if (!error) getsockopt(client.socket, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &size);
+            e = os::socket_errno(error);
+        }
+        CHECK(e == -111);  // ECONNREFUSED
+    }
+    {
+        Watched a(SOCK_DGRAM), b(SOCK_DGRAM);
+        in.sin_port = 0;
+        CHECK(bind(a.socket, reinterpret_cast<sockaddr*>(&in), sizeof in) == 0);
+        length = sizeof in;
+        CHECK(getsockname(a.socket, reinterpret_cast<sockaddr*>(&in), &length) == 0);
+        a.changes = 0;
+        char data[] = "datagram";
+        const os::SocketBuffer whole{data, 8}, small{rest, 4};
+        CHECK(os::socket_send(b.socket, &whole, 1, 0, reinterpret_cast<sockaddr*>(&in), sizeof in) == 8);
+        CHECK(a.wait([](os::SocketState s) { return s.readable; }));
+        bool truncated = false;
+        from_length = sizeof from;
+        from = {};
+        CHECK(os::socket_receive(a.socket, &small, 1, 0, &from, &from_length, &truncated) == 4 && truncated && !std::memcmp(rest, "data", 4));
+        CHECK(from.ss_family == AF_INET);
+    }
+}
+
+void test_text_and_process() {
+    const std::string utf8 = "gr\xc3\xbc\xc3\x9f \xe4\xb8\xad \xf0\x9f\x98\x80";
+    CHECK(narrow(widen(utf8)) == utf8);
+    const std::u16string utf16 = to_utf16(widen(utf8));
+    CHECK(utf16 == u"gr\u00fc\u00df \u4e2d \U0001f600" && utf16.size() == 9);
+    CHECK(narrow(from_utf16(utf16.data(), utf16.size())) == utf8);
+    CHECK(compare_no_case("Accept", "aCCEPT") == 0 && compare_no_case("a", "b") < 0 && compare_no_case("abcX", "ABCy", 3) == 0);
+
+#ifndef _WIN32  // (there set_environment takes the ANSI code page)
+    os::set_environment("AXRB_PLATFORM_TEST", "v\xc3\xa4lue");
+    CHECK(os::environment(L"AXRB_PLATFORM_TEST") == L"v\u00e4lue");
+#endif
+    os::set_environment("AXRB_PLATFORM_TEST", "value");
+    CHECK(os::environment(L"AXRB_PLATFORM_TEST") == L"value");
+    os::set_environment("AXRB_PLATFORM_TEST", nullptr);
+    CHECK(os::environment(L"AXRB_PLATFORM_TEST").empty());
+    uint8_t random[32] = {}, more[32] = {};
+    os::random_bytes(random, sizeof random);
+    os::random_bytes(more, sizeof more);
+    CHECK(std::memcmp(random, more, sizeof random) != 0);
+    const os::MemoryStatus memory = os::memory_status();
+    CHECK(memory.total > (uint64_t{1} << 30) && memory.available <= memory.total && memory.process_resident > (1 << 20) &&
+          memory.process_resident < memory.total);
+    const os::ZoneOffsets offsets = os::zone_offsets();
+    CHECK(offsets.standard >= -14 * 3600 && offsets.standard <= 15 * 3600 && offsets.summer - offsets.standard <= 7200);
+    CHECK(!os::time_zone().empty() && os::locales().find('_') == std::string::npos);
+    CHECK(os::compare_text(u"apple", 5, u"banana", 6) < 0 && os::compare_text(u"b", 1, u"b", 1) == 0);
+#if defined(_WIN32) || defined(__APPLE__)  // elsewhere the process may have no language
+    CHECK(!os::locales().empty() && os::compare_text(u"B", 1, u"a", 1) > 0);
+#endif
+    CHECK(os::path_exists(os::program_directory()));
+    CHECK(!os::application_data_directory().empty());
+
+    std::string error;
+    CHECK(os::library_open(os::program_directory() + os::library_file_name(L"axrb-no-such"), &error) == nullptr && !error.empty());
+#ifdef _WIN32
+    void* library = os::library_open(L"kernel32.dll");
+    CHECK(library && os::library_symbol(library, "GetTickCount64") && !os::library_symbol(library, "axrb_no_such"));
+#else
+#ifdef __APPLE__
+    void* library = os::library_open(L"/usr/lib/libSystem.B.dylib");
+#else
+    void* library = os::library_open(L"libc.so.6");
+#endif
+    CHECK(library && os::library_symbol(library, "getpid") && !os::library_symbol(library, "axrb_no_such"));
+    CHECK(os::run_program(L"/bin/sh", {L"-c", L"exit $#", L"a b", L"1", L"2 3"}) == 2);
+    CHECK(os::run_program(L"/no/such/program", {}, &error) == -1);
+#endif
+    if (library) os::library_close(library);
+}
+
+}  // namespace
+
+int main() {
+#ifndef _WIN32
+    faults::install([](uint64_t, bool) { return false; });
+#endif
+    const struct {
+        const char* name;
+        void (*test)();
+    } tests[] = {
+        {"time", test_time},       {"events", test_events}, {"locks", test_locks}, {"threads", test_threads},
+        {"faults", test_faults},   {"atomics", test_atomics}, {"pages", test_pages}, {"code", test_code},
+        {"files", test_files},     {"sockets", test_sockets}, {"text and process", test_text_and_process},
+    };
+    for (const auto& t : tests) {
+        const int before = failures.load();
+        const int64_t start = now_ns();
+        t.test();
+        std::printf("%s %s (%lld ms)\n", failures.load() == before ? "ok  " : "FAIL", t.name, static_cast<long long>((now_ns() - start) / kMs));
+        std::fflush(stdout);
+    }
+    if (failures.load()) return 1;
+    std::puts("PLATFORM_PASS");
+    return 0;
+}

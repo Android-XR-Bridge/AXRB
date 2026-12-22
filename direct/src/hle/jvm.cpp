@@ -1,0 +1,414 @@
+// HotSpot in the HLE runtime: creation, guest library loading for Java
+// (com.axrb.runtime.NativeLoader) and the app's main thread.
+
+#include "jni_bridge.h"
+#include "jni_util.h"
+#include "../crash.h"
+
+#include "libc.h"
+#include "loader.h"
+
+#include "../cpu.h"
+#include "../log.h"
+#include "../platform/host_fs.h"
+#include "../platform/os.h"
+#include "../vfs.h"
+
+#include <jni.h>
+
+#ifdef __linux__
+#include <langinfo.h>
+#include <locale.h>
+#endif
+
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <mutex>
+
+namespace axrb::hle {
+
+namespace {
+
+using CreateJavaVM = jint(JNICALL*)(JavaVM**, void**, void*);
+
+GuestThread& calling_thread() {
+    GuestThread* t = current_thread();
+    return t ? *t : *libc::adopt_current_thread();
+}
+
+// Java_<class>_<method>[__<signature>] -> binary class name, method, signature.
+bool decode_jni_name(const std::string& symbol, std::string& cls, std::string& method, std::string& signature) {
+    if (symbol.rfind("Java_", 0) != 0) return false;
+    // Split at unescaped underscores; "__" starts the signature.
+    std::vector<std::string> parts;
+    std::string current, sig;
+    bool in_signature = false;
+    for (size_t i = 5; i < symbol.size(); ++i) {
+        const char c = symbol[i];
+        if (c != '_') {
+            (in_signature ? sig : current) += c;
+            continue;
+        }
+        const char next = i + 1 < symbol.size() ? symbol[i + 1] : 0;
+        std::string& out = in_signature ? sig : current;
+        if (next == '1') {
+            out += '_';
+            ++i;
+        } else if (next == '2') {
+            out += ';';
+            ++i;
+        } else if (next == '3') {
+            out += '[';
+            ++i;
+        } else if (next == '0' && i + 5 < symbol.size()) {
+            const unsigned code = static_cast<unsigned>(std::stoul(symbol.substr(i + 2, 4), nullptr, 16));
+            if (code < 0x80) out += static_cast<char>(code);
+            else return false;  // non-ASCII names are not used by games
+            i += 5;
+        } else if (next == '_' && !in_signature) {
+            parts.push_back(current);
+            current.clear();
+            in_signature = true;
+            ++i;
+        } else if (!in_signature) {
+            parts.push_back(current);
+            current.clear();
+        } else {
+            sig += '/';
+        }
+    }
+    if (!in_signature) parts.push_back(current);
+    if (parts.size() < 2) return false;
+    method = parts.back();
+    parts.pop_back();
+    cls.clear();
+    for (size_t i = 0; i < parts.size(); ++i) cls += (i ? "." : "") + parts[i];
+    if (in_signature) signature = "(" + sig + ")";
+    else signature.clear();
+    return true;
+}
+
+jstring JNICALL native_load(JNIEnv* env, jclass, jstring name_text, jobject loader) {
+    const std::string name = utf8(env, name_text);
+    GuestThread& t = calling_thread();
+    std::string error;
+    std::lock_guard<std::recursive_mutex> held(loader_lock());
+    Library* library = load_library(t, name, kRtldNow, error);
+    if (!library) return env->NewStringUTF(error.c_str());
+    error = bind_library(t, library, loader);
+    return error.empty() ? nullptr : env->NewStringUTF(error.c_str());
+}
+
+jstring JNICALL native_find_library(JNIEnv* env, jclass, jstring name) {
+    const std::string n = utf8(env, name);
+    std::string error;
+    Library* library = load_library(calling_thread(), n, kRtldNoLoad, error);
+    return library ? env->NewStringUTF(n.c_str()) : nullptr;
+}
+
+std::map<Library*, bool> g_bound;
+
+jboolean JNICALL native_guest_file_exists(JNIEnv* env, jclass, jstring path) {
+    Resolved out;
+    if (vfs().resolve(Vfs::normalize("/", utf8(env, path)), true, out) < 0 || out.kind == Resolved::None) return JNI_FALSE;
+    if (out.kind != Resolved::Host) return JNI_TRUE;
+    bool directory = false;
+    return os::path_exists(out.host, &directory) && !directory ? JNI_TRUE : JNI_FALSE;
+}
+
+// Where this session's JVM comes from, for converting code at run time.
+std::wstring g_java;       // the java program
+std::wstring g_framework;  // the directory of framework.jar and the converter
+std::wstring g_converted;  // the directory for the results, kept between sessions
+
+// What stands between the entries of a class path.
+#ifdef _WIN32
+constexpr wchar_t kPathSeparator = L';';
+#else
+constexpr wchar_t kPathSeparator = L':';
+#endif
+// A path of the host as another program takes it.
+std::wstring host_path(const std::wstring& path) { return os::fs_path(path).wstring(); }
+
+// Converts an APK, jar or DEX file that the app loads classes from, as it was
+// done for the app itself before it started. Once per content.
+jstring JNICALL native_converted_jar(JNIEnv* env, jclass, jstring path) {
+    const std::string name = utf8(env, path);
+    Resolved found;
+    if (vfs().resolve(Vfs::normalize("/", name), true, found) < 0 || found.kind != Resolved::Host) return nullptr;
+    std::ifstream in(os::fs_path(found.host), std::ios::binary);
+    if (!in) return nullptr;  // As on Android, a loader over no file only has no classes.
+    uint64_t hash = 14695981039346656037ull;  // FNV-1a
+    std::vector<char> part(1 << 16);
+    while (in.read(part.data(), static_cast<std::streamsize>(part.size())), in.gcount() > 0)
+        for (std::streamsize i = 0; i < in.gcount(); ++i) hash = (hash ^ static_cast<uint8_t>(part[static_cast<size_t>(i)])) * 1099511628211ull;
+    in.close();
+
+    static std::mutex lock;
+    std::lock_guard<std::mutex> held(lock);
+    char file[24];
+    std::snprintf(file, sizeof file, "%016llx.jar", static_cast<unsigned long long>(hash));
+    const std::wstring jar = g_converted + L"\\" + widen(file);
+    if (!os::path_exists(jar)) {
+        LOGI("jvm", "converting %s, which the app loads code from", name.c_str());
+        os::make_directory(g_converted);
+        const std::vector<std::wstring> arguments = {L"-Xmx2g", L"-cp", host_path(g_framework + L"\\axrb-converter.jar") + kPathSeparator + host_path(g_framework + L"\\lib\\*"),
+                                                     L"com.axrb.converter.Main", host_path(found.host), host_path(jar)};
+        std::string error;
+        const int code = os::run_program(g_java, arguments, &error);
+        if (code == -1 && !error.empty()) {
+            LOGE("jvm", "cannot start the converter (%s)", error.c_str());
+            return nullptr;
+        }
+        if (code != 0) {
+            LOGE("jvm", "%s could not be converted (%d)", name.c_str(), code);
+            return nullptr;
+        }
+    }
+    return java_path(env, jar);
+}
+
+void JNICALL set_app_class_loader(JNIEnv*, jclass, jobject loader) { jni::set_app_class_loader(loader); }
+
+#ifndef _WIN32
+// Whether a path is the host's own (vfs.h): those begin with a slash as well there.
+jboolean JNICALL native_is_host_path(JNIEnv* env, jclass, jstring path) { return Vfs::is_host_path(utf8(env, path)) ? JNI_TRUE : JNI_FALSE; }
+#endif
+
+jstring JNICALL native_canonical_path(JNIEnv* env, jclass, jstring path) {
+    Resolved out;
+    if (Vfs::is_host_path(utf8(env, path))) return path;
+    if (vfs().resolve(Vfs::normalize("/", utf8(env, path)), true, out) < 0 || out.guest.empty()) return path;
+    return env->NewStringUTF(out.guest.c_str());
+}
+
+jstring JNICALL native_host_path(JNIEnv* env, jclass, jstring path) {
+    Resolved out;
+    if (Vfs::is_host_path(utf8(env, path))) return path;
+    if (vfs().resolve(Vfs::normalize("/", utf8(env, path)), true, out) < 0) return nullptr;
+    if (out.kind == Resolved::Synthetic && out.reader) {
+        // A file the runtime generates (/proc/self/status, /proc/meminfo...):
+        // Java reads a snapshot of it from a host file.
+        std::wstring name = widen(out.guest);
+        for (wchar_t& c : name)
+            if (c == L'/') c = L'_';
+        out.host = os::temporary_directory() + L"axrb-" + std::to_wstring(os::process_id()) + name;
+        const std::string content = out.reader();
+        os::File file = os::kNoFile;
+        if (os::file_open(out.host, {.write = true, .create = true, .truncate = true}, file) != 0) return nullptr;
+        os::file_write(file, content.data(), content.size(), 0);
+        os::file_close(file);
+    } else if (out.kind != Resolved::Host) {
+        return nullptr;
+    }
+    return java_path(env, out.host);
+}
+
+}  // namespace
+
+std::string bind_library(GuestThread& thread, Library* library, void* loader_object) {
+    if (g_bound[library]) return {};
+    g_bound[library] = true;
+    JNIEnv* env = jni::host_env();
+    auto loader = static_cast<jobject>(loader_object);
+    jclass loader_class = env->FindClass("java/lang/ClassLoader");
+    jmethodID load_class = env->GetMethodID(loader_class, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+    jclass reflection = env->FindClass("com/axrb/runtime/Reflection");
+    jmethodID natives = env->GetStaticMethodID(reflection, "nativeDescriptors", "(Ljava/lang/Class;Ljava/lang/String;)[Ljava/lang/String;");
+    std::map<std::string, jclass> classes;
+    int bound = 0;
+    for_each_export(library, [&](const char* symbol, uint64_t address) {
+        std::string cls, method, signature;
+        if (!decode_jni_name(symbol, cls, method, signature)) return;
+        auto it = classes.find(cls);
+        if (it == classes.end()) {
+            jstring name = env->NewStringUTF(cls.c_str());
+            auto c = static_cast<jclass>(env->CallObjectMethod(loader, load_class, name));
+            env->DeleteLocalRef(name);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                c = nullptr;
+            }
+            it = classes.emplace(cls, c ? static_cast<jclass>(env->NewGlobalRef(c)) : nullptr).first;
+        }
+        if (!it->second) return;
+        // The declared native methods of that name; a long-form symbol
+        // (with "__<parameters>") picks one overload.
+        std::vector<std::string> descriptors;
+        jstring name = env->NewStringUTF(method.c_str());
+        auto list = static_cast<jobjectArray>(env->CallStaticObjectMethod(reflection, natives, it->second, name));
+        env->DeleteLocalRef(name);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        for (jsize i = 0; list && i < env->GetArrayLength(list); ++i) {
+            auto d = static_cast<jstring>(env->GetObjectArrayElement(list, i));
+            const std::string text = utf8(env, d);
+            env->DeleteLocalRef(d);
+            if (signature.empty() || text.rfind(signature, 0) == 0) descriptors.push_back(text);
+        }
+        for (const std::string& d : descriptors) {
+            JNINativeMethod m{const_cast<char*>(method.c_str()), const_cast<char*>(d.c_str()), jni::native_stub(address, d.c_str(), false)};
+            TRACE("jni", "RegisterNatives %s.%s%s -> %s", cls.c_str(), method.c_str(), d.c_str(), describe_guest_address(address).c_str());
+            if (env->RegisterNatives(it->second, &m, 1) == JNI_OK) ++bound;
+            else if (env->ExceptionCheck()) env->ExceptionClear();
+        }
+    });
+    for (auto& [name, c] : classes)
+        if (c) env->DeleteGlobalRef(c);
+    LOGI("jni", "%d native method(s) bound by name", bound);
+    // JNI_OnLoad(JavaVM*, void* reserved)
+    if (const uint64_t on_load = find_symbol(library, "JNI_OnLoad")) {
+        const int version = static_cast<int>(call_guest(thread, on_load, {jni::guest_vm(), 0}));
+        if (env->ExceptionCheck()) {
+            env->ExceptionDescribe();
+            env->ExceptionClear();
+        }
+        if (version < 0) return "JNI_OnLoad failed";
+    }
+    return {};
+}
+
+static std::wstring parent_directory(const std::wstring& path) {
+    const size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? L"." : path.substr(0, slash);
+}
+
+bool start_jvm(const JvmOptions& o) {
+#ifdef _WIN32
+    const std::wstring bin = o.jdk + L"\\bin", library = bin + L"\\server\\jvm.dll";
+    g_java = bin + L"\\java.exe";
+    SetDllDirectoryW(bin.c_str());
+#else
+    // A JDK of macOS is a bundle around the directory the others are.
+    const std::wstring home = os::path_exists(o.jdk + L"/Contents/Home/bin/java") ? o.jdk + L"/Contents/Home" : o.jdk;
+    const std::wstring library = home + L"/lib/server/" + os::library_file_name(L"jvm");
+    g_java = home + L"/bin/java";
+    // Java names these; none of them is a directory of Android's.
+    for (const std::wstring& root : {home, o.app_jar, o.app_jar + L".loaded", os::temporary_directory()}) Vfs::add_host_root(root);
+    for (const std::wstring& entry : o.classpath) Vfs::add_host_root(parent_directory(entry));
+#endif
+    if (!o.classpath.empty()) g_framework = parent_directory(o.classpath[0]);
+    g_converted = o.app_jar + L".loaded";
+    std::string error;
+    void* jvm = os::library_open(library, &error);
+    if (!jvm) {
+        LOGE("jvm", "cannot load %s (%s)", narrow(library).c_str(), error.c_str());
+        return false;
+    }
+    auto create = reinterpret_cast<CreateJavaVM>(os::library_symbol(jvm, "JNI_CreateJavaVM"));
+    if (!create) return false;
+    std::string classpath;
+    for (const std::wstring& entry : o.classpath) classpath += (classpath.empty() ? "" : narrow(std::wstring(1, kPathSeparator))) + narrow(host_path(entry));
+    std::vector<std::string> texts = {
+        "-Djava.class.path=" + classpath,
+        "-Daxrb.appJar=" + narrow(host_path(o.app_jar)),
+        "-Dfile.encoding=UTF-8",
+        "-Djava.awt.headless=true",
+        // java.nio names files the guest's way too (com.axrb.runtime.GuestFileSystemProvider).
+        "-Djava.nio.file.spi.DefaultFileSystemProvider=com.axrb.runtime.GuestFileSystemProvider",
+        "-Xrs",                         // leave signals and console events to the host
+        "-XX:-UsePerfData",
+        "-XX:+UseG1GC",
+        "-Xss2m",
+        // Converted DEX code is verified on Android at install; HotSpot's
+        // verifier rejects some valid dex2jar output.
+        "-XX:+UnlockDiagnosticVMOptions",
+        "-XX:-BytecodeVerificationRemote",
+        "--add-opens=java.base/java.io=ALL-UNNAMED",
+        "--add-opens=java.base/java.lang=ALL-UNNAMED",
+        "--add-opens=java.base/java.lang.reflect=ALL-UNNAMED",
+        "--add-opens=java.base/java.nio=ALL-UNNAMED",
+        "--add-opens=java.base/java.net=ALL-UNNAMED",
+        "--enable-native-access=ALL-UNNAMED",
+        "-Xlog:jni+resolve=off",
+    };
+#ifndef _WIN32
+    // Java's default is /tmp even where the user's directory is another; a
+    // file it makes there would be looked for among the guest's.
+    texts.push_back("-Djava.io.tmpdir=" + narrow(host_path(os::temporary_directory())));
+#endif
+#ifdef __linux__
+    // Java names files in the encoding of the locale.
+    setlocale(LC_CTYPE, "");
+    if (std::strcmp(nl_langinfo(CODESET), "UTF-8") != 0) os::set_environment("LC_ALL", "C.UTF-8");
+#endif
+    if (!o.java_base_patch.empty()) texts.push_back("--patch-module=java.base=" + narrow(host_path(o.java_base_patch)));
+    for (const std::string& extra : o.options) texts.push_back(extra);
+    std::vector<JavaVMOption> options(texts.size());
+    for (size_t i = 0; i < texts.size(); ++i) options[i].optionString = texts[i].data();
+    JavaVMInitArgs args{};
+    args.version = JNI_VERSION_21;
+    args.nOptions = static_cast<jint>(options.size());
+    args.options = options.data();
+    args.ignoreUnrecognized = JNI_FALSE;
+    JavaVM* vm = nullptr;
+    JNIEnv* env = nullptr;
+    const jint r = create(&vm, reinterpret_cast<void**>(&env), &args);
+    if (r != JNI_OK) {
+        LOGE("jvm", "JNI_CreateJavaVM failed (%d)", r);
+        return false;
+    }
+    reinstall_crash_filter();
+    jni::install(vm);
+    jclass loader = env->FindClass("com/axrb/runtime/NativeLoader");
+    if (!loader) {
+        env->ExceptionDescribe();
+        LOGE("jvm", "framework.jar is not on the class path");
+        return false;
+    }
+    const JNINativeMethod methods[] = {
+        {const_cast<char*>("nativeLoad"), const_cast<char*>("(Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/String;"), (void*)&native_load},
+        {const_cast<char*>("nativeFindLibrary"), const_cast<char*>("(Ljava/lang/String;)Ljava/lang/String;"), (void*)&native_find_library},
+        {const_cast<char*>("nativeGuestFileExists"), const_cast<char*>("(Ljava/lang/String;)Z"), (void*)&native_guest_file_exists},
+        {const_cast<char*>("nativeConvertedJar"), const_cast<char*>("(Ljava/lang/String;)Ljava/lang/String;"), (void*)&native_converted_jar},
+        {const_cast<char*>("nativeSetAppClassLoader"), const_cast<char*>("(Ljava/lang/ClassLoader;)V"), (void*)&set_app_class_loader},
+    };
+    if (env->RegisterNatives(loader, methods, 5) != JNI_OK) env->ExceptionDescribe();
+    // java.io.File's guest paths (java-base-patch.jar).
+    if (jclass paths = env->FindClass("java/io/AxrbPaths")) {
+        const JNINativeMethod path_methods[] = {
+            {const_cast<char*>("hostPath"), const_cast<char*>("(Ljava/lang/String;)Ljava/lang/String;"), (void*)&native_host_path},
+            {const_cast<char*>("canonicalPath"), const_cast<char*>("(Ljava/lang/String;)Ljava/lang/String;"), (void*)&native_canonical_path},
+#ifndef _WIN32
+            {const_cast<char*>("isHostPath"), const_cast<char*>("(Ljava/lang/String;)Z"), (void*)&native_is_host_path},
+#endif
+        };
+        if (env->RegisterNatives(paths, path_methods, static_cast<jint>(std::size(path_methods))) == JNI_OK)
+            env->SetStaticBooleanField(paths, env->GetStaticFieldID(paths, "enabled", "Z"), JNI_TRUE);
+        else
+            env->ExceptionDescribe();
+    } else {
+        env->ExceptionClear();
+        LOGW("jvm", "java.io has no guest paths (java-base-patch.jar missing)");
+    }
+    jclass files = env->FindClass("com/axrb/runtime/GuestFiles");
+    const JNINativeMethod file_methods[] = {
+        {const_cast<char*>("nativeHostPath"), const_cast<char*>("(Ljava/lang/String;)Ljava/lang/String;"), (void*)&native_host_path}};
+    if (!files || env->RegisterNatives(files, file_methods, 1) != JNI_OK) env->ExceptionDescribe();
+    if (!register_framework_natives(env)) LOGW("jvm", "some framework natives are missing");
+    LOGI("jvm", "HotSpot started (%s)", classpath.c_str());
+    return true;
+}
+
+int run_activity_thread() {
+    JNIEnv* env = jni::host_env();
+    const AppEnvironment& app = app_environment();
+    jclass thread = env->FindClass("android/app/ActivityThread");
+    jmethodID main = thread ? env->GetStaticMethodID(thread, "main", "([Ljava/lang/String;)V") : nullptr;
+    if (!main) {
+        env->ExceptionDescribe();
+        return 1;
+    }
+    const std::string values[] = {app.package, app.application_class, app.activity, app.label, app.guest_apk, app.data_dir,
+                                  std::to_string(app.target_sdk), std::to_string(app.min_sdk)};
+    jobjectArray args = env->NewObjectArray(8, env->FindClass("java/lang/String"), nullptr);
+    for (jsize i = 0; i < 8; ++i) env->SetObjectArrayElement(args, i, env->NewStringUTF(values[i].c_str()));
+    env->CallStaticVoidMethod(thread, main, args);
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        return 1;
+    }
+    return 0;
+}
+
+}  // namespace axrb::hle

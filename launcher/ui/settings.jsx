@@ -3,8 +3,61 @@ import { ChevronDown, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { activeStatuses, bytes, call, EmulatorStatus } from './common';
+import { FrameFacts, WaydroidFacts, WaydroidResourceWarning } from './setup';
+
+// Steam Frame: Lepton, Steam and the bundled Java, the Steam account that
+// gets the shortcuts, and a Steam restart to show new shortcuts.
+function FrameSettings({ state, run, pending, notify }) {
+  const refresh = () => run('frame-status', () => call('frameStatus'));
+  useEffect(() => { void refresh(); }, []);
+  const frame = state.setup?.frame;
+  return <div className="space-y-3 border-b pb-4" data-frame-settings>
+    <div className="flex items-center justify-between gap-4">
+      <div>Steam Frame</div>
+      <div className="flex shrink-0 gap-2">
+        <Button type="button" variant="outline" size="sm" disabled={pending.has('frame-status')} onClick={refresh}><RefreshCw className={pending.has('frame-status') ? 'animate-spin' : ''} />Refresh</Button>
+        {frame && !frame.lepton?.installed && <Button type="button" variant="outline" size="sm" onClick={() => run('frame-lepton', () => call('frameInstallLepton'))}>Install Lepton</Button>}
+        <Button type="button" variant="outline" size="sm" disabled={pending.has('frame-restart') || Boolean(state.running) || !frame?.steamRunning}
+          onClick={() => run('frame-restart', async () => { await call('frameRestartSteam'); notify('Steam is restarting'); })}>Restart Steam</Button>
+      </div>
+    </div>
+    <FrameFacts frame={frame} />
+    {frame?.accounts?.length > 1 && <div className="space-y-2">
+      <label htmlFor="frame-account">Steam account for game shortcuts</label>
+      <select id="frame-account" className="w-full rounded-md border bg-background p-2" value={frame.account}
+        onChange={e => { const account = e.target.value; run('frame-account', () => call('frameAccount', account)); }}>
+        {frame.accounts.map(account => <option key={account.id} value={account.id}>{account.name}{account.mostRecent ? ' (signed in last)' : ''}</option>)}
+      </select>
+    </div>}
+    <p className="text-xs text-muted-foreground">Install patches each game with OVRPort (run by the bundled Java), copies it to {frame?.installRoot || '~/Applications/axrb-frame'} for Lepton and adds it to your Steam library. Steam shows new shortcuts after it restarts.</p>
+  </div>;
+}
+
+// Linux: Waydroid's state, refreshed on request, and setup again with the
+// installed image kept (after a Waydroid update or reset of its overlay).
+function WaydroidSettings({ state, run, pending, notify }) {
+  const refresh = () => run('waydroid-status', () => call('waydroidStatus'));
+  useEffect(() => { void refresh(); }, []);
+  const waydroid = state.setup?.waydroid;
+  return <div className="space-y-3 border-b pb-4" data-waydroid-settings>
+    <div className="flex items-center justify-between gap-4">
+      <div>Waydroid</div>
+      <div className="flex shrink-0 gap-2">
+        <Button type="button" variant="outline" size="sm" disabled={pending.has('waydroid-status')} onClick={refresh}><RefreshCw className={pending.has('waydroid-status') ? 'animate-spin' : ''} />Refresh</Button>
+        <Button type="button" variant="outline" size="sm" disabled={pending.has('waydroid-setup') || state.busy || Boolean(state.running) || waydroid?.initialized === false}
+          onClick={() => run('waydroid-setup', async () => { await call('waydroidSetup', { image: 'keep' }); notify('Reinstalling the bridge and runtime'); })}>Reinstall bridge and runtime</Button>
+      </div>
+    </div>
+    <WaydroidFacts waydroid={waydroid} />
+    <WaydroidResourceWarning waydroid={waydroid} />
+    <p className="break-all text-xs text-muted-foreground">Runtime data: {state.setup?.directory || state.settings.managedDirectory}</p>
+    <p className="text-xs text-muted-foreground">Games are installed into Waydroid and keep their Android data there. Reinstalling keeps the Android image, its apps and saves.</p>
+  </div>;
+}
 
 export function Settings({ state, run, pending, notify }) {
+  // The Linux build runs games in Waydroid: the direct-mode options below do not apply.
+  const linux = state.platform === 'linux' || state.platform === 'frame';
   const [draft, setDraft] = useState({ ...state.settings });
   const [dirty, setDirty] = useState(false);
   const [report, setReport] = useState(null);
@@ -63,7 +116,7 @@ export function Settings({ state, run, pending, notify }) {
     });
   }}>
     {field('downloadDir', 'Download folder', { required: true })}
-    <div className="space-y-2">
+    {!linux && <div className="space-y-2">
       <label htmlFor="directTranslator">ARM64 translator</label>
       <select id="directTranslator" className="w-full rounded-md border bg-background p-2"
         value={draft.directTranslator ?? 'dynarmic'} onChange={e => edit('directTranslator', e.target.value)}>
@@ -71,14 +124,14 @@ export function Settings({ state, run, pending, notify }) {
         <option value="digitalis">Digitalis (experimental)</option>
       </select>
       <p className="text-xs text-muted-foreground">Used for direct mode on the next game launch. Try Digitalis if a game encounters unsupported ARM instructions.</p>
-    </div>
+    </div>}
     {field('ovrportCli', 'ovrport CLI', { placeholder: 'Optional .exe or .jar' })}
     {state.portable && <p className="text-sm text-muted-foreground">Portable mode keeps downloads, imported files and patch output inside its folder. Put the complete optional ovrport CLI distribution inside that folder before selecting it. Java, when required by the CLI, remains a system prerequisite.</p>}
     <div className="flex items-center justify-between border-y py-4"><span>Meta{state.signedIn && <span className="ml-3 text-muted-foreground">Connected</span>}</span>
       <Button type="button" variant="outline" disabled={pending.has('account')} onClick={() => run('account', () => call(state.signedIn ? 'logout' : 'login'))}>{state.signedIn ? 'Sign out' : 'Connect'}</Button>
     </div>
     {state.portable && <p className="text-sm text-muted-foreground">This portable install stores your Meta session unencrypted in data/meta-session.txt inside its folder. Anyone with a copy can use your Meta session for the store and downloads until it expires. Sign out before sharing or discarding the folder. Signing out does not revoke earlier copies; revoke the session in Meta account settings if the folder or drive is lost.</p>}
-    {state.build?.emulatorEnabled === false ? <div className="space-y-2 border-b pb-4" data-emulatorless><div>Direct Android storage</div><p className="break-all text-sm text-muted-foreground">{state.setup?.directory || state.settings.managedDirectory}</p><p className="text-sm text-muted-foreground">Game files and saves are stored directly on Windows. The Android Emulator backend is disabled in this build.</p></div> : state.setup?.directOnly ? <div className="flex items-center justify-between gap-4 border-b pb-4" data-direct-only>
+    {state.platform === 'frame' ? <FrameSettings state={state} run={run} pending={pending} notify={notify} /> : linux ? <WaydroidSettings state={state} run={run} pending={pending} notify={notify} /> : state.build?.emulatorEnabled === false ? <div className="space-y-2 border-b pb-4" data-emulatorless><div>Direct Android storage</div><p className="break-all text-sm text-muted-foreground">{state.setup?.directory || state.settings.managedDirectory}</p><p className="text-sm text-muted-foreground">Game files and saves are stored directly on Windows. The Android Emulator backend is disabled in this build.</p></div> : state.setup?.directOnly ? <div className="flex items-center justify-between gap-4 border-b pb-4" data-direct-only>
       <div className="space-y-1"><div>Android emulator</div><p className="text-sm text-muted-foreground">Not set up. Games play in direct mode, without the emulator.</p></div>
       <Button type="button" variant="outline" disabled={pending.has('setup-resume') || state.busy || Boolean(state.running)}
         onClick={() => run('setup-resume', () => call('setupResume'))}>Set up Android emulator</Button>
@@ -169,7 +222,7 @@ export function Settings({ state, run, pending, notify }) {
         </div>
       </div>
     </details>}
-    <div className="flex items-center justify-between gap-4">
+    {!linux && <><div className="flex items-center justify-between gap-4">
       <div>
         <label htmlFor="precompose-projection-layers">Precompose projection layers</label>
         <p id="precompose-projection-layers-help" className="text-xs text-muted-foreground">Off by default. Enable for compatibility with games such as The Climb 2 that use multiple projection layers. This adds GPU cost and applies on the next game launch.</p>
@@ -177,6 +230,15 @@ export function Settings({ state, run, pending, notify }) {
       <input id="precompose-projection-layers" type="checkbox" role="switch" checked={draft.precomposeProjectionLayers === true}
         className="size-4 shrink-0 accent-primary" aria-describedby="precompose-projection-layers-help"
         onChange={e => edit('precomposeProjectionLayers', e.target.checked)} />
+    </div>
+    <div className="flex items-center justify-between gap-4">
+      <div>
+        <label htmlFor="direct-gles">OpenGL ES games</label>
+        <p id="direct-gles-help" className="text-xs text-muted-foreground">On by default. Direct mode runs OpenGL ES through ANGLE on Vulkan. Games that offer Vulkan as well may pick OpenGL ES, as on a Quest; turn this off to keep them on Vulkan. Applies on the next game launch.</p>
+      </div>
+      <input id="direct-gles" type="checkbox" role="switch" checked={draft.directGles !== false}
+        className="size-4 shrink-0 accent-primary" aria-describedby="direct-gles-help"
+        onChange={e => edit('directGles', e.target.checked)} />
     </div>
     <div className="space-y-2">
       <label htmlFor="texture-mode">Texture conversion</label>
@@ -191,10 +253,10 @@ export function Settings({ state, run, pending, notify }) {
       <span>Show FPS in headset <span className="text-xs text-muted-foreground">(debug)</span></span>
       <input id="fps-hud" type="checkbox" role="switch" checked={state.settings.fpsHud === true} disabled={pending.has('fpsHud')}
         className="size-4 accent-primary" onChange={e => { const enabled = e.target.checked; run('fpsHud', () => call('fpsHud', enabled)); }} />
-    </label>
+    </label></>}
     {/* A scan samples a session that is running, so there is nothing to offer
         between games and the control stays out of the way until there is. */}
-    {state.running && <div className="space-y-3 border-t pt-5">
+    {state.running && !linux && <div className="space-y-3 border-t pt-5">
       <div className="flex items-center justify-between gap-4">
         <div>
           <div>Performance scan</div>

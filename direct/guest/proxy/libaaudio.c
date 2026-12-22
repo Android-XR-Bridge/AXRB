@@ -3,7 +3,7 @@
 // The API state lives here; the samples go to the host's default output device
 // (WASAPI, direct/src/audio.cpp). Data callbacks run on a guest thread of this
 // library that waits for room in the host buffer, so applications see the
-// AAudio threading they expect. There is no input device.
+// AAudio threading they expect. Input streams record from the default input device.
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -104,7 +104,7 @@ struct AAudioStreamStruct {
     pthread_t thread;
     int thread_running;
     volatile int stop_thread;
-    int64_t frames_written;
+    int64_t frames_written, frames_read;  // the application's side
     void* callback_buffer;
     int32_t callback_capacity;
 };
@@ -112,6 +112,9 @@ struct AAudioStreamStruct {
 // Host side (direct/src/audio.cpp).
 extern int64_t axrb_audio_open(int32_t sample_rate, int32_t channels, int32_t format, int32_t* out_rate,
                                int32_t* out_burst, int32_t* out_capacity);
+extern int64_t axrb_audio_open_input(int32_t sample_rate, int32_t channels, int32_t format, int32_t* out_rate,
+                                     int32_t* out_burst, int32_t* out_capacity);
+extern int32_t axrb_audio_read(int64_t handle, void* data, int32_t frames);
 extern int32_t axrb_audio_start(int64_t handle);
 extern int32_t axrb_audio_stop(int64_t handle);
 extern int32_t axrb_audio_flush(int64_t handle);
@@ -120,6 +123,8 @@ extern int32_t axrb_audio_write(int64_t handle, const void* data, int32_t frames
 extern int32_t axrb_audio_position(int64_t handle, int64_t* frames, int64_t* time_ns);
 extern void axrb_audio_close(int64_t handle);
 AXRB_HOST_FUNCTION(axrb_audio_open, "audio.open");
+AXRB_HOST_FUNCTION(axrb_audio_open_input, "audio.open_input");
+AXRB_HOST_FUNCTION(axrb_audio_read, "audio.read");
 AXRB_HOST_FUNCTION(axrb_audio_start, "audio.start");
 AXRB_HOST_FUNCTION(axrb_audio_stop, "audio.stop");
 AXRB_HOST_FUNCTION(axrb_audio_flush, "audio.flush");
@@ -222,21 +227,22 @@ void AAudioStreamBuilder_setErrorCallback(AAudioStreamBuilder* b, AAudioStream_e
 static int32_t channels_of(const AAudioStreamBuilder* b) {
     if (b->channel_count > 0) return b->channel_count;
     if (b->channel_mask) return __builtin_popcount(b->channel_mask);
-    return 2;
+    return b->direction == AAUDIO_DIRECTION_INPUT ? 1 : 2;
 }
+
+static int is_input(const AAudioStream* s) { return s->params.direction == AAUDIO_DIRECTION_INPUT; }
 
 aaudio_result_t AAudioStreamBuilder_openStream(AAudioStreamBuilder* b, AAudioStream** out) {
     if (!out) return AAUDIO_ERROR_NULL;
     *out = NULL;
-    if (b->direction == AAUDIO_DIRECTION_INPUT) return AAUDIO_ERROR_UNAVAILABLE;
     AAudioStream* s = calloc(1, sizeof *s);
     if (!s) return AAUDIO_ERROR_NO_MEMORY;
     s->params = *b;
     s->params.channel_count = channels_of(b);
     if (s->params.format == AAUDIO_FORMAT_UNSPECIFIED) s->params.format = AAUDIO_FORMAT_PCM_FLOAT;
     int32_t rate = 0, burst = 0, capacity = 0;
-    int64_t h = axrb_audio_open(s->params.sample_rate, s->params.channel_count, s->params.format, &rate, &burst,
-                                &capacity);
+    int64_t h = (is_input(s) ? axrb_audio_open_input : axrb_audio_open)(s->params.sample_rate, s->params.channel_count,
+                                                                        s->params.format, &rate, &burst, &capacity);
     if (h <= 0) {
         free(s);
         return h < 0 ? (aaudio_result_t)h : AAUDIO_ERROR_UNAVAILABLE;
@@ -281,10 +287,16 @@ static void* callback_thread(void* arg) {
             break;
         }
         while (!s->stop_thread && room >= frames) {
+            if (is_input(s)) {
+                axrb_audio_read(s->host, s->callback_buffer, frames);
+                s->frames_read += frames;
+            }
             aaudio_data_callback_result_t r =
                 s->params.data_callback(s, s->params.data_user, s->callback_buffer, frames);
-            axrb_audio_write(s->host, s->callback_buffer, frames);
-            s->frames_written += frames;
+            if (!is_input(s)) {
+                axrb_audio_write(s->host, s->callback_buffer, frames);
+                s->frames_written += frames;
+            }
             room -= frames;
             if (r == AAUDIO_CALLBACK_RESULT_STOP) {
                 s->stop_thread = 1;
@@ -376,17 +388,12 @@ aaudio_result_t AAudioStream_waitForStateChange(AAudioStream* s, aaudio_stream_s
     return state == input ? AAUDIO_ERROR_TIMEOUT : AAUDIO_OK;
 }
 
-aaudio_result_t AAudioStream_read(AAudioStream* s, void* buffer, int32_t frames, int64_t timeout_ns) {
-    return AAUDIO_ERROR_UNIMPLEMENTED;
-}
-
-aaudio_result_t AAudioStream_write(AAudioStream* s, const void* buffer, int32_t frames, int64_t timeout_ns) {
-    if (s->params.data_callback) return AAUDIO_ERROR_INVALID_STATE;
+// Moves frames between the application and the host until all are done or the time is over.
+static aaudio_result_t transfer(AAudioStream* s, char* p, int32_t frames, int64_t timeout_ns) {
     if (s->state != AAUDIO_STREAM_STATE_STARTED && s->state != AAUDIO_STREAM_STATE_OPEN &&
         s->state != AAUDIO_STREAM_STATE_PAUSED && s->state != AAUDIO_STREAM_STATE_FLUSHED &&
         s->state != AAUDIO_STREAM_STATE_STOPPED)
         return AAUDIO_ERROR_INVALID_STATE;
-    const char* p = buffer;
     int32_t done = 0;
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
@@ -402,12 +409,25 @@ aaudio_result_t AAudioStream_write(AAudioStream* s, const void* buffer, int32_t 
             continue;
         }
         int32_t n = frames - done < room ? frames - done : room;
-        n = axrb_audio_write(s->host, p + (size_t)done * s->frame_bytes, n);
+        char* at = p + (size_t)done * s->frame_bytes;
+        n = is_input(s) ? axrb_audio_read(s->host, at, n) : axrb_audio_write(s->host, at, n);
         if (n < 0) return done ? done : n;
         done += n;
-        s->frames_written += n;
+        if (is_input(s)) s->frames_read += n;
+        else s->frames_written += n;
     }
     return done;
+}
+
+aaudio_result_t AAudioStream_read(AAudioStream* s, void* buffer, int32_t frames, int64_t timeout_ns) {
+    if (!is_input(s)) return AAUDIO_ERROR_INVALID_STATE;
+    if (s->params.data_callback || s->state != AAUDIO_STREAM_STATE_STARTED) return AAUDIO_ERROR_INVALID_STATE;
+    return transfer(s, buffer, frames, timeout_ns);
+}
+
+aaudio_result_t AAudioStream_write(AAudioStream* s, const void* buffer, int32_t frames, int64_t timeout_ns) {
+    if (is_input(s) || s->params.data_callback) return AAUDIO_ERROR_INVALID_STATE;
+    return transfer(s, (char*)buffer, frames, timeout_ns);
 }
 
 aaudio_result_t AAudioStream_setBufferSizeInFrames(AAudioStream* s, int32_t frames) {
@@ -428,18 +448,19 @@ int32_t AAudioStream_getHardwareSampleRate(AAudioStream* s) { return s->params.s
 int32_t AAudioStream_getChannelCount(AAudioStream* s) { return s->params.channel_count; }
 int32_t AAudioStream_getHardwareChannelCount(AAudioStream* s) { return s->params.channel_count; }
 int32_t AAudioStream_getSamplesPerFrame(AAudioStream* s) { return s->params.channel_count; }
-int32_t AAudioStream_getDeviceId(AAudioStream* s) { return 2; }
+int32_t AAudioStream_getDeviceId(AAudioStream* s) { return is_input(s) ? 2 : 1; }  // as android.media.AudioManager
 aaudio_format_t AAudioStream_getFormat(AAudioStream* s) { return s->params.format; }
 aaudio_format_t AAudioStream_getHardwareFormat(AAudioStream* s) { return AAUDIO_FORMAT_PCM_FLOAT; }
 aaudio_sharing_mode_t AAudioStream_getSharingMode(AAudioStream* s) { return s->params.sharing_mode; }
 aaudio_performance_mode_t AAudioStream_getPerformanceMode(AAudioStream* s) { return s->params.performance_mode; }
 aaudio_direction_t AAudioStream_getDirection(AAudioStream* s) { return s->params.direction; }
-int64_t AAudioStream_getFramesWritten(AAudioStream* s) { return s->frames_written; }
-int64_t AAudioStream_getFramesRead(AAudioStream* s) {
+static int64_t device_frames(AAudioStream* s) {
     int64_t frames = 0, t = 0;
     axrb_audio_position(s->host, &frames, &t);
     return frames;
 }
+int64_t AAudioStream_getFramesWritten(AAudioStream* s) { return is_input(s) ? device_frames(s) : s->frames_written; }
+int64_t AAudioStream_getFramesRead(AAudioStream* s) { return is_input(s) ? s->frames_read : device_frames(s); }
 int32_t AAudioStream_getSessionId(AAudioStream* s) { return s->params.session_id > 0 ? s->params.session_id : -1; }
 int32_t AAudioStream_getUsage(AAudioStream* s) { return s->params.usage; }
 int32_t AAudioStream_getContentType(AAudioStream* s) { return s->params.content_type; }
@@ -459,3 +480,8 @@ aaudio_result_t AAudioStream_getTimestamp(AAudioStream* s, clockid_t clockid, in
     if (time_ns) *time_ns = t;
     return AAUDIO_OK;
 }
+
+// Streams go through the mixer; there is no buffer shared with the device.
+int32_t AAudio_getMMapPolicy(void) { return 1; }  // AAUDIO_POLICY_NEVER
+aaudio_result_t AAudio_setMMapPolicy(int32_t policy) { return policy == 4 ? AAUDIO_ERROR_UNAVAILABLE : AAUDIO_OK; }  // 4: ALWAYS
+int AAudioStream_isMMapUsed(AAudioStream* s) { (void)s; return 0; }

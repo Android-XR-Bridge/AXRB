@@ -3,8 +3,8 @@
 #include "files.h"
 #include "linux.h"
 #include "log.h"
-
-#include <windows.h>
+#include "platform/faults.h"
+#include "platform/pages.h"
 
 #include <atomic>
 
@@ -20,38 +20,18 @@ namespace {
 // code still packs pointers assuming that; keep every guest mapping below it.
 constexpr uint64_t kPreferredBase = 0x0000001000000000ull;  // 64 GiB
 constexpr uint64_t kPreferredEnd = 0x0000007f00000000ull;   // just under 512 GiB
-constexpr uint64_t kMinimumArena = 0x0000004000000000ull;   // 256 GiB
 constexpr uint64_t kEagerCommitLimit = 2ull << 20;
 constexpr uint64_t kEagerFileLimit = 64ull << 20;
 constexpr uint64_t kChunk = 64 * 1024;
 constexpr uint64_t kFileChunk = 1ull << 20;  // file content read per lock release
 
-bool committed(uint64_t address) {
-    MEMORY_BASIC_INFORMATION info{};
-    if (!VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof info)) return false;
-    return info.State == MEM_COMMIT;
-}
-
-// Visits maximal runs of pages in [start, end) by commit state.
-template <class F>
-void for_each_run(uint64_t start, uint64_t end, F&& visit) {
-    uint64_t at = start;
-    while (at < end) {
-        MEMORY_BASIC_INFORMATION info{};
-        if (!VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof info)) break;
-        uint64_t run_end = std::min<uint64_t>(end, reinterpret_cast<uint64_t>(info.BaseAddress) + info.RegionSize);
-        visit(at, run_end, info.State == MEM_COMMIT, info.Protect);
-        at = run_end;
-    }
-}
-
 }  // namespace
 
-uint32_t host_protection(uint32_t prot) {
+pages::Access host_access(uint32_t prot) {
     // Guest code is never executed natively, so PROT_EXEC only means readable.
-    if (prot & PROT_WRITE_) return PAGE_READWRITE;
-    if (prot & (PROT_READ_ | PROT_EXEC_)) return PAGE_READONLY;
-    return PAGE_NOACCESS;
+    if (prot & PROT_WRITE_) return pages::Access::Write;
+    if (prot & (PROT_READ_ | PROT_EXEC_)) return pages::Access::Read;
+    return pages::Access::None;
 }
 
 AddressSpace& address_space() {
@@ -60,52 +40,10 @@ AddressSpace& address_space() {
 }
 
 bool AddressSpace::init(bool low_memory) {
-    void* got = VirtualAlloc(reinterpret_cast<void*>(kPreferredBase), kPreferredEnd - kPreferredBase, MEM_RESERVE,
-                             PAGE_NOACCESS);
-    if (got) {
-        base_ = kPreferredBase;
-        end_ = kPreferredEnd;
-    } else {
-        // Something already lives there: take the largest free span below 2^39,
-        // then anywhere, as long as it is big enough to be useful.
-        uint64_t best = 0, best_size = 0;
-        for (uint64_t at = 0x10000; at < 0x00007ff000000000ull;) {
-            MEMORY_BASIC_INFORMATION info{};
-            if (!VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof info)) break;
-            uint64_t region = reinterpret_cast<uint64_t>(info.BaseAddress), size = info.RegionSize;
-            if (info.State == MEM_FREE && size > best_size && (region + size <= kPreferredEnd || best_size < kMinimumArena)) {
-                best = (region + 0xffffffull) & ~0xffffffull;
-                best_size = region + size - best;
-            }
-            at = region + size;
-        }
-        if (best_size < kMinimumArena / 4) {
-            LOGE("memory", "no free address range for the guest arena");
-            return false;
-        }
-        best_size = std::min<uint64_t>(best_size, kPreferredEnd - kPreferredBase);
-        got = VirtualAlloc(reinterpret_cast<void*>(best), best_size, MEM_RESERVE, PAGE_NOACCESS);
-        if (!got) return false;
-        base_ = best;
-        end_ = best + best_size;
-    }
+    if (!pages::reserve(kPreferredBase, kPreferredEnd, base_, end_)) return false;
     mmap_top_ = end_;
-    // ART uses compressed 32-bit heap references. Reserve free low address
-    // ranges separately, without ever replacing Windows-owned mappings.
-    if (low_memory) {
-        for (uint64_t at = 0x10000; at < 0x100000000ull;) {
-            MEMORY_BASIC_INFORMATION info{};
-            if (!VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof info)) break;
-            uint64_t stop = std::min<uint64_t>(reinterpret_cast<uint64_t>(info.BaseAddress) + info.RegionSize, 0x100000000ull);
-            uint64_t start = (at + kChunk - 1) & ~(kChunk - 1);
-            if (info.State == MEM_FREE && stop > start && VirtualAlloc(reinterpret_cast<void*>(start), stop - start, MEM_RESERVE, PAGE_NOACCESS)) {
-                low_reservations_.emplace_back(start, stop);
-                LOGI("memory", "guest low arena %llx-%llx", (unsigned long long)start, (unsigned long long)stop);
-            }
-            if (stop <= at) break;
-            at = stop;
-        }
-    }
+    // ART uses compressed 32-bit heap references.
+    if (low_memory) pages::reserve_low(low_reservations_);
     LOGI("memory", "guest arena %llx-%llx (%llu GiB)", (unsigned long long)base_, (unsigned long long)end_,
          (unsigned long long)((end_ - base_) >> 30));
     return true;
@@ -195,14 +133,16 @@ void AddressSpace::unmap_locked(uint64_t start, uint64_t end) {
         Vma& vma = it->second;
         if (vma.file && (vma.flags & MAP_SHARED_) && (vma.prot & PROT_WRITE_)) {
             // Write back what was touched; the file is the shared object.
-            for_each_run(vma.start, vma.end, [&](uint64_t a, uint64_t b, bool is_committed, DWORD) {
-                if (is_committed) vma.file->pwrite_host(reinterpret_cast<const void*>(a), b - a, vma.offset + (a - vma.start));
+            pages::for_each_run(vma.start, vma.end, [&](uint64_t a, uint64_t b, bool present) {
+                if (present) vma.file->pwrite_host(reinterpret_cast<const void*>(a), b - a, vma.offset + (a - vma.start));
             });
         }
-        VirtualFree(reinterpret_cast<void*>(vma.start), vma.end - vma.start, MEM_DECOMMIT);
+        pages::release(vma.start, vma.end);
         it = vmas_.erase(it);
     }
 }
+
+#ifdef _WIN32
 
 bool AddressSpace::fill_locked(const Vma& vma, uint64_t start, uint64_t end, const uint8_t* content) {
     // Lock-free readers (read_complete) retry rather than see a committed
@@ -214,7 +154,7 @@ bool AddressSpace::fill_locked(const Vma& vma, uint64_t start, uint64_t end, con
     } done{fill_sequence_};
     // Commit writable first so file content can be placed, then apply the
     // mapping's protection.
-    if (!VirtualAlloc(reinterpret_cast<void*>(start), end - start, MEM_COMMIT, PAGE_READWRITE)) {
+    if (!pages::commit(start, end)) {
         LOGE("memory", "commit %llx-%llx failed: %lu", (unsigned long long)start, (unsigned long long)end,
              GetLastError());
         return false;
@@ -228,9 +168,8 @@ bool AddressSpace::fill_locked(const Vma& vma, uint64_t start, uint64_t end, con
         // Bytes past the end of the file read as zero, as on Linux; a fresh
         // commit is already zero.
     }
-    DWORD old = 0;
-    uint32_t protection = host_protection(vma.prot);
-    if (protection != PAGE_READWRITE) VirtualProtect(reinterpret_cast<void*>(start), end - start, protection, &old);
+    const pages::Access access = host_access(vma.prot);
+    if (access != pages::Access::Write) pages::protect(start, end, access);
     return true;
 }
 
@@ -256,11 +195,140 @@ int AddressSpace::fill_file(std::unique_lock<std::shared_mutex>& held, uint64_t 
     if (vma.file != file || vma.end < end || vma.offset + (start - vma.start) != offset || vma.prot == PROT_NONE_)
         return 0;
     bool ok = true;
-    for_each_run(start, end, [&](uint64_t a, uint64_t b, bool is_committed, DWORD) {
-        if (!is_committed) ok = fill_locked(vma, a, b, content.data() + (a - start)) && ok;
+    pages::for_each_run(start, end, [&](uint64_t a, uint64_t b, bool present) {
+        if (!present) ok = fill_locked(vma, a, b, content.data() + (a - start)) && ok;
     });
     return ok ? 1 : -1;
 }
+
+int AddressSpace::fill(std::unique_lock<std::shared_mutex>& held, uint64_t start, uint64_t end) {
+    const Vma& vma = std::prev(vmas_.upper_bound(start))->second;
+    if (vma.file) return fill_file(held, start, end);
+    bool ok = true;
+    pages::for_each_run(start, end, [&](uint64_t a, uint64_t b, bool present) {
+        if (!present) ok = fill_locked(vma, a, b) && ok;
+    });
+    return ok ? 1 : -1;
+}
+
+// Windows' pages are the guest's: a new mapping never shares one with another.
+void AddressSpace::settle_locked(const Vma&, uint64_t, uint64_t, bool) {}
+
+#else
+
+// The parts of [start, end) that mappings let the guest use.
+std::vector<AddressSpace::Part> AddressSpace::usable_parts_locked(uint64_t start, uint64_t end) const {
+    std::vector<Part> parts;
+    auto it = vmas_.upper_bound(start);
+    if (it != vmas_.begin() && std::prev(it)->second.end > start) --it;
+    for (; it != vmas_.end() && it->first < end; ++it) {
+        const Vma& vma = it->second;
+        if (vma.prot == PROT_NONE_) continue;
+        const uint64_t a = std::max(vma.start, start), b = std::min(vma.end, end);
+        parts.push_back({a, b, vma.prot, vma.file, vma.offset + (a - vma.start)});
+    }
+    return parts;
+}
+
+// Makes the absent pages of [start, end) present, and with them whatever else
+// lies on the same host pages. The content of files is read with the lock
+// released (`held` given), as on Windows. 1: done, 0: a mapping changed
+// meanwhile, look again, -1: failed.
+int AddressSpace::fill_granules(std::unique_lock<std::shared_mutex>* held, uint64_t start, uint64_t end) {
+    struct Hole {
+        uint64_t start, end;
+    };
+    std::vector<Hole> holes;
+    // By granule: nothing of it is present, or all that can be.
+    for (uint64_t at = pages::granule_down(start); at < pages::granule_up(end); at += pages::granule()) {
+        bool any = false;
+        for (uint64_t page = at; page < at + pages::granule() && !any; page += kPageSize) any = pages::present(page);
+        if (any) continue;
+        if (!holes.empty() && holes.back().end == at) holes.back().end = at + pages::granule();
+        else holes.push_back({at, at + pages::granule()});
+    }
+    for (const Hole& hole : holes) {
+        const std::vector<Part> parts = usable_parts_locked(hole.start, hole.end);
+        if (parts.empty()) continue;
+        std::vector<pages::Piece> pieces;
+        bool files = false;
+        for (const Part& part : parts) {
+            pieces.push_back({part.start, part.end, host_access(part.prot)});
+            files = files || part.file;
+        }
+        std::vector<uint8_t> content;
+        if (files) {
+            content.resize(hole.end - hole.start);
+            if (held) held->unlock();
+            // Bytes past the end of a file read as zero, as on Linux.
+            for (const Part& part : parts)
+                if (part.file) part.file->pread_host(content.data() + (part.start - hole.start), part.end - part.start, part.offset);
+            if (held) {
+                held->lock();
+                if (usable_parts_locked(hole.start, hole.end) != parts) return 0;
+                bool filled = false;
+                pages::for_each_run(hole.start, hole.end, [&](uint64_t, uint64_t, bool present) { filled = filled || present; });
+                if (filled) return 0;
+            }
+        }
+        // Readers without the lock (read_complete) look again after this.
+        fill_sequence_.fetch_add(1, std::memory_order_acq_rel);
+        const bool ok = pages::publish(hole.start, hole.end, pieces, files ? content.data() : nullptr);
+        fill_sequence_.fetch_add(1, std::memory_order_release);
+        if (!ok) {
+            LOGE("memory", "commit %llx-%llx failed", (unsigned long long)hole.start, (unsigned long long)hole.end);
+            return -1;
+        }
+    }
+    // Granules in use have nothing absent that a mapping lets the guest use:
+    // settle_locked sees to it. Should one get past it, it is filled here
+    // rather than faulting for ever.
+    for (const Part& part : usable_parts_locked(start, end))
+        for (uint64_t page = part.start; page < part.end; page += kPageSize)
+            if (!pages::present(page)) settle_page(part, page);
+    return 1;
+}
+
+// One page on a host page that is in use.
+void AddressSpace::settle_page(const Part& part, uint64_t page) {
+    pages::publish_page(page, host_access(part.prot), [&](uint8_t* bytes) {
+        std::memset(bytes, 0, kPageSize);
+        if (part.file) part.file->pread_host(bytes, kPageSize, part.offset + (page - part.start));
+    });
+}
+
+int AddressSpace::fill(std::unique_lock<std::shared_mutex>& held, uint64_t start, uint64_t end) {
+    return fill_granules(&held, start, end);
+}
+
+bool AddressSpace::fill_locked(const Vma&, uint64_t start, uint64_t end, const uint8_t*) {
+    return fill_granules(nullptr, start, end) > 0;
+}
+
+// Pages of `vma` in [start, end) that have come to lie on host pages already
+// in use, which no fault would report: they get their content here. For a new
+// mapping only the first and the last host page can be one; one that was
+// PROT_NONE can have them `anywhere`.
+void AddressSpace::settle_locked(const Vma& vma, uint64_t start, uint64_t end, bool anywhere) {
+    if (vma.prot == PROT_NONE_ || end <= start || pages::granule() == kPageSize) return;
+    const Part part{vma.start, vma.end, vma.prot, vma.file, vma.offset};
+    auto settle = [&](uint64_t home) {
+        bool any = false;
+        for (uint64_t page = home; page < home + pages::granule() && !any; page += kPageSize) any = pages::present(page);
+        if (!any) return;
+        for (uint64_t page = std::max(home, start); page < std::min(home + pages::granule(), end); page += kPageSize)
+            if (!pages::present(page)) settle_page(part, page);
+    };
+    const uint64_t first = pages::granule_down(start), last = pages::granule_down(end - 1);
+    if (anywhere) {
+        for (uint64_t home = first; home <= last; home += pages::granule()) settle(home);
+        return;
+    }
+    settle(first);
+    if (last != first) settle(last);
+}
+
+#endif
 
 int64_t AddressSpace::map_locked(uint64_t addr, uint64_t length, uint32_t prot, uint32_t flags,
                                  std::shared_ptr<OpenFile> file, uint64_t offset, const std::string& name) {
@@ -294,6 +362,7 @@ int64_t AddressSpace::map_locked(uint64_t addr, uint64_t length, uint32_t prot, 
     if (!(flags & (MAP_FIXED_ | MAP_FIXED_NOREPLACE_)) && start >= base_) mmap_top_ = start;
     auto inserted = vmas_.emplace(start, std::move(vma)).first;
     const Vma& placed = inserted->second;
+    settle_locked(placed, placed.start, placed.end);
     // Small file mappings are read eagerly by mmap(), outside the lock.
     if (prot != PROT_NONE_ && !placed.file && ((flags & MAP_POPULATE_) || length <= kEagerCommitLimit))
         fill_locked(placed, placed.start, placed.end);
@@ -343,12 +412,12 @@ int64_t AddressSpace::mprotect(uint64_t addr, uint64_t length, uint32_t prot) {
     split_locked(end);
     for (auto it = vmas_.lower_bound(addr); it != vmas_.end() && it->first < end; ++it) {
         Vma& vma = it->second;
+        const bool was_none = vma.prot == PROT_NONE_;
         vma.prot = prot;
-        DWORD protection = host_protection(prot);
-        for_each_run(vma.start, vma.end, [&](uint64_t a, uint64_t b, bool is_committed, DWORD) {
-            DWORD old = 0;
-            if (is_committed) VirtualProtect(reinterpret_cast<void*>(a), b - a, protection, &old);
+        pages::for_each_run(vma.start, vma.end, [&](uint64_t a, uint64_t b, bool present) {
+            if (present) pages::protect(a, b, host_access(prot));
         });
+        settle_locked(vma, vma.start, vma.end, was_none);
     }
     return 0;
 }
@@ -373,6 +442,7 @@ int64_t AddressSpace::mremap(uint64_t old_addr, uint64_t old_size, uint64_t new_
     if (!(flags & MREMAP_FIXED_) && old_addr + old_size == original.end &&
         range_free_locked(old_addr + old_size, old_addr + new_size)) {
         it->second.end = old_addr + new_size;
+        settle_locked(it->second, old_addr + old_size, old_addr + new_size);
         return static_cast<int64_t>(old_addr);
     }
     if (!(flags & MREMAP_MAYMOVE_)) return -ENOMEM_;
@@ -383,15 +453,25 @@ int64_t AddressSpace::mremap(uint64_t old_addr, uint64_t old_size, uint64_t new_
     moved.start = target;
     moved.end = target + new_size;
     if (moved.file) moved.offset = original.offset + (old_addr - original.start);
-    vmas_.emplace(target, moved);
-    // Carry over what the old pages hold.
-    for_each_run(old_addr, old_addr + std::min(old_size, new_size), [&](uint64_t a, uint64_t b, bool is_committed, DWORD) {
-        if (!is_committed) return;
-        uint64_t to = target + (a - old_addr);
-        VirtualAlloc(reinterpret_cast<void*>(to), b - a, MEM_COMMIT, PAGE_READWRITE);
+    Vma& placed = vmas_.emplace(target, moved).first->second;
+    // Carry over what the old pages hold. Writable until they have it.
+    placed.prot = PROT_READ_ | PROT_WRITE_;
+    settle_locked(placed, placed.start, placed.end);
+    pages::for_each_run(old_addr, old_addr + std::min(old_size, new_size), [&](uint64_t a, uint64_t b, bool present) {
+        if (!present) return;
+        const uint64_t to = target + (a - old_addr);
+#ifdef _WIN32
+        pages::commit(to, to + (b - a));
+#else
+        fill_locked(placed, to, to + (b - a));
+        // Not readable (PROT_NONE): the content moves with the mapping.
+        if (original.prot == PROT_NONE_) pages::protect(a, b, pages::Access::Read);
+#endif
         std::memcpy(reinterpret_cast<void*>(to), reinterpret_cast<void*>(a), b - a);
-        DWORD old = 0;
-        VirtualProtect(reinterpret_cast<void*>(to), b - a, host_protection(moved.prot), &old);
+    });
+    placed.prot = moved.prot;
+    pages::for_each_run(target, target + new_size, [&](uint64_t a, uint64_t b, bool present) {
+        if (present) pages::protect(a, b, host_access(moved.prot));
     });
     unmap_locked(old_addr, old_addr + old_size);
     return static_cast<int64_t>(target);
@@ -415,7 +495,10 @@ int64_t AddressSpace::madvise(uint64_t addr, uint64_t length, int advice) {
             continue;
         }
         uint64_t b = std::min(end, it->second.end);
-        if (!(it->second.flags & MAP_SHARED_)) VirtualFree(reinterpret_cast<void*>(at), b - at, MEM_DECOMMIT);
+        if (!(it->second.flags & MAP_SHARED_)) {
+            pages::release(at, b);
+            settle_locked(it->second, at, b);
+        }
         at = b;
     }
     return 0;
@@ -436,8 +519,8 @@ int64_t AddressSpace::msync(uint64_t addr, uint64_t length, int) {
     for (auto it = vmas_.lower_bound(page_down(addr)); it != vmas_.end() && it->first < end; ++it) {
         Vma& vma = it->second;
         if (!vma.file || !(vma.flags & MAP_SHARED_) || !(vma.prot & PROT_WRITE_)) continue;
-        for_each_run(std::max(vma.start, addr), std::min(vma.end, end), [&](uint64_t a, uint64_t b, bool is_committed, DWORD) {
-            if (is_committed) vma.file->pwrite_host(reinterpret_cast<const void*>(a), b - a, vma.offset + (a - vma.start));
+        pages::for_each_run(std::max(vma.start, addr), std::min(vma.end, end), [&](uint64_t a, uint64_t b, bool present) {
+            if (present) vma.file->pwrite_host(reinterpret_cast<const void*>(a), b - a, vma.offset + (a - vma.start));
         });
     }
     return 0;
@@ -446,7 +529,7 @@ int64_t AddressSpace::msync(uint64_t addr, uint64_t length, int) {
 int64_t AddressSpace::mincore(uint64_t addr, uint64_t length, uint8_t* out) {
     if (addr & (kPageSize - 1)) return -EINVAL_;
     uint64_t pages = page_up(length) / kPageSize;
-    for (uint64_t i = 0; i < pages; ++i) out[i] = committed(addr + i * kPageSize) ? 1 : 0;
+    for (uint64_t i = 0; i < pages; ++i) out[i] = pages::present(addr + i * kPageSize) ? 1 : 0;
     return 0;
 }
 
@@ -495,26 +578,17 @@ bool AddressSpace::handle_fault(uint64_t address, bool write, bool execute) {
         if (vma.prot == PROT_NONE_) return false;
         if (write && !(vma.prot & PROT_WRITE_)) return false;
         uint64_t page = page_down(address);
-        if (committed(page)) {
+        if (pages::present(page)) {
             g_syscall_counts[502].fetch_add(1, std::memory_order_relaxed);
             // Already there (another thread got here first). Retry only if the
             // page now permits the access; otherwise it is a genuine fault.
-            MEMORY_BASIC_INFORMATION info{};
-            VirtualQuery(reinterpret_cast<void*>(page), &info, sizeof info);
-            if (write) return info.Protect == PAGE_READWRITE;
-            return info.Protect == PAGE_READWRITE || info.Protect == PAGE_READONLY;
+            const pages::Access access = pages::access(page);
+            return access == pages::Access::Write || (!write && access == pages::Access::Read);
         }
         uint64_t start = std::max(vma.start, address & ~(kChunk - 1));
         uint64_t end = std::min(vma.end, (address & ~(kChunk - 1)) + kChunk);
-        if (vma.file) {
-            if (const int filled = fill_file(held, start, end)) return filled > 0;
-            continue;  // the mapping changed while its file was read
-        }
-        bool ok = true;
-        for_each_run(start, end, [&](uint64_t a, uint64_t b, bool is_committed, DWORD) {
-            if (!is_committed) ok = fill_locked(vma, a, b) && ok;
-        });
-        return ok;
+        if (const int filled = fill(held, start, end)) return filled > 0;
+        // The mapping changed while its file was read.
     }
 }
 
@@ -544,16 +618,6 @@ bool AddressSpace::any_exec(uint64_t addr, uint64_t len) const {
     return false;
 }
 
-// Reads one byte of every page; a first touch commits it through the fault handler.
-static bool touch_pages(uint64_t start, uint64_t end) {
-    __try {
-        for (uint64_t page = start; page < end; page += kPageSize) (void)*reinterpret_cast<const volatile uint8_t*>(page);
-        return true;
-    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-        return false;
-    }
-}
-
 bool AddressSpace::populate(uint64_t addr, uint64_t len) {
     if (!len) return true;
     addr = untag(addr);
@@ -568,7 +632,7 @@ bool AddressSpace::populate(uint64_t addr, uint64_t len) {
         // committing or releasing memory. As in read_complete, a fill that ran
         // meanwhile sends this to the locked path.
         const uint64_t before = fill_sequence_.load(std::memory_order_acquire);
-        if (!(before & 1) && touch_pages(start, end)) {
+        if (!(before & 1) && faults::touch(start, end, kPageSize)) {
             std::atomic_thread_fence(std::memory_order_acquire);
             if (fill_sequence_.load(std::memory_order_relaxed) == before) return true;
         }
@@ -585,7 +649,7 @@ bool AddressSpace::populate(uint64_t addr, uint64_t len) {
             if (it->second.end <= at) return false;
             uint64_t b = std::min(end, it->second.end);
             if (it->second.prot != PROT_NONE_)
-                for_each_run(at, b, [&](uint64_t, uint64_t, bool is_committed, DWORD) { complete = complete && is_committed; });
+                pages::for_each_run(at, b, [&](uint64_t, uint64_t, bool present) { complete = complete && present; });
             at = b;
         }
         if (complete) return true;
@@ -598,21 +662,17 @@ bool AddressSpace::populate(uint64_t addr, uint64_t len) {
         const Vma& vma = it->second;
         if (vma.end <= at) return false;
         uint64_t b = std::min(end, vma.end);
-        if (vma.prot != PROT_NONE_ && vma.file) {
+        if (vma.prot != PROT_NONE_) {
             // File content a chunk at a time, read without the lock.
             uint64_t hole = b;
-            for_each_run(at, b, [&](uint64_t x, uint64_t, bool is_committed, DWORD) {
-                if (!is_committed && hole == b) hole = x;
+            pages::for_each_run(at, b, [&](uint64_t x, uint64_t, bool present) {
+                if (!present && hole == b) hole = x;
             });
             if (hole != b) {
-                if (fill_file(held, hole, std::min(b, hole + kFileChunk)) < 0) return false;
+                if (fill(held, hole, vma.file ? std::min(b, hole + kFileChunk) : b) < 0) return false;
                 at = hole;  // look again: filled now, or the mapping changed
                 continue;
             }
-        } else if (vma.prot != PROT_NONE_) {
-            for_each_run(at, b, [&](uint64_t x, uint64_t y, bool is_committed, DWORD) {
-                if (!is_committed) fill_locked(vma, x, y);
-            });
         }
         at = b;
     }
@@ -627,6 +687,19 @@ bool AddressSpace::read_complete(uint64_t addr, void* out, size_t len) {
         if (fill_sequence_.load(std::memory_order_relaxed) == before) return true;
     }
     return populate(addr, len) && guest_read(addr, out, len);
+}
+
+bool AddressSpace::patch(uint64_t addr, const void* data, size_t len) {
+    std::unique_lock<std::shared_mutex> held(lock_);
+    const uint64_t start = page_down(addr), end = page_up(addr + len);
+    if (!owns_range(start, end)) return false;
+    for (uint64_t page = start; page < end; page += kPageSize)
+        if (!pages::present(page)) return false;
+    const pages::Access before = pages::access(start);
+    pages::protect(start, end, pages::Access::Write);
+    const bool ok = faults::copy(reinterpret_cast<void*>(addr), data, len);
+    pages::protect(start, end, before);
+    return ok;
 }
 
 std::string AddressSpace::maps_text() const {
@@ -665,43 +738,21 @@ bool guest_read(uint64_t addr, void* out, size_t len) {
     if (!len) return true;
     addr = untag(addr);
     if (addr < 0x10000) return false;
-    __try {
-        std::memcpy(out, reinterpret_cast<const void*>(addr), len);
-        return true;
-    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-        return false;
-    }
+    return faults::copy(out, reinterpret_cast<const void*>(addr), len);
 }
 
 bool guest_write(uint64_t addr, const void* data, size_t len) {
     if (!len) return true;
     addr = untag(addr);
     if (addr < 0x10000) return false;
-    __try {
-        std::memcpy(reinterpret_cast<void*>(addr), data, len);
-        return true;
-    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-        return false;
-    }
-}
-
-static bool guest_strlen(uint64_t addr, size_t max, size_t* out) {
-    __try {
-        const char* p = reinterpret_cast<const char*>(addr);
-        size_t n = 0;
-        while (n < max && p[n]) ++n;
-        *out = n;
-        return true;
-    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-        return false;
-    }
+    return faults::copy(reinterpret_cast<void*>(addr), data, len);
 }
 
 bool guest_string(uint64_t addr, std::string& out, size_t max) {
     addr = untag(addr);
     if (addr < 0x10000) return false;
     size_t n = 0;
-    if (!guest_strlen(addr, max, &n)) return false;
+    if (!faults::string_length(reinterpret_cast<const char*>(addr), max, &n)) return false;
     out.assign(reinterpret_cast<const char*>(addr), n);
     return true;
 }

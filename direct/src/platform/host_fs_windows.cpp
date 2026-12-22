@@ -1,0 +1,282 @@
+// host_fs.h on Windows.
+
+#include "host_fs.h"
+
+#include "../linux.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
+namespace axrb::os {
+using namespace linux_abi;
+
+namespace {
+
+int64_t errno_from_win32(DWORD error) {
+    switch (error) {
+        case ERROR_FILE_NOT_FOUND:
+        case ERROR_PATH_NOT_FOUND:
+        case ERROR_INVALID_NAME:
+        case ERROR_BAD_PATHNAME:
+        case ERROR_INVALID_DRIVE: return -ENOENT_;
+        case ERROR_ACCESS_DENIED:
+        case ERROR_SHARING_VIOLATION:
+        case ERROR_LOCK_VIOLATION: return -EACCES_;
+        case ERROR_FILE_EXISTS:
+        case ERROR_ALREADY_EXISTS: return -EEXIST_;
+        case ERROR_DIR_NOT_EMPTY: return -ENOTEMPTY_;
+        case ERROR_DIRECTORY: return -ENOTDIR_;
+        case ERROR_DISK_FULL:
+        case ERROR_HANDLE_DISK_FULL: return -ENOSPC_;
+        case ERROR_INVALID_HANDLE: return -EBADF_;
+        case ERROR_NOT_ENOUGH_MEMORY:
+        case ERROR_OUTOFMEMORY: return -ENOMEM_;
+        case ERROR_FILENAME_EXCED_RANGE: return -ENAMETOOLONG_;
+        case ERROR_NOT_SAME_DEVICE: return -EXDEV_;
+        case ERROR_WRITE_PROTECT: return -EROFS_;
+        case ERROR_NOACCESS: return -EFAULT_;
+        case ERROR_BROKEN_PIPE: return -EPIPE_;
+        default: return -EIO_;
+    }
+}
+
+int64_t unix_ns(const FILETIME& ft) {
+    const uint64_t t = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    return static_cast<int64_t>((t - 116444736000000000ull) * 100);
+}
+
+uint64_t join(DWORD high, DWORD low) { return (static_cast<uint64_t>(high) << 32) | low; }
+
+constexpr DWORD kShareAll = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+// Regular files are opened for overlapped I/O: Windows serializes every
+// read and write on a synchronous handle, and engines read one package file
+// from several threads at once. Each call still waits for its own transfer.
+int64_t transfer(HANDLE handle, bool write, void* buf, uint64_t len, uint64_t offset) {
+    struct Event {
+        HANDLE handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        ~Event() { if (handle) CloseHandle(handle); }
+    };
+    thread_local Event event;
+    uint64_t done = 0;
+    while (done < len) {
+        OVERLAPPED ov{};
+        uint64_t at = offset + done;
+        ov.Offset = static_cast<DWORD>(at);
+        ov.OffsetHigh = static_cast<DWORD>(at >> 32);
+        ov.hEvent = event.handle;
+        DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(len - done, 64ull << 20)), moved = 0;
+        uint8_t* data = static_cast<uint8_t*>(buf) + done;
+        BOOL ok = write ? WriteFile(handle, data, chunk, nullptr, &ov) : ReadFile(handle, data, chunk, nullptr, &ov);
+        if (ok || GetLastError() == ERROR_IO_PENDING) ok = GetOverlappedResult(handle, &ov, &moved, TRUE);
+        if (!ok) {
+            DWORD error = GetLastError();
+            if (!write && error == ERROR_HANDLE_EOF) break;
+            return done ? static_cast<int64_t>(done) : errno_from_win32(error);
+        }
+        done += moved;
+        if (write ? !moved : moved < chunk) break;
+    }
+    return static_cast<int64_t>(done);
+}
+
+}  // namespace
+
+int64_t last_errno() { return errno_from_win32(GetLastError()); }
+
+int64_t file_open(const std::wstring& path, const OpenHow& how, File& out) {
+    DWORD desired = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    if (how.read) desired |= GENERIC_READ;
+    if (how.write) desired |= GENERIC_WRITE;
+    DWORD disposition = OPEN_EXISTING;
+    if (how.create) disposition = how.exclusive ? CREATE_NEW : OPEN_ALWAYS;
+    else if (how.truncate && how.write) disposition = TRUNCATE_EXISTING;
+    out = CreateFileW(path.c_str(), desired, kShareAll, nullptr, disposition,
+                      FILE_ATTRIBUTE_NORMAL | (how.directory ? FILE_FLAG_BACKUP_SEMANTICS : FILE_FLAG_OVERLAPPED), nullptr);
+    if (out == INVALID_HANDLE_VALUE) return last_errno();
+    if (how.create && how.truncate && how.write) file_resize(out, 0);
+    return 0;
+}
+
+void file_close(File file) { CloseHandle(file); }
+int64_t file_read(File file, void* buffer, uint64_t bytes, uint64_t offset) { return transfer(file, false, buffer, bytes, offset); }
+int64_t file_write(File file, const void* buffer, uint64_t bytes, uint64_t offset) {
+    return transfer(file, true, const_cast<void*>(buffer), bytes, offset);
+}
+
+int64_t file_size(File file) {
+    LARGE_INTEGER size{};
+    GetFileSizeEx(file, &size);
+    return size.QuadPart;
+}
+
+int64_t file_resize(File file, uint64_t bytes) {
+    FILE_END_OF_FILE_INFO info{};
+    info.EndOfFile.QuadPart = static_cast<LONGLONG>(bytes);
+    return SetFileInformationByHandle(file, FileEndOfFileInfo, &info, sizeof info) ? 0 : last_errno();
+}
+
+void file_sync(File file) { FlushFileBuffers(file); }
+
+int64_t file_info(File file, FileInfo& out) {
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(file, &info)) return last_errno();
+    out = {(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0, join(info.nFileSizeHigh, info.nFileSizeLow), info.nNumberOfLinks,
+           unix_ns(info.ftLastWriteTime), unix_ns(info.ftLastAccessTime), unix_ns(info.ftCreationTime)};
+    return 0;
+}
+
+int64_t file_temporary(File& out, std::wstring& path) {
+    wchar_t name[MAX_PATH];
+    GetTempFileNameW(temporary_directory().c_str(), L"amf", 0, name);
+    out = CreateFileW(name, GENERIC_READ | GENERIC_WRITE | DELETE, kShareAll, nullptr, CREATE_ALWAYS,
+                      FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OVERLAPPED, nullptr);
+    if (out == INVALID_HANDLE_VALUE) return -ENOMEM_;
+    path = name;
+    return 0;
+}
+
+int64_t path_info(const std::wstring& path, FileInfo& out) {
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) return last_errno();
+    const bool directory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    out = {directory, join(data.nFileSizeHigh, data.nFileSizeLow), directory ? 2u : 1u, unix_ns(data.ftLastWriteTime),
+           unix_ns(data.ftLastAccessTime), unix_ns(data.ftCreationTime)};
+    return 0;
+}
+
+bool path_exists(const std::wstring& path, bool* directory) {
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) return false;
+    if (directory) *directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    return true;
+}
+
+int64_t remove_file(const std::wstring& path) {
+    // POSIX semantics: the name goes away now, open handles keep working.
+    HANDLE h = CreateFileW(path.c_str(), DELETE, kShareAll, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return last_errno();
+    FILE_DISPOSITION_INFO_EX info{FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS |
+                                  FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE};
+    BOOL ok = SetFileInformationByHandle(h, FileDispositionInfoEx, &info, sizeof info);
+    if (!ok) {
+        FILE_DISPOSITION_INFO legacy{TRUE};
+        ok = SetFileInformationByHandle(h, FileDispositionInfo, &legacy, sizeof legacy);
+    }
+    const DWORD error = GetLastError();
+    CloseHandle(h);
+    return ok ? 0 : errno_from_win32(error);
+}
+
+int64_t remove_empty_directory(const std::wstring& path) { return RemoveDirectoryW(path.c_str()) ? 0 : last_errno(); }
+
+int64_t rename_path(const std::wstring& from, const std::wstring& to, bool replace) {
+    HANDLE h = CreateFileW(from.c_str(), DELETE | SYNCHRONIZE, kShareAll, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return last_errno();
+    std::vector<uint8_t> buffer(sizeof(FILE_RENAME_INFO) + to.size() * sizeof(wchar_t) + 16);
+    auto* info = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
+    info->Flags = FILE_RENAME_FLAG_POSIX_SEMANTICS | (replace ? FILE_RENAME_FLAG_REPLACE_IF_EXISTS : 0);
+    info->RootDirectory = nullptr;
+    info->FileNameLength = static_cast<DWORD>(to.size() * sizeof(wchar_t));
+    std::memcpy(info->FileName, to.data(), info->FileNameLength);
+    const BOOL ok = SetFileInformationByHandle(h, FileRenameInfoEx, info, static_cast<DWORD>(buffer.size()));
+    const DWORD error = GetLastError();
+    CloseHandle(h);
+    if (ok || MoveFileExW(from.c_str(), to.c_str(), replace ? MOVEFILE_REPLACE_EXISTING : 0)) return 0;
+    return errno_from_win32(error);
+}
+
+int64_t make_directory(const std::wstring& path) { return CreateDirectoryW(path.c_str(), nullptr) ? 0 : last_errno(); }
+
+// The rename is by the handle that wrote the file, which nothing else can open
+// meanwhile (a virus scanner would).
+bool write_file_atomically(const std::wstring& temp, const std::wstring& target, const void* data, size_t size) {
+    HANDLE h = CreateFileW(temp.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool ok = true;
+    for (size_t done = 0; ok && done < size;) {
+        DWORD written = 0;
+        ok = WriteFile(h, static_cast<const char*>(data) + done, static_cast<DWORD>(std::min<size_t>(size - done, 64u << 20)),
+                       &written, nullptr) && written;
+        done += written;
+    }
+    ok = ok && FlushFileBuffers(h);
+    if (ok) {
+        const size_t name_bytes = target.size() * sizeof(wchar_t);
+        std::vector<char> buffer(sizeof(FILE_RENAME_INFO) + name_bytes);
+        auto* info = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
+        info->ReplaceIfExists = TRUE;
+        info->FileNameLength = static_cast<DWORD>(name_bytes);
+        std::memcpy(info->FileName, target.data(), name_bytes);
+        ok = SetFileInformationByHandle(h, FileRenameInfo, info, static_cast<DWORD>(buffer.size())) != 0;
+    }
+    CloseHandle(h);
+    if (!ok) DeleteFileW(temp.c_str());
+    return ok;
+}
+
+bool read_file(const std::wstring& path, uint64_t limit, std::string& out) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    bool ok = GetFileSizeEx(h, &size) && static_cast<uint64_t>(size.QuadPart) <= limit;
+    if (ok) {
+        out.resize(static_cast<size_t>(size.QuadPart));
+        size_t done = 0;
+        while (ok && done < out.size()) {
+            DWORD got = 0;
+            ok = ReadFile(h, out.data() + done, static_cast<DWORD>(std::min<size_t>(out.size() - done, 64u << 20)), &got, nullptr) && got;
+            done += got;
+        }
+    }
+    CloseHandle(h);
+    return ok;
+}
+
+void make_directories(const std::wstring& path) {
+    // CreateDirectory on each component; existing ones are fine.
+    for (size_t at = path.find(L'\\', 3);; at = path.find(L'\\', at + 1)) {
+        CreateDirectoryW(path.substr(0, at).c_str(), nullptr);
+        if (at == std::wstring::npos) break;
+    }
+}
+
+void list_directory(const std::wstring& path, const std::function<void(const std::wstring&, bool)>& each) {
+    WIN32_FIND_DATAW found{};
+    const std::wstring pattern = path + (path.back() == L'\\' ? L"*" : L"\\*");
+    HANDLE search = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &found, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (search == INVALID_HANDLE_VALUE) return;
+    do {
+        const std::wstring name = found.cFileName;
+        if (name != L"." && name != L"..") each(name, (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    } while (FindNextFileW(search, &found));
+    FindClose(search);
+}
+
+DiskSpace disk_space() {
+    ULARGE_INTEGER available{}, total{}, free{};
+    GetDiskFreeSpaceExW(nullptr, &available, &total, &free);
+    return {total.QuadPart, free.QuadPart, available.QuadPart};
+}
+
+std::wstring full_path(const std::wstring& path) {
+    wchar_t full[MAX_PATH * 4];
+    const DWORD n = GetFullPathNameW(path.c_str(), static_cast<DWORD>(std::size(full)), full, nullptr);
+    return n && n < std::size(full) ? std::wstring(full, n) : path;
+}
+
+std::wstring temporary_directory() {
+    wchar_t dir[MAX_PATH + 1]{};
+    GetTempPathW(MAX_PATH + 1, dir);
+    return dir;
+}
+
+std::FILE* open_stdio(const std::wstring& path, const char* mode) {
+    return _wfopen(path.c_str(), std::wstring(mode, mode + std::strlen(mode)).c_str());
+}
+
+}  // namespace axrb::os

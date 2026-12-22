@@ -564,6 +564,13 @@ void art_media_init() {
         }
         call.ret(0);
     });
+    // Size of the newest frame of a surface: width | height << 32, 0 before the first.
+    register_named_function("art.media_frame_size", [](HostCall& call) {
+        auto slot = find_slot(call.x(0));
+        if (!slot) return call.ret(0);
+        std::lock_guard guard(slot->lock);
+        call.ret(slot->rgba.empty() ? 0 : uint64_t(slot->width) | uint64_t(slot->height) << 32);
+    });
     register_named_function("art.media_frame", [](HostCall& call) {
         auto slot = find_slot(call.x(0));
         uint64_t seen = call.x(4);

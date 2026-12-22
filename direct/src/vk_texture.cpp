@@ -5,15 +5,16 @@
 #include "vk_texture.h"
 
 #include "log.h"
+#include "vk_cache.h"
 #include "props.h"
 
 #include "texture/astc_substitution.h"
 
-#include <windows.h>
-
+#include <atomic>
 #include <cstdarg>
 #include <cstring>
 #include <map>
+#include <algorithm>
 #include <memory>
 #include <shared_mutex>
 #include <string>
@@ -57,30 +58,37 @@ struct Device {
 
 std::shared_mutex g_lock;
 std::map<void*, Device> g_devices;
+// Changes (under g_lock) with every change of g_devices; never 0.
+std::atomic<uint64_t> g_devices_generation{1};
 
-std::shared_ptr<const DeviceCalls> calls_for(const void* handle) {
+// The substitution's calls of the device a dispatchable handle (device, queue,
+// command buffer) belongs to; nullptr for a device without substitution.
+//
+// Every overridden command asks, on every render thread, so the answer is
+// remembered per thread until the set of devices changes: no lock and no
+// reference count shared between threads. The thread's reference keeps the
+// calls alive; a caller's pointer stays valid as long as Vulkan lets it use
+// the handle at all (a device is not destroyed while its objects are in use).
+const DeviceCalls* calls_for(const void* handle) {
+    void* const k = key(handle);
+    thread_local vkcache::GenerationCache<void*, std::shared_ptr<const DeviceCalls>> last;
+    if (last.hit(g_devices_generation.load(std::memory_order_acquire), k)) return last.value.get();
     std::shared_lock lock(g_lock);
-    auto it = g_devices.find(key(handle));
-    return it == g_devices.end() ? nullptr : it->second.calls;
+    auto it = g_devices.find(k);
+    last.set(g_devices_generation.load(std::memory_order_relaxed), k, it == g_devices.end() ? nullptr : it->second.calls);
+    return last.value.get();
 }
 
 // Loader entry points (trampolines, valid for every device), resolved once per
-// name: used when a device has no substitution, and for physical devices.
-std::shared_mutex g_resolved_lock;
-std::map<std::string, PFN_vkVoidFunction> g_resolved;
+// call site: used when a device has no substitution, and for physical devices.
+// `name` must be a string literal (the cache is keyed by its address).
+vkcache::LiteralCache<512> g_resolved;
 
 template <typename F>
 F host(const char* name) {
-    {
-        std::shared_lock lock(g_resolved_lock);
-        auto it = g_resolved.find(name);
-        if (it != g_resolved.end()) return reinterpret_cast<F>(it->second);
-    }
+    if (void* cached = g_resolved.find(name)) return reinterpret_cast<F>(cached);
     PFN_vkVoidFunction fn = g_lookup(VK_NULL_HANDLE, name);
-    if (fn) {
-        std::unique_lock lock(g_resolved_lock);
-        g_resolved[name] = fn;
-    }
+    if (fn) g_resolved.insert(name, reinterpret_cast<void*>(fn));
     return reinterpret_cast<F>(fn);
 }
 
@@ -111,6 +119,28 @@ bool target_format(VkFormat format, VkFormat* target) {
     bool srgb = false;
     texture::Codec codec = texture::Codec::None;
     return texture::compressed_format(format, bw, bh, srgb, codec, *target);
+}
+
+// Whether the device reads ASTC and ETC2 itself, as Apple Silicon does:
+// nothing is substituted then. Desktop drivers that say so on Windows are
+// not relied on.
+bool native_formats(VkPhysicalDevice device) {
+#ifdef __APPLE__
+    static std::mutex lock;
+    static std::map<VkPhysicalDevice, bool> known;
+    std::lock_guard held(lock);
+    auto [it, added] = known.try_emplace(device, false);
+    if (added) {
+        VkPhysicalDeviceFeatures features{};
+        global<PFN_vkGetPhysicalDeviceFeatures>("vkGetPhysicalDeviceFeatures")(device, &features);
+        it->second = features.textureCompressionASTC_LDR && features.textureCompressionETC2;
+        if (it->second) LOGI("vulkan", "the GPU reads ASTC and ETC2 textures itself");
+    }
+    return it->second;
+#else
+    (void)device;
+    return false;
+#endif
 }
 
 // --- physical-device queries --------------------------------------------------------------
@@ -149,7 +179,7 @@ uint64_t GetPhysicalDeviceFormatProperties(const uint64_t* a) {
     auto pd = a_<VkPhysicalDevice>(a[0]);
     auto format = static_cast<VkFormat>(a[1]);
     VkFormat target;
-    const bool substituted = target_format(format, &target);
+    const bool substituted = !native_formats(pd) && target_format(format, &target);
     if (substituted) format = target;
     global<PFN_vkGetPhysicalDeviceFormatProperties>("vkGetPhysicalDeviceFormatProperties")(
         pd, format, a_<VkFormatProperties*>(a[2]));
@@ -165,7 +195,7 @@ uint64_t format_properties2(const uint64_t* a, const char* name) {
     auto pd = a_<VkPhysicalDevice>(a[0]);
     auto format = static_cast<VkFormat>(a[1]);
     VkFormat target;
-    const bool substituted = target_format(format, &target);
+    const bool substituted = !native_formats(pd) && target_format(format, &target);
     if (substituted) format = target;
     auto next = global<PFN_vkGetPhysicalDeviceFormatProperties2>(name);
     if (!next) next = global<PFN_vkGetPhysicalDeviceFormatProperties2>("vkGetPhysicalDeviceFormatProperties2");
@@ -195,7 +225,7 @@ uint64_t GetPhysicalDeviceImageFormatProperties(const uint64_t* a) {
     auto tiling = static_cast<VkImageTiling>(a[3]);
     auto usage = static_cast<VkImageUsageFlags>(a[4]);
     VkFormat target;
-    if (target_format(format, &target)) {
+    if (!native_formats(a_<VkPhysicalDevice>(a[0])) && target_format(format, &target)) {
         if (a[2] != VK_IMAGE_TYPE_2D && a[2] != VK_IMAGE_TYPE_3D)
             return r_(VK_ERROR_FORMAT_NOT_SUPPORTED);
         if (tiling == VK_IMAGE_TILING_LINEAR) {
@@ -214,7 +244,7 @@ uint64_t GetPhysicalDeviceImageFormatProperties(const uint64_t* a) {
 uint64_t image_format_properties2(const uint64_t* a, const char* name) {
     auto info = *a_<const VkPhysicalDeviceImageFormatInfo2*>(a[1]);
     VkFormat target;
-    if (target_format(info.format, &target)) {
+    if (!native_formats(a_<VkPhysicalDevice>(a[0])) && target_format(info.format, &target)) {
         if (info.type != VK_IMAGE_TYPE_2D && info.type != VK_IMAGE_TYPE_3D)
             return r_(VK_ERROR_FORMAT_NOT_SUPPORTED);
         if (info.tiling == VK_IMAGE_TILING_LINEAR) {
@@ -258,6 +288,7 @@ uint64_t DestroyDevice(const uint64_t* a) {
         images().remove_device(device);
         std::unique_lock lock(g_lock);
         g_devices.erase(key(device));
+        g_devices_generation.fetch_add(1, std::memory_order_release);
     }
     host<PFN_vkDestroyDevice>("vkDestroyDevice")(device, nullptr);
     return 0;
@@ -302,7 +333,7 @@ uint64_t CreateImageView(const uint64_t* a) {
 uint64_t device_image_memory_requirements(const uint64_t* a, const char* name) {
     const auto* info = a_<const VkDeviceImageMemoryRequirements*>(a[1]);
     VkFormat target;
-    if (!target_format(info->pCreateInfo->format, &target)) {
+    if (!calls_for(a_<VkDevice>(a[0])) || !target_format(info->pCreateInfo->format, &target)) {
         host<PFN_vkGetDeviceImageMemoryRequirements>(name)(
             a_<VkDevice>(a[0]), info, a_<VkMemoryRequirements2*>(a[2]));
         return 0;
@@ -530,17 +561,30 @@ uint64_t QueueSubmit(const uint64_t* a) {
     if (!c) return r_(next(queue, count, submits, fence));
     for (uint32_t i = 0; i < count; ++i) images().before_submit(submits[i].commandBufferCount, submits[i].pCommandBuffers);
     if (!c->computeFamilies) return r_(next(queue, count, submits, fence));
+    // GPU transcode commands go in front of the command buffer that uses their
+    // images. Almost every submit has none: nothing is allocated for those.
     std::vector<VkSubmitInfo> modified;
-    std::vector<std::vector<VkCommandBuffer>> lists(count);
+    std::vector<std::vector<VkCommandBuffer>> lists;
+    std::vector<VkCommandBuffer> extra;
     for (uint32_t i = 0; i < count; ++i) {
+        std::vector<VkCommandBuffer>* list = nullptr;
+        const VkCommandBuffer* buffers = submits[i].pCommandBuffers;
         for (uint32_t j = 0; j < submits[i].commandBufferCount; ++j) {
-            images().gpu_commands(submits[i].pCommandBuffers[j], lists[i]);
-            lists[i].push_back(submits[i].pCommandBuffers[j]);
+            extra.clear();
+            images().gpu_commands(buffers[j], extra);
+            if (!list) {
+                if (extra.empty()) continue;
+                if (lists.empty()) lists.resize(count);
+                list = &lists[i];
+                list->assign(buffers, buffers + j);
+            }
+            list->insert(list->end(), extra.begin(), extra.end());
+            list->push_back(buffers[j]);
         }
-        if (lists[i].size() != submits[i].commandBufferCount) {
+        if (list) {
             if (modified.empty()) modified.assign(submits, submits + count);
-            modified[i].commandBufferCount = static_cast<uint32_t>(lists[i].size());
-            modified[i].pCommandBuffers = lists[i].data();
+            modified[i].commandBufferCount = static_cast<uint32_t>(list->size());
+            modified[i].pCommandBuffers = list->data();
         }
     }
     return r_(next(queue, count, modified.empty() ? submits : modified.data(), fence));
@@ -554,32 +598,50 @@ uint64_t queue_submit2(const uint64_t* a, const char* name) {
     auto c = calls_for(queue);
     auto next = host<PFN_vkQueueSubmit2>(name);
     if (!c) return r_(next(queue, count, submits, fence));
-    for (uint32_t i = 0; i < count; ++i) {
-        std::vector<VkCommandBuffer> buffers;
-        for (uint32_t j = 0; j < submits[i].commandBufferInfoCount; ++j)
-            buffers.push_back(submits[i].pCommandBufferInfos[j].commandBuffer);
-        images().before_submit(static_cast<uint32_t>(buffers.size()), buffers.data());
+    {
+        VkCommandBuffer few[32];
+        std::vector<VkCommandBuffer> many;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t n = submits[i].commandBufferInfoCount;
+            VkCommandBuffer* buffers = few;
+            if (n > sizeof few / sizeof few[0]) {
+                many.resize(n);
+                buffers = many.data();
+            }
+            for (uint32_t j = 0; j < n; ++j) buffers[j] = submits[i].pCommandBufferInfos[j].commandBuffer;
+            images().before_submit(n, buffers);
+        }
     }
     if (!c->computeFamilies) return r_(next(queue, count, submits, fence));
+    // As in QueueSubmit: nothing is allocated for a submit without GPU transcodes.
     std::vector<VkSubmitInfo2> modified;
-    std::vector<std::vector<VkCommandBufferSubmitInfo>> lists(count);
+    std::vector<std::vector<VkCommandBufferSubmitInfo>> lists;
+    std::vector<VkCommandBuffer> extra;
     for (uint32_t i = 0; i < count; ++i) {
+        std::vector<VkCommandBufferSubmitInfo>* list = nullptr;
+        const VkCommandBufferSubmitInfo* infos = submits[i].pCommandBufferInfos;
         for (uint32_t j = 0; j < submits[i].commandBufferInfoCount; ++j) {
-            const auto& original = submits[i].pCommandBufferInfos[j];
-            std::vector<VkCommandBuffer> extra;
+            const auto& original = infos[j];
+            extra.clear();
             images().gpu_commands(original.commandBuffer, extra);
+            if (!list) {
+                if (extra.empty()) continue;
+                if (lists.empty()) lists.resize(count);
+                list = &lists[i];
+                list->assign(infos, infos + j);
+            }
             for (auto command : extra) {
                 VkCommandBufferSubmitInfo item{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
                 item.commandBuffer = command;
                 item.deviceMask = original.deviceMask;
-                lists[i].push_back(item);
+                list->push_back(item);
             }
-            lists[i].push_back(original);
+            list->push_back(original);
         }
-        if (lists[i].size() != submits[i].commandBufferInfoCount) {
+        if (list) {
             if (modified.empty()) modified.assign(submits, submits + count);
-            modified[i].commandBufferInfoCount = static_cast<uint32_t>(lists[i].size());
-            modified[i].pCommandBufferInfos = lists[i].data();
+            modified[i].commandBufferInfoCount = static_cast<uint32_t>(list->size());
+            modified[i].pCommandBufferInfos = list->data();
         }
     }
     return r_(next(queue, count, modified.empty() ? submits : modified.data(), fence));
@@ -653,7 +715,7 @@ void prepare_device(VkInstance instance, VkPhysicalDevice physical, VkDeviceCrea
     if (!enabled()) return;
     VkPhysicalDeviceFeatures supported{};
     reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(g_lookup(instance, "vkGetPhysicalDeviceFeatures"))(physical, &supported);
-    if (!supported.textureCompressionBC) return;
+    if (!supported.textureCompressionBC || native_formats(physical)) return;
     state.active = true;
     for (auto* node = static_cast<const VkBaseInStructure*>(info.pNext); node; node = node->pNext)
         if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
@@ -733,6 +795,7 @@ void finish_device(VkInstance instance, VkPhysicalDevice physical, const VkDevic
     {
         std::unique_lock lock(g_lock);
         g_devices[key(device)] = {device, shared};
+        g_devices_generation.fetch_add(1, std::memory_order_release);
     }
     images().add_device(calls);
 }

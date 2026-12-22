@@ -21,6 +21,7 @@ final class HostWindow {
                 View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY));
         decor.layout(0, 0, 1920, 1080);
         attachSurfaces(decor);
+        attachTakenSurface(activity.getWindow());
         decor.getViewTreeObserver().dispatchOnGlobalLayout();
         activity.onWindowFocusChanged(true);
         decor.dispatchWindowFocusChanged(true);
@@ -44,6 +45,48 @@ final class HostWindow {
         }
         if (view instanceof ViewGroup) for (int i = 0; i < ((ViewGroup) view).getChildCount(); ++i)
             inspect(((ViewGroup) view).getChildAt(i));
+    }
+
+    /** Window.takeSurface (NativeActivity): the window's own surface. */
+    private void attachTakenSurface(Window window) throws Exception {
+        SurfaceHolder.Callback2 callback;
+        try { callback = (SurfaceHolder.Callback2) Reflect.field(window, "mTakeSurfaceCallback"); }
+        catch (NoSuchFieldException absent) { return; }
+        if (callback == null || !attached.add(window.getDecorView())) return;
+        SurfaceTexture texture = new SurfaceTexture(false);
+        texture.setDefaultBufferSize(1920, 1080);
+        textures.add(texture);
+        Surface surface = new Surface(texture);
+        long nativeWindow = registerSurface(surface, 1920, 1080);
+        if (nativeWindow == 0) throw new IllegalStateException("Cannot bridge Android surface");
+        windows.add(nativeWindow);
+        SurfaceHolder holder = new TakenHolder(surface, 1920, 1080);
+        callback.surfaceCreated(holder);
+        callback.surfaceChanged(holder, PixelFormat.RGBA_8888, 1920, 1080);
+        callback.surfaceRedrawNeededAsync(holder, () -> {});
+    }
+
+    /** The holder ViewRootImpl gives a window's taken-surface callback. */
+    private static final class TakenHolder implements SurfaceHolder {
+        private final Surface surface;
+        private final android.graphics.Rect frame;
+        TakenHolder(Surface surface, int width, int height) {
+            this.surface = surface;
+            frame = new android.graphics.Rect(0, 0, width, height);
+        }
+        @Override public void addCallback(Callback callback) {}
+        @Override public void removeCallback(Callback callback) {}
+        @Override public boolean isCreating() { return false; }
+        @Override public void setType(int type) {}
+        @Override public void setFixedSize(int width, int height) {}
+        @Override public void setSizeFromLayout() {}
+        @Override public void setFormat(int format) {}
+        @Override public void setKeepScreenOn(boolean screenOn) {}
+        @Override public android.graphics.Canvas lockCanvas() { return null; }
+        @Override public android.graphics.Canvas lockCanvas(android.graphics.Rect dirty) { return null; }
+        @Override public void unlockCanvasAndPost(android.graphics.Canvas canvas) {}
+        @Override public android.graphics.Rect getSurfaceFrame() { return frame; }
+        @Override public Surface getSurface() { return surface; }
     }
 
     private void attachSurfaces(View view) throws Exception {

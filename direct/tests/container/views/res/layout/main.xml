@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent"
+    android:layout_height="match_parent" android:orientation="vertical" android:background="#ffffffff">
+    <TextView android:id="@+id/greeting" android:layout_width="match_parent" android:layout_height="60dp"
+        android:text="@string/greeting" android:textSize="24sp" android:textColor="#ff000000"/>
+    <View android:id="@+id/panel" android:layout_width="100dp" android:layout_height="100dp" android:background="@color/panel"/>
+    <Button android:id="@+id/count" android:layout_width="200dp" android:layout_height="60dp" android:text="Count"/>
+    <EditText android:id="@+id/edit" android:layout_width="300dp" android:layout_height="60dp" android:singleLine="true"/>
+    <CheckBox android:id="@+id/check" android:layout_width="200dp" android:layout_height="40dp" android:text="Option"/>
+    <Button android:id="@+id/next" android:layout_width="200dp" android:layout_height="60dp" android:text="Next"/>
+    <ScrollView android:id="@+id/scroll" android:layout_width="300dp" android:layout_height="100dp">
+        <TextView android:id="@+id/long_text" android:layout_width="match_parent" android:layout_height="1000dp"
+            android:background="#ffe0e0e0"/>
+    </ScrollView>
+</LinearLayout>

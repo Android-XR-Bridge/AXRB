@@ -2,9 +2,8 @@
 
 #include "kernel.h"
 #include "linux.h"
+#include "platform/host_fs.h"
 #include "vfs.h"
-
-#include <windows.h>
 
 #include <atomic>
 #include <cstdint>
@@ -45,8 +44,6 @@ public:
     virtual uint32_t poll_mask() { return linux_abi::POLLIN_ | linux_abi::POLLOUT_; }
     // Where to register to be woken when readiness may change (null: never changes).
     virtual WaitQueue* wait_queue() { return nullptr; }
-    // A Windows event signalled on readiness change, for sockets.
-    virtual HANDLE readiness_event() { return nullptr; }
 
     // Host-level access for mmap.
     virtual int64_t pread_host(void* buf, uint64_t len, uint64_t offset);
@@ -76,7 +73,7 @@ protected:
 // A host file (or directory) reached through a mount.
 class HostFile : public OpenFile {
 public:
-    HostFile(HANDLE handle, std::wstring host_path, bool directory, bool read_only);
+    HostFile(os::File handle, std::wstring host_path, bool directory, bool read_only);
     ~HostFile() override;
     int64_t read(GuestThread& t, uint64_t buf, uint64_t len) override;
     int64_t write(GuestThread& t, uint64_t buf, uint64_t len) override;
@@ -91,12 +88,14 @@ public:
     int64_t pread_host(void* buf, uint64_t len, uint64_t offset) override;
     int64_t pwrite_host(const void* buf, uint64_t len, uint64_t offset) override;
     bool mappable() const override { return !directory_; }
-    HANDLE handle() const { return handle_; }
+    os::File handle() const { return handle_; }
     const std::wstring& host_path() const { return host_path_; }
+    bool read_only() const { return read_only_; }
+    int64_t position() const { return position_; }
 
 private:
     void load_directory();
-    HANDLE handle_;
+    os::File handle_;
     std::wstring host_path_;
     bool directory_;
     bool read_only_;
@@ -275,8 +274,6 @@ int64_t open_path(GuestThread& t, const std::string& path, uint32_t flags, uint3
 // Resolves a path argument relative to a directory descriptor.
 int64_t path_at(int dirfd, uint64_t path_addr, std::string& out, bool allow_empty = false);
 int64_t stat_path(const std::string& path, bool follow, linux_abi::kstat& st);
-void fill_stat_from_attributes(linux_abi::kstat& st, const WIN32_FILE_ATTRIBUTE_DATA& data, const std::string& key);
-int64_t errno_from_win32(DWORD error);
 uint64_t inode_for(const std::string& key);
 
 }  // namespace axrb

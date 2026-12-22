@@ -4,8 +4,8 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { activeStatuses, bytes, call, Cover, IconButton, InstallProgress } from './common';
+import { GameDownload } from './game-download';
 
 const acNexusPackage = 'com.Ubisoft.ACNexusVR';
 const acNexusPatches = {
@@ -16,15 +16,19 @@ const acNexusPatches = {
 export function GameDetails({ game, state, local, onClose, run, pending, setPage, notify }) {
   const returnFocus = useRef(document.activeElement);
   const [extra, setExtra] = useState(null);
-  const [build, setBuild] = useState('');
+  const [choosingDownload, setChoosingDownload] = useState(false);
   const busy = state.busy || pending.has(`game-${game.id}`);
   const activeJob = state.jobs.find(j => j.gameId === game.id && activeStatuses.includes(j.status));
   const running = state.running === game.id;
+  // The Linux build installs games into Waydroid and plays them there.
+  // Linux (Waydroid) and the Steam Frame (Lepton) install games and play them there.
+  const linux = state.platform === 'linux' || state.platform === 'frame';
+  const frame = state.platform === 'frame';
   // Without the emulator's setup, direct mode is the only way to play.
-  const directOnly = Boolean(state.setup?.directOnly || state.build?.emulatorEnabled === false);
+  const directOnly = !linux && Boolean(state.setup?.directOnly || state.build?.emulatorEnabled === false);
   const installed = game.installed && !directOnly;
   const operate = fn => run(`game-${game.id}`, fn);
-  const download = () => operate(async () => { await call('download', game.id, build || undefined); onClose(); setPage('downloads'); });
+  const download = (build, optional) => operate(async () => { await call('download', game.id, build || undefined, optional); onClose(); setPage('downloads'); });
   const install = () => operate(async () => { await call('install', game.id); notify('Installed'); });
   const patch = selected => operate(async () => {
     const result = await call('patch', game.id, selected);
@@ -49,7 +53,6 @@ export function GameDetails({ game, state, local, onClose, run, pending, setPage
     const result = await call(kind, game.id);
     if (kind === 'permissions') { setExtra({ kind, ...result }); return; }
     setExtra({ kind, items: result });
-    if (kind === 'builds') setBuild(result[0]?.id || '');
   });
   const setPermission = async (name, granted) => {
     try { setExtra({ kind: 'permissions', ...await call('setPermission', game.id, name, granted) }); }
@@ -61,7 +64,9 @@ export function GameDetails({ game, state, local, onClose, run, pending, setPage
   return <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
     <DialogContent id="details" aria-describedby={undefined} onCloseAutoFocus={event => { event.preventDefault(); if (returnFocus.current?.isConnected) returnFocus.current.focus(); }} className="max-h-[85vh] gap-0 overflow-y-auto p-0 sm:max-w-[520px]">
       <div className="px-6 pt-6 pr-14"><DialogTitle className="leading-snug">{game.name}</DialogTitle>{game.version && <div className="mt-1 text-xs text-muted-foreground">{game.version}</div>}</div>
-      {installed && <p className="mx-6 mt-3 text-xs text-muted-foreground">Play checks the version installed in Android.{game.apk && ' Patching checks the local APK separately.'}</p>}
+      {installed && !linux && <p className="mx-6 mt-3 text-xs text-muted-foreground">Play checks the version installed in Android.{game.apk && ' Patching checks the local APK separately.'}</p>}
+      {linux && game.apk && <p className="mx-6 mt-3 text-xs text-muted-foreground" data-waydroid-hint>{frame ? (game.framePatched ? 'Installed for Lepton and added to your Steam library. Play installs the current APK first if it changed since the last install.' : 'Install patches the APK with OVRPort for the Steam Frame (with the launcher entry and AXRB’s OpenXR compatibility layer), copies it for Lepton and adds it to your Steam library.')
+    : game.patched ? 'Plays in Waydroid. Play installs the current APK first if it changed since the last install.' : 'This APK is not patched with ovrport. Quest games that use VrApi need the patched APK; patch it from the game actions.'}</p>}
       {game.apk && game.compatibility?.status !== 'none' && game.compatibility && <div data-compatibility={game.compatibility.status} className="mx-6 mt-4 rounded-md border p-3 text-xs">
         {game.compatibility.status === 'matched' && <div className="mb-1 font-medium">APK compatibility profile: {game.compatibility.label}</div>}
         <p className="text-muted-foreground">{game.compatibility.summary}</p>
@@ -86,8 +91,8 @@ export function GameDetails({ game, state, local, onClose, run, pending, setPage
             : !local ? <Button disabled={busy} onClick={() => operate(() => call('add', game.id))}><Plus />Add to library</Button>
             : game.source !== 'meta' ? <Button disabled={busy} onClick={() => run('import', () => call('import'))}>Import APK</Button>
             : !state.signedIn ? <Button disabled={pending.has('account')} onClick={() => run('account', () => call('login'))}>Connect Meta</Button>
-            : <Button disabled={busy} onClick={download}><Download />Download</Button>}
-          {!activeJob && !running && game.apk && <Button variant={directOnly ? 'default' : 'outline'} data-direct-play disabled={busy || Boolean(state.running) || !(game.patched || game.compatibility?.directUnpatched)}
+            : <Button disabled={busy} onClick={() => setChoosingDownload(true)}><Download />Download</Button>}
+          {!activeJob && !running && game.apk && !linux && <Button variant={directOnly ? 'default' : 'outline'} data-direct-play disabled={busy || Boolean(state.running) || !(game.patched || game.compatibility?.directUnpatched)}
             title={game.patched ? 'Runs the patched APK on Windows without the Android emulator. Saves are kept separately from the emulator.'
               : game.compatibility?.directUnpatched ? 'Runs the store APK on Windows with its compatibility profile. Saves are kept separately from the emulator.'
               : 'Patch with ovrport first: direct mode runs the patched APK.'}
@@ -96,11 +101,11 @@ export function GameDetails({ game, state, local, onClose, run, pending, setPage
           {game.source === 'meta' && <IconButton label="View on Meta" onClick={() => operate(() => call('openStore', game.id))}><ExternalLink /></IconButton>}
           {local && <DropdownMenu><DropdownMenuTrigger asChild><Button variant="ghost" size="icon" aria-label="Game actions" title="Game actions"><MoreHorizontal /></Button></DropdownMenuTrigger>
             <DropdownMenuContent align="end">
-              {game.apk && <DropdownMenuItem disabled={busy || Boolean(state.running) || Boolean(activeJob)} onSelect={() => operate(async () => { await call('play', game.id, 'quest-bridge'); notify('Quest Bridge experiment: separate saves; Android-only features do not apply'); onClose(); })}>Test with Quest Bridge (experimental)</DropdownMenuItem>}
-              {game.source === 'meta' && <><DropdownMenuItem disabled={busy || !state.signedIn} onSelect={() => loadExtra('builds')}>Versions</DropdownMenuItem><DropdownMenuItem disabled={busy || !state.signedIn} onSelect={() => loadExtra('dlc')}>Add-ons</DropdownMenuItem></>}
+              {game.apk && !linux && <DropdownMenuItem disabled={busy || Boolean(state.running) || Boolean(activeJob)} onSelect={() => operate(async () => { await call('play', game.id, 'quest-bridge'); notify('Quest Bridge experiment: separate saves; Android-only features do not apply'); onClose(); })}>Test with Quest Bridge (experimental)</DropdownMenuItem>}
+              {game.source === 'meta' && <><DropdownMenuItem disabled={busy || !state.signedIn || Boolean(activeJob)} onSelect={() => setChoosingDownload(true)}>Versions and optional files</DropdownMenuItem><DropdownMenuItem disabled={busy || !state.signedIn} onSelect={() => loadExtra('dlc')}>Add-ons</DropdownMenuItem></>}
               {game.apk && <>{game.source === 'meta' && <DropdownMenuSeparator />}<DropdownMenuItem disabled={busy} onSelect={() => patch()}>Patch with ovrport</DropdownMenuItem><DropdownMenuItem disabled={busy} onSelect={() => operate(async () => { await call('importAssets', game.id); notify('Install to apply content files'); })}>Add content files</DropdownMenuItem><DropdownMenuItem onSelect={() => operate(() => call('openFolder', game.id))}>Open folder</DropdownMenuItem>{installed && <DropdownMenuItem disabled={busy} onSelect={install}>Update installation</DropdownMenuItem>}</>}
               {!game.apk && game.source !== 'meta' && <DropdownMenuItem disabled={busy} onSelect={() => run('import', () => call('import'))}>Import APK</DropdownMenuItem>}
-              {installed && <DropdownMenuItem disabled={busy} onSelect={() => loadExtra('permissions')}>Android permissions</DropdownMenuItem>}
+              {installed && !linux && <DropdownMenuItem disabled={busy} onSelect={() => loadExtra('permissions')}>Android permissions</DropdownMenuItem>}
               {installed && <><DropdownMenuSeparator /><DropdownMenuItem className="text-destructive" disabled={busy || Boolean(state.running) || Boolean(activeJob)} onSelect={() => operate(() => call('uninstall', game.id))}>Uninstall</DropdownMenuItem></>}
               {game.apk && game.source !== 'meta' && <><DropdownMenuSeparator /><DropdownMenuItem className="text-destructive" disabled={busy || Boolean(state.running) || Boolean(activeJob)} onSelect={() => operate(async () => {
                 if (await call('removeImported', game.id)) { notify('Imported app deleted'); onClose(); }
@@ -122,7 +127,6 @@ export function GameDetails({ game, state, local, onClose, run, pending, setPage
             {item.selected && <details className="ml-7 text-xs text-muted-foreground"><summary className="cursor-pointer">Arguments (advanced)</summary><Input className="mt-2" aria-label={`Arguments for ${item.name}`} placeholder="Comma-separated arguments" value={item.arguments} disabled={busy} onChange={e => editPatch(item.name, { arguments: e.target.value })} /></details>}
           </div>)}
         </section>}
-        {extra?.kind === 'builds' && <div className="flex items-center gap-2 border-t pt-4">{extra.items.length ? <><Select value={build} onValueChange={setBuild}><SelectTrigger className="min-w-0 flex-1" aria-label="Quest build"><SelectValue /></SelectTrigger><SelectContent>{extra.items.map(b => <SelectItem key={b.id} value={b.id}>{b.version || b.code}</SelectItem>)}</SelectContent></Select><Button disabled={busy || Boolean(activeJob)} onClick={download}>Download</Button></> : <span className="text-muted-foreground">No builds available</span>}</div>}
         {extra?.kind === 'permissions' && <div className="border-t pt-4">
           {extra.prompt && <p role="alert" className="mb-3 rounded-md bg-secondary p-3 text-xs">This Android device has a pending permission dialog, which may belong to another app. Relaunch the requesting app after changing its permissions.</p>}
           {extra.items.length ? <>
@@ -143,5 +147,6 @@ export function GameDetails({ game, state, local, onClose, run, pending, setPage
         {extra?.kind === 'dlc' && <div className="border-t pt-4">{extra.items.length ? <><p className="mb-3 text-xs text-muted-foreground">Install after downloading to apply add-ons.</p>{extra.items.map(dlc => <div key={dlc.id} className="flex items-center justify-between gap-3 py-2"><div className="min-w-0"><div className="text-sm">{dlc.name}</div><div className="mt-1 text-xs text-muted-foreground">{!dlc.owned ? 'Ownership not confirmed' : !dlc.fileCount ? 'No separate download' : bytes(dlc.bytes)}</div></div><Button size="sm" variant="outline" disabled={!dlc.owned || !dlc.fileCount || busy || Boolean(activeJob)} onClick={() => operate(async () => { await call('downloadDlc', game.id, dlc.id); onClose(); setPage('downloads'); })}>Download</Button></div>)}</> : <p className="text-muted-foreground">No downloadable add-ons</p>}</div>}
       </div>
     </DialogContent>
+    {choosingDownload && <GameDownload game={game} busy={busy} onClose={() => setChoosingDownload(false)} onDownload={download} />}
   </Dialog>;
 }

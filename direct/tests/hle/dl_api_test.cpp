@@ -1,0 +1,235 @@
+// dlopen, dlsym, dlvsym, dlclose and dlerror (src/hle/dl_api.h) over a fake
+// loader. dlopen(NULL) once returned 0 without a dlerror message; Rust's
+// libloading (Library::this(), in Meta's Haptics SDK) then panics with
+// "this should never fail: DlOpenUnknown", which killed the SDK's background
+// thread and with it every haptic clip of the game.
+//
+//   cl /std:c++20 /EHsc /O2 /I direct/src direct/tests/hle/dl_api_test.cpp
+#include "hle/dl_api.h"
+
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace {
+
+int failures = 0;
+void check(bool ok, const char* what) {
+    if (ok) return;
+    std::printf("FAIL: %s\n", what);
+    ++failures;
+}
+
+constexpr int kNoLoad = 4, kGlobal = 0x100;
+
+// Libraries by name with their exports; the first two are the global group.
+struct FakeLoader {
+    struct Lib {
+        std::string name;
+        bool global;
+        std::map<std::string, uint64_t> exports;
+        bool loaded;
+        int refs = 0;
+    };
+    std::vector<Lib> libs{
+        {"libc.so", true, {{"malloc", 0x1000}, {"free", 0x1008}}, true},
+        {"libnativehelper.so", true, {{"JNI_GetCreatedJavaVMs", 0x2000}}, true},
+        // An application library (RTLD_LOCAL) that overrides malloc for itself.
+        {"libgame.so", false, {{"game_main", 0x3000}, {"malloc", 0x3008}}, true},
+        {"libplugin.so", false, {{"plugin_init", 0x4000}, {"game_main", 0x4008}}, false},
+    };
+    uint64_t caller = 0;  // the library RTLD_NEXT is asked from (a handle)
+    int loads = 0, closes = 0;
+
+    uint64_t handle_of(size_t index) const { return 0x7000'0000'0000ull + index * 0x100; }
+    Lib* lib_of(uint64_t handle) {
+        for (size_t i = 0; i < libs.size(); ++i)
+            if (handle_of(i) == handle && libs[i].loaded) return &libs[i];
+        return nullptr;
+    }
+
+    // --- the backend of dl_api.h ---
+    uint64_t global_handle() const { return 0x5555'0000'0010ull; }
+    uint64_t load(const char* name, int flags, std::string& error) {
+        ++loads;
+        for (size_t i = 0; i < libs.size(); ++i) {
+            if (libs[i].name != name) continue;
+            if (!libs[i].loaded && (flags & kNoLoad)) return 0;  // no message, as the loader
+            libs[i].loaded = true;
+            if (flags & kGlobal) libs[i].global = true;
+            ++libs[i].refs;
+            return handle_of(i);
+        }
+        if (flags & kNoLoad) return 0;
+        error = std::string("dlopen failed: library \"") + name + "\" not found";
+        return 0;
+    }
+    bool is_library(uint64_t handle) { return lib_of(handle) != nullptr; }
+    uint64_t find_default(const char* name) {
+        for (const Lib& lib : libs)
+            if (lib.loaded && lib.exports.count(name)) return lib.exports.at(name);
+        return 0;
+    }
+    uint64_t find_next(const char* name) {
+        bool after = false;
+        for (size_t i = 0; i < libs.size(); ++i) {
+            if (after && libs[i].loaded && libs[i].exports.count(name)) return libs[i].exports.at(name);
+            if (handle_of(i) == caller) after = true;
+        }
+        return 0;
+    }
+    uint64_t find_global(const char* name) {
+        for (const Lib& lib : libs)
+            if (lib.loaded && lib.global && lib.exports.count(name)) return lib.exports.at(name);
+        return 0;
+    }
+    uint64_t find_in(uint64_t handle, const char* name) {
+        Lib* lib = lib_of(handle);
+        return lib && lib->exports.count(name) ? lib->exports.at(name) : 0;
+    }
+    int close(uint64_t handle) {
+        ++closes;
+        --lib_of(handle)->refs;
+        return 0;
+    }
+};
+
+bool contains(const char* text, const char* part) { return text && std::strstr(text, part); }
+
+}  // namespace
+
+int main() {
+    using namespace axrb::hle;
+
+    // --- dlopen(NULL): the main program's handle ---------------------------------
+    {
+        FakeLoader loader;
+        DlError error;
+        const uint64_t program = dl_open(loader, error, nullptr, 1 /* RTLD_LAZY */);
+        check(program != 0, "dlopen(NULL) is not null");
+        check(program != kRtldDefaultHandle && program != kRtldNextHandle, "dlopen(NULL) is no pseudo handle");
+        check(!loader.is_library(program), "dlopen(NULL) is no library's handle");
+        check(error.take() == nullptr, "dlopen(NULL) leaves no error");
+        check(loader.loads == 0, "dlopen(NULL) loads nothing");
+        // libloading opens it with RTLD_LAZY | RTLD_LOCAL; any flags give the same handle.
+        check(dl_open(loader, error, nullptr, 2) == program && dl_open(loader, error, nullptr, 2 | kNoLoad) == program &&
+                  dl_open(loader, error, nullptr, 0) == program,
+              "dlopen(NULL) is the same handle for all flags");
+        std::set<uint64_t> handles{program};
+        for (const char* name : {"libc.so", "libnativehelper.so", "libgame.so", "libplugin.so"})
+            handles.insert(dl_open(loader, error, name, 2));
+        check(handles.size() == 5 && !handles.count(0), "dlopen(NULL) differs from every library's handle");
+
+        // --- dlsym on it: the global group --------------------------------------
+        check(dl_sym(loader, error, program, "JNI_GetCreatedJavaVMs") == 0x2000, "global handle: libnativehelper's symbol");
+        check(dl_sym(loader, error, program, "malloc") == 0x1000, "global handle: libc's malloc, not a local library's");
+        check(!error.pending(), "found symbols leave no error");
+        check(dl_sym(loader, error, program, "game_main") == 0, "global handle: RTLD_LOCAL libraries are not searched");
+        check(contains(error.take(), "undefined symbol: game_main"), "global handle: an undefined symbol is reported");
+        check(error.take() == nullptr, "dlerror reports an error once");
+        // A library opened with RTLD_GLOBAL joins the group.
+        dl_open(loader, error, "libplugin.so", 2 | kGlobal);
+        check(dl_sym(loader, error, program, "plugin_init") == 0x4000 && dl_sym(loader, error, program, "game_main") == 0x4008,
+              "global handle: sees a library opened with RTLD_GLOBAL");
+        // dlvsym is dlsym with a version nobody checks: the same entry point.
+        check(dl_sym(loader, error, program, "free") == 0x1008, "global handle: second lookup");
+
+        // --- dlclose on it -------------------------------------------------------
+        check(dl_close(loader, error, program) == 0 && loader.closes == 0, "dlclose(dlopen(NULL)) succeeds, unloads nothing");
+        check(!error.pending(), "dlclose(dlopen(NULL)) leaves no error");
+        check(dl_sym(loader, error, program, "malloc") == 0x1000, "the global handle stays valid after dlclose");
+        check(dl_open(loader, error, nullptr, 1) == program, "dlopen(NULL) after dlclose is the same handle");
+    }
+
+    // --- RTLD_DEFAULT and RTLD_NEXT stay what they were --------------------------
+    {
+        FakeLoader loader;
+        DlError error;
+        check(dl_sym(loader, error, kRtldDefaultHandle, "game_main") == 0x3000, "RTLD_DEFAULT sees every loaded library");
+        check(dl_sym(loader, error, kRtldDefaultHandle, "malloc") == 0x1000, "RTLD_DEFAULT: load order");
+        check(dl_sym(loader, error, kRtldDefaultHandle, "plugin_init") == 0, "RTLD_DEFAULT: not a library that is not loaded");
+        check(contains(error.take(), "undefined symbol: plugin_init"), "RTLD_DEFAULT: undefined symbol");
+        loader.caller = loader.handle_of(0);  // asked from libc.so
+        check(dl_sym(loader, error, kRtldNextHandle, "malloc") == 0x3008, "RTLD_NEXT: the next definition after the caller");
+        loader.caller = loader.handle_of(2);  // asked from libgame.so
+        check(dl_sym(loader, error, kRtldNextHandle, "malloc") == 0, "RTLD_NEXT: nothing after the last definition");
+        check(contains(error.take(), "undefined symbol: malloc"), "RTLD_NEXT: undefined symbol");
+        // The pseudo handles are not handles of dlclose.
+        check(dl_close(loader, error, kRtldDefaultHandle) == -1 && contains(error.take(), "invalid handle"),
+              "dlclose(RTLD_DEFAULT) fails");
+        check(dl_close(loader, error, kRtldNextHandle) == -1 && contains(error.take(), "invalid handle"),
+              "dlclose(RTLD_NEXT) fails");
+        check(loader.closes == 0, "no pseudo handle reaches the loader's close");
+        // A backend whose global handle were a pseudo handle must not make them closable.
+        struct Broken : FakeLoader {
+            uint64_t global_handle() const { return 0; }
+        } broken;
+        check(dl_close(broken, error, 0) == -1 && error.take() != nullptr, "dlclose(0) fails whatever the backend says");
+    }
+
+    // --- named opens that fail, and dlerror --------------------------------------
+    {
+        FakeLoader loader;
+        DlError error;
+        check(error.take() == nullptr, "dlerror is null before any failure");
+        check(dl_open(loader, error, "libmissing.so", 2) == 0, "dlopen of a missing library is null");
+        const char* text = error.take();
+        check(contains(text, "dlopen failed") && contains(text, "\"libmissing.so\"") && contains(text, "not found"),
+              "dlopen of a missing library: the loader's message");
+        check(error.take() == nullptr, "the message is reported once");
+        check(dl_open(loader, error, "", 2) == 0 && contains(error.take(), "dlopen failed"),
+              "dlopen(\"\") fails with a message (it is not dlopen(NULL))");
+        // RTLD_NOLOAD of a library that is not loaded: null, and a message even
+        // though the loader gave none (a null result without one is DlOpenUnknown).
+        check(dl_open(loader, error, "libplugin.so", 2 | kNoLoad) == 0, "RTLD_NOLOAD of an unloaded library is null");
+        text = error.take();
+        check(contains(text, "libplugin.so") && contains(text, "RTLD_NOLOAD"), "RTLD_NOLOAD: a message");
+        check(dl_open(loader, error, "libmissing.so", 2 | kNoLoad) == 0 && contains(error.take(), "libmissing.so"),
+              "RTLD_NOLOAD of a missing library: a message");
+        // RTLD_NOLOAD of a loaded one works and reports nothing.
+        const uint64_t game = dl_open(loader, error, "libgame.so", 2 | kNoLoad);
+        check(game == loader.handle_of(2) && !error.pending(), "RTLD_NOLOAD of a loaded library");
+
+        // A later success does not clear a pending message; a later failure replaces it.
+        dl_open(loader, error, "libfirst.so", 2);
+        check(dl_open(loader, error, "libc.so", 2) != 0 && dl_sym(loader, error, game, "game_main") == 0x3000 &&
+                  dl_open(loader, error, nullptr, 2) != 0,
+              "successes after a failure");
+        check(contains(error.take(), "libfirst.so"), "a success keeps the pending message");
+        dl_open(loader, error, "libfirst.so", 2);
+        dl_open(loader, error, "libsecond.so", 2);
+        check(contains(error.take(), "libsecond.so") && error.take() == nullptr, "the last failure is the one reported");
+
+        // Library handles: the library's own symbols only.
+        check(dl_sym(loader, error, game, "malloc") == 0x3008, "library handle: its own definition");
+        check(dl_sym(loader, error, game, "JNI_GetCreatedJavaVMs") == 0 && contains(error.take(), "undefined symbol"),
+              "library handle: not the global group");
+        check(dl_sym(loader, error, game, nullptr) == 0 && contains(error.take(), "symbol name is null"),
+              "dlsym with a null name");
+        check(dl_sym(loader, error, loader.global_handle(), nullptr) == 0 && contains(error.take(), "symbol name is null"),
+              "dlsym(dlopen(NULL), NULL)");
+
+        // Invalid handles: neither a library, nor the main program, nor a pseudo handle.
+        for (uint64_t bad : {uint64_t{1}, uint64_t{0xdeadbeef}, loader.global_handle() + 8, loader.handle_of(3),
+                             loader.handle_of(9)}) {
+            check(dl_sym(loader, error, bad, "malloc") == 0 && contains(error.take(), "dlsym failed: invalid handle"),
+                  "dlsym on an invalid handle");
+            check(dl_close(loader, error, bad) == -1 && contains(error.take(), "dlclose failed: invalid handle"),
+                  "dlclose on an invalid handle");
+        }
+        check(loader.closes == 0, "no invalid handle reaches the loader's close");
+        const int refs = loader.libs[2].refs;
+        check(dl_close(loader, error, game) == 0 && loader.closes == 1 && loader.libs[2].refs == refs - 1 && !error.pending(),
+              "dlclose of a library handle");
+    }
+
+    if (failures) {
+        std::printf("%d failure(s)\n", failures);
+        return 1;
+    }
+    std::printf("dl_api: ok\n");
+    return 0;
+}

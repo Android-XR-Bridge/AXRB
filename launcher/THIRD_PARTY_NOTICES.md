@@ -134,6 +134,13 @@ or Java. It is distributed under Apache-2.0 with its complete upstream and
 third-party notices in `licenses/aapt2-NOTICE.txt` and `runtime/tools/aapt2/NOTICE`.
 Upstream: https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/tools/aapt2/
 
+The HLE runtime's guest library `libaxrb_extra.so` contains objects of bionic
+(`libc.a`, `libm.a`) and zlib (`libz.a`) from the static libraries of NDK
+29.0.14206865, for functions few apps use. Bionic is under BSD and Apache-2.0
+licenses, zlib under the zlib license. The NDK's complete notices are in
+`licenses/NDK-NOTICE.txt`, copied verbatim. SHA-256:
+`\faf0dc52cf6ce9ab09a04b0c074a378dd2565ee1ed9bc1179d83793bcdba012`.
+
 AXRB Direct includes Digitalis/Berberis's ARM64 lite JIT and interpreter under
 Apache-2.0, copyright The Android Open Source Project and 2026 utzcoz.
 Source: https://github.com/DigitalisX64/platform_frameworks_libs_binary_translation

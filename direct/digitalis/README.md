@@ -33,7 +33,7 @@ The per-thread cache uses upstream memory-fault recovery maps; unmapped guest
 accesses return through AXRB's signal handling. Cache invalidations are queued
 by AXRB and applied between execution batches to affected guest pages. The cache
 commits memory as needed, per thread, up to 1/32 of the machine's RAM (at least
-Dynarmic's 256 MiB, at most 1 GiB); reaching the limit discards the thread's
+256 MiB, at most 1 GiB, as Dynarmic's); reaching the limit discards the thread's
 translations.
 Each thread's code lives in one reserved range that is writable and executable,
 as Dynarmic's cache is, so installing a block needs no protection changes. The
@@ -97,6 +97,11 @@ the older region-size heuristic; the default is 1.
 `AXRB_DIRECT_PROFILE_JIT=1` adds `<report>.jit` and `<report>.code`: every sample
 in translated code with its region, and those regions' host code, for an
 instruction-level profile.
+Regions can also be translated ahead of execution on another thread
+(`precompile`, used by AXRB's `direct/src/jit_warm.cpp`): they wait in the
+engine until its thread reaches their address and are installed there, and
+invalidations and cache resets drop them. The self-test runs this concurrently
+with execution, invalidation and rewritten code.
 These switches are not set by the launcher. The deterministic
 ARM64 `direct/tests/art/translator_benchmark.c` times one construct per line
 (calls, indirect branches, memory copies, atomics, floating point), separately

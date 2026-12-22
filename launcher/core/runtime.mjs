@@ -7,6 +7,7 @@ import { installFiles } from './game-files.mjs';
 import { bridgeEnvironment } from './quest-bridge.mjs';
 import { selectGuestClock } from './clock-policy.mjs';
 import { describePermissionFailure, parsePermissionPrompt, parseRuntimePermissions, validPermission } from './permissions.mjs';
+import { pythonCommand } from './platform.mjs';
 
 // Package-manager queries wait behind background compilation after an
 // install, which is measured in minutes rather than seconds.
@@ -217,7 +218,7 @@ export class Runtime {
     return result;
   }
   async inspect(apk, { allowSplit = false } = {}) {
-    const data = JSON.parse(await run('python', [path.join(this.root, 'launcher/inspect_apk.py'), '--apk', apk, '--sdk', this.settings.sdk, ...(allowSplit ? ['--allow-split'] : [])]));
+    const data = JSON.parse(await run(pythonCommand(), [path.join(this.root, 'launcher/inspect_apk.py'), '--apk', apk, '--sdk', this.settings.sdk, ...(allowSplit ? ['--allow-split'] : [])]));
     validPackage(data.package);
     return { ...data, apk: path.resolve(apk), source: 'local', id: `local:${data.package}` };
   }
@@ -321,6 +322,8 @@ export class Runtime {
     const args = bridge ? [] : direct ? powershellArgs(direct.script, { Apk: direct.apk, Package: game.package, GameName: game.name || game.package,
       Activity: game.activity,
       Translator: this.settings.directTranslator || 'dynarmic',
+      // OpenGL ES through ANGLE unless turned off, or a profile keeps the game on Vulkan.
+      ...(this.settings.directGles !== false && !compatibility.vulkanOnly ? { Gles: true } : {}),
       Executable: direct.executable, DataDirectory: direct.data, Sysroot: direct.sysroot, FpsHudEventName: this.fpsHudEvent,
       ...(direct.assetList ? { AssetList: direct.assetList } : {}),
       ...(compatibility.legacyOculusDriver ? { LegacyOculusDriver: true } : {}),

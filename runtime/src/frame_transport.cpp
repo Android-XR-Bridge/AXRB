@@ -1,3 +1,4 @@
+#include "bridge_host.h"
 #include "runtime_internal.h"
 #include "gpu_frame_packet.h"
 
@@ -200,9 +201,7 @@ private:
         }
         lastConnectAttemptNs_ = now;
 
-        char hardware[PROP_VALUE_MAX]{};
-        __system_property_get("ro.hardware", hardware);
-        if (std::strcmp(hardware, "ranchu") == 0 || std::strcmp(hardware, "goldfish") == 0) {
+        if (const char* host = direct_bridge_host()) {
             // Refract: adb reverse can batch frames and accepts before the
             // consumer is listening. Connect directly to the emulator host.
             int candidate = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -220,12 +219,14 @@ private:
             char transport[PROP_VALUE_MAX]{};
             __system_property_get("debug.axrb.image_transport", transport);
             const bool adbReverse = std::strcmp(transport, "adb") == 0;
-            inet_pton(AF_INET, adbReverse ? "127.0.0.1" : "10.0.2.2", &address.sin_addr);
+            inet_pton(AF_INET, adbReverse ? "127.0.0.1" : host, &address.sin_addr);
             if (::connect(candidate, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0) {
                 socket_ = candidate;
                 directWindows_ = true;
-                note_connected(adbReverse ? "connected to Windows image stream via adb reverse :38491" :
-                                           "connected to Windows image stream at 10.0.2.2:38491");
+                char message[96]{};
+                std::snprintf(message, sizeof(message), "connected to the host image stream at %s:38491",
+                              adbReverse ? "127.0.0.1 (adb reverse)" : host);
+                note_connected(message);
                 return true;
             }
             ::close(candidate);
@@ -332,9 +333,12 @@ ImageTransportClient& image_transport_client()
     return client;
 }
 
+// outputWidth/Height (if set) scale the image to that size: the stereo
+// transport has one size for both eyes.
 void maybe_send_swapchain_image(const SwapchainRecord& sc,
                                const XrSwapchainSubImage* subImage = nullptr,
-                               std::vector<uint8_t>* readback = nullptr)
+                               std::vector<uint8_t>* readback = nullptr,
+                               uint32_t outputWidth = 0, uint32_t outputHeight = 0)
 {
     if (readback) { readback->clear(); }
     const auto readbackStart = std::chrono::steady_clock::now();
@@ -384,9 +388,9 @@ void maybe_send_swapchain_image(const SwapchainRecord& sc,
     const GLint sourceY = subImage ? subImage->imageRect.offset.y : 0;
     const uint32_t layerCount = subImage ? 1 : sc.arraySize;
     const uint32_t transportWidth =
-        std::min(sourceWidth, g_renderWidth);
+        outputWidth ? outputWidth : std::min(sourceWidth, g_renderWidth);
     const uint32_t transportHeight =
-        std::min(sourceHeight, g_renderHeight);
+        outputHeight ? outputHeight : std::min(sourceHeight, g_renderHeight);
     const uint64_t layerBytes = static_cast<uint64_t>(transportWidth) * transportHeight * 4;
     const uint64_t payloadBytes = layerBytes * layerCount;
     if (payloadBytes > 128ull * 1024ull * 1024ull) {
@@ -852,11 +856,16 @@ XrResult submit_projection_frame(const XrFrameEndInfo& info, uint32_t batchPart,
             static_cast<uint64_t>(rect.offset.x) + rect.extent.width > sc->width ||
             static_cast<uint64_t>(rect.offset.y) + rect.extent.height > sc->height ||
             sub.imageArrayIndex >= sc->arraySize) { return XR_ERROR_SWAPCHAIN_RECT_INVALID; }
-        const uint32_t eyeWidth = std::min<uint32_t>(g_renderWidth, rect.extent.width);
-        const uint32_t eyeHeight = std::min<uint32_t>(g_renderHeight, rect.extent.height);
-        if (eye == 0) { width = eyeWidth; height = eyeHeight; }
-        if (width != eyeWidth || height != eyeHeight) { return invalid("unequal eye dimensions"); }
+        // The eyes may differ in size (Deadpool VR: 3744x2912 and 2784x2912).
+        // The transport carries one size for both: the larger of each
+        // dimension; the copies below scale each eye's rectangle to it.
+        width = std::max(width, std::min<uint32_t>(g_renderWidth, rect.extent.width));
+        height = std::max(height, std::min<uint32_t>(g_renderHeight, rect.extent.height));
         swapchains[eye] = sc;
+#if defined(__ANDROID__)
+        // OpenGL ES images on Vulkan keep GL's bottom-up rows.
+        if (sc->vulkan.bottomUp) verticalFlip[eye] = !verticalFlip[eye];
+#endif
         if (quads || equirect) continue;
         const auto& view = layer->views[eye];
         if (view.type != XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW) { return invalid("view type"); }
@@ -892,9 +901,7 @@ XrResult submit_projection_frame(const XrFrameEndInfo& info, uint32_t batchPart,
     }
     if (validateOnly) return XR_SUCCESS;
 #if defined(__ANDROID__)
-    char hardware[PROP_VALUE_MAX]{};
-    __system_property_get("ro.hardware", hardware);
-    if (std::strcmp(hardware, "ranchu") != 0 && std::strcmp(hardware, "goldfish") != 0) {
+    if (!direct_bridge_host()) {
         // The legacy Java proxy understands only v1. Preserve that development path.
         if (g_lastReleasedSwapchain) { maybe_send_swapchain_image(*g_lastReleasedSwapchain); }
         return XR_SUCCESS;
@@ -953,7 +960,7 @@ XrResult submit_projection_frame(const XrFrameEndInfo& info, uint32_t batchPart,
     }
     for (uint32_t eye = 0; eye < 2; ++eye) {
         if (!g_vulkan.active()) {
-            maybe_send_swapchain_image(*swapchains[eye], subimages[eye], &eyes[eye]);
+            maybe_send_swapchain_image(*swapchains[eye], subimages[eye], &eyes[eye], width, height);
             if (verticalFlip[eye] && eyes[eye].size() == eyeBytes) {
                 const size_t stride = static_cast<size_t>(width) * 4;
                 for (uint32_t y = 0; y < height / 2; ++y)

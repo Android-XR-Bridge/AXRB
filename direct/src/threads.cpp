@@ -2,12 +2,13 @@
 #include "kernel.h"
 #include "log.h"
 #include "memory.h"
+#include "platform/atomics.h"
+#include "platform/faults.h"
 #include "time_math.h"
-
-#include <windows.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <list>
 #include <mutex>
 
@@ -17,51 +18,28 @@ using namespace linux_abi;
 // ---------------------------------------------------------------------------
 // Time
 
-int64_t ticks_per_second() {
-    static int64_t frequency = [] {
-        LARGE_INTEGER f;
-        QueryPerformanceFrequency(&f);
-        return static_cast<int64_t>(f.QuadPart);
-    }();
-    return frequency;
-}
-
-int64_t ticks_now() {
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    return static_cast<int64_t>(now.QuadPart);
-}
-
 int64_t ticks_from_timespec_relative(const ktimespec& ts) {
     int64_t f = ticks_per_second();
     if (ts.tv_sec < 0) return 0;
     return add_time(scale_time(ts.tv_sec, f, 1), scale_time(ts.tv_nsec, f, 1000000000));
 }
 
+// The guest's counter register (cntpct(): the performance counter at 19.2
+// MHz) in nanoseconds, so that clock_gettime computed from the register in
+// guest code (the libc companion) and this one agree exactly.
 int64_t monotonic_ns() {
-    int64_t t = ticks_now(), f = ticks_per_second();
-    return (t / f) * 1000000000 + (t % f) * 1000000000 / f;
-}
-
-int64_t realtime_ns() {
-    FILETIME ft;
-    GetSystemTimePreciseAsFileTime(&ft);
-    uint64_t t = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
-    return static_cast<int64_t>((t - 116444736000000000ull) * 100);
+    const uint64_t count = cntpct();
+    return static_cast<int64_t>((count / 19200000u) * 1000000000u + (count % 19200000u) * 625u / 12u);
 }
 
 // ---------------------------------------------------------------------------
 // Threads and blocking
 
-GuestThread::GuestThread() {
-    event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-}
+GuestThread::GuestThread() { event = os::event_create(); }
 
 GuestThread::~GuestThread() {
-    if (event) CloseHandle(event);
+    if (event) os::event_close(event);
 }
-
-static thread_local HANDLE t_timer = nullptr;
 
 static bool signal_ready(GuestThread& thread) {
     uint64_t pending = thread.pending.load(std::memory_order_acquire);
@@ -73,30 +51,15 @@ int64_t block_until(GuestThread& thread, const std::function<bool()>& ready, int
         if (ready()) return 0;
         if (signal_ready(thread)) return -EINTR_;
         if (deadline == -1) return -ETIMEDOUT_;
-        HANDLE handles[2] = {thread.event, nullptr};
-        DWORD count = 1;
-        DWORD wait = INFINITE;
+        int64_t wait_ns = os::kForever;
         if (deadline > 0) {
-            int64_t remaining = deadline - ticks_now();
+            const int64_t remaining = deadline - ticks_now();
             if (remaining <= 0) return ready() ? 0 : -ETIMEDOUT_;
-            int64_t hundred_ns = scale_time(remaining, 10000000, ticks_per_second());
-            if (!t_timer)
-                t_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-            if (t_timer) {
-                LARGE_INTEGER due;
-                due.QuadPart = -std::max<int64_t>(1, hundred_ns);
-                SetWaitableTimer(t_timer, &due, 0, nullptr, nullptr, FALSE);
-                handles[count++] = t_timer;
-            } else {
-                // INFINITE is reserved by Win32; a finite long wait must not
-                // truncate to zero or accidentally become that sentinel.
-                wait = static_cast<DWORD>(std::clamp<int64_t>(hundred_ns / 10000, 1, MAXDWORD - 1));
-            }
+            wait_ns = std::max<int64_t>(1, scale_time(remaining, 1000000000, ticks_per_second()));
         }
         thread.blocked_in.store(why, std::memory_order_relaxed);
-        WaitForMultipleObjects(count, handles, FALSE, wait);
+        os::event_wait(thread.event, wait_ns);
         thread.blocked_in.store(nullptr, std::memory_order_relaxed);
-        if (count == 2) CancelWaitableTimer(t_timer);
     }
 }
 
@@ -113,7 +76,7 @@ void WaitQueue::remove(GuestThread* thread) {
 
 void WaitQueue::wake_all() {
     std::lock_guard<std::mutex> held(lock_);
-    for (GuestThread* thread : waiters_) SetEvent(thread->event);
+    for (GuestThread* thread : waiters_) os::event_set(thread->event);
 }
 
 // ---------------------------------------------------------------------------
@@ -121,33 +84,112 @@ void WaitQueue::wake_all() {
 
 namespace {
 
+// A sleeping thread, on its own stack. A waker unlinks it, copies what it
+// needs and sets `woken` last: from then on the waiter may return and the
+// record is gone.
 struct FutexWaiter {
-    uint64_t address;
+    std::atomic<uint64_t> address;  // changes (requeue) only under both buckets' locks
     uint32_t bitset;
-    GuestThread* thread;
+    os::Event event;
     std::atomic<bool> woken{false};
+    FutexWaiter* prev = nullptr;
+    FutexWaiter* next = nullptr;
 };
 
-struct Bucket {
+struct alignas(64) Bucket {
     std::mutex lock;
-    std::list<FutexWaiter*> waiters;
+    // The waiters queued here, readable without the lock: a wake that finds
+    // none (the common case) does not take it.
+    std::atomic<uint32_t> waiting{0};
+    FutexWaiter* head = nullptr;
+    FutexWaiter* tail = nullptr;
+
+    void push(FutexWaiter* w) {
+        w->prev = tail;
+        w->next = nullptr;
+        (tail ? tail->next : head) = w;
+        tail = w;
+    }
+    void unlink(FutexWaiter* w) {
+        (w->prev ? w->prev->next : head) = w->next;
+        (w->next ? w->next->prev : tail) = w->prev;
+        w->prev = w->next = nullptr;
+    }
 };
 
 Bucket g_buckets[1024];
 Bucket& bucket_for(uint64_t address) { return g_buckets[(address >> 2) % 1024]; }
 
-int wake_locked(Bucket& b, uint64_t address, int count, uint32_t bitset) {
-    int woken = 0;
-    for (auto it = b.waiters.begin(); it != b.waiters.end() && woken < count;) {
-        FutexWaiter* w = *it;
-        if (w->address == address && (w->bitset & bitset)) {
-            it = b.waiters.erase(it);
-            w->woken.store(true, std::memory_order_release);
-            SetEvent(w->thread->event);
-            ++woken;
-        } else {
-            ++it;
+// Threads are woken after the bucket's lock is released (a thread woken under
+// it would run straight into the lock). That leaves a moment in which the
+// waker holds the event of a thread that may already be running again, and
+// could even exit: wakers hold one of these locks shared while they hold
+// events, and a thread that exits passes through all of them (finish_thread)
+// before its event is closed. Striped so that wakers do not share a line.
+struct alignas(64) WakeGuard {
+    os::SharedLock lock;
+};
+constexpr unsigned kWakeGuards = 32;
+WakeGuard g_wake_guards[kWakeGuards];
+
+WakeGuard& wake_guard() {
+    static std::atomic<unsigned> next{0};
+    static thread_local WakeGuard* mine = &g_wake_guards[next.fetch_add(1, std::memory_order_relaxed) % kWakeGuards];
+    return *mine;
+}
+
+void await_wakers() {
+    for (WakeGuard& guard : g_wake_guards) {
+        guard.lock.lock();
+        guard.lock.unlock();
+    }
+}
+
+// The events of the threads one futex operation wakes, set when it goes out
+// of scope: declare it before the bucket locks.
+class WakeBatch {
+public:
+    WakeBatch() = default;
+    WakeBatch(const WakeBatch&) = delete;
+    WakeBatch& operator=(const WakeBatch&) = delete;
+    ~WakeBatch() {
+        if (!guard_) return;
+        flush();
+        guard_->lock.unlock_shared();
+    }
+    // Before the waiter is marked woken.
+    void add(os::Event event) {
+        if (!guard_) {
+            guard_ = &wake_guard();
+            guard_->lock.lock_shared();
         }
+        if (count_ == kCapacity) flush();  // a very large broadcast: the rest under the bucket's lock
+        events_[count_++] = event;
+    }
+
+private:
+    void flush() {
+        for (int i = 0; i < count_; ++i) os::event_set(events_[i]);
+        count_ = 0;
+    }
+    static constexpr int kCapacity = 64;
+    WakeGuard* guard_ = nullptr;
+    int count_ = 0;
+    os::Event events_[kCapacity];
+};
+
+int wake_locked(Bucket& b, uint64_t address, int count, uint32_t bitset, WakeBatch& batch) {
+    int woken = 0;
+    for (FutexWaiter* w = b.head; w && woken < count;) {
+        FutexWaiter* next = w->next;
+        if (w->address.load(std::memory_order_relaxed) == address && (w->bitset & bitset)) {
+            batch.add(w->event);
+            b.unlink(w);
+            b.waiting.fetch_sub(1, std::memory_order_relaxed);
+            w->woken.store(true, std::memory_order_release);  // w is not ours any more
+            ++woken;
+        }
+        w = next;
     }
     return woken;
 }
@@ -155,94 +197,142 @@ int wake_locked(Bucket& b, uint64_t address, int count, uint32_t bitset) {
 int64_t futex_wait(GuestThread& t, uint64_t address, uint32_t expected, int64_t deadline, uint32_t bitset) {
     if (!bitset) return -EINVAL_;
     if (address & 3) return -EINVAL_;
-    FutexWaiter waiter{address, bitset, &t};
-    Bucket& b = bucket_for(address);
-    {
-        std::lock_guard<std::mutex> held(b.lock);
+    if (deadline == -1) {  // expired already: the comparison still comes first
         uint32_t current = 0;
         if (!guest_read(address, &current, 4)) return -EFAULT_;
-        if (current != expected) return -EAGAIN_;
-        b.waiters.push_back(&waiter);
+        return current != expected ? -EAGAIN_ : -ETIMEDOUT_;
     }
-    int64_t r = block_until(t, [&] { return waiter.woken.load(std::memory_order_acquire); }, deadline, "futex");
-    std::lock_guard<std::mutex> held(b.lock);
-    if (waiter.woken.load(std::memory_order_acquire)) return 0;
-    b.waiters.remove(&waiter);
-    return r == 0 ? 0 : r;
+    FutexWaiter waiter;
+    waiter.address.store(address, std::memory_order_relaxed);
+    waiter.bitset = bitset;
+    waiter.event = t.event;
+    {
+        Bucket& b = bucket_for(address);
+        std::lock_guard<std::mutex> held(b.lock);
+        // Announced (with a full barrier) before the word is read: a waker
+        // that changed the word and then sees no waiter here did so before
+        // this read, so the comparison below fails. See futex_wake.
+        b.waiting.fetch_add(1, std::memory_order_seq_cst);
+        uint32_t current = 0;
+        const bool readable = guest_read(address, &current, 4);
+        if (!readable || current != expected) {
+            b.waiting.fetch_sub(1, std::memory_order_relaxed);
+            return readable ? -EAGAIN_ : -EFAULT_;
+        }
+        b.push(&waiter);
+    }
+    ++t.futex_waits;
+    const int64_t before = ticks_now();
+    const int64_t r = block_until(t, [&] { return waiter.woken.load(std::memory_order_acquire); }, deadline, "futex");
+    ++t.futex_sleeps;
+    t.futex_sleep_ticks += static_cast<uint64_t>(ticks_now() - before);
+    if (r == 0) return 0;  // woken: the waker unlinked the record
+    // A timeout or a signal. The record is still queued unless a wake (which
+    // then counts) or a requeue to another bucket got there first.
+    for (;;) {
+        const uint64_t at = waiter.address.load(std::memory_order_acquire);
+        Bucket& b = bucket_for(at);
+        std::lock_guard<std::mutex> held(b.lock);
+        if (waiter.woken.load(std::memory_order_acquire)) return 0;
+        if (waiter.address.load(std::memory_order_relaxed) != at) continue;
+        b.unlink(&waiter);
+        b.waiting.fetch_sub(1, std::memory_order_relaxed);
+        return r;
+    }
 }
 
 int64_t futex_wake(uint64_t address, int count, uint32_t bitset) {
     if (!bitset) return -EINVAL_;
+    GuestThread* t = current_thread();
+    if (t) ++t->futex_wakes;
     Bucket& b = bucket_for(address);
-    std::lock_guard<std::mutex> held(b.lock);
-    return wake_locked(b, address, count, bitset);
+    // The caller changed the futex word (perhaps with a plain store that is
+    // still in this processor's store buffer) and a waiter announces itself
+    // before it reads the word: with the barrier, one of the two sees the
+    // other, as in the kernel's futex_wake.
+    atomics::full_barrier();
+    if (count <= 0 || b.waiting.load(std::memory_order_seq_cst) == 0) return 0;
+    WakeBatch batch;
+    int woken;
+    {
+        std::lock_guard<std::mutex> held(b.lock);
+        woken = wake_locked(b, address, count, bitset, batch);
+    }
+    if (t && woken) ++t->futex_wake_hits;
+    return woken;
 }
 
+struct TwoBuckets {
+    TwoBuckets(Bucket& a, Bucket& b)
+        : first(&a < &b ? a.lock : b.lock, std::defer_lock), second(&a < &b ? b.lock : a.lock, std::defer_lock) {
+        first.lock();
+        if (&a != &b) second.lock();
+    }
+    std::unique_lock<std::mutex> first, second;
+};
+
 int64_t futex_requeue(uint64_t from, uint64_t to, int wake, int requeue, bool compare, uint32_t expected) {
+    if (wake < 0 || requeue < 0) return -EINVAL_;
+    if ((from | to) & 3) return -EINVAL_;
     Bucket& a = bucket_for(from);
     Bucket& b = bucket_for(to);
-    std::unique_lock<std::mutex> first(&a < &b ? a.lock : b.lock, std::defer_lock);
-    std::unique_lock<std::mutex> second(&a < &b ? b.lock : a.lock, std::defer_lock);
-    first.lock();
-    if (&a != &b) second.lock();
+    WakeBatch batch;
+    TwoBuckets held(a, b);
     if (compare) {
         uint32_t current = 0;
         if (!guest_read(from, &current, 4)) return -EFAULT_;
         if (current != expected) return -EAGAIN_;
     }
-    int woken = wake_locked(a, from, wake, ~0u);
+    int woken = wake_locked(a, from, wake, ~0u, batch);
     int moved = 0;
-    for (auto it = a.waiters.begin(); it != a.waiters.end() && moved < requeue;) {
-        FutexWaiter* w = *it;
-        if (w->address == from) {
-            it = a.waiters.erase(it);
-            w->address = to;
-            b.waiters.push_back(w);
+    for (FutexWaiter* w = a.head; w && moved < requeue;) {
+        FutexWaiter* next = w->next;
+        if (w->address.load(std::memory_order_relaxed) == from) {
+            if (from != to) {  // to itself: they stay where they are
+                a.unlink(w);
+                a.waiting.fetch_sub(1, std::memory_order_relaxed);
+                w->address.store(to, std::memory_order_release);
+                b.waiting.fetch_add(1, std::memory_order_seq_cst);
+                b.push(w);
+            }
             ++moved;
-        } else {
-            ++it;
         }
+        w = next;
     }
     return woken + moved;
 }
 
 bool futex_atomic_op(uint64_t address, uint32_t encoded_op, uint32_t oparg, uint32_t& old) {
-    auto* word = reinterpret_cast<volatile long*>(address);
-    __try {
-        long prev = *word, next;
+    return faults::guarded([&] {
+        uint32_t prev = static_cast<uint32_t>(atomics::load(address, 4)), next;
         for (;;) {
-            uint32_t v = static_cast<uint32_t>(prev);
             switch (encoded_op) {
-                case 0: next = static_cast<long>(oparg); break;
-                case 1: next = static_cast<long>(v + oparg); break;
-                case 2: next = static_cast<long>(v | oparg); break;
-                case 3: next = static_cast<long>(v & ~oparg); break;
-                default: next = static_cast<long>(v ^ oparg); break;
+                case 0: next = oparg; break;
+                case 1: next = prev + oparg; break;
+                case 2: next = prev | oparg; break;
+                case 3: next = prev & ~oparg; break;
+                default: next = prev ^ oparg; break;
             }
-            long seen = _InterlockedCompareExchange(word, next, prev);
+            const uint32_t seen = static_cast<uint32_t>(atomics::compare_exchange(address, prev, next, 4));
             if (seen == prev) break;
             prev = seen;
         }
-        old = static_cast<uint32_t>(prev);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+        old = prev;
+    });
 }
 
 int64_t futex_wake_op(uint64_t uaddr, uint64_t uaddr2, int count, int count2, uint32_t op) {
+    if ((uaddr | uaddr2) & 3) return -EINVAL_;
     Bucket& a = bucket_for(uaddr);
     Bucket& b = bucket_for(uaddr2);
-    std::unique_lock<std::mutex> first(&a < &b ? a.lock : b.lock, std::defer_lock);
-    std::unique_lock<std::mutex> second(&a < &b ? b.lock : a.lock, std::defer_lock);
-    first.lock();
-    if (&a != &b) second.lock();
+    WakeBatch batch;
+    TwoBuckets held(a, b);
     uint32_t encoded_op = (op >> 28) & 7, cmp = (op >> 24) & 15;
     uint32_t oparg = (op >> 12) & 0xfff, cmparg = op & 0xfff;
     if ((op >> 28) & 8) oparg = 1u << (oparg & 31);
     uint32_t old = 0;
     if (!futex_atomic_op(uaddr2, encoded_op, oparg, old)) return -EFAULT_;
-    int woken = wake_locked(a, uaddr, count, ~0u);
+    int woken = wake_locked(a, uaddr, count, ~0u, batch);
     bool hit;
     switch (cmp) {
         case 0: hit = old == cmparg; break;
@@ -252,27 +342,25 @@ int64_t futex_wake_op(uint64_t uaddr, uint64_t uaddr2, int count, int count2, ui
         case 4: hit = static_cast<int32_t>(old) > static_cast<int32_t>(cmparg); break;
         default: hit = static_cast<int32_t>(old) >= static_cast<int32_t>(cmparg); break;
     }
-    if (hit) woken += wake_locked(b, uaddr2, count2, ~0u);
+    if (hit) woken += wake_locked(b, uaddr2, count2, ~0u, batch);
     return woken;
 }
 
 // Priority inheritance is not modelled; ownership and hand-off follow the
 // kernel's protocol on the futex word.
 int64_t futex_lock_pi(GuestThread& t, uint64_t address, int64_t deadline, bool try_only) {
-    auto* word = reinterpret_cast<volatile long*>(address);
+    if (address & 3) return -EINVAL_;
     for (;;) {
-        long value;
-        if (!guest_read(address, &value, 4)) return -EFAULT_;
-        uint32_t v = static_cast<uint32_t>(value);
+        uint32_t v;
+        if (!guest_read(address, &v, 4)) return -EFAULT_;
         if ((v & FUTEX_TID_MASK_) == static_cast<uint32_t>(t.tid)) return -EDEADLK_;
         if ((v & FUTEX_TID_MASK_) == 0) {
-            long desired = static_cast<long>(static_cast<uint32_t>(t.tid) | (v & FUTEX_WAITERS_));
-            if (_InterlockedCompareExchange(word, desired, value) == value) return 0;
+            if (atomics::compare_exchange(address, v, static_cast<uint32_t>(t.tid) | (v & FUTEX_WAITERS_), 4) == v) return 0;
             continue;
         }
         if (try_only) return -EAGAIN_;
         if (!(v & FUTEX_WAITERS_)) {
-            if (_InterlockedCompareExchange(word, static_cast<long>(v | FUTEX_WAITERS_), value) != value) continue;
+            if (atomics::compare_exchange(address, v, v | FUTEX_WAITERS_, 4) != v) continue;
             v |= FUTEX_WAITERS_;
         }
         int64_t r = futex_wait(t, address, v, deadline, ~0u);
@@ -281,12 +369,20 @@ int64_t futex_lock_pi(GuestThread& t, uint64_t address, int64_t deadline, bool t
 }
 
 int64_t futex_unlock_pi(GuestThread& t, uint64_t address) {
-    auto* word = reinterpret_cast<volatile long*>(address);
-    long value;
+    if (address & 3) return -EINVAL_;
+    Bucket& b = bucket_for(address);
+    WakeBatch batch;
+    std::lock_guard<std::mutex> held(b.lock);
+    uint32_t value;
     if (!guest_read(address, &value, 4)) return -EFAULT_;
-    if ((static_cast<uint32_t>(value) & FUTEX_TID_MASK_) != static_cast<uint32_t>(t.tid)) return -EPERM_;
-    _InterlockedExchange(word, 0);
-    futex_wake(address, 1, ~0u);
+    if ((value & FUTEX_TID_MASK_) != static_cast<uint32_t>(t.tid)) return -EPERM_;
+    // The word stays marked while threads sleep on it: the one woken now
+    // takes it with the mark, so that its unlock comes here too and wakes the
+    // next (user space unlocks an unmarked word without a system call).
+    bool waiters = false;
+    for (FutexWaiter* w = b.head; w && !waiters; w = w->next) waiters = w->address.load(std::memory_order_relaxed) == address;
+    atomics::exchange(address, waiters ? FUTEX_WAITERS_ : 0, 4);
+    wake_locked(b, address, 1, ~0u, batch);
     return 0;
 }
 
@@ -374,10 +470,15 @@ static void unregister_thread(GuestThread* thread) {
 int64_t wake_futex(uint64_t address, int count) { return futex_wake(address, count, ~0u); }
 int64_t wake_futex_bitset(uint64_t address, int count, uint32_t bitset) { return futex_wake(address, count, bitset); }
 
-GuestThread* find_thread(int tid) {
+// Calls `use` with the thread `tid` while it cannot go away (a thread leaves
+// the table before it is deleted). False if there is no such thread.
+template <class Use>
+static bool with_thread(int tid, Use&& use) {
     std::lock_guard<std::mutex> held(process().threads_lock);
     auto it = process().threads.find(tid);
-    return it == process().threads.end() ? nullptr : it->second;
+    if (it == process().threads.end()) return false;
+    use(*it->second);
+    return true;
 }
 
 void register_main_thread(GuestThread* thread) { register_thread(thread); }
@@ -412,9 +513,12 @@ void finish_thread(GuestThread& thread) {
         futex_wake(thread.clear_child_tid, 1 << 30, ~0u);
     }
     unregister_thread(&thread);
+    // Nothing holds the thread's event beyond this: it can be closed.
+    await_wakers();
 }
 
-static DWORD WINAPI thread_entry(void* param) {
+static void thread_entry(void* param) {
+    os::this_thread_is_interactive();
     auto* thread = static_cast<GuestThread*>(param);
     set_current_thread(thread);
     attach_cpu(*thread);
@@ -429,14 +533,13 @@ static DWORD WINAPI thread_entry(void* param) {
     }
     finish_thread(*thread);
     detach_cpu(*thread);
-    if (thread->host_thread) CloseHandle(thread->host_thread);
+    if (thread->host_thread) os::thread_close(thread->host_thread);
     delete thread;
-    return 0;
 }
 
 // Host-side stacks are large because the Java interpreter and nested guest
 // calls recurse on them; only touched pages are committed.
-constexpr SIZE_T kHostStack = 64ull << 20;
+constexpr size_t kHostStack = 64ull << 20;
 
 static int64_t do_clone(GuestThread& parent, uint64_t flags, uint64_t newsp, uint64_t ptid, uint64_t tls, uint64_t ctid) {
     if (!(flags & CLONE_VM_) || (flags & CLONE_VFORK_)) {
@@ -458,44 +561,24 @@ static int64_t do_clone(GuestThread& parent, uint64_t flags, uint64_t newsp, uin
     child->java_thread = start;
     if (flags & CLONE_PARENT_SETTID_) guest_write(ptid, &child->tid, 4);
     if (flags & CLONE_CHILD_SETTID_) guest_write(ctid, &child->tid, 4);
-    register_thread(child);
-    HANDLE h = CreateThread(nullptr, kHostStack, thread_entry, child, CREATE_SUSPENDED | STACK_SIZE_PARAM_IS_A_RESERVATION,
-                            &child->host_tid);
+    os::Thread h = os::thread_start(thread_entry, child, kHostStack, true, &child->host_tid);
     if (!h) {
-        unregister_thread(child);
         delete start;
         delete child;
         return -EAGAIN_;
     }
     child->host_thread = h;
     int tid = child->tid;
+    register_thread(child);  // complete before others can find it
     TRACE("thread", "clone flags %llx -> tid %d", (unsigned long long)flags, tid);
-    ResumeThread(h);
+    os::thread_resume(h);
     return tid;
-}
-
-static int nice_to_priority(int nice) {
-    if (nice <= -16) return THREAD_PRIORITY_HIGHEST;
-    if (nice <= -8) return THREAD_PRIORITY_ABOVE_NORMAL;
-    if (nice < 5) return THREAD_PRIORITY_NORMAL;
-    if (nice < 15) return THREAD_PRIORITY_BELOW_NORMAL;
-    return THREAD_PRIORITY_LOWEST;
 }
 
 int guest_cpu_count() {
     static int count = [] {
         if (const char* text = std::getenv("AXRB_DIRECT_CPUS")) return std::clamp(std::atoi(text), 1, 64);
-        // The processors this process may run on: fewer than the machine's
-        // when the player (or a core-parking tool) restricts it.
-        int processors = 0;
-        DWORD_PTR allowed = 0, system = 0;
-        if (GetProcessAffinityMask(GetCurrentProcess(), &allowed, &system)) processors = static_cast<int>(__popcnt64(allowed));
-        if (!processors) {
-            SYSTEM_INFO info;
-            GetSystemInfo(&info);
-            processors = static_cast<int>(info.dwNumberOfProcessors);
-        }
-        return std::clamp(processors, 2, 8);
+        return std::clamp(os::processor_count(), 2, 8);
     }();
     return count;
 }
@@ -544,8 +627,7 @@ int64_t sys_threads(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handle
             }
             process().exiting = true;
             log_flush();
-            TerminateProcess(GetCurrentProcess(), static_cast<UINT>(a[0] & 0xff));
-            return 0;
+            os::exit_process(static_cast<int>(a[0] & 0xff));
         }
         case 96:  // set_tid_address
             t.clear_child_tid = a[0];
@@ -555,16 +637,20 @@ int64_t sys_threads(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handle
             t.robust_list_len = a[1];
             return 0;
         case 100: {  // get_robust_list
-            GuestThread* target = a[0] ? find_thread(static_cast<int>(a[0])) : &t;
-            if (!target) return -ESRCH_;
-            guest_write(a[1], &target->robust_list, 8);
-            guest_write(a[2], &target->robust_list_len, 8);
+            uint64_t head = t.robust_list, len = t.robust_list_len;
+            if (a[0] && static_cast<int>(a[0]) != t.tid &&
+                !with_thread(static_cast<int>(a[0]), [&](GuestThread& target) {
+                    head = target.robust_list;
+                    len = target.robust_list_len;
+                }))
+                return -ESRCH_;
+            if (!guest_write(a[1], &head, 8) || !guest_write(a[2], &len, 8)) return -EFAULT_;
             return 0;
         }
         case 178: return t.tid;                       // gettid
         case 172: return process().pid;               // getpid
         case 173: return 1;                           // getppid
-        case 124: SwitchToThread(); return 0;         // sched_yield
+        case 124: os::yield(); return 0;              // sched_yield
         case 122: return 0;                           // sched_setaffinity
         case 123: {                                   // sched_getaffinity
             uint64_t size = a[1];
@@ -587,15 +673,19 @@ int64_t sys_threads(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handle
         case 275: return -ENOSYS_;                    // sched_getattr
         case 140: {                                   // setpriority(which, who, nice)
             if (a[0] == 0) {  // PRIO_PROCESS: a thread id on Linux
-                GuestThread* target = a[1] ? find_thread(static_cast<int>(a[1])) : &t;
-                if (target && target->host_thread) SetThreadPriority(target->host_thread, nice_to_priority(static_cast<int>(a[2])));
-                else if (target == &t) SetThreadPriority(GetCurrentThread(), nice_to_priority(static_cast<int>(a[2])));
+                const int nice = static_cast<int>(a[2]);
+                if (!a[1] || static_cast<int>(a[1]) == t.tid)
+                    os::thread_set_nice(t.host_thread, nice);
+                else
+                    with_thread(static_cast<int>(a[1]), [&](GuestThread& target) {
+                        if (target.host_thread) os::thread_set_nice(target.host_thread, nice);
+                    });
             }
             return 0;
         }
         case 141: return 20;                          // getpriority: nice 0
         case 168: {                                   // getcpu
-            uint32_t cpu = GetCurrentProcessorNumber() % static_cast<uint32_t>(guest_cpu_count()), node = 0;
+            uint32_t cpu = os::current_processor() % static_cast<uint32_t>(guest_cpu_count()), node = 0;
             if (a[0]) guest_write(a[0], &cpu, 4);
             if (a[1]) guest_write(a[1], &node, 4);
             return 0;

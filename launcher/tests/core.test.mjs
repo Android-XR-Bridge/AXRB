@@ -64,6 +64,38 @@ test('Quest download plan includes base APK, OBB and extra assets once', async (
   });
   const plan = await api.plan('999999'); assert.deepEqual(plan.files.map(f => f.kind), ['apk','obb','asset']);
   assert.equal(plan.package,'com.example.game');
+  assert.deepEqual(plan.optional, [{ id:'456789', name:'optional.pak', size:512, kind:'asset', type:'optional' }]);
+});
+test('Quest download plan adds the chosen optional files and refuses unknown ones', async () => {
+  const api = new QuestStore('test', async (_url, options) => {
+    const doc = options.body.get('doc_id');
+    if (doc === '2885322071572384') return Response.json({ data: { node: { platform: 'ANDROID_6DOF', primary_binaries: { nodes: [{ id: '123456', version_code: 10 }] } } } });
+    if (doc === '4734929166632773') return Response.json({ data: { node: { id: '123456', platform: 'ANDROID_6DOF', package_name: 'com.example.game', version_code: 10, size: '1024', asset_files: { count: 4, nodes: [
+      { id:'345678', file_name:'required.pak', size:'512', is_required:true },
+      { id:'456789', file_name:'de.lang', size:'100', is_required:false, asset_file_type:'LANGUAGE_PACK', uri:'https://securecdn.oculus.com/binaries/download/?id=456789' },
+      { id:'567890', file_name:'Audio_fr-FR.obb', size:'200', is_required:false, asset_file_type:'DEFAULT' },
+      { id:'678901', file_name:'skin.pak', size:'300', is_required:false, iap_item:{ id:'1' } }
+    ] } } } });
+    assert.fail('Unexpected metadata request');
+  });
+  const plain = await api.plan('999999');
+  assert.deepEqual(plain.files.map(f => f.name), ['base.apk','required.pak']);
+  assert.deepEqual(plain.optional.map(f => [f.id, f.type, f.kind]), [['456789','language','asset'],['567890','optional','obb']]);
+  assert.equal(plain.optional[0].uri, undefined);
+  const chosen = await api.plan('999999', undefined, { optional: ['567890'] });
+  assert.deepEqual(chosen.files.map(f => [f.name, f.kind]), [['base.apk','apk'],['required.pak','asset'],['Audio_fr-FR.obb','obb']]);
+  assert.equal(chosen.files[2].type, undefined);
+  await assert.rejects(api.plan('999999', undefined, { optional: ['678901'] }), /not part of this version/);
+});
+test('version device tags come per binary and only for the requested app', async () => {
+  const tags = { 111111: ['EUREKA', 'FUTURE_DEVICES'], 222222: null };
+  const api = new QuestStore('test', async (_url, options) => {
+    assert.equal(options.body.get('doc_id'), '24072064135771905');
+    const binary = JSON.parse(options.body.get('variables')).binaryID;
+    return Response.json({ data: { node: { id: binary, targeted_devices: tags[binary], binary_application: { id: binary === '333333' ? '888888' : '999999' } } } });
+  });
+  assert.deepEqual(await api.devices('999999', ['111111', '222222']), { 111111: ['EUREKA', 'FUTURE_DEVICES'], 222222: [] });
+  await assert.rejects(api.devices('999999', ['333333']), /device information/);
 });
 test('DLC download availability comes from explicit entitlements', async () => {
   const owned = { id: '222222', display_name: 'Owned', latest_supported_asset_file: { id:'333333', file_name:'extra.pak', size:'20' } };

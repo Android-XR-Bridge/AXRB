@@ -1,5 +1,11 @@
 cmake_minimum_required(VERSION 3.24)
-project(axrb_direct LANGUAGES C CXX)
+if(NOT CMAKE_HOST_WIN32)
+  # macOS, and Linux for tests: the HLE runtime alone.
+  project(axrb_direct LANGUAGES C CXX ASM)
+  include(cmake/unix.cmake)
+  return()
+endif()
+project(axrb_direct LANGUAGES C CXX ASM_MASM)
 
 # AXRB Direct: runs an Android ARM64 application in an ordinary Windows
 # process. Guest code executes through Dynarmic; the Android userspace is the
@@ -30,7 +36,9 @@ if(NOT AXRB_NDK)
   list(SORT _ndks COMPARE NATURAL ORDER DESCENDING)
   list(GET _ndks 0 AXRB_NDK)
 endif()
-set(NDK_BIN "${AXRB_NDK}/toolchains/llvm/prebuilt/windows-x86_64/bin")
+set(NDK_HOST windows-x86_64)
+set(NDK_EXE .exe)
+set(NDK_BIN "${AXRB_NDK}/toolchains/llvm/prebuilt/${NDK_HOST}/bin")
 if(NOT EXISTS "${NDK_BIN}/clang.exe")
   message(FATAL_ERROR "AXRB_NDK must name an installed Android NDK (found '${AXRB_NDK}')")
 endif()
@@ -40,45 +48,226 @@ set(_ndk_include "${AXRB_NDK}/toolchains/llvm/prebuilt/windows-x86_64/sysroot/us
 file(COPY "${_ndk_include}/vulkan" "${_ndk_include}/vk_video" DESTINATION "${CMAKE_BINARY_DIR}/vulkan-headers")
 
 add_subdirectory(guest)
+
+include(cmake/sources.cmake)
+axrb_add_bundled_libraries()
+target_compile_definitions(axrb_zlib PRIVATE _CRT_SECURE_NO_WARNINGS)
+# What the runtime needs of the host's operating system (src/platform). Sources
+# rather than a library: the tests are built with other C runtimes.
+set(AXRB_PLATFORM_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/text.cpp")
+foreach(_part os host_fs pages faults sockets)
+  list(APPEND AXRB_PLATFORM_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/${_part}_windows.cpp")
+endforeach()
 enable_testing()
 add_executable(axrb-time-math-test tests/time_math.cpp)
 target_include_directories(axrb-time-math-test PRIVATE src)
 add_test(NAME time-math COMMAND axrb-time-math-test)
+# The signal mask and the deadline of ppoll, pselect6 and epoll_pwait, and the
+# rule on which signals are ignored (src/sigmask_wait.h).
+add_executable(axrb-sigmask-wait-test tests/sigmask_wait.cpp)
+target_include_directories(axrb-sigmask-wait-test PRIVATE src)
+add_test(NAME sigmask-wait COMMAND axrb-sigmask-wait-test)
+# The asset cookies of an application's packages (src/hle/package_cookies.h).
+add_executable(axrb-package-cookies-test tests/hle/package_cookies.cpp)
+target_include_directories(axrb-package-cookies-test PRIVATE src)
+add_test(NAME package-cookies COMMAND axrb-package-cookies-test)
+add_executable(axrb-spirv-init-test tests/spirv_init.cpp)
+target_include_directories(axrb-spirv-init-test PRIVATE src)
+add_test(NAME spirv-init COMMAND axrb-spirv-init-test)
+# The OpenXR frame helpers of the HLE runtime (src/hle/xr/xr_frame.h).
+add_executable(axrb-xr-frame-test tests/xr_frame.cpp)
+target_include_directories(axrb-xr-frame-test PRIVATE src "${AXRB_ROOT}/third_party/openxr-headers/include")
+add_test(NAME xr-frame COMMAND axrb-xr-frame-test)
+# VrApi's layers and hands in OpenXR's terms (src/hle/xr/vrapi_layers.h, vrapi_hands.h).
+add_executable(axrb-vrapi-layers-test tests/vrapi_layers.cpp)
+target_include_directories(axrb-vrapi-layers-test PRIVATE src "${AXRB_ROOT}/third_party/openxr-headers/include")
+target_compile_definitions(axrb-vrapi-layers-test PRIVATE NOMINMAX)
+target_compile_options(axrb-vrapi-layers-test PRIVATE /W3 /utf-8 /EHsc)
+add_test(NAME vrapi-layers COMMAND axrb-vrapi-layers-test)
+# Meta's OpenXR extensions on runtimes that lack them (src/hle/xr/meta_extensions.h, haptic_player.h).
+add_executable(axrb-meta-extensions-test tests/meta_extensions.cpp)
+target_include_directories(axrb-meta-extensions-test PRIVATE src "${AXRB_ROOT}/third_party/openxr-headers/include")
+target_compile_definitions(axrb-meta-extensions-test PRIVATE NOMINMAX)
+target_compile_options(axrb-meta-extensions-test PRIVATE /W3 /utf-8 /EHsc)
+add_test(NAME meta-extensions COMMAND axrb-meta-extensions-test)
+# The demuxer, the decoders and the picture conversion (src/media_engine.h, media_picture.h).
+add_executable(axrb-media-engine-test tests/media_engine.cpp)
+target_compile_definitions(axrb-media-engine-test PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_options(axrb-media-engine-test PRIVATE /W3 /utf-8 /EHsc)
+target_link_libraries(axrb-media-engine-test PRIVATE ole32)
+add_test(NAME media-engine COMMAND axrb-media-engine-test)
+# The Vulkan dispatch caches (src/vk_cache.h).
+add_executable(axrb-vk-cache-test tests/vk_cache.cpp)
+target_include_directories(axrb-vk-cache-test PRIVATE src)
+add_test(NAME vk-cache COMMAND axrb-vk-cache-test)
+# The HLE call ABI, libm and the guest heap against a fake HostCall: the real
+# sources, with no translator and no guest.
+add_executable(axrb-host-abi-test tests/hle/host_abi_test.cpp src/hle/libm.cpp src/hle/libc_memory.cpp)
+target_include_directories(axrb-host-abi-test PRIVATE src)
+target_compile_definitions(axrb-host-abi-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_options(axrb-host-abi-test PRIVATE /W3 /utf-8 /EHa)
+target_link_libraries(axrb-host-abi-test PRIVATE mimalloc-static advapi32 bcrypt)
+add_test(NAME host-abi COMMAND axrb-host-abi-test)
+# Guest scheduling on plain host threads: the futex table, the pthread
+# primitives on it (libc_pthread.cpp, included by the test) and signals sent
+# to threads. Built as the test's header says (the DLL runtime).
+add_executable(axrb-sched-test tests/hle/sched_test.cpp src/threads.cpp src/signals.cpp ${AXRB_PLATFORM_SOURCES})
+target_include_directories(axrb-sched-test PRIVATE src)
+target_compile_definitions(axrb-sched-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(axrb-sched-test PRIVATE /W3 /utf-8 /EHa)
+set_target_properties(axrb-sched-test PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+target_link_libraries(axrb-sched-test PRIVATE bcrypt psapi iphlpapi ws2_32 advapi32)
+add_test(NAME sched COMMAND axrb-sched-test)
+# Stress tests under a watchdog of five minutes (SCHED_HANG).
+set_tests_properties(sched PROPERTIES TIMEOUT 600 FAIL_REGULAR_EXPRESSION "SCHED_HANG;SCHED_FATAL")
 add_subdirectory(digitalis)
 option(AXRB_BUILD_LEGACY_BOOT "Build the former experimental managed interpreter boot DEX" OFF)
 add_subdirectory(vm)
+# Translation ahead of execution: its stateless parts (mappings, profile keys).
+add_executable(axrb-jit-warm-test tests/jit_warm.cpp)
+target_include_directories(axrb-jit-warm-test PRIVATE src)
+add_test(NAME jit-warm COMMAND axrb-jit-warm-test)
+# Blocks that continue behind an unconditional B (block_follow_jumps,
+# AXRB_DIRECT_BLOCK_JUMPS): the translator alone, then programs run with the
+# option off and on in child processes of the test (tests/jit_block_jumps.cpp).
+# It uses Dynarmic's internal headers, so it takes the include path and the
+# libraries Dynarmic keeps private: its src directory, Boost, fmt and mcl.
+add_executable(axrb-jit-block-jumps-test tests/jit_block_jumps.cpp)
+target_include_directories(axrb-jit-block-jumps-test PRIVATE "${DYNARMIC_SOURCE}/src" "${Boost_INCLUDE_DIR}")
+target_compile_definitions(axrb-jit-block-jumps-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_options(axrb-jit-block-jumps-test PRIVATE /W3 /utf-8 /EHa)
+target_link_libraries(axrb-jit-block-jumps-test PRIVATE dynarmic fmt::fmt merry::mcl)
+# Once as AXRB Direct runs (no cycle counting) and once with it. The test sets
+# AXRB_DIRECT_BLOCK_JUMPS for its children itself; neither that variable nor
+# JUMPS_CYCLES (read as set or not set) may come from the caller's environment.
+add_test(NAME jit-block-jumps COMMAND axrb-jit-block-jumps-test)
+add_test(NAME jit-block-jumps-cycles COMMAND axrb-jit-block-jumps-test)
+set_tests_properties(jit-block-jumps jit-block-jumps-cycles PROPERTIES TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "JIT_BLOCK_JUMPS_PASS")
+set_tests_properties(jit-block-jumps PROPERTIES
+  ENVIRONMENT_MODIFICATION "AXRB_DIRECT_BLOCK_JUMPS=unset:;JUMPS_CYCLES=unset:")
+set_tests_properties(jit-block-jumps-cycles PROPERTIES
+  ENVIRONMENT_MODIFICATION "AXRB_DIRECT_BLOCK_JUMPS=unset:;JUMPS_CYCLES=set:1")
+# The sampling profiler's units, cadence, block cache and guest address mapping.
+add_executable(axrb-profiler-support-test tests/profiler_support.cpp)
+target_include_directories(axrb-profiler-support-test PRIVATE src)
+add_test(NAME profiler-support COMMAND axrb-profiler-support-test)
+# The cache of an APK's extracted arm64 libraries, against APKs the test makes.
+add_executable(axrb-native-libs-test tests/hle/native_libs_test.cpp src/hle/native_libs.cpp src/log.cpp ${AXRB_PLATFORM_SOURCES})
+target_include_directories(axrb-native-libs-test PRIVATE src)
+target_compile_definitions(axrb-native-libs-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
+target_compile_options(axrb-native-libs-test PRIVATE /W3 /utf-8 /EHsc)
+target_link_libraries(axrb-native-libs-test PRIVATE arun_package bcrypt psapi iphlpapi ws2_32 advapi32 synchronization onecore)
+add_test(NAME native-libs COMMAND axrb-native-libs-test)
+# What src/platform promises of the host's operating system, the same everywhere.
+add_executable(axrb-platform-test tests/hle/platform_test.cpp src/log.cpp ${AXRB_PLATFORM_SOURCES})
+target_include_directories(axrb-platform-test PRIVATE src)
+target_compile_definitions(axrb-platform-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
+target_compile_options(axrb-platform-test PRIVATE /W3 /utf-8 /EHa)
+target_link_libraries(axrb-platform-test PRIVATE bcrypt psapi iphlpapi ws2_32 advapi32 synchronization onecore)
+add_test(NAME platform COMMAND axrb-platform-test)
+# What android.graphics draws (vm/framework-host/src/render.h), pixel by pixel.
+add_executable(axrb-canvas-test tests/canvas/canvas_test.cpp vm/framework-host/src/render.cc)
+target_include_directories(axrb-canvas-test PRIVATE vm/framework-host/src)
+target_compile_definitions(axrb-canvas-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
+target_compile_options(axrb-canvas-test PRIVATE /W3 /utf-8 /EHsc)
+target_link_libraries(axrb-canvas-test PRIVATE user32 gdi32 ole32 windowscodecs d2d1 dwrite)
+add_test(NAME canvas COMMAND axrb-canvas-test)
+# The arguments of an arm64 IFUNC resolver (src/hle/ifunc_arg.h).
+add_executable(axrb-ifunc-arg-test tests/hle/ifunc_arg_test.cpp)
+target_include_directories(axrb-ifunc-arg-test PRIVATE src)
+add_test(NAME ifunc-arg COMMAND axrb-ifunc-arg-test)
+# dlopen, dlsym, dlclose and dlerror over a fake loader (src/hle/dl_api.h): the
+# handle of dlopen(NULL), the pseudo handles and what dlerror reports.
+add_executable(axrb-dl-api-test tests/hle/dl_api_test.cpp)
+target_include_directories(axrb-dl-api-test PRIVATE src)
+add_test(NAME dl-api COMMAND axrb-dl-api-test)
+# The opt-in advertisement of the LSE atomics (src/hle/lse_advertise.h) and the
+# fallback interpreter's side of it, with the CPU stubbed by the test.
+add_executable(axrb-lse-advertise-test tests/hle/lse_advertise_test.cpp src/fallback.cpp ${AXRB_PLATFORM_SOURCES})
+target_include_directories(axrb-lse-advertise-test PRIVATE src)
+target_compile_definitions(axrb-lse-advertise-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_options(axrb-lse-advertise-test PRIVATE /W3 /utf-8 /EHsc)
+target_link_libraries(axrb-lse-advertise-test PRIVATE bcrypt psapi iphlpapi ws2_32 advapi32 synchronization onecore)
+add_test(NAME lse-advertise COMMAND axrb-lse-advertise-test)
+
+# Which device, modules, display and audio an app gets (src/hle/container_plan.h):
+# the declarative half of the HLE runtime, without guest or JVM, shared with
+# the container tool and the tests. Modules are optional parts of the runtime;
+# AXRB_HLE_XR=OFF leaves the XR one (Quest, OpenXR, Meta's SDKs) out.
+option(AXRB_HLE_XR "The HLE runtime's XR module (OpenXR, Meta Quest)" ON)
+add_library(axrb-container-core STATIC ${AXRB_CONTAINER_CORE_SOURCES})
+if(AXRB_HLE_XR)
+  target_sources(axrb-container-core PRIVATE src/hle/xr/xr_module.cpp)
+  target_compile_definitions(axrb-container-core PUBLIC AXRB_HLE_XR=1)
+  list(APPEND AXRB_XR_SOURCES src/hle/xr/gles_share_vulkan.cpp)
+  # Its own OpenXR runtime for RinCast (AXRB_XR_BACKEND=rincast).
+  include(src/hle/xr/rincast/sources.cmake)
+  list(APPEND AXRB_XR_SOURCES ${AXRB_RINCAST_SOURCES})
+  add_subdirectory(tests/rincast)
+else()
+  set(AXRB_XR_SOURCES)
+endif()
+target_include_directories(axrb-container-core PUBLIC src)
+target_compile_definitions(axrb-container-core PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
+target_compile_options(axrb-container-core PRIVATE /W3 /utf-8 /EHsc)
+target_link_libraries(axrb-container-core PUBLIC arun_manifest arun_resources arun_package)
+# The command line for people and the launcher: install, run, stop (container_tool.cpp).
+add_executable(axrb-container src/hle/container_tool.cpp src/hle/container_host_windows.cpp)
+target_compile_definitions(axrb-container PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
+target_compile_options(axrb-container PRIVATE /W3 /utf-8 /EHsc)
+target_link_libraries(axrb-container PRIVATE axrb-container-core)
+add_executable(axrb-container-core-test tests/hle/container_core_test.cpp)
+target_compile_options(axrb-container-core-test PRIVATE /W3 /utf-8 /EHsc)
+target_link_libraries(axrb-container-core-test PRIVATE axrb-container-core)
+add_test(NAME container-core COMMAND axrb-container-core-test)
 
 add_executable(axrb-direct
   src/main.cpp
-  src/log.cpp
-  src/memory.cpp
-  src/cpu.cpp
-  src/cpu_engine.cpp
-  src/fallback.cpp
-  src/kernel.cpp
-  src/vfs.cpp
-  src/files.cpp
-  src/binder.cpp
-  src/threads.cpp
-  src/signals.cpp
-  src/net.cpp
+  src/axrb-direct.manifest
+  ${AXRB_HLE_SOURCES}
+  ${AXRB_XR_SOURCES}
+  ${AXRB_PLATFORM_SOURCES}
+  src/audio_windows.cpp
+  src/crash.cpp
+  src/profiler.cpp
+  src/hle/angle_vulkan.cpp
+  src/hle/display_windows.cpp
+  src/hle/question.cpp
+  src/hle/native_entry.asm
+  # The ART mode's.
   src/exec.cpp
-  src/sysroot.cpp
-  src/props.cpp
   src/app.cpp
   src/jni.cpp
   src/java_vfs.cpp
   src/natives.cpp
   src/ndk_android.cpp
-  src/audio.cpp
-  src/vk_host.cpp
-  src/vk_texture.cpp
   src/media.cpp
   src/media_codec.cpp
-  src/profiler.cpp
   src/window.cpp
 )
 target_include_directories(axrb-direct PRIVATE src "${CMAKE_BINARY_DIR}/vulkan-headers" "${AXRB_ROOT}/protocol")
+set_source_files_properties(src/hle/native_entry.asm PROPERTIES LANGUAGE ASM_MASM)
+# Direct2D drawing (render.h), shared with the managed framework host.
+target_include_directories(axrb-direct PRIVATE vm/framework-host/src)
+if(AXRB_HLE_XR)
+  # OpenXR headers for the XR module's libopenxr_loader.so (third_party/openxr-headers, 1.1.60).
+  target_include_directories(axrb-direct PRIVATE "${AXRB_ROOT}/third_party/openxr-headers/include")
+  target_link_libraries(axrb-direct PRIVATE ${AXRB_RINCAST_LIBRARIES})
+  # The Khronos loader it calls the PC's OpenXR runtime through.
+  set(AXRB_OPENXR_LOADER_DLL "${AXRB_ROOT}/build/host/bin/Release/openxr_loader.dll" CACHE FILEPATH "Windows openxr_loader.dll")
+  if(EXISTS "${AXRB_OPENXR_LOADER_DLL}")
+    add_custom_command(TARGET axrb-direct POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AXRB_OPENXR_LOADER_DLL}" "$<TARGET_FILE_DIR:axrb-direct>/openxr_loader.dll")
+  endif()
+endif()
+# JNI headers of the JDK the HLE runtime embeds (headers only; jvm.dll is loaded at run time).
+set(AXRB_JDK "$ENV{AXRB_JDK}" CACHE PATH "JDK 21 for the HLE runtime's JNI headers")
+if(NOT AXRB_JDK)
+  file(GLOB _jdks "C:/Program Files/Java/jdk-21*" "C:/Program Files/Eclipse Adoptium/jdk-21*")
+  list(GET _jdks 0 AXRB_JDK)
+endif()
+target_include_directories(axrb-direct BEFORE PRIVATE "${AXRB_JDK}/include" "${AXRB_JDK}/include/win32")
 # The emulator layer's texture transcoding (runtime/vulkan/texture), built for the
 # host with Android header shims. bc7e links the prebuilt Windows objects ISPC
 # makes from bc7e.ispc (scripts/build/build_bc7e.py), so no ISPC is needed here.
@@ -89,11 +278,51 @@ target_sources(axrb-direct PRIVATE "${_bc7e_dir}/bc7e.obj" "${_bc7e_dir}/bc7e_ss
 target_compile_definitions(axrb-direct PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
 target_compile_options(axrb-direct PRIVATE /W3 /utf-8 /EHa /Zi /MP)
 target_link_options(axrb-direct PRIVATE /DEBUG /OPT:REF /OPT:ICF /STACK:16777216)
-target_link_libraries(axrb-direct PRIVATE arun_framework_host arun_managed arun_resources arun_manifest arun_package arun_vfs arun_diagnostics dynarmic axrb-digitalis ws2_32 bcrypt ntdll synchronization winmm dbghelp onecore psapi shell32 ole32 mfplat mfreadwrite mfuuid shlwapi)
+target_link_libraries(axrb-direct PRIVATE axrb-container-core arun_framework_host arun_managed arun_resources arun_manifest arun_package arun_vfs arun_diagnostics dynarmic axrb-digitalis mimalloc-static axrb_zlib iphlpapi ws2_32 bcrypt ntdll synchronization winmm dbghelp onecore psapi shell32 ole32 mfplat mfreadwrite mfuuid shlwapi)
 add_dependencies(axrb-direct axrb_guest)
 if(AXRB_BUILD_LEGACY_BOOT)
   add_dependencies(axrb-direct arun_boot_dex)
 endif()
+
+# syscall(2) from guest code in the HLE runtime, under each translator: which
+# calls stay in translated code and which go to the run loop, futex wakes
+# against waits, and signals around both (tests/hle/syscall_gate_test.cpp, an
+# arm64 library the runtime loads with the libc companion, as games run).
+set(_syscall_gate_so "${CMAKE_BINARY_DIR}/tests/libaxrb_syscall_gate_test.so")
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
+add_custom_command(OUTPUT "${_syscall_gate_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_syscall_gate_test.so "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/syscall_gate_test.cpp"
+    -o "${_syscall_gate_so}"
+  DEPENDS tests/hle/syscall_gate_test.cpp VERBATIM)
+add_custom_target(axrb-syscall-gate-test ALL DEPENDS "${_syscall_gate_so}")
+add_dependencies(axrb-syscall-gate-test axrb-direct)
+foreach(_translator dynarmic digitalis)
+  set(_name syscall-gate)
+  if(NOT _translator STREQUAL "dynarmic")
+    set(_name syscall-gate-${_translator})
+  endif()
+  add_test(NAME ${_name} COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/${_name}-data"
+    --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+    --hle "${_syscall_gate_so}" --hle-entry axrb_syscall_gate_test)
+  set_tests_properties(${_name} PROPERTIES TIMEOUT 300 ENVIRONMENT "AXRB_DIRECT_TRANSLATOR=${_translator}"
+    PASS_REGULAR_EXPRESSION "syscall gate test: 0 failure")
+endforeach()
+
+# The rarely used functions of libc, libm, libz and libandroid, called from
+# guest code (tests/hle/extra_libc_test.cpp).
+set(_extra_libc_so "${CMAKE_BINARY_DIR}/tests/libaxrb_extra_libc_test.so")
+add_custom_command(OUTPUT "${_extra_libc_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android35 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_extra_libc_test.so -Wl,--no-undefined "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/extra_libc_test.cpp"
+    -landroid -lz -lm -o "${_extra_libc_so}"
+  DEPENDS tests/hle/extra_libc_test.cpp VERBATIM)
+add_custom_target(axrb-extra-libc-test ALL DEPENDS "${_extra_libc_so}")
+add_dependencies(axrb-extra-libc-test axrb-direct)
+add_test(NAME extra-libc COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/extra-libc-data"
+  --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --hle "${_extra_libc_so}" --hle-entry axrb_extra_libc_test)
+set_tests_properties(extra-libc PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "extra libc test: 0 failure")
 
 # AXRB's OpenXR runtime (arm64, built with the NDK) and the host GPU-share layer,
 # installed beside the runner when they have been built.
@@ -120,7 +349,7 @@ endif()
 option(AXRB_BUILD_ARM_SERVICE "Build experimental embedded ARM service" OFF)
 if(AXRB_BUILD_ARM_SERVICE)
   get_target_property(_arm_sources axrb-direct SOURCES)
-  list(REMOVE_ITEM _arm_sources src/main.cpp)
+  list(REMOVE_ITEM _arm_sources src/main.cpp src/axrb-direct.manifest)
   add_library(axrb-arm-service SHARED ${_arm_sources} x64/arm_service.cpp)
   get_target_property(_arm_includes axrb-direct INCLUDE_DIRECTORIES)
   get_target_property(_arm_libraries axrb-direct LINK_LIBRARIES)

@@ -1,6 +1,6 @@
 #include "log.h"
 
-#include <windows.h>
+#include "platform/os.h"
 
 #include <chrono>
 #include <cstdio>
@@ -61,7 +61,7 @@ void log_writev(LogLevel level, const char* tag, const char* format, va_list arg
     std::vsnprintf(body, sizeof body, format, args);
     double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_start).count();
     char line[4300];
-    int n = std::snprintf(line, sizeof line, "%9.3f %5lu %s/%s: %s\n", seconds, GetCurrentThreadId(), level_name(level),
+    int n = std::snprintf(line, sizeof line, "%9.3f %5lu %s/%s: %s\n", seconds, static_cast<unsigned long>(os::thread_id()), level_name(level),
                           tag, body);
     if (n < 0) return;
     if (n > static_cast<int>(sizeof line) - 1) n = sizeof line - 1;
@@ -103,9 +103,7 @@ void fatal(const char* format, ...) {
     log_writev(LogLevel::Error, "fatal", format, args);
     va_end(args);
     log_flush();
-    TerminateProcess(GetCurrentProcess(), 70);
-    for (;;) {
-    }
+    os::exit_process(70);
 }
 
 }  // namespace axrb

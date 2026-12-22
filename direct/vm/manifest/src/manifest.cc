@@ -18,6 +18,8 @@ constexpr std::uint32_t kAttrVersionCode = 0x0101021b;
 constexpr std::uint32_t kAttrVersionName = 0x0101021c;
 constexpr std::uint32_t kAttrTargetActivity = 0x01010202;
 constexpr std::uint32_t kAttrVersionCodeMajor = 0x01010576;
+constexpr std::uint32_t kAttrRequired = 0x0101028e;
+constexpr std::uint32_t kAttrScreenOrientation = 0x0101001e;
 
 constexpr char kMainAction[] = "android.intent.action.MAIN";
 constexpr char kLauncherCategory[] = "android.intent.category.LAUNCHER";
@@ -159,6 +161,11 @@ Result<Manifest> Parse(std::span<const std::uint8_t> binary_xml) {
       if (auto t = IntOf(e.FindById(kAttrTargetSdkVersion))) m.target_sdk = *t;
     } else if (e.name == "uses-permission" || e.name == "uses-permission-sdk-23") {
       if (auto n = StringOf(e.FindById(kAttrName))) m.uses_permissions.push_back(*n);
+    } else if (e.name == "uses-feature") {
+      if (auto n = StringOf(e.FindById(kAttrName))) {
+        m.uses_features.push_back(*n);
+        if (BoolOf(e.FindById(kAttrRequired)).value_or(true)) m.required_features.push_back(*n);
+      }
     } else if (e.name == "application") {
       if (auto n = StringOf(e.FindById(kAttrName))) m.application_class = QualifyClassName(m.package, *n);
       m.application_label = TextOf(e.FindById(kAttrLabel));
@@ -178,6 +185,7 @@ Result<Manifest> Parse(std::span<const std::uint8_t> binary_xml) {
         if (c.name != "activity" && c.name != "activity-alias") continue;
         Activity a;
         a.is_alias = c.name == "activity-alias";
+        a.screen_orientation = IntOf(c.FindById(kAttrScreenOrientation)).value_or(-1);
         auto n = StringOf(c.FindById(kAttrName));
         if (!n || n->empty()) return Malformed(std::format("<{}> at line {} has no android:name", c.name, c.line));
         a.name = QualifyClassName(m.package, *n);

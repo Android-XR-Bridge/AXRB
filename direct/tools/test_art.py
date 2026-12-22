@@ -110,6 +110,30 @@ def main():
             if name == 'vulkan_images':
                 run([runner, '--host-graphics', '--sysroot', root, '--data', work / 'data', *mounts, binary, 'khr'],
                     log=work / (name + '-khr-selftest.log'), marker=marker, timeout=30)
+        # OpenGL ES: the image's ANGLE on the Vulkan bridge, then an OpenXR
+        # GLES session whose frames a local receiver checks (port 38491).
+        vulkan = ['--mount-ro', '/system/lib64/libvulkan.so=' + str(bridges / 'guest/lib64/libvulkan.so'),
+                  '--prop', 'ro.hardware.egl=angle']
+        gles = work / 'gles-selftest'
+        run(flags + [source / 'gles_selftest.c', '-lEGL', '-lGLESv3', '-o', gles])
+        run([runner, '--host-graphics', '--sysroot', root, '--data', work / 'data', *vulkan, gles],
+            log=work / 'gles-selftest.log', marker='GLES_SELFTEST_PASS', timeout=60)
+        headers = Path(__file__).resolve().parents[2] / 'build/host/_deps/openxr_headers-src/include'
+        if headers.is_dir():
+            xr = work / 'gles-xr-selftest'
+            run(flags + ['-I', headers, source / 'gles_xr_selftest.c', '-lEGL', '-lGLESv3', '-ldl', '-o', xr])
+            receiver = subprocess.Popen([sys.executable, source / 'gles_xr_receiver.py', '--frames', '30', '--timeout', '60'],
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            try:
+                run([runner, '--host-graphics', '--sysroot', root, '--data', work / 'data', *vulkan,
+                     '--mount-ro', '/data/local/tmp/libopenxr_runtime.so=' + str(bridges / 'guest/lib64/libopenxr_runtime.so'),
+                     xr, '/data/local/tmp/libopenxr_runtime.so', '120'],
+                    log=work / 'gles-xr-selftest.log', marker='GLES_XR_SELFTEST_PASS', timeout=90)
+            finally:
+                received = receiver.communicate(timeout=90)[0]
+            if 'GLES_XR_RECEIVER_PASS' not in received:
+                raise RuntimeError('GLES frames were not received correctly: ' + received)
+            print('PASS: GLES_XR_RECEIVER_PASS', flush=True)
 
 
 if __name__ == '__main__':

@@ -169,7 +169,7 @@ export async function uiSmoke(window, directory, snapshot, errors) {
   wc.send('axrb:launch-error', 'Game launch test failed');
   await check(`document.querySelector('[role="alert"]')?.textContent.includes('Game launch test failed')`, 'Launch failure was not shown');
   if (snapshot().build?.emulatorEnabled === false) {
-    wc.send('axrb:changed', { ...snapshot(), setup: { phase: 'install', directory: 'C:\\AXRB-Emulatorless Runtime', emulatorDisabled: true, directOnly: true } });
+    wc.send('axrb:changed', { ...snapshot(), setup: { phase: 'install', directory: 'C:\\AXRB-Emulatorless Runtime', recommendedDownloadDirectory: 'C:\\AXRB-Emulatorless Downloads', emulatorDisabled: true, directOnly: true } });
     await check(`Boolean(document.querySelector('[aria-label="Direct runtime setup"]'))`, 'Direct onboarding missing');
     await check(`!document.body.textContent.includes('Hypervisor') && !document.querySelector('[data-setup-skip-button]')`, 'Emulator setup leaked into Direct onboarding');
     await check(`Array.from(document.querySelectorAll('button')).find(b => b.textContent === 'Continue')?.disabled`, 'Direct setup requires license');

@@ -1,6 +1,4 @@
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <mstcpip.h>
+#include "platform/sockets.h"  // before windows.h
 
 #include "net.h"
 
@@ -11,6 +9,7 @@
 #include <algorithm>
 #include <cstring>
 #include <map>
+#include <optional>
 
 namespace axrb {
 using namespace linux_abi;
@@ -19,45 +18,9 @@ namespace {
 
 constexpr uint16_t kLinuxAfInet6 = 10;
 
-int64_t wsa_errno(int error) {
-    switch (error) {
-        case WSAEWOULDBLOCK: return -EAGAIN_;
-        case WSAEINPROGRESS: return -EINPROGRESS_;
-        case WSAEALREADY: return -EALREADY_;
-        case WSAENOTSOCK: return -ENOTSOCK_;
-        case WSAEDESTADDRREQ: return -EDESTADDRREQ_;
-        case WSAEMSGSIZE: return -EMSGSIZE_;
-        case WSAEPROTOTYPE: return -EPROTOTYPE_;
-        case WSAENOPROTOOPT: return -ENOPROTOOPT_;
-        case WSAEPROTONOSUPPORT: return -EPROTONOSUPPORT_;
-        case WSAEOPNOTSUPP: return -EOPNOTSUPP_;
-        case WSAEAFNOSUPPORT: return -EAFNOSUPPORT_;
-        case WSAEADDRINUSE: return -EADDRINUSE_;
-        case WSAEADDRNOTAVAIL: return -EADDRNOTAVAIL_;
-        case WSAENETDOWN: return -ENETDOWN_;
-        case WSAENETUNREACH: return -ENETUNREACH_;
-        case WSAECONNABORTED: return -ECONNABORTED_;
-        case WSAECONNRESET: return -ECONNRESET_;
-        case WSAENOBUFS: return -ENOBUFS_;
-        case WSAEISCONN: return -EISCONN_;
-        case WSAENOTCONN: return -ENOTCONN_;
-        case WSAESHUTDOWN: return -EPIPE_;
-        case WSAETIMEDOUT: return -ETIMEDOUT_;
-        case WSAECONNREFUSED: return -ECONNREFUSED_;
-        case WSAEHOSTDOWN:
-        case WSAEHOSTUNREACH: return -EHOSTUNREACH_;
-        case WSAEINVAL: return -EINVAL_;
-        case WSAEFAULT: return -EFAULT_;
-        case WSAEINTR: return -EINTR_;
-        case WSAEACCES: return -EACCES_;
-        case WSAEMFILE: return -EMFILE_;
-        default: return -EIO_;
-    }
-}
-
-// Linux sockaddr (guest bytes) -> Windows sockaddr. Families differ only in
-// the AF_INET6 value; the structures are laid out alike.
-int64_t to_host_address(const uint8_t* bytes, size_t len, sockaddr_storage& out, int& out_len) {
+// Linux sockaddr (guest bytes) -> the host's. Families differ in the
+// AF_INET6 value; the structures are laid out alike behind them.
+int64_t to_host_address(const uint8_t* bytes, size_t len, sockaddr_storage& out, os::AddressLength& out_len) {
     if (len < 2) return -EINVAL_;
     uint16_t family;
     std::memcpy(&family, bytes, 2);
@@ -66,7 +29,7 @@ int64_t to_host_address(const uint8_t* bytes, size_t len, sockaddr_storage& out,
         if (len < sizeof(sockaddr_in)) return -EINVAL_;
         auto* in = reinterpret_cast<sockaddr_in*>(&out);
         std::memcpy(in, bytes, sizeof(sockaddr_in));
-        in->sin_family = AF_INET;
+        os::set_address_family(out, AF_INET);
         // The emulator's alias for the host machine.
         uint8_t* a = reinterpret_cast<uint8_t*>(&in->sin_addr);
         if (a[0] == 10 && a[1] == 0 && a[2] == 2 && (a[3] == 2 || a[3] == 15)) {
@@ -82,17 +45,17 @@ int64_t to_host_address(const uint8_t* bytes, size_t len, sockaddr_storage& out,
         if (len < 24) return -EINVAL_;
         auto* in6 = reinterpret_cast<sockaddr_in6*>(&out);
         std::memcpy(in6, bytes, std::min(len, sizeof(sockaddr_in6)));
-        in6->sin6_family = AF_INET6;
+        os::set_address_family(out, AF_INET6);
         out_len = sizeof(sockaddr_in6);
         return 0;
     }
     return -EAFNOSUPPORT_;
 }
 
-std::string to_guest_address(const sockaddr* address, int len) {
+std::string to_guest_address(const sockaddr* address, size_t len) {
     std::string out;
-    if (!address || len <= 0) return out;
-    out.assign(reinterpret_cast<const char*>(address), static_cast<size_t>(len));
+    if (!address || len < 2) return out;
+    out.assign(reinterpret_cast<const char*>(address), len);
     uint16_t family = address->sa_family == AF_INET6 ? kLinuxAfInet6 : static_cast<uint16_t>(address->sa_family);
     std::memcpy(out.data(), &family, 2);
     return out;
@@ -133,19 +96,19 @@ struct NetInterface {
 uint32_t primary_ipv4() {
     static const uint32_t address = [] {
         uint32_t found = htonl(0x0A00020F);  // 10.0.2.15, as in the emulator
-        SOCKET probe = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        if (probe == INVALID_SOCKET) return found;
-        sockaddr_in target{};
-        target.sin_family = AF_INET;
-        target.sin_port = htons(53);
-        target.sin_addr.s_addr = htonl(0x08080808);
+        os::Socket probe;
+        if (os::socket_open(AF_INET, SOCK_DGRAM, IPPROTO_UDP, probe) != 0) return found;
+        sockaddr_storage target{};
+        os::set_address_family(target, AF_INET);
+        reinterpret_cast<sockaddr_in&>(target).sin_port = htons(53);
+        reinterpret_cast<sockaddr_in&>(target).sin_addr.s_addr = htonl(0x08080808);
         sockaddr_in local{};
-        int len = sizeof local;
+        os::AddressLength len = sizeof local;
         // A connected datagram socket sends nothing; it only selects a route.
-        if (::connect(probe, reinterpret_cast<sockaddr*>(&target), sizeof target) == 0 &&
+        if (::connect(probe, reinterpret_cast<sockaddr*>(&target), sizeof(sockaddr_in)) == 0 &&
             getsockname(probe, reinterpret_cast<sockaddr*>(&local), &len) == 0 && local.sin_addr.s_addr)
             found = local.sin_addr.s_addr;
-        closesocket(probe);
+        os::socket_close(probe);
         return found;
     }();
     return address;
@@ -250,25 +213,25 @@ void raise_sigpipe(GuestThread& t) {
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// Internet sockets on Winsock. The host socket is always non-blocking (event
-// select makes it so); blocking calls wait the guest way, interruptibly.
+// Internet sockets on the host's. The host socket is always non-blocking;
+// blocking calls wait the guest way, interruptibly.
 
 class SocketFile : public OpenFile {
 public:
-    SocketFile(SOCKET socket, int family, int type, int protocol)
+    SocketFile(os::Socket socket, int family, int type, int protocol)
         : socket_(socket), family_(family), type_(type), protocol_(protocol) {
-        event_ = WSACreateEvent();
-        WSAEventSelect(socket_, event_, FD_READ | FD_WRITE | FD_ACCEPT | FD_CONNECT | FD_CLOSE | FD_OOB);
-        RegisterWaitForSingleObject(&wait_, event_, &SocketFile::on_event, this, INFINITE, WT_EXECUTEINWAITTHREAD);
+        watch_.emplace(socket_, [this](int connect_error) {
+            if (connect_error) connect_error_ = connect_error;
+            waiters_.wake_all();
+        });
         assign_inode("socket:" + std::to_string(static_cast<uint64_t>(socket_)));
     }
     ~SocketFile() override {
-        if (wait_) UnregisterWaitEx(wait_, INVALID_HANDLE_VALUE);
-        closesocket(socket_);
-        if (event_) WSACloseEvent(event_);
+        watch_.reset();
+        os::socket_close(socket_);
     }
 
-    SOCKET socket() const { return socket_; }
+    os::Socket socket() const { return socket_; }
     int family() const { return family_; }
     int type() const { return type_; }
     int protocol() const { return protocol_; }
@@ -294,8 +257,8 @@ public:
     }
     int64_t ioctl(GuestThread& t, uint64_t request, uint64_t arg) override {
         if (request == FIONREAD_) {
-            u_long available = 0;
-            if (ioctlsocket(socket_, FIONREAD, &available) != 0) return wsa_errno(WSAGetLastError());
+            const int64_t available = os::socket_available(socket_);
+            if (available < 0) return available;
             int32_t value = static_cast<int32_t>(available);
             return guest_write(arg, &value, 4) ? 0 : -EFAULT_;
         }
@@ -312,94 +275,55 @@ public:
             return POLLERR_ | POLLHUP_ | POLLOUT_ | POLLIN_;
         }
         if (type_ == SOCK_STREAM_ && state_ == State::Fresh) return POLLOUT_ | POLLHUP_;
-        WSAPOLLFD p{socket_, POLLRDNORM | POLLWRNORM, 0};
-        if (WSAPoll(&p, 1, 0) < 0) return POLLERR_;
+        const os::SocketState now = os::socket_state(socket_);
         uint32_t mask = 0;
-        if (p.revents & (POLLRDNORM | POLLRDBAND)) mask |= POLLIN_;
-        if (p.revents & POLLWRNORM) {
+        if (now.readable) mask |= POLLIN_;
+        if (now.writable) {
             mask |= POLLOUT_;
-            if (state_ == State::Connecting) state_ = State::Connected;
+            if (state_ == State::Connecting && !now.failed) state_ = State::Connected;
         }
-        if (p.revents & POLLHUP) mask |= POLLHUP_ | POLLIN_ | POLLRDHUP_;
-        if (p.revents & POLLERR) mask |= POLLERR_;
+        if (now.hung_up) mask |= POLLHUP_ | POLLIN_ | POLLRDHUP_;
+        if (now.failed) mask |= POLLERR_;
         return mask;
     }
     WaitQueue* wait_queue() override { return &waiters_; }
 
     int64_t receive(GuestThread& t, const kiovec* iov, size_t count, int flags, uint64_t from, uint64_t from_len,
                     int* out_flags = nullptr) {
-        std::vector<WSABUF> buffers;
-        for (size_t i = 0; i < count; ++i) {
-            if (!iov[i].len) continue;
-            if (!address_space().populate(iov[i].base, iov[i].len)) return -EFAULT_;
-            buffers.push_back({static_cast<ULONG>(std::min<uint64_t>(iov[i].len, 0x7fffffff)),
-                               reinterpret_cast<char*>(iov[i].base)});
-        }
-        if (buffers.empty()) buffers.push_back({0, nullptr});
-        sockaddr_storage address{};
-        int64_t r = block(t, (flags & MSG_DONTWAIT_) != 0, rcvtimeo_ns_, POLLIN_, [&]() -> int64_t {
-            DWORD got = 0, host_flags = static_cast<DWORD>(host_msg_flags(flags));
-            int address_len = sizeof address;
-            int rc = WSARecvFrom(socket_, buffers.data(), static_cast<DWORD>(buffers.size()), &got, &host_flags,
-                                 from ? reinterpret_cast<sockaddr*>(&address) : nullptr, from ? &address_len : nullptr,
-                                 nullptr, nullptr);
-            if (rc == 0) {
-                if (from) {
-                    if (int64_t e = put_address(from, from_len, to_guest_address(reinterpret_cast<sockaddr*>(&address), address_len)))
-                        return e;
-                }
-                return static_cast<int64_t>(got);
-            }
-            int error = WSAGetLastError();
-            if (error == WSAEMSGSIZE) {
-                if (out_flags) *out_flags |= MSG_TRUNC_;
-                return static_cast<int64_t>(got);
-            }
-            if (error == WSAESHUTDOWN || error == WSAECONNABORTED) return 0;
-            return wsa_errno(error);
+        std::vector<os::SocketBuffer> buffers;
+        if (int64_t e = host_buffers(iov, count, buffers)) return e;
+        return block(t, (flags & MSG_DONTWAIT_) != 0, rcvtimeo_ns_, POLLIN_, [&]() -> int64_t {
+            sockaddr_storage address{};
+            os::AddressLength address_len = 0;
+            bool truncated = false;
+            const int64_t got = os::socket_receive(socket_, buffers.data(), buffers.size(), host_msg_flags(flags), from ? &address : nullptr,
+                                                   &address_len, &truncated);
+            if (got < 0) return got;
+            if (truncated && out_flags) *out_flags |= MSG_TRUNC_;
+            if (from && !truncated)
+                if (int64_t e = put_address(from, from_len, to_guest_address(reinterpret_cast<sockaddr*>(&address), address_len))) return e;
+            return got;
         });
-        return r;
     }
 
-    int64_t send(GuestThread& t, const kiovec* iov, size_t count, int flags, const sockaddr* to, int to_len) {
-        std::vector<WSABUF> buffers;
-        for (size_t i = 0; i < count; ++i) {
-            if (!iov[i].len) continue;
-            if (!address_space().populate(iov[i].base, iov[i].len)) return -EFAULT_;
-            buffers.push_back({static_cast<ULONG>(std::min<uint64_t>(iov[i].len, 0x7fffffff)),
-                               reinterpret_cast<char*>(iov[i].base)});
-        }
-        if (buffers.empty()) buffers.push_back({0, nullptr});
-        int64_t r = block(t, (flags & MSG_DONTWAIT_) != 0, sndtimeo_ns_, POLLOUT_, [&]() -> int64_t {
-            DWORD sent = 0;
-            int rc = WSASendTo(socket_, buffers.data(), static_cast<DWORD>(buffers.size()), &sent,
-                               static_cast<DWORD>(host_msg_flags(flags)), to, to_len, nullptr, nullptr);
-            if (rc == 0) return static_cast<int64_t>(sent);
-            return wsa_errno(WSAGetLastError());
+    int64_t send(GuestThread& t, const kiovec* iov, size_t count, int flags, const sockaddr* to, os::AddressLength to_len) {
+        std::vector<os::SocketBuffer> buffers;
+        if (int64_t e = host_buffers(iov, count, buffers)) return e;
+        const int64_t r = block(t, (flags & MSG_DONTWAIT_) != 0, sndtimeo_ns_, POLLOUT_, [&] {
+            return os::socket_send(socket_, buffers.data(), buffers.size(), host_msg_flags(flags), to, to_len);
         });
         if (r == -EPIPE_ && type_ == SOCK_STREAM_ && !(flags & MSG_NOSIGNAL_)) raise_sigpipe(t);
         return r;
     }
 
-    int64_t connect(GuestThread& t, const sockaddr* address, int len) {
-        if (address->sa_family == AF_INET &&
-            reinterpret_cast<const sockaddr_in*>(address)->sin_addr.s_addr == htonl(INADDR_LOOPBACK)) {
-            // Fail fast on a closed local port, as Linux does, instead of
-            // Windows' two seconds of SYN retries.
-            TCP_INITIAL_RTO_PARAMETERS rto{TCP_INITIAL_RTO_UNSPECIFIED_RTT, TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS};
-            DWORD unused = 0;
-            WSAIoctl(socket_, SIO_TCP_INITIAL_RTO, &rto, sizeof rto, nullptr, 0, &unused, nullptr, nullptr);
-        }
+    int64_t connect(GuestThread& t, const sockaddr* address, os::AddressLength len) {
         connect_error_ = 0;
-        if (::connect(socket_, address, len) == 0) {
+        const int64_t r = os::socket_connect(socket_, address, len);
+        if (r == 0) {
             state_ = State::Connected;
             return 0;
         }
-        int error = WSAGetLastError();
-        if (error != WSAEWOULDBLOCK) {
-            if (error == WSAEALREADY) return -EALREADY_;
-            return wsa_errno(error);
-        }
+        if (r != -EINPROGRESS_) return r;
         state_ = State::Connecting;
         if (nonblocking() || type_ != SOCK_STREAM_) return type_ == SOCK_STREAM_ ? -EINPROGRESS_ : 0;
         waiters_.add(&t);
@@ -414,11 +338,15 @@ public:
         int error = connect_error_.exchange(0);
         if (error) {
             state_ = State::Fresh;
-            return wsa_errno(error);
+            return os::socket_errno(error);
         }
-        int value = 0, len = sizeof value;
+        int value = 0;
+        os::AddressLength len = sizeof value;
         getsockopt(socket_, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&value), &len);
-        if (value) return wsa_errno(value);
+        if (value) {
+            if (state_ == State::Connecting) state_ = State::Fresh;
+            return os::socket_errno(value);
+        }
         if (state_ == State::Connecting) state_ = State::Connected;
         return 0;
     }
@@ -451,20 +379,18 @@ private:
         }
     }
 
-    static void CALLBACK on_event(void* param, BOOLEAN) {
-        auto* self = static_cast<SocketFile*>(param);
-        WSANETWORKEVENTS events{};
-        if (WSAEnumNetworkEvents(self->socket_, self->event_, &events) == 0) {
-            if ((events.lNetworkEvents & FD_CONNECT) && events.iErrorCode[FD_CONNECT_BIT])
-                self->connect_error_ = events.iErrorCode[FD_CONNECT_BIT];
+    static int64_t host_buffers(const kiovec* iov, size_t count, std::vector<os::SocketBuffer>& out) {
+        for (size_t i = 0; i < count; ++i) {
+            if (!iov[i].len) continue;
+            if (!address_space().populate(iov[i].base, iov[i].len)) return -EFAULT_;
+            out.push_back({reinterpret_cast<void*>(iov[i].base), static_cast<size_t>(iov[i].len)});
         }
-        self->waiters_.wake_all();
+        return 0;
     }
 
-    SOCKET socket_;
+    os::Socket socket_;
     int family_, type_, protocol_;
-    HANDLE event_ = nullptr;
-    HANDLE wait_ = nullptr;
+    std::optional<os::SocketWatch> watch_;
     WaitQueue waiters_;
     std::atomic<int> connect_error_{0};
     std::atomic<State> state_{State::Fresh};
@@ -828,7 +754,7 @@ ServiceSocket::Handler dns_proxy() {
             } else {
                 response.assign("222", 4);
                 for (addrinfo* ai = result; ai; ai = ai->ai_next) {
-                    std::string address = to_guest_address(ai->ai_addr, static_cast<int>(ai->ai_addrlen));
+                    std::string address = to_guest_address(ai->ai_addr, ai->ai_addrlen);
                     put_be32(response, 1);
                     put_be32(response, static_cast<uint32_t>(ai->ai_flags));
                     put_be32(response, ai->ai_family == AF_INET6 ? kLinuxAfInet6 : static_cast<uint32_t>(ai->ai_family));
@@ -863,9 +789,9 @@ ServiceSocket::Handler dns_proxy() {
 int64_t set_option(SocketFile& s, int level, int name, uint64_t value_addr, uint32_t len) {
     int32_t value = 0;
     if (len >= 4) guest_read(value_addr, &value, 4);
-    auto host_set = [&](int host_level, int host_name, const void* data, int size) -> int64_t {
+    auto host_set = [&](int host_level, int host_name, const void* data, os::AddressLength size) -> int64_t {
         if (setsockopt(s.socket(), host_level, host_name, static_cast<const char*>(data), size) != 0)
-            return wsa_errno(WSAGetLastError());
+            return os::socket_errno();
         return 0;
     };
     if (level == SOL_SOCKET_) {
@@ -878,8 +804,14 @@ int64_t set_option(SocketFile& s, int level, int name, uint64_t value_addr, uint
             case SO_LINGER_: {
                 klinger l{};
                 if (!guest_read(value_addr, &l, sizeof l)) return -EFAULT_;
-                linger host{static_cast<u_short>(l.l_onoff), static_cast<u_short>(l.l_linger)};
+                linger host{};
+                host.l_onoff = static_cast<decltype(host.l_onoff)>(l.l_onoff);
+                host.l_linger = static_cast<decltype(host.l_linger)>(l.l_linger);
+#ifdef __APPLE__
+                return host_set(SOL_SOCKET, SO_LINGER_SEC, &host, sizeof host);  // SO_LINGER counts clock ticks
+#else
                 return host_set(SOL_SOCKET, SO_LINGER, &host, sizeof host);
+#endif
             }
             case SO_RCVTIMEO_:
             case SO_SNDTIMEO_: {
@@ -889,6 +821,9 @@ int64_t set_option(SocketFile& s, int level, int name, uint64_t value_addr, uint
                 (name == SO_RCVTIMEO_ ? s.rcvtimeo_ns_ : s.sndtimeo_ns_) = ns;
                 return 0;
             }
+#ifndef _WIN32
+            case SO_REUSEADDR_: return host_set(SOL_SOCKET, SO_REUSEADDR, &value, 4);
+#endif
             default:
                 // SO_REUSEADDR (Windows' version would allow port stealing),
                 // SO_REUSEPORT, SO_PASSCRED, priorities: accepted.
@@ -898,7 +833,11 @@ int64_t set_option(SocketFile& s, int level, int name, uint64_t value_addr, uint
     if (level == IPPROTO_TCP_) {
         switch (name) {
             case TCP_NODELAY_: return host_set(IPPROTO_TCP, TCP_NODELAY, &value, 4);
+#ifdef __APPLE__
+            case TCP_KEEPIDLE_: return host_set(IPPROTO_TCP, TCP_KEEPALIVE, &value, 4);
+#else
             case TCP_KEEPIDLE_: return host_set(IPPROTO_TCP, TCP_KEEPIDLE, &value, 4);
+#endif
             case TCP_KEEPINTVL_: return host_set(IPPROTO_TCP, TCP_KEEPINTVL, &value, 4);
             case TCP_KEEPCNT_: return host_set(IPPROTO_TCP, TCP_KEEPCNT, &value, 4);
             default: return 0;
@@ -917,10 +856,13 @@ int64_t get_option(SocketFile& s, int level, int name, uint64_t value_addr, uint
         return guest_write(len_addr, &actual, 4) ? 0 : -EFAULT_;
     };
     auto host_int = [&](int host_level, int host_name) -> int64_t {
-        int value = 0, size = sizeof value;
+        int value = 0;
+        os::AddressLength size = sizeof value;
         if (getsockopt(s.socket(), host_level, host_name, reinterpret_cast<char*>(&value), &size) != 0)
-            return wsa_errno(WSAGetLastError());
-        int32_t v = value;
+            return os::socket_errno();
+        // macOS returns a switch's own bit where Linux returns 1.
+        const bool amount = host_level == SOL_SOCKET && (host_name == SO_SNDBUF || host_name == SO_RCVBUF);
+        int32_t v = amount ? value : value != 0;
         return put(&v, 4);
     };
     if (level == SOL_SOCKET_) {
@@ -977,7 +919,7 @@ int64_t send_message(GuestThread& t, int fd, const kmsghdr& msg, const std::vect
     if (!file) return -EBADF_;
     if (auto* s = dynamic_cast<SocketFile*>(file.get())) {
         sockaddr_storage to{};
-        int to_len = 0;
+        os::AddressLength to_len = 0;
         if (msg.msg_name && msg.msg_namelen) {
             std::vector<uint8_t> bytes(msg.msg_namelen);
             if (!guest_read(msg.msg_name, bytes.data(), bytes.size())) return -EFAULT_;
@@ -1062,8 +1004,7 @@ int64_t do_recvmsg(GuestThread& t, int fd, uint64_t msg_addr, int flags) {
 }  // namespace
 
 void net_init() {
-    WSADATA data;
-    if (WSAStartup(MAKEWORD(2, 2), &data) != 0) LOGE("net", "WSAStartup failed");
+    os::sockets_init();
     register_unix_service("/dev/socket/logdw", logd_writer);
     register_unix_service("/dev/socket/dnsproxyd", dns_proxy);
 }
@@ -1083,9 +1024,10 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
                 file = std::make_shared<UnixSocketFile>(type);
             } else if (domain == AF_INET_ || domain == AF_INET6_) {
                 if (type != SOCK_STREAM_ && type != SOCK_DGRAM_) return -EPROTONOSUPPORT_;
-                SOCKET s = ::socket(domain == AF_INET6_ ? AF_INET6 : AF_INET, type == SOCK_STREAM_ ? SOCK_STREAM : SOCK_DGRAM,
-                                    protocol);
-                if (s == INVALID_SOCKET) return wsa_errno(WSAGetLastError());
+                os::Socket s;
+                if (int64_t e = os::socket_open(domain == AF_INET6_ ? AF_INET6 : AF_INET, type == SOCK_STREAM_ ? SOCK_STREAM : SOCK_DGRAM,
+                                                protocol, s))
+                    return e;
                 file = std::make_shared<SocketFile>(s, domain, type, protocol);
             } else {
                 TRACE("net", "socket(%d, %d) unsupported", domain, type);
@@ -1118,11 +1060,11 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
                 std::vector<uint8_t> bytes(len);
                 if (!guest_read(a[1], bytes.data(), len)) return -EFAULT_;
                 sockaddr_storage address{};
-                int address_len = 0;
+                os::AddressLength address_len = 0;
                 if (int64_t e = to_host_address(bytes.data(), len, address, address_len)) return e;
                 if (nr == 200) {
                     if (::bind(s->socket(), reinterpret_cast<sockaddr*>(&address), address_len) != 0)
-                        return wsa_errno(WSAGetLastError());
+                        return os::socket_errno();
                     s->mark_bound();
                     return 0;
                 }
@@ -1142,7 +1084,7 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
             if (!file) return -EBADF_;
             if (auto* s = dynamic_cast<SocketFile*>(file.get())) {
                 if (::listen(s->socket(), static_cast<int>(a[1]) > 0 ? static_cast<int>(a[1]) : SOMAXCONN) != 0)
-                    return wsa_errno(WSAGetLastError());
+                    return os::socket_errno();
                 s->mark_listening();
                 return 0;
             }
@@ -1160,17 +1102,17 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
                 if (!s->listening()) return -EINVAL_;
                 for (;;) {
                     sockaddr_storage address{};
-                    int len = sizeof address;
-                    SOCKET c = ::accept(s->socket(), reinterpret_cast<sockaddr*>(&address), &len);
-                    if (c != INVALID_SOCKET) {
+                    os::AddressLength len = 0;
+                    os::Socket c;
+                    const int64_t error = os::socket_accept(s->socket(), c, address, len);
+                    if (error == 0) {
                         auto connection = std::make_shared<SocketFile>(c, s->family(), s->type(), s->protocol());
                         connection->mark_connected();
                         accepted = connection;
                         peer_address = to_guest_address(reinterpret_cast<sockaddr*>(&address), len);
                         break;
                     }
-                    int error = WSAGetLastError();
-                    if (error != WSAEWOULDBLOCK) return wsa_errno(error);
+                    if (error != -EAGAIN_) return error;
                     if (s->nonblocking()) return -EAGAIN_;
                     s->wait_queue()->add(&t);
                     int64_t w = block_until(t, [&] { return (s->poll_mask() & POLLIN_) != 0; }, 0, "accept");
@@ -1195,10 +1137,10 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
             if (!file) return -EBADF_;
             if (auto* s = dynamic_cast<SocketFile*>(file.get())) {
                 sockaddr_storage address{};
-                int len = sizeof address;
+                os::AddressLength len = sizeof address;
                 int rc = nr == 204 ? getsockname(s->socket(), reinterpret_cast<sockaddr*>(&address), &len)
                                    : getpeername(s->socket(), reinterpret_cast<sockaddr*>(&address), &len);
-                if (rc != 0) return wsa_errno(WSAGetLastError());
+                if (rc != 0) return os::socket_errno();
                 return put_address(a[1], a[2], to_guest_address(reinterpret_cast<sockaddr*>(&address), len));
             }
             if (auto* u = dynamic_cast<UnixSocketFile*>(file.get())) {
@@ -1215,7 +1157,7 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
             int flags = static_cast<int>(a[3]);
             if (auto* s = dynamic_cast<SocketFile*>(file.get())) {
                 sockaddr_storage to{};
-                int to_len = 0;
+                os::AddressLength to_len = 0;
                 if (a[4] && a[5]) {
                     std::vector<uint8_t> bytes(static_cast<size_t>(std::min<uint64_t>(a[5], 128)));
                     if (!guest_read(a[4], bytes.data(), bytes.size())) return -EFAULT_;
@@ -1301,9 +1243,7 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
             if (!file) return -EBADF_;
             int how = static_cast<int>(a[1]);
             if (auto* s = dynamic_cast<SocketFile*>(file.get())) {
-                int host_how = how == SHUT_RD_ ? SD_RECEIVE : how == SHUT_WR_ ? SD_SEND : SD_BOTH;
-                if (::shutdown(s->socket(), host_how) != 0) return wsa_errno(WSAGetLastError());
-                return 0;
+                return os::socket_shutdown(s->socket(), how != SHUT_WR_, how != SHUT_RD_);
             }
             std::shared_ptr<OpenFile> target = file;
             if (auto* u = dynamic_cast<UnixSocketFile*>(file.get())) target = u->peer();

@@ -5,9 +5,9 @@
 #include "log.h"
 #include "memory.h"
 #include "net.h"
+#include "platform/host_fs.h"
+#include "platform/os.h"
 #include "vfs.h"
-
-#include <windows.h>
 
 #include <atomic>
 #include <cstring>
@@ -160,8 +160,10 @@ bool set_locked(const std::string& name, const std::string& value) {
         // area right after the root node.
         char* backup = reinterpret_cast<char*>(data() + kBtSize);
         std::memcpy(backup, data() + info + 4, kValueMax);
-        field(info).store(serial | 1, std::memory_order_release);
+        serial |= 1;
+        field(info).store(serial, std::memory_order_release);
         std::memcpy(data() + info + 4, stored.c_str(), stored.size() + 1);
+        // As bionic: one past the dirty serial, which clears the dirty bit again.
         field(info).store((static_cast<uint32_t>(stored.size()) << 24) | ((serial + 1) & 0xffffff), std::memory_order_release);
         wake_futex(reinterpret_cast<uint64_t>(data() + info), 1 << 30);
     }
@@ -187,7 +189,7 @@ public:
 };
 
 void load_prop_file(const std::wstring& path, std::map<std::string, std::string>& out) {
-    std::ifstream in(path);
+    std::ifstream in(os::fs_path(path));
     std::string line;
     while (std::getline(in, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
@@ -198,20 +200,11 @@ void load_prop_file(const std::wstring& path, std::map<std::string, std::string>
     }
 }
 
-std::string host_timezone() {
-    DYNAMIC_TIME_ZONE_INFORMATION info{};
-    if (GetDynamicTimeZoneInformation(&info) == TIME_ZONE_ID_INVALID) return "UTC";
-    // Windows 10 ships ICU; it maps Windows zone names to IANA ones.
-    using Fn = int32_t(__cdecl*)(const wchar_t*, int32_t, const char*, wchar_t*, int32_t, int*);
-    static HMODULE icu = LoadLibraryW(L"icu.dll");
-    if (!icu) return "UTC";
-    auto fn = reinterpret_cast<Fn>(GetProcAddress(icu, "ucal_getTimeZoneIDForWindowsID"));
-    if (!fn) return "UTC";
-    wchar_t id[128] = {};
-    int status = 0;
-    int32_t n = fn(info.TimeZoneKeyName, -1, nullptr, id, 127, &status);
-    if (status > 0 || n <= 0) return "UTC";
-    return narrow(std::wstring(id, static_cast<size_t>(n)));
+// The player's display languages in preference order ("de-DE,en-US"), as
+// Android's locale list. The bootstrap keeps those Android supports.
+std::string host_locales() {
+    const std::string list = os::locales();
+    return list.size() < kValueMax ? list : list.substr(0, list.rfind(',', kValueMax - 1));
 }
 
 ServiceSocket::Handler property_service() {
@@ -313,7 +306,8 @@ void props_init(const std::wstring& sysroot_host, const std::map<std::string, st
     props["sys.boot_completed"] = "1";
     props["dev.bootcomplete"] = "1";
     props["persist.sys.locale"] = "en-US";
-    props["persist.sys.timezone"] = host_timezone();
+    props["ro.axrb.host_locales"] = host_locales();
+    props["persist.sys.timezone"] = os::time_zone();
     props["persist.sys.dalvik.vm.lib.2"] = "libart.so";
     props["ro.dalvik.vm.native.bridge"] = "0";
     for (auto& [name, value] : overrides) props[name] = value;
@@ -322,6 +316,9 @@ void props_init(const std::wstring& sysroot_host, const std::map<std::string, st
         std::lock_guard<std::mutex> held(g_lock);
         for (auto& [name, value] : props) {
             if (!find_info(name, &value)) LOGW("props", "could not add %s", name.c_str());
+            // As bionic's __system_property_add. Its CachedProperty (localtime's
+            // persist.sys.timezone) only looks a name up once this serial is not 0.
+            area_serial().fetch_add(1, std::memory_order_release);
         }
     }
     LOGI("props", "%zu properties, %u bytes of %llu", props.size(), bytes_used(), (unsigned long long)kAreaSize);

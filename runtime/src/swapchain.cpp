@@ -5,7 +5,9 @@ namespace axrb::runtime::detail {
 void destroy_swapchain_images(SwapchainRecord& sc)
 {
 #if defined(__ANDROID__)
-    if (sc.vulkan.images[0]) { g_vulkan.destroy(sc.vulkan); }
+    // GL textures of Vulkan images go first (OpenGL ES on ANGLE).
+    g_glesVulkan.unwrap(sc.vulkan, sc.imageCount, sc.textures);
+    if (sc.vulkan.images[0] || sc.vulkan.layerImages[0][0]) { g_vulkan.destroy(sc.vulkan); }
     sc.surface.reset();
     if (sc.textures[0] != 0 || sc.textures[1] != 0 || sc.textures[2] != 0) {
         glDeleteTextures(3, sc.textures);
@@ -16,7 +18,7 @@ void destroy_swapchain_images(SwapchainRecord& sc)
     sc.textures[2] = 0;
 }
 
-void create_opengles_swapchain_images(SwapchainRecord& sc, const XrSwapchainCreateInfo& createInfo)
+void create_opengles_swapchain_images(SwapchainRecord& sc, const XrSwapchainCreateInfo& createInfo, bool anyFormat)
 {
     destroy_swapchain_images(sc);
 #if defined(__ANDROID__)
@@ -26,7 +28,7 @@ void create_opengles_swapchain_images(SwapchainRecord& sc, const XrSwapchainCrea
                         vendor ? reinterpret_cast<const char*>(vendor) : "unknown",
                         renderer ? reinterpret_cast<const char*>(renderer) : "unknown");
     GLenum internalFormat = static_cast<GLenum>(createInfo.format);
-    if (internalFormat != GL_RGBA8 && internalFormat != GL_SRGB8_ALPHA8) {
+    if (!anyFormat && internalFormat != GL_RGBA8 && internalFormat != GL_SRGB8_ALPHA8) {
         internalFormat = GL_RGBA8;
     }
 
@@ -77,6 +79,21 @@ XrResult XRAPI_CALL xrEnumerateSwapchainFormats_impl(
     std::vector<int64_t> supported{0x8058, 0x8C43};
 #if defined(__ANDROID__)
     if (g_vulkan.active()) supported = g_vulkan.formats();
+    if (g_vulkan.active() && g_glesVulkan.active()) {
+        // The GL formats of the same images; depth stays GL textures.
+        std::vector<int64_t> gl;
+        for (const auto format : supported) {
+            switch (format) {
+            case VK_FORMAT_R8G8B8A8_SRGB: gl.push_back(GL_SRGB8_ALPHA8); break;
+            case VK_FORMAT_R8G8B8A8_UNORM: gl.push_back(GL_RGBA8); break;
+            case VK_FORMAT_R16G16B16A16_SFLOAT: gl.push_back(GL_RGBA16F); break;
+            default: break;
+            }
+        }
+        for (const int64_t depth : {GL_DEPTH_COMPONENT16, GL_DEPTH_COMPONENT24, GL_DEPTH24_STENCIL8,
+                                    GL_DEPTH_COMPONENT32F, GL_DEPTH32F_STENCIL8}) gl.push_back(depth);
+        supported = gl;
+    }
 #endif
     *formatCountOutput = static_cast<uint32_t>(supported.size());
     if (!formatCapacityInput) return XR_SUCCESS;
@@ -125,7 +142,27 @@ XrResult XRAPI_CALL xrCreateSwapchain_impl(
     sc.arraySize = createInfo->arraySize;
     sc.format = createInfo->format;
 #if defined(__ANDROID__)
-    if (g_vulkan.active()) {
+    // OpenGL ES on ANGLE: GL formats (Vulkan format numbers are below 0x1000:
+    // the runtime's own Android surface swapchains).
+    if (g_vulkan.active() && g_glesVulkan.active() && createInfo->format >= 0x1000) {
+        const VkFormat format = gles_vulkan_format(createInfo->format);
+        const bool depth = createInfo->format == GL_DEPTH_COMPONENT16 || createInfo->format == GL_DEPTH_COMPONENT24 ||
+            createInfo->format == GL_DEPTH24_STENCIL8 || createInfo->format == GL_DEPTH_COMPONENT32F ||
+            createInfo->format == GL_DEPTH32F_STENCIL8;
+        if (format == VK_FORMAT_UNDEFINED && !depth) { sc = {}; return XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED; }
+        if (format == VK_FORMAT_UNDEFINED) {
+            // Depth is not sent to the host.
+            create_opengles_swapchain_images(sc, *createInfo, true);
+        } else {
+            const XrResult result = g_vulkan.create_for_gles(sc.vulkan, *createInfo, format, createInfo->arraySize > 1);
+            if (result != XR_SUCCESS) { sc = {}; return result; }
+            if (!g_glesVulkan.wrap(sc.vulkan, sc.imageCount, sc.textures)) {
+                g_vulkan.destroy(sc.vulkan);
+                sc = {};
+                return XR_ERROR_RUNTIME_FAILURE;
+            }
+        }
+    } else if (g_vulkan.active()) {
         const XrResult result = g_vulkan.create(sc.vulkan, *createInfo);
         if (result != XR_SUCCESS) { sc = {}; return result; }
     } else
@@ -171,7 +208,7 @@ XrResult XRAPI_CALL xrEnumerateSwapchainImages_impl(
         const uint32_t count = imageCapacityInput < *imageCountOutput ? imageCapacityInput : *imageCountOutput;
         if (images[0].type == XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR) {
 #if defined(__ANDROID__)
-            if (g_vulkan.active()) return XR_ERROR_VALIDATION_FAILURE;
+            if (g_vulkan.active() && !g_glesVulkan.active()) return XR_ERROR_VALIDATION_FAILURE;
 #endif
             auto* glImages = reinterpret_cast<XrSwapchainImageOpenGLESKHR*>(images);
             for (uint32_t i = 0; i < count; ++i) {
@@ -224,6 +261,9 @@ XrResult XRAPI_CALL xrAcquireSwapchainImage_impl(
     sc.nextImage = (sc.nextImage + 1) % sc.imageCount;
     sc.acquired = true;
     sc.waited = false;
+#if defined(__ANDROID__)
+    g_glesVulkan.acquire(sc.vulkan, sc.currentImage);
+#endif
     return XR_SUCCESS;
 }
 
@@ -269,6 +309,10 @@ XrResult XRAPI_CALL xrReleaseSwapchainImage_impl(
 
     sc.acquired = false;
     sc.waited = false;
+#if defined(__ANDROID__)
+    // Submits the application's commands for the image before the runtime's copy.
+    g_glesVulkan.release(sc.vulkan, sc.currentImage);
+#endif
     sc.releasedImage = sc.currentImage;
     sc.hasReleasedImage = true;
     g_lastReleasedSwapchain = &sc;

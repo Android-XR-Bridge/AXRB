@@ -8,9 +8,10 @@ const CLI_TIMEOUT = 120000;
 const CLI_TIMEOUT_MESSAGE = 'The ovrport CLI did not respond. Check the path in Settings, and that Java is installed if it is a JAR.';
 
 export class Ovrport {
-  constructor(execute = run) { this.execute = execute; this.help = new Map(); }
+  // java: the Java runtime for a JAR CLI (the Steam Frame build bundles one).
+  constructor(execute = run, { java = 'java' } = {}) { this.execute = execute; this.java = java; this.help = new Map(); }
   run(cli, args, options = {}) {
-    return this.execute(/\.jar$/i.test(cli) ? 'java' : cli, /\.jar$/i.test(cli) ? ['-jar', cli, ...args] : args, options);
+    return this.execute(/\.jar$/i.test(cli) ? this.java : cli, /\.jar$/i.test(cli) ? ['-jar', cli, ...args] : args, options);
   }
   // A profile's extra patches can be newer than the configured CLI, which
   // would otherwise fail with its own "Unknown patch" error mid-patch.

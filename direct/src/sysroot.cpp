@@ -2,16 +2,17 @@
 #include "binder.h"
 
 #include "files.h"
+#include "hle/lse_advertise.h"
 #include "kernel.h"
 #include "log.h"
 #include "memory.h"
+#include "platform/host_fs.h"
+#include "platform/os.h"
 #include "vfs.h"
 
-#include <windows.h>
-#include <bcrypt.h>
-#include <psapi.h>
-#include <shlobj.h>
-
+#include <algorithm>
+#include <cstdarg>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <filesystem>
@@ -25,21 +26,18 @@ int guest_cpu_count();
 namespace {
 
 std::wstring exe_directory() {
-    wchar_t path[MAX_PATH * 4];
-    DWORD n = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
-    std::wstring dir(path, n);
-    size_t slash = dir.find_last_of(L"\\/");
-    return slash == std::wstring::npos ? L"." : dir.substr(0, slash);
+    const std::wstring dir = os::program_directory();
+    return dir.empty() ? L"." : dir.substr(0, dir.size() - 1);
 }
 
 bool is_directory(const std::wstring& path) {
-    DWORD a = GetFileAttributesW(path.c_str());
-    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+    bool directory = false;
+    return os::path_exists(path, &directory) && directory;
 }
 
 // The few JSON files mkroot.py writes are flat {"a": "b", ...} maps.
 std::vector<std::pair<std::string, std::string>> read_flat_json(const std::wstring& path) {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(os::fs_path(path), std::ios::binary);
     std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     std::vector<std::pair<std::string, std::string>> out;
     std::vector<std::string> strings;
@@ -65,25 +63,20 @@ std::string format(const char* fmt, ...) {
     return std::string(buffer, static_cast<size_t>(std::max(0, std::min<int>(n, sizeof buffer - 1))));
 }
 
-uint64_t total_ram() {
-    MEMORYSTATUSEX status{sizeof status};
-    GlobalMemoryStatusEx(&status);
-    return std::min<uint64_t>(status.ullTotalPhys, 8ull << 30);
-}
+uint64_t total_ram() { return guest_total_memory(); }
 
-uint64_t available_ram() {
-    MEMORYSTATUSEX status{sizeof status};
-    GlobalMemoryStatusEx(&status);
-    return std::min<uint64_t>(status.ullAvailPhys, total_ram() * 3 / 4);
-}
+uint64_t available_ram() { return std::min<uint64_t>(os::memory_status().available, total_ram() * 3 / 4); }
 
 std::string cpuinfo() {
+    // As AT_HWCAP and ID_AA64ISAR0 (hle/lse_advertise.h): "atomics" only when
+    // the HLE runtime advertises the LSE atomics.
+    const std::string features = hle::lse_cpuinfo_features("fp asimd evtstrm aes pmull sha1 sha2 crc32", hle::lse_advertised());
     std::string text;
     for (int i = 0; i < guest_cpu_count(); ++i) {
         text += format(
-            "processor\t: %d\nBogoMIPS\t: 38.40\nFeatures\t: fp asimd evtstrm aes pmull sha1 sha2 crc32\n"
+            "processor\t: %d\nBogoMIPS\t: 38.40\nFeatures\t: %s\n"
             "CPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0xd4b\nCPU revision\t: 0\n\n",
-            i);
+            i, features.c_str());
     }
     text += "Hardware\t: ranchu\n";
     return text;
@@ -107,12 +100,8 @@ std::string meminfo() {
 std::string proc_stat() {
     // Jiffies from host idle/kernel/user times so CPU-load heuristics see
     // plausible numbers.
-    FILETIME idle, kernel, user;
-    GetSystemTimes(&idle, &kernel, &user);
-    auto ticks = [](const FILETIME& f) {
-        return ((static_cast<uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime) / 100000;  // 100 Hz
-    };
-    uint64_t i = ticks(idle), k = ticks(kernel) - i, u = ticks(user);
+    const os::SystemTimes times = os::system_cpu_times();
+    const uint64_t i = times.idle_ns / 10000000, k = times.kernel_ns / 10000000, u = times.user_ns / 10000000;  // 100 Hz
     int cpus = guest_cpu_count();
     std::string text = format("cpu  %llu 0 %llu %llu 0 0 0 0 0 0\n", (unsigned long long)u, (unsigned long long)k,
                               (unsigned long long)i);
@@ -125,25 +114,19 @@ std::string proc_stat() {
 }
 
 std::string thread_stat(int tid, const std::string& name) {
-    PROCESS_MEMORY_COUNTERS counters{};
-    GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof counters);
     uint64_t vsize = address_space().mapped_bytes();
-    uint64_t rss_pages = counters.WorkingSetSize / 4096;
-    FILETIME c, e, k, u;
-    GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u);
-    auto ticks = [](const FILETIME& f) {
-        return ((static_cast<uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime) / 100000;
-    };
+    uint64_t rss_pages = os::memory_status().process_resident / 4096;
+    const os::CpuTimes times = os::process_cpu_times();
+    auto ticks = [](int64_t ns) { return static_cast<uint64_t>(ns) / 10000000; };
     return format(
         "%d (%s) R 1 %d %d 0 -1 4210944 0 0 0 0 %llu %llu 0 0 20 0 %zu 0 0 %llu %llu 18446744073709551615 0 0 %llu 0 0 "
         "4612 1073775864 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
-        tid, name.c_str(), process().pid, process().pid, (unsigned long long)ticks(u), (unsigned long long)ticks(k),
+        tid, name.c_str(), process().pid, process().pid, (unsigned long long)ticks(times.user_ns), (unsigned long long)ticks(times.kernel_ns),
         process().threads.size(), (unsigned long long)vsize, (unsigned long long)rss_pages, (unsigned long long)process().start_stack);
 }
 
 std::string process_status(int tid, const std::string& name) {
-    PROCESS_MEMORY_COUNTERS counters{};
-    GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof counters);
+    const os::MemoryStatus memory = os::memory_status();
     uint64_t vm = address_space().mapped_bytes() / 1024;
     return format(
         "Name:\t%s\nUmask:\t0077\nState:\tR (running)\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t1\nTracerPid:\t0\n"
@@ -157,14 +140,14 @@ std::string process_status(int tid, const std::string& name) {
         "nonvoluntary_ctxt_switches:\t0\n",
         name.c_str(), process().pid, tid, process().uid, process().uid, process().uid, process().uid, process().gid,
         process().gid, process().gid, process().gid, process().gid, (unsigned long long)vm, (unsigned long long)vm,
-        (unsigned long long)(counters.PeakWorkingSetSize / 1024), (unsigned long long)(counters.WorkingSetSize / 1024),
-        (unsigned long long)(counters.WorkingSetSize / 1024), (unsigned long long)vm, process().threads.size(),
+        (unsigned long long)(memory.process_peak / 1024), (unsigned long long)(memory.process_resident / 1024),
+        (unsigned long long)(memory.process_resident / 1024), (unsigned long long)vm, process().threads.size(),
         guest_cpu_count() - 1);
 }
 
 std::string random_uuid() {
     uint8_t b[16];
-    BCryptGenRandom(nullptr, b, sizeof b, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    os::random_bytes(b, sizeof b);
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     return format("%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x\n", b[0], b[1], b[2], b[3], b[4],
@@ -402,9 +385,7 @@ bool resolve_cpu(const std::string& rest, Resolved& out) {
 }  // namespace
 
 std::wstring default_sysroot() {
-    wchar_t env[MAX_PATH * 4];
-    if (DWORD n = GetEnvironmentVariableW(L"AXRB_DIRECT_SYSROOT", env, static_cast<DWORD>(std::size(env))))
-        return std::wstring(env, n);
+    if (std::wstring named = os::environment(L"AXRB_DIRECT_SYSROOT"); !named.empty()) return named;
     std::wstring dir = exe_directory();
     if (is_directory(dir + L"\\sysroot\\system")) return dir + L"\\sysroot";
     // Development layout: walk up to the repository's out\sysimg\root64.
@@ -418,13 +399,8 @@ std::wstring default_sysroot() {
 }
 
 std::wstring data_root() {
-    wchar_t env[MAX_PATH * 4];
-    if (DWORD n = GetEnvironmentVariableW(L"AXRB_DIRECT_DATA", env, static_cast<DWORD>(std::size(env))))
-        return std::wstring(env, n);
-    PWSTR local = nullptr;
-    std::wstring root;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) root = local;
-    CoTaskMemFree(local);
+    if (std::wstring named = os::environment(L"AXRB_DIRECT_DATA"); !named.empty()) return named;
+    std::wstring root = os::application_data_directory();
     if (root.empty()) root = exe_directory();
     return root + L"\\AXRB Runtime\\direct";
 }
@@ -454,7 +430,7 @@ bool sysroot_init(const std::wstring& root) {
     const bool has_art = is_directory(root + L"\\apex\\com.android.art");
     std::vector<std::pair<std::string, std::string>> apex_namespaces;
     if (has_art) {
-        for (const auto& item : std::filesystem::directory_iterator(root + L"\\apex")) {
+        for (const auto& item : std::filesystem::directory_iterator(os::fs_path(root + L"\\apex"))) {
             if (!item.is_directory()) continue;
             std::string name = item.path().filename().string(), ns = name;
             std::replace(ns.begin(), ns.end(), '.', '_');

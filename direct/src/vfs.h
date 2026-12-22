@@ -1,5 +1,7 @@
 #pragma once
 
+#include "platform/text.h"
+
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -55,6 +57,11 @@ public:
     // Normalizes `path` against `base` (an absolute directory) without
     // resolving symlinks.
     static std::string normalize(const std::string& base, const std::string& path);
+    // Whether a path names a file of the host rather than the guest's. On
+    // Windows it begins with a drive. Elsewhere it lies in a directory that was
+    // mounted or named here, which none of Android's own is.
+    static bool is_host_path(const std::string& path);
+    static void add_host_root(const std::wstring& host);
     // Resolves symlinks in every component (the last one too, if follow).
     // Returns 0 or -errno.
     int resolve(const std::string& absolute, bool follow, Resolved& out) const;
@@ -65,6 +72,8 @@ public:
     std::vector<std::pair<std::string, uint8_t>> virtual_children(const std::string& dir) const;
 
     std::wstring host_path_for(const Mount& mount, const std::string& guest) const;
+    // The guest path of a host path inside a mount (false if in none).
+    bool guest_for_host(const std::string& host_path, std::string& guest) const;
 
 private:
     int resolve_once(const std::string& path, Resolved& out) const;
@@ -81,8 +90,6 @@ private:
 
 Vfs& vfs();
 
-std::wstring widen(const std::string& utf8);
-std::string narrow(const std::wstring& wide);
 // Linux file name component <-> Windows file name component.
 std::wstring escape_component(const std::string& name);
 std::string unescape_component(const std::wstring& name);

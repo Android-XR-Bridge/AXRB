@@ -49,10 +49,24 @@ def level(params):
     return "kGlobal"
 
 
+WIDE_TYPES = {"uint64_t", "int64_t", "size_t", "VkDeviceSize", "VkDeviceAddress", "VkFlags64"}
+
+
+def wide_types(texts):
+    """Types passed in a full 64-bit register: handles and 64-bit typedefs."""
+    wide = set(WIDE_TYPES)
+    for text in texts:
+        wide.update(re.findall(r"VK_DEFINE_(?:NON_DISPATCHABLE_)?HANDLE\((\w+)\)", text))
+        wide.update(re.findall(r"typedef\s+(?:uint64_t|VkFlags64)\s+(\w+)\s*;", text))
+    return wide
+
+
 def main():
     inc = sys.argv[1]
     commands = []
     seen = set()
+    texts = [open(os.path.join(inc, h), encoding="utf-8").read() for h in HEADERS]
+    wide = wide_types(texts)
     for header in HEADERS:
         text = open(os.path.join(inc, header), encoding="utf-8").read()
         for ret, name, params in PROTO.findall(text):
@@ -82,7 +96,13 @@ def main():
 
     h = [banner, "// %d commands\n" % len(commands), "static const VkCommand kCommands[] = {\n"]
     for i, (ret, name, params) in enumerate(commands):
-        h.append('    {"%s", %s, &Invoker<PFN_%s>::call},\n' % (name, level(params), name))
+        floats = sum(1 << i for i, p in enumerate(params) if p[0] == "float")
+        # 32-bit integer parameters: the upper half of their register or stack
+        # slot is undefined in AAPCS64.
+        narrow = sum(1 << i for i, p in enumerate(params)
+                     if p[0] != "float" and "*" not in p[0] and p[0].replace("const ", "").strip() not in wide
+                     and not p[0].startswith("PFN_"))
+        h.append('    {"%s", %s, &Invoker<PFN_%s>::call, %d, 0x%x, 0x%x},\n' % (name, level(params), name, len(params), floats, narrow))
     h.append("};\n")
     open(os.path.join(ROOT, "direct/src/vk_entries.inc"), "w", encoding="utf-8", newline="\n").write("".join(h))
     print("%d commands" % len(commands))

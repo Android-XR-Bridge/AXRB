@@ -1,0 +1,520 @@
+#!/usr/bin/env python3
+"""AXRB on Linux: games in Waydroid, the Digitalis native bridge for ARM64
+code, and the host bridge (axrb-host) for the headset. See docs/linux_waydroid.md.
+
+Every command prints one JSON object on its last stdout line: {"ok": true, ...}
+or {"ok": false, "error": "..."}. Root operations go through pkexec."""
+import argparse
+import configparser
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+
+# AXRB_WAYDROID_ROOT: tests only.
+WAYDROID_ROOT = Path(os.environ.get('AXRB_WAYDROID_ROOT', '/var/lib/waydroid'))
+CONFIG = WAYDROID_ROOT / 'waydroid.cfg'
+OVERLAY = WAYDROID_ROOT / 'overlay'
+STATE = WAYDROID_ROOT / 'axrb-bridge.json'
+MINIMUM_WAYDROID = (1, 6, 3)
+OTA = {
+    'a16': ('https://waydroid-atv.github.io/ota/a16-qpr2/system',
+            'https://waydroid-atv.github.io/ota/a16-qpr2/vendor'),
+}
+RUNTIME_PACKAGE = 'com.axrb.openxrruntime'
+POSE_PORT, FRAME_PORT = 38490, 38491
+ADB_PORT = 5555
+
+
+class Failure(Exception):
+    pass
+
+
+def log(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+def finish(result):
+    print(json.dumps(result), flush=True)
+    sys.exit(0 if result.get('ok') else 1)
+
+
+def run(args, *, check=True, timeout=120, capture=True, input=None):
+    try:
+        result = subprocess.run([str(a) for a in args], capture_output=capture, text=True, timeout=timeout, input=input)
+    except FileNotFoundError:
+        raise Failure(f'{args[0]} is not installed')
+    except subprocess.TimeoutExpired:
+        raise Failure(f'{" ".join(map(str, args[:3]))} timed out')
+    if check and result.returncode != 0:
+        detail = (result.stderr or result.stdout or '').strip().splitlines()
+        raise Failure(f'{" ".join(map(str, args[:3]))} failed: {detail[-1] if detail else result.returncode}')
+    return result
+
+
+# --- Waydroid ---------------------------------------------------------------------------
+
+def waydroid_version():
+    if not shutil.which('waydroid'):
+        return None
+    out = run(['waydroid', '--version'], check=False).stdout.strip()
+    match = re.search(r'(\d+)\.(\d+)\.(\d+)', out)
+    return tuple(int(x) for x in match.groups()) if match else None
+
+
+def waydroid_status():
+    """Fields of `waydroid status` (Session, Container, IP address, ...)."""
+    out = run(['waydroid', 'status'], check=False).stdout
+    fields = {}
+    for line in out.splitlines():
+        if ':' in line:
+            key, value = line.split(':', 1)
+            fields[key.strip().lower()] = value.strip()
+    return fields
+
+
+def read_config():
+    config = configparser.ConfigParser()
+    config.optionxform = str  # property names are case-sensitive
+    if CONFIG.exists():
+        config.read(CONFIG)
+    return config
+
+
+def gateway():
+    """The host's address on Waydroid's bridge: where the container reaches axrb-host."""
+    out = run(['ip', '-4', '-o', 'addr', 'show', 'dev', 'waydroid0'], check=False).stdout
+    match = re.search(r'inet (\d+\.\d+\.\d+\.\d+)', out)
+    return match.group(1) if match else '192.168.240.1'
+
+
+def gpu_report():
+    """Vendors and kernel drivers of the DRM devices (Waydroid needs Mesa; not the NVIDIA driver)."""
+    gpus = []
+    for card in sorted(Path('/sys/class/drm').glob('card[0-9]')):
+        device = card / 'device'
+        try:
+            vendor = (device / 'vendor').read_text().strip()
+            driver = os.path.basename(os.readlink(device / 'driver'))
+        except OSError:
+            continue
+        gpus.append({'card': card.name, 'vendor': vendor, 'driver': driver})
+    unsupported = [g for g in gpus if g['driver'] == 'nvidia']
+    return gpus, bool(gpus) and len(unsupported) == len(gpus)
+
+
+# --- adb into the container -------------------------------------------------------------
+
+class Adb:
+    def __init__(self, path):
+        self.path = path or shutil.which('adb')
+        if not self.path:
+            raise Failure('adb was not found (install android-tools or pass --adb)')
+        self.serial = None
+
+    def connect(self, address, timeout=120):
+        serial = f'{address}:{ADB_PORT}'
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            run([self.path, 'connect', serial], check=False, timeout=15)
+            state = run([self.path, '-s', serial, 'get-state'], check=False, timeout=15).stdout.strip()
+            if state == 'device':
+                self.serial = serial
+                return
+            time.sleep(2)
+        raise Failure(f'Waydroid adb at {serial} did not become available')
+
+    def __call__(self, *args, check=True, timeout=300, input=None):
+        return run([self.path, '-s', self.serial, *args], check=check, timeout=timeout, input=input)
+
+    def shell(self, command, check=True, timeout=120):
+        return self('shell', command, check=check, timeout=timeout).stdout
+
+    def wait_boot(self, timeout=180):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.shell('getprop sys.boot_completed', check=False).strip() == '1':
+                return
+            time.sleep(2)
+        raise Failure('Android in Waydroid did not finish booting')
+
+
+def ensure_session(timeout=180):
+    """Starts the user's Waydroid session if it is not running; returns the container's IP."""
+    status = waydroid_status()
+    if status.get('session') != 'RUNNING':
+        log('Starting the Waydroid session')
+        subprocess.Popen(['waydroid', 'session', 'start'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            status = waydroid_status()
+            if status.get('session') == 'RUNNING' and re.match(r'\d+\.\d+\.\d+\.\d+$', status.get('ip address', '')):
+                break
+            time.sleep(2)
+        else:
+            raise Failure('The Waydroid session did not start (is a Wayland session running?)')
+    address = status.get('ip address', '')
+    if not re.match(r'\d+\.\d+\.\d+\.\d+$', address):
+        raise Failure('Waydroid reports no container IP address')
+    return address
+
+
+def connected_adb(args):
+    adb = Adb(args.adb)
+    adb.connect(ensure_session())
+    adb.wait_boot()
+    return adb
+
+
+# --- commands -------------------------------------------------------------------------
+
+def command_status(args):
+    version = waydroid_version()
+    result = {'ok': True, 'waydroid': '.'.join(map(str, version)) if version else None,
+              'supported': bool(version and version >= MINIMUM_WAYDROID),
+              'initialized': CONFIG.exists(), 'gateway': gateway()}
+    gpus, nvidia_only = gpu_report()
+    result['gpus'] = gpus
+    if nvidia_only:
+        result['warning'] = 'Only the NVIDIA proprietary driver is present; Waydroid needs Mesa (nouveau, AMD or Intel).'
+    if CONFIG.exists():
+        config = read_config()
+        waydroid = config['waydroid'] if config.has_section('waydroid') else {}
+        result['system_ota'] = waydroid.get('system_ota', '')
+        result['android16'] = 'a16' in result['system_ota']
+        result['bridge_properties'] = config.has_section('properties') and \
+            config['properties'].get('ro.dalvik.vm.native.bridge') == 'libberberis_arm64.so'
+    if STATE.exists():
+        try:
+            result['bridge'] = json.loads(STATE.read_text())
+        except ValueError:
+            result['bridge'] = None
+    if version:
+        status = waydroid_status()
+        result['session'] = status.get('session', 'STOPPED')
+        result['container'] = status.get('container', 'STOPPED')
+        result['ip'] = status.get('ip address') or None
+    finish(result)
+
+
+def self_command():
+    return [sys.executable, os.path.abspath(__file__)]
+
+
+def command_setup(args):
+    bridge = Path(args.bridge).resolve()
+    runtime = Path(args.runtime_apk).resolve()
+    for path in (bridge, runtime):
+        if not path.is_file():
+            raise Failure(f'{path} does not exist')
+    version = waydroid_version()
+    if not version:
+        raise Failure('Waydroid is not installed')
+    if version < MINIMUM_WAYDROID:
+        raise Failure(f'Waydroid {".".join(map(str, version))} is too old; 1.6.3 or later is required')
+    if args.image != 'keep' or not CONFIG.exists():
+        # The image is replaced; the session must not be running.
+        run(['waydroid', 'session', 'stop'], check=False, timeout=60)
+    root = [*self_command(), 'setup-root', '--bridge', str(bridge), '--image', args.image]
+    if args.gapps:
+        root.append('--gapps')
+    if os.geteuid() != 0:
+        root = ['pkexec', *root]
+    log('Installing the Digitalis bridge (administrator rights needed)')
+    result = subprocess.run(root, capture_output=True, text=True, timeout=3600)
+    for line in result.stderr.splitlines():
+        log(line)
+    lines = result.stdout.strip().splitlines()
+    try:
+        outcome = json.loads(lines[-1]) if lines else {}
+    except ValueError:
+        outcome = {}
+    if result.returncode != 0 or not outcome.get('ok'):
+        raise Failure(outcome.get('error') or (result.stderr.strip().splitlines() or ['setup failed'])[-1])
+    adb = connected_adb(args)
+    log('Installing the AXRB OpenXR runtime')
+    adb('install', '-r', '-g', runtime, timeout=600)
+    adb.shell(f'setprop debug.axrb.bridge_host {gateway()}', check=False)
+    abis = adb.shell('getprop ro.product.cpu.abilist').strip()
+    bridge_prop = adb.shell('getprop ro.dalvik.vm.native.bridge').strip()
+    if 'arm64-v8a' not in abis or bridge_prop != 'libberberis_arm64.so':
+        raise Failure(f'The bridge properties are not active in Android (abilist={abis}, bridge={bridge_prop})')
+    finish({'ok': True, 'android': adb.shell('getprop ro.build.version.release').strip(), 'abilist': abis})
+
+
+def command_setup_root(args):
+    if os.geteuid() != 0 and 'AXRB_WAYDROID_ROOT' not in os.environ:
+        raise Failure('setup-root must run as root')
+    if args.image != 'keep':
+        system, vendor = OTA[args.image]
+        log(f'Initializing the Android image from {system}')
+        run(['waydroid', 'init', '-f', '-c', system, '-v', vendor, '-r', 'lineage', '-s', 'GAPPS' if args.gapps else 'VANILLA'],
+            timeout=3600, capture=False)
+    elif not CONFIG.exists():
+        raise Failure('Waydroid is not initialized; run setup with --image a16')
+    with tempfile.TemporaryDirectory() as temp:
+        with tarfile.open(args.bridge) as archive:
+            try:
+                archive.extractall(temp, filter='data')
+            except TypeError:  # Python before 3.12: check the members ourselves
+                for member in archive.getmembers():
+                    if member.name.startswith(('/', '..')) or '/../' in member.name or not (member.isfile() or member.isdir()):
+                        raise Failure(f'Unexpected entry in the bridge archive: {member.name}')
+                archive.extractall(temp)
+        manifest = json.loads((Path(temp) / 'bridge.json').read_text())
+        remove_bridge_files()
+        for relative in manifest['files']:
+            source = Path(temp) / relative
+            target = OVERLAY / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+            os.chmod(target, 0o755 if '/bin/' in relative else 0o644)
+        for directory in manifest.get('opaque', []):
+            path = OVERLAY / directory
+            path.mkdir(parents=True, exist_ok=True)
+            # Hides the image's own guest libraries of another translator.
+            try:
+                os.setxattr(path, 'trusted.overlay.opaque', b'y')
+            except OSError:
+                if 'AXRB_WAYDROID_ROOT' not in os.environ:
+                    raise
+        config = read_config()
+        if not config.has_section('waydroid'):
+            raise Failure(f'{CONFIG} has no [waydroid] section')
+        config['waydroid']['mount_overlays'] = 'True'
+        if not config.has_section('properties'):
+            config.add_section('properties')
+        for key, value in manifest['properties'].items():
+            config['properties'][key] = value
+        with open(CONFIG, 'w') as output:
+            config.write(output)
+        STATE.write_text(json.dumps({'source': manifest.get('source'), 'android': manifest.get('android'),
+                                     'files': manifest['files'], 'properties': manifest['properties'],
+                                     'installed': int(time.time())}, indent=2))
+    run(['waydroid', 'upgrade', '--offline'], timeout=600, capture=False)
+    if shutil.which('systemctl'):
+        run(['systemctl', 'restart', 'waydroid-container'], check=False, timeout=120)
+    finish({'ok': True})
+
+
+def remove_bridge_files():
+    if not STATE.exists():
+        return
+    try:
+        previous = json.loads(STATE.read_text())
+    except ValueError:
+        return
+    for relative in previous.get('files', []):
+        path = OVERLAY / relative
+        if path.is_file():
+            path.unlink()
+
+
+def command_remove_root(args):
+    if os.geteuid() != 0:
+        raise Failure('remove-root must run as root')
+    previous = json.loads(STATE.read_text()) if STATE.exists() else {}
+    remove_bridge_files()
+    config = read_config()
+    if config.has_section('properties'):
+        for key in previous.get('properties', {}):
+            config['properties'].pop(key, None)
+        with open(CONFIG, 'w') as output:
+            config.write(output)
+    STATE.unlink(missing_ok=True)
+    run(['waydroid', 'upgrade', '--offline'], timeout=600, capture=False)
+    finish({'ok': True})
+
+
+def command_remove(args):
+    root = [*self_command(), 'remove-root']
+    result = subprocess.run(root if os.geteuid() == 0 else ['pkexec', *root], text=True, capture_output=True, timeout=900)
+    lines = result.stdout.strip().splitlines()
+    finish(json.loads(lines[-1]) if lines else {'ok': False, 'error': result.stderr.strip() or 'remove failed'})
+
+
+def asset_lines(path):
+    for line in Path(path).read_text(encoding='utf-8-sig').splitlines():
+        if not line.strip():
+            continue
+        guest, host = line.split('\t', 1)
+        if not guest.startswith(('Android/obb/', 'Android/data/')) or any(p in ('', '.', '..') for p in guest.split('/')):
+            raise Failure(f'Asset path outside app storage: {guest}')
+        yield guest, host
+
+
+def command_install(args):
+    if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+', args.package):
+        raise Failure('Invalid package name')
+    adb = connected_adb(args)
+    apks = [args.apk, *args.split]
+    log(f'Installing {args.package}')
+    if len(apks) == 1:
+        adb('install', '-r', '-g', apks[0], timeout=1800)
+    else:
+        adb('install-multiple', '-r', '-g', *apks, timeout=1800)
+    pushed = 0
+    if args.obb_dir:
+        target = f'/sdcard/Android/obb/{args.package}'
+        adb.shell(f'mkdir -p {target}')
+        for file in sorted(Path(args.obb_dir).iterdir()):
+            if file.is_file():
+                adb('push', file, f'{target}/{file.name}', timeout=3600)
+                pushed += 1
+    if args.assets:
+        for guest, host in asset_lines(args.assets):
+            target = '/sdcard/' + guest
+            adb.shell(f'mkdir -p "{os.path.dirname(target)}"')
+            adb('push', host, target, timeout=3600)
+            pushed += 1
+    finish({'ok': True, 'package': args.package, 'files': pushed})
+
+
+def command_uninstall(args):
+    adb = connected_adb(args)
+    result = adb('uninstall', args.package, check=False)
+    adb.shell(f'rm -rf /sdcard/Android/obb/{args.package}', check=False)
+    if 'Success' not in result.stdout:
+        raise Failure((result.stdout + result.stderr).strip() or 'uninstall failed')
+    finish({'ok': True})
+
+
+def reachable_from_container(adb, host, port):
+    """Whether the container can open a TCP connection to the host bridge (a firewall on waydroid0 blocks it)."""
+    out = adb.shell(f'nc -z -w 3 {host} {port} && echo open || echo closed', check=False)
+    return 'open' in out
+
+
+def command_run(args):
+    if not re.fullmatch(r'[A-Za-z0-9_.$/]+', args.activity) or not args.activity.startswith(args.package + '/'):
+        raise Failure('The activity must be package/class')
+    logs = Path(args.log_dir or tempfile.mkdtemp(prefix='axrb-'))
+    logs.mkdir(parents=True, exist_ok=True)
+    adb = connected_adb(args)
+    host_address = gateway()
+    adb.shell(f'setprop debug.axrb.bridge_host {host_address}', check=False)
+    adb.shell(f'am force-stop {args.package}', check=False)
+    host_log = open(logs / 'host.log', 'w')
+    host = subprocess.Popen([args.host, '--serve-openxr', str(POSE_PORT), '0', args.title, '--bind', host_address],
+                            stdout=subprocess.PIPE, stderr=host_log, text=True, start_new_session=True)
+    stopping = {'requested': False}
+
+    def stop(*_):
+        stopping['requested'] = True
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    deadline = time.time() + 60
+    ready = False
+    while time.time() < deadline and host.poll() is None:
+        line = host.stdout.readline()
+        if not line:
+            continue
+        host_log.write(line)
+        host_log.flush()
+        if 'AXRB TCP: listening on' in line:
+            ready = True
+            break
+    if not ready:
+        host.terminate()
+        raise Failure('The host bridge did not start; is an OpenXR runtime with a headset running? See ' + str(logs / 'host.log'))
+    # Keep copying the host's output.
+    import threading
+    def pump():
+        for line in host.stdout:
+            host_log.write(line)
+            host_log.flush()
+    threading.Thread(target=pump, daemon=True).start()
+    if not reachable_from_container(adb, host_address, POSE_PORT):
+        host.terminate()
+        raise Failure(f'Android cannot reach the host bridge at {host_address}:{POSE_PORT}. '
+                      f'Allow TCP {POSE_PORT} and {FRAME_PORT} on the waydroid0 interface in your firewall.')
+    log(f'Starting {args.activity}')
+    adb.shell(f'am start -n {args.activity}')
+    logcat = subprocess.Popen([adb.path, '-s', adb.serial, 'logcat', '-v', 'threadtime'],
+                              stdout=open(logs / 'android.log', 'w'), stderr=subprocess.STDOUT)
+    started = time.time()
+    reason = 'game exited'
+    seen_running = False
+    try:
+        while not stopping['requested']:
+            if host.poll() is not None:
+                reason = 'host bridge exited'
+                break
+            running = bool(adb.shell(f'pidof {args.package}', check=False).strip())
+            seen_running = seen_running or running
+            if not running and (seen_running or time.time() - started > 30):
+                break
+            time.sleep(2)
+        else:
+            reason = 'stopped'
+    finally:
+        adb.shell(f'am force-stop {args.package}', check=False)
+        if host.poll() is None:
+            host.terminate()
+            try:
+                host.wait(10)
+            except subprocess.TimeoutExpired:
+                host.kill()
+        logcat.terminate()
+    finish({'ok': True, 'reason': reason, 'host_exit': host.returncode, 'logs': str(logs)})
+
+
+def command_stop(args):
+    adb = connected_adb(args)
+    adb.shell(f'am force-stop {args.package}', check=False)
+    finish({'ok': True})
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--adb', help='adb executable (default: from PATH)')
+    commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('status')
+    setup = commands.add_parser('setup')
+    setup.add_argument('--bridge', required=True)
+    setup.add_argument('--runtime-apk', required=True)
+    setup.add_argument('--image', choices=['a16', 'keep'], default='a16')
+    setup.add_argument('--gapps', action='store_true')
+    root = commands.add_parser('setup-root')
+    root.add_argument('--bridge', required=True)
+    root.add_argument('--image', choices=['a16', 'keep'], default='a16')
+    root.add_argument('--gapps', action='store_true')
+    commands.add_parser('remove')
+    commands.add_parser('remove-root')
+    install = commands.add_parser('install')
+    install.add_argument('--package', required=True)
+    install.add_argument('--apk', required=True)
+    install.add_argument('--split', action='append', default=[])
+    install.add_argument('--obb-dir')
+    install.add_argument('--assets', help='lines of "<guest path under shared storage>\\t<host file>"')
+    uninstall = commands.add_parser('uninstall')
+    uninstall.add_argument('--package', required=True)
+    launch = commands.add_parser('run')
+    launch.add_argument('--package', required=True)
+    launch.add_argument('--activity', required=True)
+    launch.add_argument('--host', required=True)
+    launch.add_argument('--title', required=True)
+    launch.add_argument('--log-dir')
+    stop = commands.add_parser('stop')
+    stop.add_argument('--package', required=True)
+    args = parser.parse_args()
+    handlers = {'status': command_status, 'setup': command_setup, 'setup-root': command_setup_root,
+                'remove': command_remove, 'remove-root': command_remove_root, 'install': command_install,
+                'uninstall': command_uninstall, 'run': command_run, 'stop': command_stop}
+    try:
+        handlers[args.command](args)
+    except Failure as error:
+        finish({'ok': False, 'error': str(error)})
+
+
+if __name__ == '__main__':
+    main()

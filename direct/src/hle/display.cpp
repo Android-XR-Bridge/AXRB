@@ -1,0 +1,663 @@
+#include "display_desktop.h"
+
+#include "input_script.h"
+#include "question.h"
+#include "media/surface_queue.h"
+
+#include "../app.h"
+#include "../kernel.h"
+#include "../log.h"
+#include "../platform/host_fs.h"
+#include "../platform/text.h"
+#include "../vfs.h"
+#include "../window.h"
+
+#include "render.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <thread>
+
+namespace axrb::hle {
+
+namespace {
+
+using arun::fw::Graphics;
+using arun::fw::NativeBitmap;
+
+constexpr uint32_t kBackground = 0xff000000;
+// The script waits for the app to have nothing due this soon, but not longer
+// than kScriptPatienceMs: an app that animates all the time is never idle.
+constexpr int kIdleMs = 250;
+constexpr int64_t kScriptPatienceMs = 1000;
+
+int64_t now_ms() { return display_now_ms(); }
+
+struct Layer {
+    Rect rect;
+    bool visible = false, on_top = false;
+    void* window = nullptr;          // for swapchains: the desktop's
+    std::vector<uint32_t> pixels;    // the last software frame
+    int width = 0, height = 0;
+};
+
+struct Display {
+    DisplayOptions options;
+    Graphics* graphics = nullptr;
+    NativeBitmap* ui = nullptr;  // main thread
+    bool open = false;           // main thread
+    bool transparent_ui = false; // main thread: the UI has holes for layers
+    bool overlay = false;        // main thread: the UI was shown above native layers
+
+    std::mutex lock;  // everything below
+    std::vector<uint32_t> shown;  // the last presented UI, premultiplied
+    int shown_width = 0, shown_height = 0;
+    std::map<uint64_t, Layer> layers;
+    std::deque<DisplayEvent> events;
+
+    const os::Event input = os::event_create();
+    std::atomic<bool> keyboard_shown{false};
+    std::map<int64_t, Question> questions;  // main thread: a script's, which answers them
+
+    // The script (main thread).
+    std::vector<ScriptCommand> script;
+    size_t next_command = 0;
+    char16_t high_surrogate = 0;
+    int64_t command_due = 0;      // not before
+    std::atomic<bool> script_failed{false};
+    std::deque<DisplayEvent> later;  // events with a time still to come
+};
+
+Display& display() {
+    static Display* d = new Display();
+    return *d;
+}
+
+void push(const DisplayEvent& e) {
+    Display& d = display();
+    {
+        std::lock_guard<std::mutex> held(d.lock);
+        // Only the latest of consecutive moves and resizes matters.
+        if (!d.events.empty()) {
+            DisplayEvent& last = d.events.back();
+            if (e.kind == DisplayEvent::kResize && last.kind == e.kind) {
+                last = e;
+                os::event_set(d.input);
+                return;
+            }
+            if (e.kind == DisplayEvent::kPointer && last.kind == e.kind && e.action == 2 && last.action == 2) {
+                last = e;
+                os::event_set(d.input);
+                return;
+            }
+        }
+        d.events.push_back(e);
+    }
+    os::event_set(d.input);
+}
+
+// --- composition (d.lock held) -----------------------------------------------------
+
+void draw_layer(const Layer& layer, std::vector<uint32_t>& out, int width, int height) {
+    const int w = layer.rect.width(), h = layer.rect.height();
+    if (!layer.visible || layer.pixels.empty() || w <= 0 || h <= 0) return;
+    const int top = std::max(0, layer.rect.top), bottom = std::min(height, layer.rect.bottom);
+    const int left = std::max(0, layer.rect.left), right = std::min(width, layer.rect.right);
+    for (int y = top; y < bottom; ++y) {
+        const uint32_t* source = layer.pixels.data() + static_cast<size_t>((y - layer.rect.top) * static_cast<int64_t>(layer.height) / h) * layer.width;
+        uint32_t* target = out.data() + static_cast<size_t>(y) * width;
+        if (w == layer.width) {
+            std::copy(source + (left - layer.rect.left), source + (right - layer.rect.left), target + left);
+        } else {
+            for (int x = left; x < right; ++x) target[x] = source[(x - layer.rect.left) * static_cast<int64_t>(layer.width) / w];
+        }
+    }
+}
+
+void compose(const Display& d, bool with_ui, std::vector<uint32_t>& out) {
+    const int width = d.shown_width, height = d.shown_height;
+    out.assign(static_cast<size_t>(width) * height, kBackground);
+    for (const auto& [id, layer] : d.layers)
+        if (!layer.on_top) draw_layer(layer, out, width, height);
+    if (with_ui) {
+        for (size_t i = 0; i < out.size(); ++i) {
+            const uint32_t s = d.shown[i], a = s >> 24;
+            if (a == 255) out[i] = s;
+            else if (s) {
+                const uint32_t b = out[i], k = 255 - a;
+                const uint32_t rb = ((b & 0xff00ff) * k + 0x800080) >> 8 & 0xff00ff;
+                const uint32_t g = ((b >> 8 & 0xff) * k + 0x80) >> 8;
+                out[i] = 0xff000000u | ((s & 0xffffff) + rb + (g << 8));
+            }
+        }
+    }
+    for (const auto& [id, layer] : d.layers)
+        if (layer.on_top) draw_layer(layer, out, width, height);
+}
+
+bool has_window_layer(const Display& d) {
+    for (const auto& [id, layer] : d.layers)
+        if (layer.visible && layer.window) return true;
+    return false;
+}
+
+// --- the script (main thread) --------------------------------------------------------
+
+void script_error(const std::string& text) {
+    display().script_failed = true;
+    LOGE("script", "%s", text.c_str());
+}
+
+void load_script(Display& d) {
+    int line_number = 0;
+    for (const std::string& line : d.options.script) {
+        ++line_number;
+        ScriptCommand command;
+        bool empty = false;
+        std::string error;
+        if (!parse_script_line(line, command, empty, error)) script_error("line " + std::to_string(line_number) + ": " + error);
+        else if (!empty) d.script.push_back(std::move(command));
+    }
+}
+
+void answer_question(int64_t id, int index) {
+    DisplayEvent e;
+    e.kind = DisplayEvent::kAnswer;
+    e.question = id;
+    e.action = index;
+    push(e);
+}
+
+void run_command(Display& d, const ScriptCommand& c) {
+    const int64_t now = now_ms();
+    auto pointer = [&](int action, float x, float y, int64_t at) {
+        DisplayEvent e;
+        e.action = action;
+        e.x = x;
+        e.y = y;
+        e.time = at;
+        if (at <= now) push(e);
+        else d.later.push_back(e);
+    };
+    auto key = [&](int code, int unicode) {
+        DisplayEvent e;
+        e.kind = DisplayEvent::kKey;
+        e.key_code = code;
+        e.unicode = unicode;
+        e.time = now;
+        push(e);
+        e.action = 1;
+        push(e);
+    };
+    const std::vector<float>& n = c.numbers;
+    switch (c.kind) {
+        case ScriptCommand::kTap:
+        case ScriptCommand::kLongPress: {
+            const int64_t held = c.kind == ScriptCommand::kTap ? 50 : 700;
+            pointer(0, n[0], n[1], now);
+            pointer(1, n[0], n[1], now + held);
+            d.command_due = now + held;
+            break;
+        }
+        case ScriptCommand::kSwipe: {
+            const float ms = n.size() > 4 ? std::max(16.0f, n[4]) : 300.0f;
+            const int steps = std::max(2, static_cast<int>(ms / 16));
+            for (int i = 0; i <= steps; ++i) {
+                const float f = static_cast<float>(i) / static_cast<float>(steps);
+                pointer(i == 0 ? 0 : 2, n[0] + (n[2] - n[0]) * f, n[1] + (n[3] - n[1]) * f, now + static_cast<int64_t>(ms * f));
+            }
+            pointer(1, n[2], n[3], now + static_cast<int64_t>(ms) + 1);
+            d.command_due = now + static_cast<int64_t>(ms) + 1;
+            break;
+        }
+        case ScriptCommand::kScroll: {
+            DisplayEvent e;
+            e.kind = DisplayEvent::kScroll;
+            e.x = n[0];
+            e.y = n[1];
+            e.scroll = n[2];
+            e.time = now;
+            push(e);
+            break;
+        }
+        case ScriptCommand::kType:
+            for (const char16_t unit : to_utf16(widen(c.text)))
+                if (const int code_point = typed_character(unit, d.high_surrogate)) key(0, code_point);
+            break;
+        case ScriptCommand::kKey: key(c.key_code, 0); break;
+        case ScriptCommand::kWait: d.command_due = now + static_cast<int64_t>(n[0]); break;
+        case ScriptCommand::kResize: {
+            const int w = static_cast<int>(n[0]), h = static_cast<int>(n[1]);
+            if (w < 64 || h < 64 || w > 16384 || h > 16384) {
+                script_error("cannot resize to " + std::to_string(w) + "x" + std::to_string(h));
+                break;
+            }
+            if (desktop_is_open()) {
+                desktop_resize(w, h);
+            } else {
+                DisplayEvent e;
+                e.kind = DisplayEvent::kResize;
+                e.width = w;
+                e.height = h;
+                push(e);
+            }
+            break;
+        }
+        case ScriptCommand::kScreenshot: {
+            std::filesystem::path path = os::fs_path(widen(c.text));
+            if (path.is_relative() && !d.options.screenshot_dir.empty()) path = os::fs_path(d.options.screenshot_dir) / path;
+            const std::string error = display_screenshot(path.wstring());
+            if (!error.empty()) script_error("screenshot " + c.text + ": " + error);
+            else LOGI("script", "screenshot %s", narrow(path.wstring()).c_str());
+            break;
+        }
+        case ScriptCommand::kBack: push(DisplayEvent{DisplayEvent::kBack}); break;
+        case ScriptCommand::kAnswer: {
+            for (const auto& [id, question] : d.questions)
+                for (size_t i = 0; i < question.answers.size(); ++i) {
+                    if (question.answers[i] != c.text) continue;
+                    answer_question(id, static_cast<int>(i));
+                    d.questions.erase(id);
+                    return;
+                }
+            script_error("answer " + c.text + ": no dialog has it");
+            break;
+        }
+        case ScriptCommand::kClose: request_session_end("closed by the script"); break;
+    }
+}
+
+}  // namespace
+
+// --- for the desktop ---------------------------------------------------------------------
+
+int64_t display_now_ms() { return monotonic_ns() / 1000000; }
+
+void display_keyboard_closed() { display().keyboard_shown = false; }
+
+bool display_picture(std::vector<uint32_t>& pixels, int& width, int& height, std::vector<Rect>& holes) {
+    Display& d = display();
+    std::lock_guard<std::mutex> held(d.lock);
+    width = d.shown_width;
+    height = d.shown_height;
+    for (const auto& [id, layer] : d.layers)
+        if (layer.visible && layer.window) holes.push_back(layer.rect);
+    if (d.shown.empty()) return false;
+    if (d.layers.empty()) pixels = d.shown;
+    else compose(d, holes.empty(), pixels);
+    return true;
+}
+
+bool display_overlay_picture(std::vector<uint32_t>& pixels, int& width, int& height) {
+    Display& d = display();
+    std::lock_guard<std::mutex> held(d.lock);
+    if (!has_window_layer(d) || d.shown.empty()) return false;
+    pixels = d.shown;
+    width = d.shown_width;
+    height = d.shown_height;
+    return true;
+}
+
+// --- set-up ------------------------------------------------------------------------------
+
+void display_init(const DisplayOptions& options) {
+    Display& d = display();
+    d.options = options;
+    if (d.options.kind == DisplayKind::kAuto) d.options.kind = DisplayKind::kWindow;
+    if (d.options.kind == DisplayKind::kWindow && !options.sized) desktop_fit(d.options);
+    load_script(d);
+    LOGI("display", "%s, %dx%d at %d dpi, %.0f Hz", display_kind_name(d.options.kind), d.options.width, d.options.height, d.options.density,
+         d.options.refresh_rate);
+}
+
+DisplayInfo display_info() {
+    Display& d = display();
+    DisplayInfo info{d.options.kind, d.options.width, d.options.height, d.options.density, d.options.refresh_rate};
+    std::lock_guard<std::mutex> held(d.lock);
+    if (d.shown_width > 0) {
+        info.width = d.shown_width;
+        info.height = d.shown_height;
+    }
+    return info;
+}
+
+// --- the UI ------------------------------------------------------------------------------
+
+int64_t display_open(const std::string& title, int size[2], std::string& error) {
+    Display& d = display();
+    size[0] = d.options.width;
+    size[1] = d.options.height;
+    if (d.options.kind == DisplayKind::kNone) return 0;
+    if (d.open) {
+        error = "the display is open already";
+        return 0;
+    }
+    if (!d.graphics) d.graphics = Graphics::Get(&error);
+    if (!d.graphics) return 0;
+    if (d.options.kind == DisplayKind::kWindow && !desktop_is_open() && !desktop_open(title, size, error)) return 0;
+    d.ui = d.graphics->CreateBitmap(size[0], size[1], false, &error);
+    if (!d.ui) return 0;
+    d.graphics->Pin(d.ui);
+    d.graphics->EraseColor(d.ui, kBackground);
+    d.open = true;
+    {
+        std::lock_guard<std::mutex> held(d.lock);
+        d.shown.assign(static_cast<size_t>(size[0]) * size[1], kBackground);
+        d.shown_width = size[0];
+        d.shown_height = size[1];
+        d.events.clear();  // the window's first WM_SIZE
+    }
+    // A script needs no keyboard: it leaves the focus with whoever works at the desktop.
+    if (desktop_is_open()) desktop_show(d.script.empty());
+    return Graphics::Handle(d.ui);
+}
+
+void display_set_title(const std::string& title) {
+    if (desktop_is_open()) desktop_set_title(title);
+}
+
+void display_set_icon(const std::vector<uint32_t>& pixels, int width, int height) {
+    Display& d = display();
+    if (d.options.kind != DisplayKind::kWindow || width <= 0 || height <= 0 || pixels.size() != static_cast<size_t>(width) * height) return;
+    desktop_set_icon(pixels, width, height);
+}
+
+void display_present() {
+    Display& d = display();
+    if (!d.open) return;
+    bool windows;
+    if (!d.transparent_ui) {
+        std::lock_guard<std::mutex> held(d.lock);
+        d.transparent_ui = !d.layers.empty();  // holes need alpha
+        if (d.transparent_ui) d.graphics->SetHasAlpha(d.ui, true);
+    }
+    std::vector<uint32_t> pixels;
+    d.graphics->CopyPixels(d.ui, &pixels);
+    {
+        std::lock_guard<std::mutex> held(d.lock);
+        d.shown.swap(pixels);
+        d.shown_width = d.graphics->Width(d.ui);
+        d.shown_height = d.graphics->Height(d.ui);
+        windows = has_window_layer(d);
+    }
+    if (!desktop_is_open()) return;
+    // Once more after the last native layer went, to take the overlay away.
+    if (windows || d.overlay) desktop_update_overlay();
+    d.overlay = windows;
+    desktop_repaint();
+}
+
+void display_close() {
+    Display& d = display();
+    if (!d.open) return;
+    d.open = false;
+    if (desktop_is_open()) desktop_close();  // the layers' windows with it
+    {
+        std::lock_guard<std::mutex> held(d.lock);
+        if (d.options.kind == DisplayKind::kWindow)
+            for (auto& [id, layer] : d.layers) layer.window = nullptr;
+        d.shown.clear();
+    }
+    d.graphics->Free(d.ui);
+    d.ui = nullptr;
+}
+
+// --- input ---------------------------------------------------------------------------------
+
+void display_push_event(const DisplayEvent& event) { push(event); }
+bool display_script_failed() { return display().script_failed; }
+
+bool display_next_event(DisplayEvent& event) {
+    Display& d = display();
+    {
+        std::lock_guard<std::mutex> held(d.lock);
+        if (d.events.empty()) return false;
+        event = d.events.front();
+        d.events.pop_front();
+    }
+    if (event.kind == DisplayEvent::kResize) {
+        if (!d.open) {
+            d.options.width = event.width;
+            d.options.height = event.height;
+        } else if (event.width != d.graphics->Width(d.ui) || event.height != d.graphics->Height(d.ui)) {
+            std::string error;
+            if (!d.graphics->Resize(d.ui, event.width, event.height, kBackground, &error))
+                LOGE("display", "cannot resize to %dx%d: %s", event.width, event.height, error.c_str());
+            std::lock_guard<std::mutex> held(d.lock);
+            d.shown_width = d.graphics->Width(d.ui);
+            d.shown_height = d.graphics->Height(d.ui);
+            d.shown.assign(static_cast<size_t>(d.shown_width) * d.shown_height, kBackground);
+        }
+    }
+    return true;
+}
+
+void display_wait(os::Event wake, int timeout) {
+    Display& d = display();
+    const int64_t start = now_ms();
+    const bool idle = timeout < 0 || timeout >= kIdleMs;
+    auto pending = [&] {
+        std::lock_guard<std::mutex> held(d.lock);
+        return !d.events.empty();
+    };
+    for (;;) {
+        const int64_t now = now_ms();
+        while (!d.later.empty() && d.later.front().time <= now) {
+            push(d.later.front());
+            d.later.pop_front();
+        }
+        // The script starts with the first window.
+        const bool scripted = d.next_command < d.script.size() && (d.open || d.options.kind == DisplayKind::kNone);
+        if (scripted && !d.command_due) d.command_due = now + kIdleMs;
+        if (scripted && d.later.empty() && !pending() && now >= d.command_due && (idle || now >= d.command_due + kScriptPatienceMs)) {
+            const ScriptCommand command = d.script[d.next_command++];
+            d.command_due = now;
+            run_command(d, command);
+            if (command.kind != ScriptCommand::kWait) d.command_due = std::max(d.command_due, now + 1);
+            continue;
+        }
+        if (pending() || timeout == 0) return;
+        int64_t wait = timeout < 0 ? -1 : start + timeout - now;
+        if (timeout > 0 && wait <= 0) return;
+        auto limit = [&](int64_t until) {
+            const int64_t left = std::max<int64_t>(1, until - now);
+            wait = wait < 0 ? left : std::min(wait, left);
+        };
+        if (!d.later.empty()) limit(d.later.front().time);
+        else if (scripted) limit(idle ? d.command_due : d.command_due + kScriptPatienceMs);
+        const os::Event events[] = {wake, d.input};
+        if (os::wait_any(events, 2, wait < 0 ? os::kForever : wait * 1000000) == 0) return;
+    }
+}
+
+bool display_show_keyboard(const TextEntry& entry) {
+    Display& d = display();
+    if (d.options.kind != DisplayKind::kNone) return false;
+    const bool again = d.keyboard_shown.exchange(true);
+    // A script types itself, and leaves the desktop alone.
+    if (!d.script.empty()) return true;
+    desktop_show_keyboard(entry, again);
+    return true;
+}
+bool display_hide_keyboard() {
+    Display& d = display();
+    if (!d.keyboard_shown.exchange(false)) return false;
+    if (d.script.empty()) desktop_hide_keyboard();
+    return true;
+}
+void display_ask(int64_t id, const Question& question) {
+    Display& d = display();
+    std::string answers;
+    for (const std::string& a : question.answers) answers += " [" + a + "]";
+    LOGI("dialog", "%s: %s%s", question.title.c_str(), question.text.c_str(), answers.c_str());
+    // A script answers itself, and leaves the desktop alone.
+    if (!d.script.empty()) d.questions[id] = question;
+    else question_ask(id, question, answer_question);
+}
+void display_ask_no_more(int64_t id) {
+    display().questions.erase(id);
+    question_close(id);
+}
+bool display_keyboard_shown() { return display().keyboard_shown; }
+
+// --- surfaces -------------------------------------------------------------------------------
+
+void surface_set_geometry(uint64_t surface, int x, int y, int width, int height, bool visible, bool on_top) {
+    Display& d = display();
+    if (!surface || d.options.kind == DisplayKind::kNone) return;
+    const Rect rect{x, y, x + width, y + height};
+    void* window;
+    {
+        std::lock_guard<std::mutex> held(d.lock);
+        Layer& layer = d.layers[surface];
+        if (layer.rect == rect && layer.visible == visible && layer.on_top == on_top) return;
+        layer.rect = rect;
+        layer.visible = visible;
+        layer.on_top = on_top;
+        window = layer.window;
+    }
+    if (window) desktop_layer_place(window, rect, visible, on_top);
+    desktop_repaint();
+}
+
+void surface_release(uint64_t surface) {
+    Display& d = display();
+    void* window = nullptr;
+    {
+        std::lock_guard<std::mutex> held(d.lock);
+        auto it = d.layers.find(surface);
+        if (it == d.layers.end()) return;
+        window = it->second.window;
+        d.layers.erase(it);
+    }
+    if (window) desktop_layer_close(window);
+    desktop_repaint();
+}
+
+void* surface_window(uint64_t surface, int width, int height) {
+    Display& d = display();
+    if (d.options.kind == DisplayKind::kNone) return host_window_for(surface, width, height);
+    Rect rect;
+    bool visible, on_top;
+    {
+        std::lock_guard<std::mutex> held(d.lock);
+        Layer& layer = d.layers[surface];
+        if (layer.window) return layer.window;
+        if (layer.rect.right <= layer.rect.left) layer.rect = {0, 0, std::max(1, width), std::max(1, height)};
+        rect = layer.rect;
+        visible = layer.visible;
+        on_top = layer.on_top;
+    }
+    void* const window = desktop_layer_open(rect);
+    if (window) {
+        {
+            std::lock_guard<std::mutex> held(d.lock);
+            d.layers[surface].window = window;
+        }
+        desktop_layer_place(window, rect, visible, on_top);
+    }
+    if (!window) LOGE("display", "no window for surface %llu", static_cast<unsigned long long>(surface));
+    else LOGI("display", "surface %llu: a %dx%d window for its swapchain", static_cast<unsigned long long>(surface), rect.width(), rect.height());
+    return window;
+}
+
+void display_frame_turn(uint64_t producer) {
+    using namespace std::chrono;
+    static std::mutex lock;
+    static std::map<uint64_t, steady_clock::time_point> shown_until;  // when a producer's last frame has had its turn
+    const auto period = duration_cast<steady_clock::duration>(duration<double>(1 / display().options.refresh_rate));
+    steady_clock::time_point turn;
+    {
+        std::lock_guard<std::mutex> held(lock);
+        const auto now = steady_clock::now();
+        if (shown_until.size() > 32) std::erase_if(shown_until, [&](const auto& entry) { return entry.second < now; });
+        auto& until = shown_until[producer];
+        until = std::max(until, now) + period;
+        turn = until - 3 * period;
+    }
+    std::this_thread::sleep_until(turn);
+}
+
+void surface_post(uint64_t surface, const uint32_t* pixels, int width, int height, int stride) {
+    Display& d = display();
+    if (!surface || !pixels || width <= 0 || height <= 0) return;
+    if (const auto queue = surface_queue(surface)) {
+        auto picture = std::make_shared<media::Picture>();
+        picture->format = media::Picture::Format::kBgra;
+        picture->width = picture->crop_width = static_cast<uint32_t>(width);
+        picture->height = picture->crop_height = static_cast<uint32_t>(height);
+        picture->bytes.resize(picture->stored_size());
+        for (int y = 0; y < height; ++y)
+            std::memcpy(picture->bytes.data() + size_t{4} * y * width, pixels + static_cast<size_t>(y) * stride, size_t{4} * width);
+        return queue->push(std::move(picture));
+    }
+    if (d.options.kind == DisplayKind::kNone) return;
+    display_frame_turn(surface);
+    Rect rect;
+    {
+        std::lock_guard<std::mutex> held(d.lock);
+        Layer& layer = d.layers[surface];
+        layer.width = width;
+        layer.height = height;
+        layer.pixels.resize(static_cast<size_t>(width) * height);
+        for (int y = 0; y < height; ++y) {
+            const uint32_t* from = pixels + static_cast<size_t>(y) * stride;
+            uint32_t* to = layer.pixels.data() + static_cast<size_t>(y) * width;
+            for (int x = 0; x < width; ++x) to[x] = from[x] | 0xff000000u;
+        }
+        if (!layer.visible) return;
+        rect = layer.rect;
+    }
+    desktop_repaint(&rect);
+}
+
+std::string display_screenshot(const std::wstring& path) {
+    Display& d = display();
+    if (!d.open) return "no window is open";
+    std::vector<uint32_t> pixels;
+    int width, height;
+    std::vector<std::pair<uint64_t, void*>> windows;
+    {
+        std::lock_guard<std::mutex> held(d.lock);
+        width = d.shown_width;
+        height = d.shown_height;
+        for (const auto& [id, layer] : d.layers)
+            if (layer.visible && layer.window) windows.emplace_back(id, layer.window);
+    }
+    if (!windows.empty() && desktop_is_open()) {
+        desktop_capture(nullptr, pixels, width, height);
+    } else {
+        for (const auto& [id, window] : windows) {
+            std::vector<uint32_t> content;
+            int w = 0, h = 0;
+            desktop_capture(window, content, w, h);
+            std::lock_guard<std::mutex> held(d.lock);
+            auto it = d.layers.find(id);
+            if (it == d.layers.end()) continue;
+            it->second.pixels = std::move(content);
+            it->second.width = w;
+            it->second.height = h;
+        }
+        std::lock_guard<std::mutex> held(d.lock);
+        compose(d, true, pixels);
+    }
+    std::string error;
+    NativeBitmap* image = d.graphics->CreateBitmap(width, height, false, &error);
+    if (!image) return error;
+    d.graphics->StorePixels(image, pixels.data(), width);
+    std::error_code ec;
+    std::filesystem::create_directories(os::fs_path(path).parent_path(), ec);
+    error = d.graphics->WritePng(image, os::fs_path(path));
+    d.graphics->Free(image);
+    return error;
+}
+
+}  // namespace axrb::hle

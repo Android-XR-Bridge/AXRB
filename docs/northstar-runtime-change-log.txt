@@ -1,0 +1,29 @@
+North Star permission-request crash - 2026-10-07
+
+Package: com.meta.samples.NorthStar; version shown by Unity: 1.0.1.
+Baseline exits 1 at approximately 27 seconds. Unity's PermissionFragment asks
+for BODY_TRACKING. IPackageManager.getPermissionControllerPackageName throws
+UnsupportedOperationException because Direct has no permission controller.
+
+Generic runtime fix, without APK changes:
+- HostPackageManager supplies the Direct permission-controller identity.
+- HostActivities routes permission requests to an asynchronous host handler.
+- AppProcess returns names/results through AOSP dispatchActivityResult, retaining
+  Activity and Fragment routing and request codes.
+- HostServices provides the permission-manager rationale query and capability
+  checks. Unsupported permissions remain denied, including body tracking,
+  microphone and camera. No user consent or hardware capability is fabricated.
+- Direct's permission model has no legacy split-permission auto-grants; parsing
+  returns an empty split list, matching the previous no-service behavior.
+
+Tests:
+- PermissionProbe and test_permissions.py exercise both Fragment and Activity
+  requests, declared supported storage access, camera denial, and Unity-style
+  shouldShowRequestPermissionRationale. Real AOSP probe passes.
+- North Star on Digitalis logs BODY_TRACKING result -1 and proceeds to rendered
+  shared GPU frames instead of exit 1. The user confirmed the restarted session
+  works in the headset. This verifies startup, not every gameplay feature.
+- Baseline and follow-up logs: out/northstar-diagnostics.
+- The previous installed bootstrap is backed up as
+  out/northstar-diagnostics/bootstrap-before-permissions.dex.
+- Updated bootstrap installed locally and staged for the rebuilt 2.0.0 setup.

@@ -1,0 +1,110 @@
+#pragma once
+// The pages behind the guest's memory (memory.cpp): address ranges reserved
+// for it, in which pages are absent (any access faults) or present with the
+// access their mapping allows.
+//
+// Windows keeps that state itself: absent is reserved, present is committed.
+// Elsewhere it is a table here, because the host cannot be asked cheaply, and
+// because its pages can be larger than the guest's 4 KiB: Apple Silicon has 16
+// KiB. Such a host page (a "granule" below) is absent or present as a whole.
+// The rule that makes this invisible to the guest: when a granule is present,
+// every page on it that some mapping lets the guest use is present, with its
+// content. Its access is the widest any of its pages has, so a neighbour of a
+// writable page may be written although its own mapping says no.
+
+#include <cstdint>
+#include <functional>
+#include <utility>
+#include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+namespace axrb::pages {
+
+constexpr uint64_t kGuestPage = 4096;
+
+enum class Access : uint8_t { None, Read, Write };  // Write: read and write
+
+// Reserves [base, end) with nothing present: the preferred range, or as much
+// as can be had below it. False when there is no useful range.
+bool reserve(uint64_t preferred_base, uint64_t preferred_end, uint64_t& base, uint64_t& end);
+// Free ranges below 4 GiB (Windows only, for ART's compressed references).
+void reserve_low(std::vector<std::pair<uint64_t, uint64_t>>& ranges);
+
+#ifdef _WIN32
+
+inline bool present(uint64_t address) {
+    MEMORY_BASIC_INFORMATION info{};
+    if (!VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof info)) return false;
+    return info.State == MEM_COMMIT;
+}
+
+// Of a page that is present.
+inline Access access(uint64_t address) {
+    MEMORY_BASIC_INFORMATION info{};
+    VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof info);
+    return info.Protect == PAGE_READWRITE ? Access::Write : info.Protect == PAGE_READONLY ? Access::Read : Access::None;
+}
+
+// Visits maximal runs of pages in [start, end): visit(start, end, present).
+template <class F>
+void for_each_run(uint64_t start, uint64_t end, F&& visit) {
+    uint64_t at = start;
+    while (at < end) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (!VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof info)) break;
+        const uint64_t stop = reinterpret_cast<uint64_t>(info.BaseAddress) + info.RegionSize;
+        const uint64_t run_end = stop < end ? stop : end;
+        visit(at, run_end, info.State == MEM_COMMIT);
+        at = run_end;
+    }
+}
+
+// Makes absent pages present: zeros, writable.
+inline bool commit(uint64_t start, uint64_t end) {
+    return VirtualAlloc(reinterpret_cast<void*>(start), end - start, MEM_COMMIT, PAGE_READWRITE) != nullptr;
+}
+
+// Of pages that are all present.
+inline void protect(uint64_t start, uint64_t end, Access access) {
+    DWORD old = 0;
+    VirtualProtect(reinterpret_cast<void*>(start), end - start,
+                   access == Access::Write ? PAGE_READWRITE : access == Access::Read ? PAGE_READONLY : PAGE_NOACCESS, &old);
+}
+
+inline void release(uint64_t start, uint64_t end) { VirtualFree(reinterpret_cast<void*>(start), end - start, MEM_DECOMMIT); }
+
+#else
+
+// Bytes of a host page, at least a guest page. AXRB_DIRECT_PAGE_GRANULE=16384
+// makes a host with 4 KiB pages behave like Apple Silicon, for tests.
+uint64_t granule();
+inline uint64_t granule_down(uint64_t v) { return v & ~(granule() - 1); }
+inline uint64_t granule_up(uint64_t v) { return (v + granule() - 1) & ~(granule() - 1); }
+
+bool present(uint64_t address);
+// What the host page of `address` allows (the widest of its pages').
+Access access(uint64_t address);
+
+void for_each_run(uint64_t start, uint64_t end, const std::function<void(uint64_t, uint64_t, bool)>& visit);
+
+struct Piece {
+    uint64_t start, end;
+    Access access;
+};
+// Makes the pages of `pieces` present, on granules [start, end) that are all
+// absent. `content` (end - start bytes) is what they hold; null: zeros. No
+// other thread sees a page before its content.
+bool publish(uint64_t start, uint64_t end, const std::vector<Piece>& pieces, const uint8_t* content);
+// Makes one absent page on a granule that is present present itself. `fill`
+// writes its 4096 bytes, which hold anything before.
+void publish_page(uint64_t page, Access access, const std::function<void(uint8_t*)>& fill);
+// Of those pages in the range that are present.
+void protect(uint64_t start, uint64_t end, Access access);
+void release(uint64_t start, uint64_t end);
+
+#endif
+
+}  // namespace axrb::pages

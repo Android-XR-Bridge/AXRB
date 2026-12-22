@@ -2,16 +2,16 @@
 #include "cpu_engine.h"
 #include "kernel.h"
 
+#include "jit_warm.h"
 #include "log.h"
 #include "memory.h"
+#include "platform/atomics.h"
+#include "platform/faults.h"
 
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/A64/config.h>
 #include <cstdlib>
 #include <dynarmic/interface/exclusive_monitor.h>
-
-#include <intrin.h>
-#include <windows.h>
 
 #include <algorithm>
 #include <cstring>
@@ -36,12 +36,22 @@ constexpr uint64_t kCntFrq = 19200000;  // Qualcomm-class counter frequency
 
 thread_local GuestThread* t_current = nullptr;
 
-// Host functions and their trampolines.
+// Host functions and their trampolines. The table never moves: translated
+// code reads entries without a lock (registration only appends, under the lock,
+// and publishes the new count afterwards).
+constexpr uint32_t kMaxHostFunctions = 1 << 17;
+struct HostEntry {
+    HostFunction fn;
+    // fn itself where it is a plain function (abi.h's bind), else a call of it.
+    void (*direct)(HostCall&) = nullptr;
+    HostCallMode mode = HostCallMode::RunLoop;
+    std::atomic<HostCallGate> gate{nullptr};  // set_host_call_gate
+};
 std::shared_mutex g_functions_lock;
 std::vector<std::string> g_function_names;
-std::vector<HostFunction> g_functions;
+HostEntry* g_functions = new HostEntry[kMaxHostFunctions];
+std::atomic<uint32_t> g_function_count{0};
 uint64_t g_trampolines = 0;
-constexpr uint32_t kMaxHostFunctions = 1 << 16;
 uint64_t g_return_trap = 0;
 
 std::unordered_map<std::string, uint32_t> g_named;          // name -> function id
@@ -52,14 +62,14 @@ std::set<GuestCpu*> g_cpus;
 
 std::function<std::string(uint64_t)> g_describer;
 
-uint64_t qpc_frequency() {
-    static uint64_t frequency = [] {
-        LARGE_INTEGER f;
-        QueryPerformanceFrequency(&f);
-        return static_cast<uint64_t>(f.QuadPart);
-    }();
-    return frequency;
-}
+std::atomic<uint64_t> g_compiled{0}, g_compile_ns{0}, g_precompiled{0}, g_cache_clears{0};
+// Speculative translation stops while less than this much code cache is free,
+// so it never causes the cache to be discarded.
+constexpr size_t kCodeCacheSize = 1024ull << 20;
+constexpr size_t kPrecompileReserve = 512ull << 20;
+// Set on the translator thread while it compiles: the highest address it could not read.
+thread_local bool t_precompiling = false;
+thread_local uint64_t t_unreadable = 0;
 
 std::mutex g_processor_lock;
 std::vector<bool> g_processor_used;
@@ -90,10 +100,8 @@ Dynarmic::ExclusiveMonitor& monitor() {
 
 uint64_t cntfrq() { return kCntFrq; }
 uint64_t cntpct() {
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    uint64_t f = qpc_frequency();
-    uint64_t ticks = static_cast<uint64_t>(now.QuadPart);
+    static const uint64_t f = static_cast<uint64_t>(ticks_per_second());
+    const uint64_t ticks = static_cast<uint64_t>(ticks_now());
     return (ticks / f) * kCntFrq + (ticks % f) * kCntFrq / f;
 }
 
@@ -103,6 +111,133 @@ void set_current_thread(GuestThread* thread) { t_current = thread; }
 // ---------------------------------------------------------------------------
 // One thread's processor.
 
+// AXRB_DIRECT_HOOK=<library>+<hex offset>[,...]: one-shot breakpoints in guest
+// code for diagnostics. The first thread that reaches one logs its arguments
+// and frame chain; the original instruction is then put back.
+namespace {
+constexpr uint32_t kHookBrk = 0xd4200000u | (0xa8b << 5);  // brk #0xa8b
+struct GuestHook {
+    std::string label;
+    uint32_t original;
+};
+std::mutex g_hooks_lock;
+std::unordered_map<uint64_t, GuestHook> g_hooks;
+}  // namespace
+
+void arm_guest_hooks(const std::string& library, uint64_t base) {
+    const char* spec = std::getenv("AXRB_DIRECT_HOOK");
+    if (!spec || !*spec) return;
+    for (std::string rest = spec; !rest.empty();) {
+        const size_t comma = rest.find(',');
+        const std::string item = rest.substr(0, comma);
+        rest = comma == std::string::npos ? "" : rest.substr(comma + 1);
+        const size_t plus = item.rfind('+');
+        if (plus == std::string::npos || item.substr(0, plus) != library) continue;
+        const uint64_t address = base + std::strtoull(item.c_str() + plus + 1, nullptr, 16);
+        uint32_t original;
+        if (!guest_read(address, &original, 4)) continue;
+        {
+            std::lock_guard<std::mutex> held(g_hooks_lock);
+            g_hooks[address] = {item, original};
+        }
+        if (!address_space().patch(address, &kHookBrk, 4)) continue;
+        invalidate_code(address, 4);
+        LOGI("cpu", "hook armed at %s", item.c_str());
+    }
+}
+
+// True when `pc` was a hook: it is logged and disarmed, and the thread resumes there.
+static bool hit_guest_hook(GuestThread& t, uint64_t pc) {
+    GuestHook hook;
+    {
+        std::lock_guard<std::mutex> held(g_hooks_lock);
+        auto it = g_hooks.find(pc);
+        if (it == g_hooks.end()) return false;
+        hook = it->second;
+        auto* word = reinterpret_cast<uint32_t*>(pc);
+        if (*word == kHookBrk) {
+            address_space().patch(pc, &hook.original, 4);
+            std::string out = "hook " + hook.label + " on [" + std::to_string(t.tid) + "] " + t.name + ":";
+            char line[96];
+            for (int i = 0; i < 29; ++i) {
+                std::snprintf(line, sizeof line, " x%d=%llx", i, static_cast<unsigned long long>(get_reg(t, i)));
+                out += line;
+            }
+            out += "\n      lr " + describe_address(get_reg(t, 30));
+            for (int i = 19; i < 29; ++i) {  // objects in callee-saved registers: their vtables
+                uint64_t first = 0;
+                if (guest_read(get_reg(t, i), &first, 8))
+                    out += "\n      [x" + std::to_string(i) + "] " + describe_address(first);
+            }
+            uint64_t fp = get_reg(t, 29);
+            for (int depth = 0; depth < 16 && fp; ++depth) {
+                uint64_t frame[2];
+                if (!guest_read(fp, frame, sizeof frame) || frame[0] <= fp) break;
+                out += "\n      at " + describe_address(frame[1]);
+                fp = frame[0];
+            }
+            log_write(LogLevel::Info, "cpu", "%s", out.c_str());
+        }
+    }
+    invalidate_code(pc, 4);
+    return true;
+}
+
+// AXRB_DIRECT_CALL_STATS=1: calls per host function (host_call_stats).
+static const bool g_call_stats = [] {
+    const char* v = std::getenv("AXRB_DIRECT_CALL_STATS");
+    return v && v[0] == '1';
+}();
+static std::atomic<uint64_t>* g_call_counts = new std::atomic<uint64_t>[1 << 17]();
+
+static std::atomic<bool> g_top_byte_ignore{true};
+// The HLE runtime's defaults for the settings below that differ from the
+// ART-based mode's (configure_hle_cpu). Independent of Top Byte Ignore.
+static std::atomic<bool> g_hle_cpu{false};
+void set_top_byte_ignore(bool enabled) { g_top_byte_ignore.store(enabled); }
+void configure_hle_cpu(bool top_byte_ignore) {
+    g_hle_cpu.store(true);
+    g_top_byte_ignore.store(top_byte_ignore);
+}
+bool host_call_in_jit() { return t_current && t_current->in_jit_call; }
+
+// AXRB_DIRECT_TRACE=hle: every host function call, with the caller.
+static void trace_host_call(uint32_t id) {
+    GuestThread* t = current_thread();
+    // AXRB_DIRECT_TRACE_THREAD=<name>[,<name>...]: only the threads whose names start with one.
+    static const std::vector<std::string> only = [] {
+        std::vector<std::string> names;
+        const char* list = std::getenv("AXRB_DIRECT_TRACE_THREAD");
+        for (std::string rest = list ? list : ""; !rest.empty();) {
+            const size_t comma = rest.find(',');
+            names.push_back(rest.substr(0, comma));
+            rest = comma == std::string::npos ? "" : rest.substr(comma + 1);
+        }
+        return names;
+    }();
+    if (!only.empty()) {
+        bool match = false;
+        for (const std::string& n : only) match |= t && t->name.compare(0, n.size(), n) == 0;
+        if (!match) return;
+    }
+    // AXRB_DIRECT_TRACE_ONLY=<function name part>: only those calls.
+    static const char* only_fn = std::getenv("AXRB_DIRECT_TRACE_ONLY");
+    if (only_fn && *only_fn && g_function_names[id].find(only_fn) == std::string::npos) return;
+    const uint64_t lr = t && t->cpu ? get_reg(*t, 30) : 0;
+    log_write(LogLevel::Trace, "hle", "[%d] %s from %s", t ? t->tid : 0, g_function_names[id].c_str(), describe_address(lr).c_str());
+    // AXRB_DIRECT_TRACE_STACK=<function name part>: the frame-pointer chain of those calls.
+    static const char* stack_of = std::getenv("AXRB_DIRECT_TRACE_STACK");
+    if (stack_of && *stack_of && t && t->cpu && g_function_names[id].find(stack_of) != std::string::npos) {
+        uint64_t fp = get_reg(*t, 29);
+        for (int depth = 0; depth < 16 && fp; ++depth) {
+            uint64_t frame[2];
+            if (!guest_read(fp, frame, sizeof frame) || frame[0] <= fp) break;
+            log_write(LogLevel::Trace, "hle", "      at %s", describe_address(frame[1]).c_str());
+            fp = frame[0];
+        }
+    }
+}
+
 class GuestCpu final : public Dynarmic::A64::UserCallbacks {
 public:
     explicit GuestCpu(GuestThread& thread) : thread_(thread) {
@@ -111,10 +246,63 @@ public:
         config.processor_id = static_cast<size_t>(thread.processor_id);
         config.global_monitor = &monitor();
         config.fastmem_pointer = 0;  // identity mapping: host address == guest address
-        config.fastmem_address_space_bits = 48;
+        // No range check before each access: the translator clears the top byte
+        // (TBI), and x86-64 faults on every address from 2^47 up anyway, which
+        // Dynarmic's fastmem handler turns into the slow path. (With 48 bits,
+        // every load and store tested the address first.)
+        config.fastmem_address_space_bits = 64;
         config.silently_mirror_fastmem = false;
         config.recompile_on_fastmem_failure = true;
         config.fastmem_exclusive_access = true;
+        config.top_byte_ignore = g_top_byte_ignore.load();
+        // Blocks continue behind conditional branches forwards (side exits):
+        // AXRB_DIRECT_BLOCK_EXITS=<n> such branches per block (0: a block ends
+        // at every branch), AXRB_DIRECT_BLOCK_SIZE=<instructions>.
+        static const unsigned side_exits = [] {
+            const char* v = std::getenv("AXRB_DIRECT_BLOCK_EXITS");
+            return v ? static_cast<unsigned>(std::atoi(v)) : 0u;
+        }();
+        static const unsigned block_size = [] {
+            const char* v = std::getenv("AXRB_DIRECT_BLOCK_SIZE");
+            return v && std::atoi(v) > 0 ? static_cast<unsigned>(std::atoi(v)) : 64u;
+        }();
+        // Guest calls and returns as host calls and returns (see
+        // UserConfig::guest_call_stack). AXRB_DIRECT_CALL_STACK=0: the lookup
+        // of every return instead.
+        // On by default for the HLE runtime (configure_hle_cpu), where it was
+        // measured and tested (the ART-based mode runs Android's own longjmp-
+        // and signal-heavy runtime: =1 enables it there).
+        static const int call_stack = [] {
+            const char* v = std::getenv("AXRB_DIRECT_CALL_STACK");
+            return v && (v[0] == '0' || v[0] == '1') ? v[0] - '0' : -1;
+        }();
+        config.guest_call_stack = call_stack >= 0 ? call_stack == 1 : g_hle_cpu.load();
+        // AXRB_DIRECT_SITE_DISPATCH=1: every indirect branch (BR, BLR) keeps
+        // its last target and jumps there itself (see
+        // UserConfig::indirect_branch_site_cache). Off unless set.
+        static const bool site_dispatch = [] {
+            const char* v = std::getenv("AXRB_DIRECT_SITE_DISPATCH");
+            return v && v[0] == '1';
+        }();
+        config.indirect_branch_site_cache = site_dispatch;
+        // Condition flags nothing reads are not stored (see
+        // UserConfig::omit_dead_flags). AXRB_DIRECT_DEAD_FLAGS=1: store them.
+        // The ART-based mode stores them.
+        static const bool store_dead_flags = [] {
+            const char* v = std::getenv("AXRB_DIRECT_DEAD_FLAGS");
+            return v && v[0] == '1';
+        }();
+        config.omit_dead_flags = g_hle_cpu.load() && !store_dead_flags;
+        // LDXR/STXR loops that are one atomic operation become one (see
+        // UserConfig::exclusive_loops_as_atomics). IL2CPP's write barrier and
+        // reference counts are such loops. AXRB_DIRECT_ATOMIC_LOOPS=0: off.
+        static const bool atomic_loops = [] {
+            const char* v = std::getenv("AXRB_DIRECT_ATOMIC_LOOPS");
+            return !(v && v[0] == '0');
+        }();
+        config.exclusive_loops_as_atomics = g_hle_cpu.load() && atomic_loops;
+        config.block_side_exits = side_exits;
+        config.block_instruction_limit = block_size;
         config.recompile_on_exclusive_fastmem_failure = true;
         config.tpidr_el0 = &thread.tpidr;
         config.tpidrro_el0 = &tpidrro_;
@@ -135,42 +323,105 @@ public:
         config.enable_cycle_counting = false;
         config.wall_clock_cntpct = true;
         config.define_unpredictable_behaviour = true;
-        config.code_cache_size = 256ull << 20;
-        // Exclusive stores are a host compare-and-swap against the value the
-        // paired exclusive load saw (as QEMU's user mode does): atomic, without
-        // the global monitor's process-wide lock and its check of every one of
-        // kProcessors slots on each store. Only an ABA change between the two
-        // goes unnoticed. AXRB_DIRECT_STRICT_EXCLUSIVE=1 restores the monitor.
-        static const bool strict_exclusive = [] {
+        // Only the code in use is committed. A game engine's main thread can
+        // translate a few hundred thousand blocks, over 256 MiB of code; a full
+        // cache discards every translation at once, a long stall.
+        config.code_cache_size = kCodeCacheSize;
+        // Exclusive stores. Without the global monitor one is a host
+        // compare-and-swap against the value the paired exclusive load saw (as
+        // QEMU's user mode does): atomic and cheap, but it succeeds when other
+        // threads changed the value and restored it in between (ABA). Code
+        // relies on that store failing: a lock-free free list pops with
+        //     ldaxr x0, [head] ; ldr x1, [x0] ; stlxr w2, x1, [head]
+        // and with the head popped and pushed back in between, x1 is a node
+        // that is no longer the next one, in use or linked elsewhere (Unity's
+        // allocator has this sequence; direct/tests/jitfuzz, "exclusive" and
+        // "exclusive-stress", show the store succeeding and the list breaking).
+        // With the monitor every exclusive store by another thread to the
+        // address fails the pending one. There is no lock the threads share:
+        // each address hashes to a slot (ExclusiveMonitor::reservation_slots),
+        // an epoch counter a load records and a store requires unchanged,
+        // holds while it compares and stores the value, and advances if it
+        // stored, which ends the other threads' reservations. A pair is two
+        // locked instructions instead of one ("exclusive-bench").
+        // AXRB_DIRECT_STRICT_EXCLUSIVE=1: the monitor, =0: compare-and-swap
+        // only (to measure what the monitor costs). Unset: the monitor for the
+        // HLE runtime (configure_hle_cpu), whatever AXRB_DIRECT_TBI says; the
+        // ART-based mode keeps the compare-and-swap it was measured with.
+        // Neither notices a plain (non-exclusive) store of the same value.
+        static const int strict_setting = [] {
             const char* v = std::getenv("AXRB_DIRECT_STRICT_EXCLUSIVE");
-            return v && v[0] == '1';
+            return v && (v[0] == '0' || v[0] == '1') ? v[0] - '0' : -1;
         }();
+        const bool strict_exclusive = strict_setting >= 0 ? strict_setting == 1 : g_hle_cpu.load();
+        static std::once_flag exclusive_logged;
+        std::call_once(exclusive_logged, [&] {
+            LOGI("cpu", "exclusive stores: %s", strict_exclusive ? "global monitor" : "compare-and-swap only (ABA unnoticed)");
+        });
         if (!strict_exclusive) {
             config.unsafe_optimizations = true;
             config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_IgnoreGlobalMonitor;
         }
-        // AXRB_DIRECT_FAST_FP=1: host floating-point semantics for NaN payloads,
-        // estimate instructions and standard-FPCR vector code.
-        static const bool fast_fp = [] {
+        // Floating point. Results of arithmetic are the processor's own either
+        // way (IEEE 754); what differs between ARM and x86 is which NaN an
+        // operation on NaNs returns, and following ARM's rule exactly costs a
+        // test and a branch after every operation (a fifth of the time of
+        // vector code). By default the host's NaN is taken, as other ARM
+        // translators do for games. AXRB_DIRECT_FAST_FP=0: ARM's NaNs exactly;
+        // =2: also the host's reciprocal estimates, whose values differ from
+        // an ARM processor's (more accurate, but not bit-identical).
+        static const int fast_fp = [] {
             const char* v = std::getenv("AXRB_DIRECT_FAST_FP");
-            return v && v[0] == '1';
+            return v && v[0] >= '0' && v[0] <= '2' ? v[0] - '0' : 1;
         }();
-        if (fast_fp) {
+        if (fast_fp >= 1) {
             config.unsafe_optimizations = true;
-            config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_ReducedErrorFP |
-                                    Dynarmic::OptimizationFlag::Unsafe_InaccurateNaN |
+            config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_InaccurateNaN |
                                     Dynarmic::OptimizationFlag::Unsafe_IgnoreStandardFPCRValue;
         }
+        if (fast_fp >= 2) config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_ReducedErrorFP;
         jit_ = std::make_unique<CpuEngine>(config, thread);
+        registers_ = {jit_->register_file(), jit_->stack_pointer(), jit_->vector_file()};
         std::lock_guard<std::mutex> held(g_cpus_lock);
         g_cpus.insert(this);
     }
     ~GuestCpu() override {
-        std::lock_guard<std::mutex> held(g_cpus_lock);
-        g_cpus.erase(this);
+        {
+            std::lock_guard<std::mutex> held(g_cpus_lock);
+            g_cpus.erase(this);
+        }
+        // The translator thread may still be compiling for this thread.
+        visit_lock_.lock();
+        visit_lock_.unlock();
     }
 
     CpuEngine& jit() { return *jit_; }
+    const HostCall::Registers& registers() const { return registers_; }
+
+    // Held by the translator thread (visit_cpu) while it compiles for the thread.
+    bool try_lock_visit() { return visit_lock_.try_lock(); }
+    void unlock_visit() { visit_lock_.unlock(); }
+    GuestThread& thread() { return thread_; }
+
+    // Compiles ahead of execution, on the translator thread while this thread
+    // runs or waits.
+    AheadCompiler::Result precompile(uint64_t pc, uint32_t fpcr) {
+        if (!address_space().check(pc, 4, PROT_EXEC_)) return AheadCompiler::Skipped;
+        t_precompiling = true;
+        t_unreadable = 0;
+        const auto result = jit_->Precompile(pc, fpcr, kPrecompileReserve);
+        t_precompiling = false;
+        if (result == CpuEngine::PrecompileResult::Busy) return AheadCompiler::Busy;
+        if (result != CpuEngine::PrecompileResult::Compiled) return AheadCompiler::Skipped;
+        g_precompiled.fetch_add(1, std::memory_order_relaxed);
+        // The block ran into memory that is no longer mapped: its translation
+        // would raise a fault even if code is mapped there later.
+        if (t_unreadable >= pc) {
+            jit_->InvalidateCacheRange(pc, t_unreadable + 4 - pc);
+            return AheadCompiler::Skipped;
+        }
+        return AheadCompiler::Compiled;
+    }
 
     // Why the last Run stopped, beyond the halt reason.
     uint32_t svc_imm = 0;
@@ -200,7 +451,10 @@ public:
         uint32_t word = 0;
         // File-backed pages become committed before their contents have been
         // copied. Synchronize with the loader instead of decoding transient zeros.
-        if (!address_space().populate(vaddr, 4) || !guest_read(vaddr, &word, 4)) return std::nullopt;
+        if (!address_space().populate(vaddr, 4) || !guest_read(vaddr, &word, 4)) {
+            if (t_precompiling) t_unreadable = std::max(t_unreadable, vaddr);
+            return std::nullopt;
+        }
         return word;
     }
     uint8_t MemoryRead8(Dynarmic::A64::VAddr vaddr) override { return read<uint8_t>(vaddr); }
@@ -209,7 +463,7 @@ public:
     uint64_t MemoryRead64(Dynarmic::A64::VAddr vaddr) override { return read<uint64_t>(vaddr); }
     Dynarmic::A64::Vector MemoryRead128(Dynarmic::A64::VAddr vaddr) override {
         Dynarmic::A64::Vector v{};
-        if (!guest_read(vaddr, v.data(), 16)) fault(vaddr, false);
+        if (!guest_read(untag(vaddr), v.data(), 16)) fault(vaddr, false);
         return v;
     }
     void MemoryWrite8(Dynarmic::A64::VAddr vaddr, uint8_t value) override { write(vaddr, value); }
@@ -217,32 +471,53 @@ public:
     void MemoryWrite32(Dynarmic::A64::VAddr vaddr, uint32_t value) override { write(vaddr, value); }
     void MemoryWrite64(Dynarmic::A64::VAddr vaddr, uint64_t value) override { write(vaddr, value); }
     void MemoryWrite128(Dynarmic::A64::VAddr vaddr, Dynarmic::A64::Vector value) override {
-        if (!guest_write(vaddr, value.data(), 16)) fault(vaddr, true);
+        if (!guest_write(untag(vaddr), value.data(), 16)) fault(vaddr, true);
     }
+    // These callbacks get the address as the guest wrote it when the translated
+    // code does not clear tags itself (Top Byte Ignore off).
     bool MemoryWriteExclusive8(Dynarmic::A64::VAddr vaddr, uint8_t value, uint8_t expected) override {
-        return cas(reinterpret_cast<volatile char*>(vaddr), static_cast<char>(value), static_cast<char>(expected));
+        return cas(untag(vaddr), value, expected, 1);
     }
     bool MemoryWriteExclusive16(Dynarmic::A64::VAddr vaddr, uint16_t value, uint16_t expected) override {
-        return cas(reinterpret_cast<volatile short*>(vaddr), static_cast<short>(value), static_cast<short>(expected));
+        return cas(untag(vaddr), value, expected, 2);
     }
     bool MemoryWriteExclusive32(Dynarmic::A64::VAddr vaddr, uint32_t value, uint32_t expected) override {
-        return cas(reinterpret_cast<volatile long*>(vaddr), static_cast<long>(value), static_cast<long>(expected));
+        return cas(untag(vaddr), value, expected, 4);
     }
     bool MemoryWriteExclusive64(Dynarmic::A64::VAddr vaddr, uint64_t value, uint64_t expected) override {
-        return cas(reinterpret_cast<volatile long long*>(vaddr), static_cast<long long>(value),
-                   static_cast<long long>(expected));
+        return cas(untag(vaddr), value, expected, 8);
     }
     bool MemoryWriteExclusive128(Dynarmic::A64::VAddr vaddr, Dynarmic::A64::Vector value,
                                  Dynarmic::A64::Vector expected) override {
-        __try {
-            long long compare[2] = {static_cast<long long>(expected[0]), static_cast<long long>(expected[1])};
-            return _InterlockedCompareExchange128(reinterpret_cast<volatile long long*>(vaddr),
-                                                  static_cast<long long>(value[1]), static_cast<long long>(value[0]),
-                                                  compare) != 0;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        vaddr = untag(vaddr);
+        uint64_t compare[2] = {expected[0], expected[1]};
+        bool exchanged = false;
+        if (faults::guarded([&] { exchanged = atomics::compare_exchange_pair(vaddr, compare, value[0], value[1]); })) return exchanged;
+        fault(vaddr, true);
+        return false;
+    }
+
+    // The LSE atomics whose host instruction in the translated code faulted
+    // (a tagged address when tags are not cleared there, or a real fault).
+    uint64_t MemoryAtomicCompareSwap8(Dynarmic::A64::VAddr vaddr, uint64_t expected, uint64_t desired) override {
+        return compare_swap(vaddr, expected, desired, 1);
+    }
+    uint64_t MemoryAtomicCompareSwap16(Dynarmic::A64::VAddr vaddr, uint64_t expected, uint64_t desired) override {
+        return compare_swap(vaddr, expected, desired, 2);
+    }
+    uint64_t MemoryAtomicCompareSwap32(Dynarmic::A64::VAddr vaddr, uint64_t expected, uint64_t desired) override {
+        return compare_swap(vaddr, expected, desired, 4);
+    }
+    uint64_t MemoryAtomicCompareSwap64(Dynarmic::A64::VAddr vaddr, uint64_t expected, uint64_t desired) override {
+        return compare_swap(vaddr, expected, desired, 8);
+    }
+    uint64_t MemoryAtomicFetchOp(Dynarmic::A64::VAddr vaddr, uint64_t operand, uint32_t op_and_size) override {
+        uint64_t old = 0;
+        if (!atomic_fetch_op(untag(vaddr), operand, static_cast<int>(op_and_size & 0xf), 1 << ((op_and_size >> 4) & 3), old)) {
             fault(vaddr, true);
-            return false;
+            return 0;
         }
+        return old;
     }
 
     void InterpreterFallback(Dynarmic::A64::VAddr pc, size_t num_instructions) override {
@@ -261,7 +536,66 @@ public:
         }
     }
 
+    // The supervisor call of an InJit function's trampoline: translated as a
+    // direct call of `direct_host_call` with the function's entry.
+    // AXRB_DIRECT_HOST_CALLS=0: every one through CallSVC, as with tracing or
+    // call statistics.
+    SupervisorCallTarget DirectSupervisorCall(Dynarmic::A64::VAddr pc, uint32_t swi) override {
+        static const bool enabled = [] {
+            const char* v = std::getenv("AXRB_DIRECT_HOST_CALLS");
+            return !(v && v[0] == '0') && !trace_enabled("hle") && !g_call_stats;
+        }();
+        const uint64_t offset = pc - 8 - g_trampolines, id = offset / 16;
+        if (!enabled || swi != kSvcHostCall || pc < g_trampolines + 8 || offset % 16 ||
+            id >= g_function_count.load(std::memory_order_acquire) || g_functions[id].mode != HostCallMode::InJit)
+            return {};
+        return {&direct_host_call, this, &g_functions[id]};
+    }
+    static void direct_host_call(void* self, void* function) {
+        GuestCpu& cpu = *static_cast<GuestCpu*>(self);
+        const HostEntry& entry = *static_cast<const HostEntry*>(function);
+        const uint32_t id = static_cast<uint32_t>(&entry - g_functions);
+        HostCall call(cpu.thread_, cpu.registers_, id);
+        const HostCallGate gate = entry.gate.load(std::memory_order_relaxed);
+        if (cpu.thread_.force_run_loop || (gate && !gate(call))) return cpu.CallSVC(kSvcHostCall);
+        ++cpu.thread_.host_calls;
+        cpu.run_in_jit(call, entry, id);
+    }
+    void run_in_jit(HostCall& call, const HostEntry& entry, uint32_t id) {
+        thread_.in_jit_call = true;
+        try {
+            entry.direct(call);
+        } catch (const RetryInRunLoop&) {
+            // Again from the trampoline's start, outside the JIT.
+            thread_.in_jit_call = false;
+            thread_.force_run_loop = true;
+            jit_->SetPC(host_trampoline(id));
+            jit_->HaltExecution(kHaltKick);
+            return;
+        }
+        thread_.in_jit_call = false;
+    }
+
     void CallSVC(uint32_t swi) override {
+        if (swi == kSvcHostCall) {
+            const uint32_t id = static_cast<uint32_t>(jit_->GetRegister(16));
+            if (id < g_function_count.load(std::memory_order_acquire) &&
+                g_functions[id].mode == HostCallMode::InJit) {
+                static const bool trace = trace_enabled("hle");
+                ++thread_.host_calls;
+                if (g_call_stats) g_call_counts[id].fetch_add(1, std::memory_order_relaxed);
+                HostCall call(thread_, registers_, id);
+                // A call its gate refuses goes to the run loop as it is: the
+                // function has not started, and the run loop traces it.
+                const HostCallGate gate = g_functions[id].gate.load(std::memory_order_relaxed);
+                if (!thread_.force_run_loop && (!gate || gate(call))) {
+                    if (trace) trace_host_call(id);
+                    run_in_jit(call, g_functions[id], id);
+                    return;
+                }
+            }
+        }
+        thread_.force_run_loop = false;
         svc_imm = swi;
         jit_->HaltExecution(kHaltSvc);
     }
@@ -271,15 +605,19 @@ public:
         switch (kind) {
             case E::Yield:
             case E::WaitForEvent:
-                SwitchToThread();
+                os::yield();
                 return;
             case E::WaitForInterrupt:
-                Sleep(0);
+                os::sleep_ms(0);
                 return;
             case E::SendEvent:
             case E::SendEventLocal:
                 return;
             case E::Breakpoint:
+                if (hit_guest_hook(thread_, pc)) {
+                    jit_->SetPC(pc);
+                    return;
+                }
                 raise(SIGTRAP_, TRAP_BRKPT_, pc, pc);
                 return;
             case E::NoExecuteFault:
@@ -312,6 +650,17 @@ public:
         }
     }
 
+    void BlockCompiled(Dynarmic::A64::VAddr pc, uint32_t fpcr, uint64_t nanoseconds) override {
+        g_compiled.fetch_add(1, std::memory_order_relaxed);
+        g_compile_ns.fetch_add(nanoseconds, std::memory_order_relaxed);
+        warm_block_compiled(thread_, pc, fpcr, nanoseconds);
+    }
+    void PrecompiledBlockUsed(Dynarmic::A64::VAddr pc, uint32_t fpcr) override { warm_block_used(thread_, pc, fpcr); }
+    void CodeCacheCleared() override {
+        g_cache_clears.fetch_add(1, std::memory_order_relaxed);
+        LOGW("cpu", "thread %d (%s): translation cache full, all translations discarded", thread_.tid, thread_.name.c_str());
+    }
+
     void AddTicks(uint64_t) override {}
     uint64_t GetTicksRemaining() override { return ~0ull >> 2; }
     uint64_t GetCNTPCT() override { return cntpct(); }
@@ -328,24 +677,26 @@ private:
     template <class T>
     T read(uint64_t vaddr) {
         T value{};
-        if (!guest_read(vaddr, &value, sizeof(T))) fault(vaddr, false);
+        if (!guest_read(untag(vaddr), &value, sizeof(T))) fault(vaddr, false);
         return value;
     }
     template <class T>
     void write(uint64_t vaddr, T value) {
-        if (!guest_write(vaddr, &value, sizeof(T))) fault(vaddr, true);
+        if (!guest_write(untag(vaddr), &value, sizeof(T))) fault(vaddr, true);
     }
-    template <class T>
-    bool cas(volatile T* p, T value, T expected) {
-        __try {
-            if constexpr (sizeof(T) == 1) return _InterlockedCompareExchange8(p, value, expected) == expected;
-            else if constexpr (sizeof(T) == 2) return _InterlockedCompareExchange16(p, value, expected) == expected;
-            else if constexpr (sizeof(T) == 4) return _InterlockedCompareExchange(p, value, expected) == expected;
-            else return _InterlockedCompareExchange64(p, value, expected) == expected;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            fault(reinterpret_cast<uint64_t>(p), true);
-            return false;
+    bool cas(uint64_t address, uint64_t value, uint64_t expected, int bytes) {
+        bool exchanged = false;
+        if (faults::guarded([&] { exchanged = atomics::compare_exchange(address, expected, value, bytes) == expected; })) return exchanged;
+        fault(address, true);
+        return false;
+    }
+    uint64_t compare_swap(uint64_t vaddr, uint64_t expected, uint64_t desired, int bytes) {
+        uint64_t old = 0;
+        if (!atomic_compare_swap(untag(vaddr), expected, desired, bytes, old)) {
+            fault(vaddr, true);
+            return 0;
         }
+        return old;
     }
     void fault(uint64_t address, bool write) {
         (void)write;
@@ -358,23 +709,120 @@ private:
     GuestThread& thread_;
     std::unique_ptr<CpuEngine> jit_;
     uint64_t tpidrro_ = 0;
+    HostCall::Registers registers_{};  // jit_'s
     std::mutex invalidate_lock_;
     std::vector<std::pair<uint64_t, uint64_t>> invalidations_;
+    os::SharedLock visit_lock_;
 };
+
+namespace {
+class CpuCompiler final : public AheadCompiler {
+public:
+    explicit CpuCompiler(GuestCpu& cpu) : cpu_(cpu) {}
+    Result compile(uint64_t pc, uint32_t fpcr) override { return cpu_.precompile(pc, fpcr); }
+
+private:
+    GuestCpu& cpu_;
+};
+}  // namespace
+
+bool visit_cpu(const std::function<bool(GuestThread&)>& wanted,
+               const std::function<void(GuestThread&, AheadCompiler&)>& visit) {
+    thread_local uintptr_t last = 0;  // each translator thread takes the threads in turn
+    GuestCpu* chosen = nullptr;
+    {
+        std::lock_guard<std::mutex> held(g_cpus_lock);
+        // In turn: the threads after the one visited last, then the others.
+        const auto split = std::find_if(g_cpus.begin(), g_cpus.end(), [](GuestCpu* cpu) { return reinterpret_cast<uintptr_t>(cpu) > last; });
+        for (int pass = 0; pass < 2 && !chosen; ++pass) {
+            const auto end = pass == 0 ? g_cpus.end() : split;
+            for (auto it = pass == 0 ? split : g_cpus.begin(); it != end; ++it) {
+                GuestThread& thread = (*it)->thread();
+                if (wanted(thread) && (*it)->try_lock_visit()) {
+                    chosen = *it;
+                    break;
+                }
+            }
+        }
+    }
+    if (!chosen) return false;
+    last = reinterpret_cast<uintptr_t>(chosen);
+    CpuCompiler compiler(*chosen);
+    visit(chosen->thread(), compiler);
+    chosen->unlock_visit();
+    return true;
+}
+
+void for_each_cpu_thread(const std::function<void(GuestThread&)>& visit) {
+    std::lock_guard<std::mutex> held(g_cpus_lock);
+    for (GuestCpu* cpu : g_cpus) visit(cpu->thread());
+}
+
+JitTotals jit_totals() {
+    JitTotals totals{g_compiled.load(std::memory_order_relaxed), g_compile_ns.load(std::memory_order_relaxed),
+                     g_precompiled.load(std::memory_order_relaxed), g_cache_clears.load(std::memory_order_relaxed)};
+    // Read while the threads run: a statistic, possibly a block behind.
+    std::lock_guard<std::mutex> held(g_cpus_lock);
+    for (GuestCpu* cpu : g_cpus) totals.code_bytes += cpu->jit().CodeCacheUsed();
+    totals.threads = g_cpus.size();
+    return totals;
+}
 
 // ---------------------------------------------------------------------------
 
 void GuestCpuDeleter::operator()(GuestCpu* cpu) const { delete cpu; }
 
+#ifndef _WIN32
+void install_translator_fault_handler() {
+    struct Nobody final : Dynarmic::A64::UserCallbacks {
+        uint8_t MemoryRead8(uint64_t) override { return 0; }
+        uint16_t MemoryRead16(uint64_t) override { return 0; }
+        uint32_t MemoryRead32(uint64_t) override { return 0; }
+        uint64_t MemoryRead64(uint64_t) override { return 0; }
+        Dynarmic::A64::Vector MemoryRead128(uint64_t) override { return {}; }
+        void MemoryWrite8(uint64_t, uint8_t) override {}
+        void MemoryWrite16(uint64_t, uint16_t) override {}
+        void MemoryWrite32(uint64_t, uint32_t) override {}
+        void MemoryWrite64(uint64_t, uint64_t) override {}
+        void MemoryWrite128(uint64_t, Dynarmic::A64::Vector) override {}
+        void InterpreterFallback(uint64_t, size_t) override {}
+        void CallSVC(uint32_t) override {}
+        void ExceptionRaised(uint64_t, Dynarmic::A64::Exception) override {}
+        void AddTicks(uint64_t) override {}
+        uint64_t GetTicksRemaining() override { return 0; }
+        uint64_t GetCNTPCT() override { return 0; }
+    } nobody;
+    Dynarmic::A64::UserConfig config;
+    config.callbacks = &nobody;
+    config.fastmem_pointer = 0;
+    config.code_cache_size = 16 << 20;
+    const Dynarmic::A64::Jit jit(config);
+}
+#endif
+
 void attach_cpu(GuestThread& thread) {
     thread.processor_id = allocate_processor();
-    thread.cpu.reset(new GuestCpu(thread));
+    // A thread is in the thread table before it attaches (clone registers the
+    // child, then resumes it), and whoever signals it reads `cpu` with the
+    // table locked (kick_thread). So the pointer changes under that lock only;
+    // the translator is built and destroyed outside it. A signal sent before
+    // this stays pending: the run loop looks before it first runs.
+    std::unique_ptr<GuestCpu, GuestCpuDeleter> cpu(new GuestCpu(thread));
+    {
+        std::lock_guard<std::mutex> held(process().threads_lock);
+        thread.cpu.swap(cpu);
+    }
     t_current = &thread;
 }
 
 void detach_cpu(GuestThread& thread) {
     monitor().ClearProcessor(static_cast<size_t>(thread.processor_id));
-    thread.cpu.reset();
+    std::unique_ptr<GuestCpu, GuestCpuDeleter> cpu;
+    {
+        std::lock_guard<std::mutex> held(process().threads_lock);
+        thread.cpu.swap(cpu);
+    }
+    cpu.reset();
     release_processor(thread.processor_id);
     if (t_current == &thread) t_current = nullptr;
 }
@@ -413,6 +861,9 @@ uint64_t get_pc(GuestThread& t) { return t.cpu->jit().GetPC(); }
 uint64_t guest_pc_for_host_code(GuestThread& t, uint64_t host_ip) {
     return t.cpu ? t.cpu->jit().GuestPCForHostCode(reinterpret_cast<const void*>(host_ip)) : ~uint64_t{0};
 }
+bool host_code_block(GuestThread& t, uint64_t host_ip, uint64_t& guest_pc, uint64_t& start, uint32_t& bytes) {
+    return t.cpu && t.cpu->jit().HostCodeBlock(reinterpret_cast<const void*>(host_ip), guest_pc, start, bytes);
+}
 uint64_t guest_pc_for_host_code_resumed(GuestThread& t, uint64_t host_ip, bool* optimized, uint64_t* region_start,
                                         uint32_t* region_bytes) {
     return t.cpu ? t.cpu->jit().GuestPCForHostCodeResumed(reinterpret_cast<const void*>(host_ip), optimized, region_start,
@@ -424,41 +875,11 @@ void set_sp(GuestThread& t, uint64_t sp) { t.cpu->jit().SetSP(sp); }
 Vec128 get_vec(GuestThread& t, int i) { return t.cpu->jit().GetVector(static_cast<size_t>(i)); }
 void set_vec(GuestThread& t, int i, Vec128 v) { t.cpu->jit().SetVector(static_cast<size_t>(i), v); }
 
-uint64_t HostCall::x(int i) const { return cpu_.jit().GetRegister(static_cast<size_t>(i)); }
-float HostCall::s(int i) const {
-    auto v = cpu_.jit().GetVector(static_cast<size_t>(i));
-    float f;
-    uint32_t bits = static_cast<uint32_t>(v[0]);
-    std::memcpy(&f, &bits, 4);
-    return f;
-}
-double HostCall::d(int i) const {
-    auto v = cpu_.jit().GetVector(static_cast<size_t>(i));
-    double f;
-    std::memcpy(&f, &v[0], 8);
-    return f;
-}
-Vec128 HostCall::v(int i) const { return cpu_.jit().GetVector(static_cast<size_t>(i)); }
-uint64_t HostCall::sp() const { return cpu_.jit().GetSP(); }
-uint64_t HostCall::lr() const { return cpu_.jit().GetRegister(30); }
 uint64_t HostCall::stack(int slot) const {
     uint64_t value = 0;
     guest_read(sp() + 8ull * static_cast<uint64_t>(slot), &value, 8);
     return value;
 }
-void HostCall::ret(uint64_t value) { cpu_.jit().SetRegister(0, value); }
-void HostCall::ret_float(float value) {
-    uint32_t bits;
-    std::memcpy(&bits, &value, 4);
-    cpu_.jit().SetVector(0, {bits, 0});
-}
-void HostCall::ret_double(double value) {
-    uint64_t bits;
-    std::memcpy(&bits, &value, 8);
-    cpu_.jit().SetVector(0, {bits, 0});
-}
-void HostCall::set_x(int i, uint64_t value) { cpu_.jit().SetRegister(static_cast<size_t>(i), value); }
-void HostCall::set_v(int i, Vec128 value) { cpu_.jit().SetVector(static_cast<size_t>(i), value); }
 
 // ---------------------------------------------------------------------------
 // Trampolines: 16 bytes each in one read-only, executable guest page run.
@@ -486,31 +907,64 @@ static void ensure_trampolines() {
     g_trampolines = static_cast<uint64_t>(at);
 }
 
-uint32_t register_host_function(const std::string& name, HostFunction fn) {
-    std::unique_lock<std::shared_mutex> held(g_functions_lock);
+static uint32_t append_function_locked(const std::string& name, HostFunction fn, HostCallMode mode) {
     ensure_trampolines();
-    if (g_function_names.size() >= kMaxHostFunctions) fatal("host function table full");
+    const uint32_t id = g_function_count.load(std::memory_order_relaxed);
+    if (id >= kMaxHostFunctions) fatal("host function table full");
     g_function_names.push_back(name);
-    g_functions.push_back(std::move(fn));
-    return static_cast<uint32_t>(g_functions.size() - 1);
+    HostEntry& entry = g_functions[id];
+    entry.fn = std::move(fn);
+    void (*const* plain)(HostCall&) = entry.fn.target<void (*)(HostCall&)>();
+    entry.direct = plain ? *plain : [](HostCall& call) { g_functions[call.id()].fn(call); };
+    entry.mode = mode;
+    g_function_count.store(id + 1, std::memory_order_release);
+    return id;
+}
+
+uint32_t register_host_function(const std::string& name, HostFunction fn, HostCallMode mode) {
+    std::unique_lock<std::shared_mutex> held(g_functions_lock);
+    return append_function_locked(name, std::move(fn), mode);
 }
 
 void register_named_function(const std::string& name, HostFunction fn) {
     std::unique_lock<std::shared_mutex> held(g_functions_lock);
     auto it = g_named.find(name);
     if (it != g_named.end()) {
-        g_functions[it->second] = std::move(fn);
+        g_functions[it->second].fn = std::move(fn);
         return;
     }
-    ensure_trampolines();
-    g_function_names.push_back(name);
-    g_functions.push_back(std::move(fn));
-    g_named[name] = static_cast<uint32_t>(g_functions.size() - 1);
+    g_named[name] = append_function_locked(name, std::move(fn), HostCallMode::RunLoop);
 }
 
 uint64_t host_trampoline(uint32_t id) { return g_trampolines + 16ull * id; }
-uint64_t host_trampoline(const std::string& name, HostFunction fn) {
-    return host_trampoline(register_host_function(name, std::move(fn)));
+
+void set_host_call_gate(uint64_t trampoline, HostCallGate gate) {
+    std::unique_lock<std::shared_mutex> held(g_functions_lock);
+    const uint64_t id = (trampoline - g_trampolines) / 16;
+    if (!g_trampolines || trampoline < g_trampolines || (trampoline & 15) ||
+        id >= g_function_count.load(std::memory_order_relaxed))
+        fatal("set_host_call_gate: %llx is not a host function", static_cast<unsigned long long>(trampoline));
+    g_functions[id].gate.store(gate, std::memory_order_release);
+}
+
+std::string host_call_stats(size_t top, uint64_t divisor) {
+    if (!g_call_stats || !divisor) return {};
+    std::vector<std::pair<uint64_t, uint32_t>> counts;
+    const uint32_t n = g_function_count.load(std::memory_order_acquire);
+    for (uint32_t id = 0; id < n; ++id)
+        if (uint64_t c = g_call_counts[id].exchange(0, std::memory_order_relaxed)) counts.emplace_back(c, id);
+    std::sort(counts.begin(), counts.end(), std::greater<>());
+    std::string out;
+    char item[160];
+    for (size_t i = 0; i < counts.size() && i < top; ++i) {
+        std::snprintf(item, sizeof item, "%s%s %.0f", i ? ", " : "", g_function_names[counts[i].second].c_str(),
+                      static_cast<double>(counts[i].first) / static_cast<double>(divisor));
+        out += item;
+    }
+    return out;
+}
+uint64_t host_trampoline(const std::string& name, HostFunction fn, HostCallMode mode) {
+    return host_trampoline(register_host_function(name, std::move(fn), mode));
 }
 const std::string& host_function_name(uint32_t id) {
     std::shared_lock<std::shared_mutex> held(g_functions_lock);
@@ -577,7 +1031,7 @@ void cpu_raise(GuestThread& thread, int signal, int code, uint64_t address, uint
 
 void kick_thread(GuestThread& thread) {
     if (thread.cpu) thread.cpu->jit().HaltExecution(kHaltKick);
-    if (thread.event) SetEvent(thread.event);
+    if (thread.event) os::event_set(thread.event);
 }
 
 void invalidate_code(uint64_t addr, uint64_t len) {
@@ -611,17 +1065,16 @@ static uint32_t named_function_id(GuestThread& thread) {
 }
 
 static void handle_host_call(GuestThread& thread, uint32_t id) {
+    static const bool trace = trace_enabled("hle");
+    if (trace) trace_host_call(id);
     HostFunction* fn = nullptr;
-    {
-        std::shared_lock<std::shared_mutex> held(g_functions_lock);
-        if (id < g_functions.size()) fn = &g_functions[id];
-    }
+    if (id < g_function_count.load(std::memory_order_acquire)) fn = &g_functions[id].fn;
     if (!fn) {
         LOGE("cpu", "call to unregistered host function %u from %s", id, describe_address(get_reg(thread, 30)).c_str());
         set_reg(thread, 0, 0);
         return;
     }
-    HostCall call(thread, *thread.cpu, id);
+    HostCall call(thread, thread.cpu->registers(), id);
     (*fn)(call);
 }
 
@@ -714,6 +1167,24 @@ uint64_t call_guest_args(GuestThread& thread, uint64_t function, const GuestArgs
     uint64_t result = jit.GetRegister(0);
     if (fp_result) *fp_result = jit.GetVector(0);
     return result;
+}
+
+bool deliver_signals_now(GuestThread& thread) {
+    if (!thread.cpu || !(thread.pending.load() & ~thread.sigmask)) return false;
+    CpuContext saved;
+    save_context(thread, saved);
+    // The handler's frame returns to the trap, ending the nested run.
+    thread.restart_pc = 0;
+    thread.cpu->jit().SetPC(return_trap_address());
+    if (!deliver_signals(thread)) {
+        load_context(thread, saved);
+        return false;
+    }
+    ++thread.call_depth;
+    run_guest(thread, true);
+    --thread.call_depth;
+    load_context(thread, saved);
+    return true;
 }
 
 uint64_t call_guest(GuestThread& thread, uint64_t function, std::initializer_list<uint64_t> args) {

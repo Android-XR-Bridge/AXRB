@@ -19,6 +19,22 @@ public final class HostMedia {
         WeakReference<MediaPlayer> owner;
         volatile boolean started, released;
     }
+    // Media surface handles of Surfaces made from SurfaceTextures, by the
+    // texture's name (Surface.mName is SurfaceTexture.toString()): decoders
+    // write there and art_video.c's updateTexImage reads there.
+    private static final ConcurrentHashMap<String, Long> textureHandles = new ConcurrentHashMap<>();
+    static long handleForName(String name) {
+        return textureHandles.computeIfAbsent(name, key -> HostSurface.newMediaHandle());
+    }
+    /** The media handle a decoder writing into `surface` uses, or 0. */
+    static long handleFor(Surface surface) {
+        if (surface instanceof HostSurface) return ((HostSurface) surface).mediaHandle;
+        try {
+            Object name = Reflect.field(surface, "mName");
+            if (name instanceof String && ((String) name).contains("SurfaceTexture@")) return handleForName((String) name);
+        } catch (Exception ignored) {}
+        return 0;
+    }
     static native long command(int operation, long id, long a, long b, long c);
     static native long readFrame(long surface, long destination, int width, int height, long previous);
     static native void releaseSurface(long surface);
@@ -90,9 +106,10 @@ public final class HostMedia {
         return result;
     }
     public static void surface(MediaPlayer player, Surface surface) {
-        if (surface != null && !(surface instanceof HostSurface))
-            throw new UnsupportedOperationException("Media output requires an AXRB host surface");
-        command(2, state(player).id, surface == null ? 0 : ((HostSurface)surface).mediaHandle, 0, 0);
+        long handle = surface == null ? 0 : handleFor(surface);
+        if (surface != null && handle == 0)
+            throw new UnsupportedOperationException("Media output requires an AXRB host surface or a SurfaceTexture");
+        command(2, state(player).id, handle, 0, 0);
     }
     public static int invoke(MediaPlayer player, Parcel request, Parcel reply) {
         state(player);

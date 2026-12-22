@@ -2,10 +2,11 @@
 
 #include "linux.h"
 #include "log.h"
+#include "platform/host_fs.h"
 
-#include <windows.h>
 
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <set>
 
@@ -15,22 +16,6 @@ using namespace linux_abi;
 Vfs& vfs() {
     static Vfs instance;
     return instance;
-}
-
-std::wstring widen(const std::string& utf8) {
-    if (utf8.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
-    std::wstring out(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), n);
-    return out;
-}
-
-std::string narrow(const std::wstring& wide) {
-    if (wide.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
-    std::string out(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), n, nullptr, nullptr);
-    return out;
 }
 
 // Characters Windows refuses in a name go to U+F000 + c, the convention
@@ -70,7 +55,75 @@ static std::vector<std::string> split_path(const std::string& path) {
     return parts;
 }
 
-std::string Vfs::normalize(const std::string& base, const std::string& path) {
+// The spelling of host paths in mounts_: the host's separator only.
+static void use_host_separator(std::wstring& path) {
+    std::replace(path.begin(), path.end(), os::kOtherSeparator, os::kSeparator);
+}
+
+// A host path inside a mount, as the desktop JVM hands out (the framework
+// gives Java host paths for the app's directories): its guest path.
+bool Vfs::guest_for_host(const std::string& host_path, std::string& guest) const {
+    std::wstring wide = widen(host_path);
+    use_host_separator(wide);
+    std::shared_lock<std::shared_mutex> held(lock_);
+    const Mount* best = nullptr;
+    for (const Mount& m : mounts_) {
+        const size_t n = m.host.size();
+#ifdef _WIN32
+        if (wide.size() < n || _wcsnicmp(wide.c_str(), m.host.c_str(), n) != 0) continue;
+#else
+        if (wide.compare(0, n, m.host) != 0) continue;
+#endif
+        if (wide.size() > n && wide[n] != os::kSeparator) continue;
+        if (!best || n > best->host.size()) best = &m;
+    }
+    if (!best) return false;
+    std::string rest = narrow(wide.substr(best->host.size()));
+    for (char& c : rest)
+        if (c == '\\') c = '/';
+    guest = (best->guest.empty() ? "" : best->guest) + rest;
+    if (guest.empty()) guest = "/";
+    return true;
+}
+
+#ifdef _WIN32
+void Vfs::add_host_root(const std::wstring&) {}
+bool Vfs::is_host_path(const std::string& p) {
+    return p.size() >= 3 && std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':' && (p[2] == '\\' || p[2] == '/');
+}
+#else
+// Host paths look like the guest's here. One is a host path when it lies in a
+// host directory that was mounted and does not begin like a directory Android
+// has. The list has its own lock: normalize() runs with and without the Vfs's.
+static std::shared_mutex g_host_roots_lock;
+static std::set<std::string> g_host_roots;
+
+void Vfs::add_host_root(const std::wstring& host) {
+    static const std::set<std::string> android = {"data", "system", "vendor", "proc", "dev", "sys", "sdcard", "storage", "apex", "mnt", "odm", "product", "system_ext"};
+    std::string root = os::native_path(host);
+    std::error_code error;
+    // Java's canonical paths have no symbolic links (/var is one on macOS).
+    for (std::string path : {root, std::filesystem::weakly_canonical(root, error).string()}) {
+        while (path.size() > 1 && path.back() == '/') path.pop_back();
+        const size_t end = path.find('/', 1);
+        if (path.size() < 2 || path[0] != '/' || android.count(path.substr(1, end - 1))) continue;
+        std::unique_lock<std::shared_mutex> held(g_host_roots_lock);
+        g_host_roots.insert(path);
+    }
+}
+
+bool Vfs::is_host_path(const std::string& p) {
+    if (p.size() < 2 || p[0] != '/') return false;
+    std::shared_lock<std::shared_mutex> held(g_host_roots_lock);
+    for (const std::string& root : g_host_roots)
+        if (p.compare(0, root.size(), root) == 0 && (p.size() == root.size() || p[root.size()] == '/')) return true;
+    return false;
+}
+#endif
+
+std::string Vfs::normalize(const std::string& base, const std::string& input) {
+    std::string mapped;
+    const std::string& path = is_host_path(input) && vfs().guest_for_host(input, mapped) ? mapped : input;
     std::string joined = (!path.empty() && path[0] == '/') ? path : (base + "/" + path);
     std::vector<std::string> out;
     for (auto& part : split_path(joined)) {
@@ -97,7 +150,7 @@ void Vfs::add_mount(const std::string& guest, const std::wstring& host, bool rea
         if (!resolve(normalized.substr(0, slash), true, parent) && parent.mount &&
             !parent.mount->read_only && !parent.host.empty()) {
             std::error_code error;
-            std::filesystem::create_directories(parent.host, error);
+            std::filesystem::create_directories(os::fs_path(parent.host), error);
             if (error) LOGW("vfs", "cannot create mount parent for %s: %s", guest.c_str(), error.message().c_str());
         }
     }
@@ -105,7 +158,13 @@ void Vfs::add_mount(const std::string& guest, const std::wstring& host, bool rea
     std::string prefix = guest == "/" ? "" : normalize("/", guest);
     mounts_.erase(std::remove_if(mounts_.begin(), mounts_.end(), [&](const Mount& m) { return m.guest == prefix; }),
                   mounts_.end());
-    mounts_.push_back({prefix, host, read_only, is_file});
+    // One spelling of the host path (one separator, none at the end), so
+    // host paths handed back by Java map to their mount (guest_for_host).
+    std::wstring canonical = host;
+    use_host_separator(canonical);
+    while (canonical.size() > 3 && canonical.back() == os::kSeparator) canonical.pop_back();
+    add_host_root(canonical);
+    mounts_.push_back({prefix, canonical, read_only, is_file});
     std::sort(mounts_.begin(), mounts_.end(), [](const Mount& a, const Mount& b) { return a.guest.size() > b.guest.size(); });
 }
 
@@ -139,14 +198,10 @@ std::wstring Vfs::host_path_for(const Mount& mount, const std::string& guest) co
     if (mount.is_file) return host;
     std::string rest = guest.substr(mount.guest.size());
     for (auto& part : split_path(rest)) {
-        if (!host.empty() && host.back() != L'\\') host.push_back(L'\\');
+        if (!host.empty() && host.back() != os::kSeparator) host.push_back(os::kSeparator);
         host += escape_component(part);
     }
     return host;
-}
-
-static bool host_exists(const std::wstring& path) {
-    return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
 int Vfs::resolve_once(const std::string& path, Resolved& out) const {
@@ -189,7 +244,7 @@ int Vfs::resolve_once(const std::string& path, Resolved& out) const {
         out.mount = &mount;
         out.read_only = mount.read_only;
         out.host = host_path_for(mount, path);
-        if (!host_exists(out.host)) {
+        if (!os::path_exists(out.host)) {
             // A directory that exists only because something is mounted or
             // synthesized beneath it (/data, /proc, /sys/devices...).
             std::string below = path == "/" ? "/" : path + "/";

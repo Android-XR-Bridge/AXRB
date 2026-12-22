@@ -28,6 +28,14 @@ CpuEngine::CpuEngine(const Dynarmic::A64::UserConfig& config, GuestThread& threa
             g_syscall_counts[505].fetch_add(1, std::memory_order_relaxed);
             return address_space().read_complete(address, out, size);
         };
+        // Translation ahead of execution and its profile (jit_warm.cpp), as for Dynarmic.
+        callbacks.opaque = this;
+        callbacks.compiled = [](void* engine, uint64_t pc, uint64_t nanoseconds) {
+            static_cast<CpuEngine*>(engine)->callbacks_->BlockCompiled(pc, 0, nanoseconds);
+        };
+        callbacks.ran_ahead = [](void* engine, uint64_t pc) {
+            static_cast<CpuEngine*>(engine)->callbacks_->PrecompiledBlockUsed(pc, 0);
+        };
         digitalis_ = digitalis::create(callbacks);
     } else {
         throw std::runtime_error(std::string("Unknown Direct translator: ") + translator);

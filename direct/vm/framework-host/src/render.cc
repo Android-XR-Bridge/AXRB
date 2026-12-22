@@ -1,3 +1,5 @@
+#include <windows.h>
+
 #include "render.h"
 
 #include <d2d1.h>
@@ -686,6 +688,35 @@ bool Graphics::CopyOpaque(NativeBitmap* b, std::vector<std::uint32_t>* out) {
       const auto* src = reinterpret_cast<const std::uint32_t*>(data + static_cast<std::size_t>(row) * row_bytes);
       std::uint32_t* dst = out->data() + static_cast<std::size_t>(row) * static_cast<std::size_t>(b->width);
       for (int col = 0; col < b->width; ++col) dst[col] = src[col] | 0xff000000u;
+    }
+  });
+}
+
+bool Graphics::CopyPixels(NativeBitmap* b, std::vector<std::uint32_t>* out) {
+  std::lock_guard<std::mutex> hold(impl_->lock);
+  impl_->Flush(b);
+  const std::size_t width = static_cast<std::size_t>(b->width);
+  out->resize(width * static_cast<std::size_t>(b->height));
+  const std::uint32_t opaque = b->has_alpha ? 0 : 0xff000000u;
+  return WithPixels(b->wic.get(), b->width, b->height, WICBitmapLockRead, [&](BYTE* data, UINT row_bytes) {
+    for (int row = 0; row < b->height; ++row) {
+      const auto* src = reinterpret_cast<const std::uint32_t*>(data + static_cast<std::size_t>(row) * row_bytes);
+      std::uint32_t* dst = out->data() + static_cast<std::size_t>(row) * width;
+      for (std::size_t col = 0; col < width; ++col) dst[col] = src[col] | opaque;
+    }
+  });
+}
+
+bool Graphics::StorePixels(NativeBitmap* b, const std::uint32_t* in, int stride) {
+  std::lock_guard<std::mutex> hold(impl_->lock);
+  impl_->Flush(b);
+  ++b->generation;
+  const std::uint32_t opaque = b->has_alpha ? 0 : 0xff000000u;
+  return WithPixels(b->wic.get(), b->width, b->height, WICBitmapLockWrite, [&](BYTE* data, UINT row_bytes) {
+    for (int row = 0; row < b->height; ++row) {
+      const std::uint32_t* src = in + static_cast<std::size_t>(row) * static_cast<std::size_t>(stride);
+      auto* dst = reinterpret_cast<std::uint32_t*>(data + static_cast<std::size_t>(row) * row_bytes);
+      for (int col = 0; col < b->width; ++col) dst[col] = src[col] | opaque;
     }
   });
 }
