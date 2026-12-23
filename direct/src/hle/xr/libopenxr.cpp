@@ -118,6 +118,8 @@ bool emulated() {
     return (g_emulated.load(std::memory_order_relaxed) & bit) != 0;
 }
 
+bool g_own_runtime = false;  // rincast/runtime.h, not the PC's; set by load_loader()
+
 bool load_loader() {
     static std::once_flag once;
     std::call_once(once, [] {
@@ -130,6 +132,7 @@ bool load_loader() {
         const bool own = backend && std::strcmp(backend, "rincast") == 0;
 #endif
         if (own) {
+            g_own_runtime = true;
             rincast::use_vulkan(reinterpret_cast<PFN_vkGetInstanceProcAddr>(vulkan_host_get_instance_proc_addr()));
             g_host_gipa = rincast::xr_entry();
             return;
@@ -680,6 +683,49 @@ XrResult check_vulkan_create(XrInstance instance, XrSystemId system, const void*
     return XR_SUCCESS;
 }
 
+// XR_KHR_vulkan_enable2 has the runtime create both through the application's
+// vkGetInstanceProcAddr, and an application may answer with functions of its
+// own: Unity 6 gives back the instance and device it has already. While one of
+// the two commands runs, these are the guest's functions for its thread, and
+// app_instance_proc is the vkGetInstanceProcAddr the runtime gets. They end in
+// libvulkan.so's, which translate the create infos.
+// Only for our own runtime. A PC runtime gets the host's functions, as before.
+struct AppVulkan {
+    uint64_t create_instance = 0, create_device = 0;
+};
+thread_local AppVulkan t_app_vulkan;
+struct AppVulkanScope {
+    explicit AppVulkanScope(const AppVulkan& v) { t_app_vulkan = v; }
+    ~AppVulkanScope() { t_app_vulkan = {}; }
+};
+
+VKAPI_ATTR VkResult VKAPI_CALL app_create_instance(const VkInstanceCreateInfo* info, const VkAllocationCallbacks*, VkInstance* out) {
+    return static_cast<VkResult>(call_guest(*current_thread(), t_app_vulkan.create_instance,
+                                            {reinterpret_cast<uint64_t>(info), 0, reinterpret_cast<uint64_t>(out)}));
+}
+VKAPI_ATTR VkResult VKAPI_CALL app_create_device(VkPhysicalDevice physical, const VkDeviceCreateInfo* info, const VkAllocationCallbacks*,
+                                                 VkDevice* out) {
+    return static_cast<VkResult>(call_guest(*current_thread(), t_app_vulkan.create_device,
+                                            {reinterpret_cast<uint64_t>(physical), reinterpret_cast<uint64_t>(info), 0, reinterpret_cast<uint64_t>(out)}));
+}
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL app_instance_proc(VkInstance instance, const char* name) {
+    if (t_app_vulkan.create_instance && std::strcmp(name, "vkCreateInstance") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&app_create_instance);
+    if (t_app_vulkan.create_device && std::strcmp(name, "vkCreateDevice") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&app_create_device);
+    const auto host = reinterpret_cast<PFN_vkGetInstanceProcAddr>(vulkan_host_get_instance_proc_addr());
+    return host ? host(instance, name) : nullptr;
+}
+
+// The application's own function of that name; 0 if it is libvulkan.so's.
+uint64_t app_function(PFN_vkGetInstanceProcAddr guest_gipa, VkInstance instance, const char* name) {
+    if (!g_own_runtime || !guest_gipa) return 0;
+    const uint64_t at = call_guest(*current_thread(), reinterpret_cast<uint64_t>(guest_gipa),
+                                   {reinterpret_cast<uint64_t>(instance), reinterpret_cast<uint64_t>(name)});
+    return at == host_library("libvulkan.so").lookup(name) ? 0 : at;
+}
+
+// The instance the application's functions made, for asking them for vkCreateDevice.
+std::atomic<VkInstance> g_app_instance{VK_NULL_HANDLE};
+
 uint64_t CreateVulkanInstanceKHR(const uint64_t* a) {
     auto* info = p<const XrVulkanInstanceCreateInfoKHR>(a[1]);
     auto* out = p<VkInstance>(a[2]);
@@ -692,6 +738,18 @@ uint64_t CreateVulkanInstanceKHR(const uint64_t* a) {
         return result(refused);
     }
     XrResult xr = XR_SUCCESS;
+    if (const uint64_t own = app_function(info->pfnGetInstanceProcAddr, VK_NULL_HANDLE, "vkCreateInstance")) {
+        const AppVulkanScope scope({own, 0});
+        XrVulkanInstanceCreateInfoKHR ci = *info;
+        ci.pfnGetInstanceProcAddr = &app_instance_proc;
+        ci.vulkanAllocator = nullptr;
+        VkResult r = VK_ERROR_INITIALIZATION_FAILED;
+        xr = create(reinterpret_cast<XrInstance>(a[0]), &ci, out, &r);
+        if (XR_SUCCEEDED(xr) && r == VK_SUCCESS) g_app_instance = *out;
+        LOGI("xr", "VkInstance from the application's vkCreateInstance: %d", static_cast<int>(r));
+        if (vk_result) *vk_result = r;
+        return result(xr);
+    }
     const int32_t vr = vulkan_create_instance_with(info->vulkanCreateInfo, [&](const void* host_info) {
         XrVulkanInstanceCreateInfoKHR ci = *info;
         ci.pfnGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(vulkan_host_get_instance_proc_addr());
@@ -703,6 +761,11 @@ uint64_t CreateVulkanInstanceKHR(const uint64_t* a) {
     }, reinterpret_cast<uint64_t*>(out));
     if (vk_result) *vk_result = static_cast<VkResult>(vr);
     return result(xr);
+}
+
+// The commands that call the application's functions.
+bool calls_guest(const char* name) {
+    return std::strcmp(name, "xrCreateVulkanInstanceKHR") == 0 || std::strcmp(name, "xrCreateVulkanDeviceKHR") == 0;
 }
 
 uint64_t CreateVulkanDeviceKHR(const uint64_t* a) {
@@ -719,6 +782,18 @@ uint64_t CreateVulkanDeviceKHR(const uint64_t* a) {
         return result(refused);
     }
     XrResult xr = XR_SUCCESS;
+    const VkInstance app_instance = g_app_instance;
+    if (const uint64_t own = app_instance ? app_function(info->pfnGetInstanceProcAddr, app_instance, "vkCreateDevice") : 0) {
+        const AppVulkanScope scope({0, own});
+        XrVulkanDeviceCreateInfoKHR ci = *info;
+        ci.pfnGetInstanceProcAddr = &app_instance_proc;
+        ci.vulkanAllocator = nullptr;
+        VkResult r = VK_ERROR_INITIALIZATION_FAILED;
+        xr = create(reinterpret_cast<XrInstance>(a[0]), &ci, out, &r);
+        LOGI("xr", "VkDevice from the application's vkCreateDevice: %d", static_cast<int>(r));
+        if (vk_result) *vk_result = r;
+        return result(xr);
+    }
     const int32_t vr = vulkan_create_device_with(reinterpret_cast<uint64_t>(info->vulkanPhysicalDevice), info->vulkanCreateInfo,
                                                  [&](const void* host_info) {
         XrVulkanDeviceCreateInfoKHR ci = *info;
@@ -1619,7 +1694,7 @@ void xr::register_libopenxr() {
                 }
             }
             call.ret(run_command(id, slots));
-        }, HostCallMode::InJit);
+        }, calls_guest(c.name) ? HostCallMode::RunLoop : HostCallMode::InJit);
         lib.alias(c.name, g_trampolines[id]);
     }
     lib.fn<&GetInstanceProcAddr>("xrGetInstanceProcAddr");

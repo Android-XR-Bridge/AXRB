@@ -307,6 +307,11 @@ bool has_extension(const std::vector<VkExtensionProperties>& list, const char* n
     return false;
 }
 
+// An XR runtime that creates through libvulkan.so has added some already.
+void add_once(std::vector<const char*>& names, const char* name) {
+    if (std::none_of(names.begin(), names.end(), [&](const char* n) { return std::strcmp(n, name) == 0; })) names.push_back(name);
+}
+
 // --- overrides ------------------------------------------------------------------------
 
 uint64_t EnumerateInstanceExtensionProperties(const uint64_t* a) {
@@ -363,7 +368,7 @@ VkResult create_instance_with(const VkInstanceCreateInfo* info, const std::funct
     }
     // Without it a loader keeps MoltenVK's devices to itself.
     if (has_extension(available, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) && kPortability) {
-        extensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+        add_once(extensions, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
         ci.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
     }
     ci.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
@@ -444,7 +449,7 @@ VkResult create_device_with(VkPhysicalDevice pd, const VkDeviceCreateInfo* info,
     // of Vulkan the guest is not told; what it can do of the rest is enabled.
     VkPhysicalDevicePortabilitySubsetFeaturesKHR portability{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR};
     if (kPortability && has_extension(available, VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME)) {
-        extensions.push_back(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);
+        add_once(extensions, VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);
         ci.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
         ci.ppEnabledExtensionNames = extensions.data();
         if (auto query = command<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")) {
