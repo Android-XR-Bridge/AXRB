@@ -87,7 +87,7 @@ export function GameDetails({ game, state, local, onClose, run, pending, setPage
           </> : <>
           {activeJob ? <Button variant="secondary" onClick={() => { onClose(); setPage('downloads'); }}><Loader2 className="animate-spin" />{{ downloading: 'Downloading', installing: 'Installing', importing: 'Importing', uninstalling: 'Uninstalling' }[activeJob.status] || 'Queued'}</Button>
             : running ? <Button disabled={busy} onClick={() => operate(async () => { await call('stop'); notify('Closing game'); })}>Stop</Button>
-            : installed ? <Button className="min-w-24" disabled={busy || Boolean(state.running)} onClick={() => operate(async () => { const result = await call('play', game.id); if (result?.profileLabel) notify(`Using ${result.profileLabel} compatibility profile`); else if (result?.compatibilityNotice) notify(result.compatibilityNotice); onClose(); })}>Play</Button>
+            : installed ? <Button className="min-w-24" disabled={busy || Boolean(state.running)} onClick={() => operate(async () => { const result = await call('play', game.id); if (result?.profileLabel) notify(`Using ${result.profileLabel} compatibility profile`); else if (result?.compatibilityNotice) notify(result.compatibilityNotice); if (result?.notice) notify(result.notice); onClose(); })}>Play</Button>
             : game.apk && directOnly ? null
             : game.apk ? <Button disabled={busy} onClick={install}>Install</Button>
             : !local ? <Button disabled={busy} onClick={() => operate(() => call('add', game.id))}><Plus />Add to library</Button>

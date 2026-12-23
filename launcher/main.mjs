@@ -35,7 +35,7 @@ import { LauncherUpdates } from './core/updates.mjs';
 import { measureDirectoryBytes, parseAndroidDataUsage } from './core/storage-info.mjs';
 import { Debloat } from './core/debloat.mjs';
 import { frameHost, icoPngImages, linuxHost, localDataDirectory, macHost, waydroidHost } from './core/platform.mjs';
-import { HleCli, HleRuntime, HleSetup, hleResources } from './core/hle.mjs';
+import { HleCli, HleRuntime, HleSetup, hleResources, rincastListening } from './core/hle.mjs';
 import { FrameRuntime, FrameSetup, FrameSteam, frameResources, withLauncherEntry } from './core/frame.mjs';
 import { WaydroidCli, WaydroidRuntime, checkResources, linuxResources, resourceProblem } from './core/waydroid.mjs';
 import { WaydroidSetup } from './core/waydroid-setup.mjs';
@@ -876,7 +876,15 @@ async function prepareHle(game) {
   const problem = setup?.status?.hle?.checks?.filter(check => check.required && !check.ok).map(check => check.label);
   if (problem?.length) throw new Error(`The HLE runtime is missing ${problem.join(', ')}. See Settings.`);
   if (game.apk && (!game.installed || game.hleApk !== game.apk)) await installGame(game.id);
-  return { game: { ...getGame(game.id) }, ownsEmulator: false };
+  // A VR game waits AXRB_RINCAST_WAIT (10 s) for RinCast's streamer and then
+  // goes on without a headset; say so now rather than after the wait.
+  let notice = null;
+  const modules = await runtime.hle.info(game.package).then(info => info.modules || [], () => []);
+  if (modules.includes('xr') && !await rincastListening(hleFiles.socket)) {
+    notice = 'RinCast\u2019s streamer is not running: start rincast-streamer from Terminal and connect the headset. The game waits 10 seconds for it.';
+    liveDiagnostics.append('launcher', `${game.package}: no RinCast streamer on ${hleFiles.socket}`, { tag: 'game', level: 'W' });
+  }
+  return { game: { ...getGame(game.id) }, ownsEmulator: false, notice };
 }
 handler('play', (id, backend = buildProfile.emulatorEnabled ? 'android' : 'direct') => exclusive(async () => {
   const game = getGame(id);
@@ -928,7 +936,8 @@ handler('play', (id, backend = buildProfile.emulatorEnabled ? 'android' : 'direc
   game.lastPlayed = new Date().toISOString(); await persist();
   return {
     profileLabel: compatibility.status === 'matched' ? compatibility.label : null,
-    compatibilityNotice: compatibility.status === 'mismatch' ? `Installed Android build: ${compatibility.summary}` : null
+    compatibilityNotice: compatibility.status === 'mismatch' ? `Installed Android build: ${compatibility.summary}` : null,
+    notice: waydroid?.notice ?? null,
   };
 }));
 handler('stop', () => runtime.stop());
