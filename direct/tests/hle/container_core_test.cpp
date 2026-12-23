@@ -5,6 +5,8 @@
 #include "hle/container_store.h"
 #include "hle/input_script.h"
 
+#include "arun/zip_reader.h"
+
 #include <cstdio>
 #include <fstream>
 #include <set>
@@ -243,6 +245,47 @@ void scripts() {
     CHECK(key_code_for_virtual_key('A') == 29 && key_code_for_virtual_key(0x70) == 131 && key_code_for_virtual_key(0xff) == 0);
 }
 
+// An archive of one deflated entry, "a": 1 MiB of zeros in 1033 bytes (1015:1).
+std::vector<std::uint8_t> zeros_archive(std::uint32_t declared_size) {
+    std::vector<std::uint8_t> data = {0xed, 0xc1, 0x31, 0x01, 0, 0, 0, 0xc2, 0xa0, 0xf5, 0x4f, 0x6d, 0x08, 0x5f, 0xa0};
+    data.resize(data.size() + 1016);
+    data.insert(data.end(), {0x3e, 0x03});
+
+    std::vector<std::uint8_t> zip;
+    const auto put = [&](std::uint64_t value, int bytes) {
+        for (int i = 0; i < bytes; ++i) zip.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
+    };
+    const auto common = [&] {  // version, flags, method, time, CRC, sizes, name and extra lengths
+        put(20, 2), put(0, 2), put(8, 2), put(0, 4), put(0xa738ea1c, 4);
+        put(data.size(), 4), put(declared_size, 4), put(1, 2), put(0, 2);
+    };
+    put(0x04034b50, 4), common(), put('a', 1);
+    zip.insert(zip.end(), data.begin(), data.end());
+    const std::size_t directory = zip.size();
+    put(0x02014b50, 4), put(20, 2), common();
+    put(0, 2), put(0, 2), put(0, 2), put(0, 4), put(0, 4), put('a', 1);
+    const std::size_t directory_size = zip.size() - directory;
+    put(0x06054b50, 4), put(0, 4), put(1, 2), put(1, 2);
+    put(directory_size, 4), put(directory, 4), put(0, 2);
+    return zip;
+}
+
+// Games ship entries that are nearly all zeros. Only a ratio that DEFLATE cannot reach is refused.
+void compression_ratios() {
+    const auto bytes = zeros_archive(1 << 20);
+    const auto zip = arun::pkg::ZipReader::FromBytes(bytes, "zeros");
+    CHECK(zip.ok());
+    if (zip.ok()) {
+        const auto* entry = zip->Find("a");
+        CHECK(entry);
+        if (entry) {
+            const auto out = zip->Extract(*entry);
+            CHECK(out.ok() && *out == std::vector<std::uint8_t>(1 << 20));
+        }
+    }
+    CHECK(!arun::pkg::ZipReader::FromBytes(zeros_archive(1 << 21), "false size").ok());
+}
+
 }  // namespace
 
 int main() {
@@ -255,6 +298,7 @@ int main() {
     records();
     store();
     scripts();
+    compression_ratios();
     std::printf("container core: %d failure(s)\n", failures);
     return failures != 0;
 }

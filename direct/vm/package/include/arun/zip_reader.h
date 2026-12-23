@@ -27,7 +27,10 @@ struct ZipLimits {
   std::uint32_t max_entries = 200'000;
   std::uint64_t max_entry_uncompressed = 4ull << 30;    // 4 GiB per entry
   std::uint64_t max_total_uncompressed = 16ull << 30;   // 16 GiB total
-  std::uint32_t max_compression_ratio = 200;            // per entry
+  // Per entry: the most DEFLATE can do (258 bytes from 2 bits), so only a false
+  // header is above it. Games do ship small entries of 400:1 and more; what an
+  // entry may cost is bounded by the sizes above.
+  std::uint32_t max_compression_ratio = 1032;
   std::uint32_t max_name_length = 4096;
 };
 

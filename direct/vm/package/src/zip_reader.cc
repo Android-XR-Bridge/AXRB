@@ -294,7 +294,7 @@ Status ZipReader::ParseCentralDirectory() {
                  std::format("entry '{}' declares {} uncompressed bytes, above the limit",
                              entry.name, uncomp_size));
     }
-    // Decompression-bomb guard: a huge expansion from a tiny input.
+    // Decompression-bomb guard: sizes that no DEFLATE stream can have.
     if (comp_size > 0 && uncomp_size / comp_size > limits_.max_compression_ratio) {
       return Err(ReasonCode::kResourceExhausted,
                  std::format("entry '{}' has a compression ratio of {}:1, above the {}:1 limit",
