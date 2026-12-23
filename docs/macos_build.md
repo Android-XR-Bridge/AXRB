@@ -198,6 +198,12 @@ MoltenVK into a ring of images backed by IOSurfaces. Nothing passes through the
 CPU, and RinCast's Metal encoder reads those images directly.
 
 Frames are paced to the headset's grid, which RinCast sends with the tracking.
+RinCast's space is the user's room, with its middle where the headset's play
+area has it. `STAGE` is that space. `LOCAL` and `LOCAL_FLOOR` start where the head
+is when the headset is put on, and again when RinCast recentres, as on a Quest.
+Games that allow a few metres around their start (North Star turns everything
+beyond black) depend on it.
+
 If RinCast goes away the game keeps running and is connected again when it comes
 back.
 

@@ -186,10 +186,11 @@ struct Instance {
     float refresh_rate = 0;
     bool epoch_known = false;
     uint32_t epoch = 0;
-    // LOCAL's height above the floor, taken when the headset is put on.
-    float local_height = kStandingHeight;
-    int64_t height_since = 0;  // 0: no head was seen in this epoch
-    bool height_final = false;
+    // Where LOCAL is in the stage: at the head when the headset is put on, level.
+    // The stage's middle is that of the user's room, which may be metres away.
+    XrPosef local{{0, 0, 0, 1}, {0, kStandingHeight, 0}};
+    int64_t local_since = 0;  // 0: no head was seen in this epoch
+    bool local_final = false;
     uint64_t worn_on = 0;  // the connection that told that the headset is worn
 };
 
@@ -295,6 +296,17 @@ void follow_server(Instance& in, Session& s, const RcaxTrackingState* newest) {
     if (wanted == XR_SESSION_STATE_STOPPING) set_state(in, s, XR_SESSION_STATE_STOPPING);
 }
 
+void space_changed(Instance& in, Session& s, XrReferenceSpaceType type, int64_t time) {
+    XrEventDataReferenceSpaceChangePending e{};
+    e.type = XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING;
+    e.session = reinterpret_cast<XrSession>(&s);
+    e.referenceSpaceType = type;
+    e.changeTime = time;
+    e.poseValid = XR_FALSE;  // the bridge does not say where the old space was
+    e.poseInPreviousSpace = kIdentity;
+    push(in, e);
+}
+
 // Looks at what the server says now and tells the application what changed.
 // in.lock held.
 void look_around(Instance& in) {
@@ -308,25 +320,20 @@ void look_around(Instance& in) {
             const bool changed = in.epoch_known;
             in.epoch_known = true;
             in.epoch = newest.recenter_epoch;
-            in.height_since = 0;
-            in.height_final = false;
-            for (const XrReferenceSpaceType type : {XR_REFERENCE_SPACE_TYPE_LOCAL, XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR, XR_REFERENCE_SPACE_TYPE_STAGE}) {
-                if (!changed || !s) break;
-                XrEventDataReferenceSpaceChangePending e{};
-                e.type = XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING;
-                e.session = reinterpret_cast<XrSession>(s);
-                e.referenceSpaceType = type;
-                e.changeTime = newest.sample_time_ns;
-                e.poseValid = XR_FALSE;  // the bridge does not say where the old space was
-                e.poseInPreviousSpace = kIdentity;
-                push(in, e);
-            }
+            in.local_since = 0;
+            in.local_final = false;
+            if (changed && s)
+                for (const XrReferenceSpaceType type : {XR_REFERENCE_SPACE_TYPE_LOCAL, XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR, XR_REFERENCE_SPACE_TYPE_STAGE}) space_changed(in, *s, type, newest.sample_time_ns);
         }
-        if (!in.height_final && newest.hmd.flags & RCAX_POSE_POSITION_VALID) {
-            if (!in.height_since) in.height_since = now;
-            in.local_height = newest.hmd.pose.position[1];
+        constexpr uint32_t kWhole = RCAX_POSE_POSITION_VALID | RCAX_POSE_ORIENTATION_VALID;
+        if (!in.local_final && (newest.hmd.flags & kWhole) == kWhole) {
+            if (!in.local_since) in.local_since = now;
+            in.local = level(from_rcax(newest.hmd.pose));
             // On a head from now on. A server that does not say so is given a second.
-            in.height_final = (newest.flags & RCAX_TRACKING_USER_PRESENT) || now - in.height_since > 1'000'000'000;
+            in.local_final = (newest.flags & RCAX_TRACKING_USER_PRESENT) || now - in.local_since > 1'000'000'000;
+            // An application that runs already has used the spaces as they were.
+            if (in.local_final && s && s->running)
+                for (const XrReferenceSpaceType type : {XR_REFERENCE_SPACE_TYPE_LOCAL, XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR}) space_changed(in, *s, type, newest.sample_time_ns);
         }
     }
     const float rate = in.config().refresh_rate;
@@ -959,8 +966,9 @@ Motion locate(Instance& in, const Session& s, const Space& space, int64_t time, 
     } else {
         switch (space.type) {
         case XR_REFERENCE_SPACE_TYPE_VIEW: m = head ? fixed(*head) : in.tracking.at(Device::Head, time, now); break;
-        case XR_REFERENCE_SPACE_TYPE_LOCAL: m = fixed({{0, 0, 0, 1}, {0, in.local_height, 0}}); break;
-        default: m = fixed(kIdentity); break;  // STAGE and LOCAL_FLOOR: the server recentres its stage
+        case XR_REFERENCE_SPACE_TYPE_LOCAL: m = fixed(in.local); break;
+        case XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR: m = fixed({in.local.orientation, {in.local.position.x, 0, in.local.position.z}}); break;
+        default: m = fixed(kIdentity); break;  // STAGE
         }
     }
     return attached(m, space.offset);
@@ -1081,7 +1089,7 @@ Motion eyes_at(Instance& in, const RcaxConfig& config, int64_t time, int64_t now
     in.tracking.newest(&newest, nullptr, now);
     eyes_in_head(config, newest.ipd, in_head);
     Motion head = in.tracking.at(Device::Head, time, now);
-    if (!(head.flags & RCAX_POSE_POSITION_VALID)) head.pose.position = {0, in.local_height, 0};
+    if (!(head.flags & RCAX_POSE_POSITION_VALID)) head.pose.position = in.local.position;
     for (int eye = 0; eye < 2; ++eye) eyes[eye] = compose(head.pose, in_head[eye]);
     if (sample) *sample = newest;
     return head;

@@ -429,6 +429,10 @@ RcaxTrackingState FakeServer::sample(int64_t now) {  // lock_ held
             for (uint32_t j = 0; j < RCAX_HAND_JOINTS; ++j) s.hand[hand].joints[j] = {pose(0, side + 0.001f * static_cast<float>(j), 1.3f, -0.4f), 0.008f};
         }
     }
+    for (RcaxMotion* m : {&s.hmd, &s.controller[0].grip, &s.controller[0].aim, &s.controller[1].grip, &s.controller[1].aim}) {
+        m->pose.position[0] += options_.x;
+        m->pose.position[2] += options_.z;
+    }
     if (change_) change_(&s);
     return s;
 }

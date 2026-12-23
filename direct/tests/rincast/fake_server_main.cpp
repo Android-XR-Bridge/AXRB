@@ -1,7 +1,7 @@
 // The fake RinCast server as a program:
 //
 //   axrb-rincast-fake-server [--socket <path>] [--shm <path>] [--eye <w>x<h>] [--hz <rate>]
-//       [--formats bgra8,rgba16f,rgba8] [--prefer <format>] [--still] [--hands] [--no-headset]
+//       [--formats bgra8,rgba16f,rgba8] [--prefer <format>] [--still] [--at <x>,<z>] [--hands] [--no-headset]
 //       [--release-ms <ms>] [--drop-every <n>] [--seconds <n>] [--until-bye]
 //
 // It tells what comes on stdout, and at the end how much of it: exit code 1 if
@@ -42,6 +42,7 @@ int main(int argc, char** argv) {
             o.config.formats |= mask;
             ++i;
         } else if (a == "--still") o.still = true;
+        else if (a == "--at" && std::sscanf(v, "%f,%f", &o.x, &o.z) == 2) ++i;
         else if (a == "--hands") o.config.flags |= RCAX_CONFIG_HAND_TRACKING;
         else if (a == "--no-headset") o.config.flags &= ~static_cast<uint32_t>(RCAX_CONFIG_HEADSET_CONNECTED);
         else if (a == "--until-bye") until_bye = true;

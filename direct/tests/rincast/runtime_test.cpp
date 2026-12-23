@@ -101,7 +101,7 @@ struct App {
     // OpenXR
     XrSystemId system = 0;
     XrSession session = XR_NULL_HANDLE;
-    XrSpace stage = XR_NULL_HANDLE, local = XR_NULL_HANDLE, view = XR_NULL_HANDLE;
+    XrSpace stage = XR_NULL_HANDLE, local = XR_NULL_HANDLE, floor = XR_NULL_HANDLE, view = XR_NULL_HANDLE;
     XrSessionState state = XR_SESSION_STATE_UNKNOWN;
     std::vector<XrSessionState> states;
     std::vector<XrEventDataBuffer> events;  // all others
@@ -191,6 +191,7 @@ struct App {
         };
         stage = space(XR_REFERENCE_SPACE_TYPE_STAGE);
         local = space(XR_REFERENCE_SPACE_TYPE_LOCAL);
+        floor = space(XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR);
         view = space(XR_REFERENCE_SPACE_TYPE_VIEW);
     }
     void begin() {
@@ -749,7 +750,8 @@ void spaces_and_hands(App& app) {
     OK(XR(xrLocateSpace)(app.view, app.stage, app.frame.predictedDisplayTime, &at));
     CHECK(at.locationFlags == 15 && v.velocityFlags == 3 && std::fabs(at.pose.position.y - 1.6f) < 1e-3f);
     OK(XR(xrLocateSpace)(app.local, app.stage, app.frame.predictedDisplayTime, &at));
-    CHECK(std::fabs(at.pose.position.y - 1.6f) < 1e-3f && at.pose.position.x == 0);
+    // Where the head was when it was seen first, which sways by 0.1 m; upright.
+    CHECK(std::fabs(at.pose.position.y - 1.6f) < 1e-3f && std::fabs(at.pose.position.x) <= 0.1f && at.pose.orientation.x == 0 && at.pose.orientation.z == 0);
     CHECK(XR(xrLocateSpace)(app.view, app.stage, 0, &at) == XR_ERROR_TIME_INVALID);
 
     XrHandTrackerCreateInfoEXT info{XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT, nullptr, XR_HAND_RIGHT_EXT, XR_HAND_JOINT_SET_DEFAULT_EXT};
@@ -834,6 +836,46 @@ void input(App& app, FakeServer& server) {
         CHECK(s.haptics[1].amplitude == 0);
     }
     server.change_tracking(nullptr);
+}
+
+// LOCAL and LOCAL_FLOOR are where the user was when the headset was put on, not
+// in the middle of the room: games that end their world some metres from their
+// origin show nothing else to somebody at the wall.
+void away_from_the_middle(App& app, FakeServer& server) {
+    const auto stands = [&](float x, float z, float yaw) {
+        server.change_tracking([=](RcaxTrackingState* s) {
+            s->recenter_epoch = 9;
+            s->hmd = {{{0, std::sin(yaw / 2), 0, std::cos(yaw / 2)}, {x, 1.5f, z}}, {0, 0, 0}, {0, 0, 0}, s->hmd.flags};
+        });
+        std::this_thread::sleep_for(100ms);
+        app.poll();
+    };
+    const auto head_in = [&](XrSpace space) {
+        app.wait_frame();
+        XrSpaceLocation at{XR_TYPE_SPACE_LOCATION, nullptr, 0, {}};
+        OK(XR(xrLocateSpace)(app.view, space, app.frame.predictedDisplayTime, &at));
+        OK(app.end_frame({}));
+        return at.pose;
+    };
+    const auto is = [](const XrPosef& p, float x, float y, float z, float yaw) {
+        const bool ok = std::fabs(p.position.x - x) < 1e-3f && std::fabs(p.position.y - y) < 1e-3f && std::fabs(p.position.z - z) < 1e-3f &&
+                        std::fabs(2 * std::atan2(p.orientation.y, p.orientation.w) - yaw) < 1e-3f;
+        if (!ok) std::printf("at %f %f %f, yaw %f\n", p.position.x, p.position.y, p.position.z, 2 * std::atan2(p.orientation.y, p.orientation.w));
+        return ok;
+    };
+    const float quarter = 1.5707963f;
+    stands(2.5f, -1, quarter);
+    CHECK(is(head_in(app.stage), 2.5f, 1.5f, -1, quarter));
+    CHECK(is(head_in(app.floor), 0, 1.5f, 0, 0));
+    CHECK(is(head_in(app.local), 0, 0, 0, 0));
+    // They stay there: a step ahead, which is to the room's left, and a look back.
+    stands(1.5f, -1, 0);
+    CHECK(is(head_in(app.stage), 1.5f, 1.5f, -1, 0));
+    CHECK(is(head_in(app.floor), 0, 1.5f, -1, -quarter));
+    CHECK(is(head_in(app.local), 0, 0, -1, -quarter));
+    server.change_tracking(nullptr);
+    std::this_thread::sleep_for(100ms);
+    app.poll();
 }
 
 void what_the_server_changes(App& app, FakeServer& server) {
@@ -984,6 +1026,7 @@ int main() {
     several_layers(app, server);
     spaces_and_hands(app);
     input(app, server);
+    away_from_the_middle(app, server);
     what_the_server_changes(app, server);
     the_end(app, server);
     const FakeServer::Seen s = server.look();

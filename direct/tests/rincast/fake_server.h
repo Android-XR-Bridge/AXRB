@@ -22,6 +22,7 @@ struct FakeOptions {
     std::string shm;         // the tracking file; empty: on the socket
     bool still = false;      // nothing moves
     bool present = true;     // the headset is worn
+    float x = 0, z = 0;      // where in the room the head and the hands are
     double tracking_hz = 250;
     double release_ms = 6;   // how long a frame is encoded
     int drop_every = 0;      // each n-th frame is dropped

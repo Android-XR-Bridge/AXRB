@@ -40,6 +40,17 @@ inline XrPosef inverse(const XrPosef& p) {
 inline XrPosef from_rcax(const RcaxPose& p) {
     return {normalize({p.orientation[0], p.orientation[1], p.orientation[2], p.orientation[3]}), {p.position[0], p.position[1], p.position[2]}};
 }
+// Upright, ahead where the pose looks. Straight up or down, ahead is where the
+// top of the head points, or the chin.
+inline XrPosef level(const XrPosef& p) {
+    XrVector3f ahead = rotate(p.orientation, {0, 0, -1});
+    if (ahead.x * ahead.x + ahead.z * ahead.z < 0.05f) {
+        const XrVector3f up = rotate(p.orientation, {0, 1, 0});
+        ahead = ahead.y < 0 ? up : scale(up, -1);
+    }
+    const float half = std::atan2(-ahead.x, -ahead.z) / 2;
+    return {{0, std::sin(half), 0, std::cos(half)}, p.position};
+}
 inline RcaxPose to_rcax(const XrPosef& p) {
     return {{p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w}, {p.position.x, p.position.y, p.position.z}};
 }
