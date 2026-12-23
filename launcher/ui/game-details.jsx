@@ -22,8 +22,9 @@ export function GameDetails({ game, state, local, onClose, run, pending, setPage
   const running = state.running === game.id;
   // The Linux build installs games into Waydroid and plays them there.
   // Linux (Waydroid) and the Steam Frame (Lepton) install games and play them there.
-  const linux = state.platform === 'linux' || state.platform === 'frame';
-  const frame = state.platform === 'frame';
+  // macOS (the HLE runtime) installs each game into a container and plays it there too.
+  const linux = ['linux', 'frame', 'macos'].includes(state.platform);
+  const frame = state.platform === 'frame', mac = state.platform === 'macos';
   // Without the emulator's setup, direct mode is the only way to play.
   const directOnly = !linux && Boolean(state.setup?.directOnly || state.build?.emulatorEnabled === false);
   const installed = game.installed && !directOnly;
@@ -66,6 +67,7 @@ export function GameDetails({ game, state, local, onClose, run, pending, setPage
       <div className="px-6 pt-6 pr-14"><DialogTitle className="leading-snug">{game.name}</DialogTitle>{game.version && <div className="mt-1 text-xs text-muted-foreground">{game.version}</div>}</div>
       {installed && !linux && <p className="mx-6 mt-3 text-xs text-muted-foreground">Play checks the version installed in Android.{game.apk && ' Patching checks the local APK separately.'}</p>}
       {linux && game.apk && <p className="mx-6 mt-3 text-xs text-muted-foreground" data-waydroid-hint>{frame ? (game.framePatched ? 'Installed for Lepton and added to your Steam library. Play installs the current APK first if it changed since the last install.' : 'Install patches the APK with OVRPort for the Steam Frame (with the launcher entry and AXRB’s OpenXR compatibility layer), copies it for Lepton and adds it to your Steam library.')
+    : mac ? 'Plays in AXRB’s HLE runtime on this Mac; VR games stream to your headset through RinCast. Play installs the current APK into its container first if it changed since the last install.'
     : game.patched ? 'Plays in Waydroid. Play installs the current APK first if it changed since the last install.' : 'This APK is not patched with ovrport. Quest games that use VrApi need the patched APK; patch it from the game actions.'}</p>}
       {game.apk && game.compatibility?.status !== 'none' && game.compatibility && <div data-compatibility={game.compatibility.status} className="mx-6 mt-4 rounded-md border p-3 text-xs">
         {game.compatibility.status === 'matched' && <div className="mb-1 font-medium">APK compatibility profile: {game.compatibility.label}</div>}

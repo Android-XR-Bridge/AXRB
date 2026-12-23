@@ -1,0 +1,65 @@
+// Stand-in for axrb-container (direct/src/hle/container_tool.cpp) in
+// tests/hle.test.mjs. It keeps its containers as <root>/<name>/container.json,
+// records each call in FAKE_LOG ({ args, obb, env }) and answers like the tool:
+// list/info --json print JSON, failures go to stderr with exit code 1.
+// FAKE_EXIT: the exit code of `run` (default 0)
+// FAKE_RUN_MS: how long `run` lasts without a `stop` (default 30000)
+import fs from 'node:fs';
+import path from 'node:path';
+
+const given = process.argv.slice(2);
+let root = '';
+const words = [];
+const options = {};
+for (let i = 0; i < given.length; i++) {
+  const word = given[i];
+  if (word === '--json') options.json = true;
+  else if (word.startsWith('--')) options[word.slice(2)] = given[++i];
+  else words.push(word);
+}
+root = options.root;
+const [command, what] = words;
+const record = { args: given, env: { RINCAST_BRIDGE_SOCKET: process.env.RINCAST_BRIDGE_SOCKET, AXRB_ANGLE_DIR: process.env.AXRB_ANGLE_DIR, ANDROID_HOME: process.env.ANDROID_HOME } };
+if (options.obb) record.obb = fs.readdirSync(options.obb, { recursive: true }).sort().map(name => [name, fs.statSync(path.join(options.obb, name)).isFile() ? fs.readFileSync(path.join(options.obb, name), 'utf8') : null]);
+fs.appendFileSync(process.env.FAKE_LOG, `${JSON.stringify(record)}\n`);
+const fail = text => { console.error(`axrb-container: ${text}`); process.exit(1); };
+const file = name => path.join(root, name, 'container.json');
+const read = name => { try { return JSON.parse(fs.readFileSync(file(name), 'utf8')); } catch { return null; } };
+// An APK here is a JSON file: { package, label, version, activity }.
+const apk = p => JSON.parse(fs.readFileSync(p, 'utf8'));
+const describe = (c, installed) => ({ ...(installed ? { name: c.package, directory: path.join(root, c.package), running: false } : {}),
+  package: c.package, label: c.label, version: c.version, versionCode: 1, activity: c.activity, supported: true, profile: 'quest3', modules: ['xr'] });
+
+if (command === 'list') {
+  const all = fs.existsSync(root) ? fs.readdirSync(root).map(read).filter(Boolean) : [];
+  console.log(JSON.stringify(all.map(c => ({ name: c.package, package: c.package, label: c.label, version: c.version, running: false }))));
+} else if (command === 'info') {
+  const c = read(what);
+  if (c) console.log(JSON.stringify(describe(c, true)));
+  else if (fs.existsSync(what)) console.log(JSON.stringify(describe(apk(what), false)));
+  else fail(`no container ${what}`);
+} else if (command === 'install') {
+  const c = apk(what);
+  fs.mkdirSync(path.join(root, c.package, 'data'), { recursive: true });
+  fs.writeFileSync(file(c.package), JSON.stringify(c));
+  console.log(`installed ${c.package}`);
+} else if (command === 'uninstall') {
+  if (!read(what)) fail(`no container ${what}`);
+  fs.rmSync(path.join(root, what), { recursive: true, force: true });
+  console.log(`uninstalled ${what}`);
+} else if (command === 'stop') {
+  if (!read(what)) fail(`no container ${what}`);
+  fs.writeFileSync(path.join(root, what, 'stop'), '');
+} else if (command === 'run') {
+  if (!read(what)) fail(`no container ${what}`);
+  console.log(`I/hle: ${what}: quest3 device, modules: xr`);
+  console.error('I/rincast: connected to RinCast: Simulator');
+  const stop = path.join(root, what, 'stop'), until = Date.now() + Number(process.env.FAKE_RUN_MS || 30000);
+  const timer = setInterval(() => {
+    if (fs.existsSync(stop) || Date.now() > until) {
+      clearInterval(timer);
+      fs.rmSync(stop, { force: true });
+      process.exit(Number(process.env.FAKE_EXIT || 0));
+    }
+  }, 20);
+} else fail(`unknown command ${command}`);

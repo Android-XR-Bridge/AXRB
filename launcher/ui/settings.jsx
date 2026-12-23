@@ -3,7 +3,7 @@ import { ChevronDown, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { activeStatuses, bytes, call, EmulatorStatus } from './common';
-import { FrameFacts, WaydroidFacts, WaydroidResourceWarning } from './setup';
+import { FrameFacts, HleFacts, WaydroidFacts, WaydroidResourceWarning } from './setup';
 
 // Steam Frame: Lepton, Steam and the bundled Java, the Steam account that
 // gets the shortcuts, and a Steam restart to show new shortcuts.
@@ -55,9 +55,23 @@ function WaydroidSettings({ state, run, pending, notify }) {
   </div>;
 }
 
+// macOS: what the HLE runtime needs and where it was found, checked again on request.
+function HleSettings({ state, run, pending }) {
+  const hle = state.setup?.hle;
+  return <div className="space-y-3 border-b pb-4" data-hle-settings>
+    <div className="flex items-center justify-between gap-4">
+      <div>HLE runtime</div>
+      <Button type="button" variant="outline" size="sm" disabled={pending.has('hle-check')} onClick={() => run('hle-check', () => call('setupCheck'))}><RefreshCw className={pending.has('hle-check') ? 'animate-spin' : ''} />Check again</Button>
+    </div>
+    <HleFacts hle={hle} />
+    <p className="text-xs text-muted-foreground">Games are installed into containers in {hle?.containers || '~/Library/Application Support/AXRB/containers'} and keep their saves there. VR games stream to your headset through RinCast's streamer on this Mac.</p>
+  </div>;
+}
+
 export function Settings({ state, run, pending, notify }) {
   // The Linux build runs games in Waydroid: the direct-mode options below do not apply.
-  const linux = state.platform === 'linux' || state.platform === 'frame';
+  // macOS runs games in the HLE runtime: the direct-mode options do not apply there either.
+  const linux = ['linux', 'frame', 'macos'].includes(state.platform);
   const [draft, setDraft] = useState({ ...state.settings });
   const [dirty, setDirty] = useState(false);
   const [report, setReport] = useState(null);
@@ -131,7 +145,7 @@ export function Settings({ state, run, pending, notify }) {
       <Button type="button" variant="outline" disabled={pending.has('account')} onClick={() => run('account', () => call(state.signedIn ? 'logout' : 'login'))}>{state.signedIn ? 'Sign out' : 'Connect'}</Button>
     </div>
     {state.portable && <p className="text-sm text-muted-foreground">This portable install stores your Meta session unencrypted in data/meta-session.txt inside its folder. Anyone with a copy can use your Meta session for the store and downloads until it expires. Sign out before sharing or discarding the folder. Signing out does not revoke earlier copies; revoke the session in Meta account settings if the folder or drive is lost.</p>}
-    {state.platform === 'frame' ? <FrameSettings state={state} run={run} pending={pending} notify={notify} /> : linux ? <WaydroidSettings state={state} run={run} pending={pending} notify={notify} /> : state.build?.emulatorEnabled === false ? <div className="space-y-2 border-b pb-4" data-emulatorless><div>Direct Android storage</div><p className="break-all text-sm text-muted-foreground">{state.setup?.directory || state.settings.managedDirectory}</p><p className="text-sm text-muted-foreground">Game files and saves are stored directly on Windows. The Android Emulator backend is disabled in this build.</p></div> : state.setup?.directOnly ? <div className="flex items-center justify-between gap-4 border-b pb-4" data-direct-only>
+    {state.platform === 'frame' ? <FrameSettings state={state} run={run} pending={pending} notify={notify} /> : state.platform === 'macos' ? <HleSettings state={state} run={run} pending={pending} /> : linux ? <WaydroidSettings state={state} run={run} pending={pending} notify={notify} /> : state.build?.emulatorEnabled === false ? <div className="space-y-2 border-b pb-4" data-emulatorless><div>Direct Android storage</div><p className="break-all text-sm text-muted-foreground">{state.setup?.directory || state.settings.managedDirectory}</p><p className="text-sm text-muted-foreground">Game files and saves are stored directly on Windows. The Android Emulator backend is disabled in this build.</p></div> : state.setup?.directOnly ? <div className="flex items-center justify-between gap-4 border-b pb-4" data-direct-only>
       <div className="space-y-1"><div>Android emulator</div><p className="text-sm text-muted-foreground">Not set up. Games play in direct mode, without the emulator.</p></div>
       <Button type="button" variant="outline" disabled={pending.has('setup-resume') || state.busy || Boolean(state.running)}
         onClick={() => run('setup-resume', () => call('setupResume'))}>Set up Android emulator</Button>

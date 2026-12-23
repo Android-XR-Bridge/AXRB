@@ -14,10 +14,11 @@ import { pythonCommand } from './platform.mjs';
 const PACKAGE_QUERY_TIMEOUT = 180000;
 const PACKAGE_QUERY_TIMEOUT_MESSAGE = 'Android did not answer a package query in time.';
 
-export function run(executable, args, { timeout = 120000, onOutput = () => {}, signal, requireCompleteOutput = false, rejectStderr = false, timeoutMessage = 'Operation timed out. Check the Android runtime and try again.' } = {}) {
+export function run(executable, args, { timeout = 120000, onOutput = () => {}, signal, requireCompleteOutput = false, rejectStderr = false, timeoutMessage = 'Operation timed out. Check the Android runtime and try again.', env } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(new Error('Cancelled')); return; }
-    const child = spawn(executable, args, { windowsHide: true, shell: false });
+    // env: the child's whole environment; without it the launcher's own is inherited.
+    const child = spawn(executable, args, { windowsHide: true, shell: false, ...(env ? { env } : {}) });
     child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
     const stdout = { stream: `${child.pid}:stdout` }, stderr = { stream: `${child.pid}:stderr` };
     let output = '', errors = '', settled = false, truncated = false, drain = null;

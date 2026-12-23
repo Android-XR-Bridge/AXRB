@@ -14,10 +14,16 @@ streams to. There is no emulator, no Android system image and no SteamVR.
                              └───────────────────────────┘        └──────────────────────┘
 ```
 
-> **Status (December 2026):** built and tested on one Mac, a virtual machine
-> with macOS 26 on arm64. The native tests, the container tests and the RinCast
-> test with Vulkan pass there; the RinCast test with OpenGL ES does not (see
-> "What is missing"). Not tried yet: a real game, a headset, an Intel Mac.
+> **Status (December 2026):** built and tested on two Macs: a virtual machine
+> with macOS 26 on arm64, and a MacBook Pro with an M1 and 8 GB (macOS 27.2,
+> built with `-j2`, the emulator's ANGLE). On the M1 the native tests pass; the
+> container tests pass except `test_buffers_in_opengl_es` (this ANGLE has no
+> `GL_EXT_multisampled_render_to_texture`, and a window surface read by an
+> `AImageReader` comes back black; external textures as 2D work); the RinCast
+> test passes with Vulkan, not with OpenGL ES (see "What is missing"). The XR
+> test app ran from the launcher through RinCast's streamer to its simulated
+> headset: HEVC from VideoToolbox, IOSurfaces by Mach port, about 22 ms from
+> tracking to picture. Not tried yet: a real game, a real headset, an Intel Mac.
 > "First run" below goes from the smallest test to a game in the headset.
 
 ## What it needs
@@ -146,6 +152,26 @@ an eye, the refresh rate and `surfaces by app.rincast.axrb-bridge.<pid>`, and
 `composing pictures of …`. With `--detach` it goes to `log.txt` in the container's
 folder, `~/Library/Application Support/AXRB/containers/<name>`.
 
+**6. The launcher.** On macOS the launcher installs and plays games with
+`axrb-container` (`launcher/core/hle.mjs`), not with the ART-based direct mode
+or an emulator. It needs Node.js 22 or later:
+
+```sh
+cd launcher
+npm ci
+npm start
+```
+
+Its setup screen lists what the runtime needs and where it found it: this
+build's `build/macos/bin` (or `AXRB_HLE_BIN`), the framework and guest
+libraries, a JDK 21, MoltenVK and, optionally, ANGLE and a running RinCast
+streamer. **Import APK** adds a game, **Install** puts it in a container (with
+its expansion files) and **Play** starts it; a game whose APK changed is
+installed again first. The store APK runs as it is: no ovrport patch is
+needed. Containers already on the Mac appear in the library by themselves.
+The Quest tab, the emulator, Quest Bridge and the performance scan are Windows
+features and are not shown.
+
 ## How the parts work
 
 ### OpenXR without a runtime: `direct/src/hle/xr/rincast`
@@ -249,7 +275,11 @@ to a process. Dynarmic's arm64 backend is AXRB's patch
   skip it, or stop there. Uncompressed audio and everything a game mixes itself
   is not affected.
 - Tools for Windows: the sampling profiler, Digitalis
-  (`AXRB_DIRECT_TRANSLATOR`), the ART-based direct mode, the launcher.
+  (`AXRB_DIRECT_TRANSLATOR`), the ART-based direct mode. The launcher runs
+  (step 6), without its Windows features.
+- **OpenGL ES multisampling.** The emulator's ANGLE on Metal (build
+  `fbf66f49c7cc`) has no `GL_EXT_multisampled_render_to_texture`, which most
+  Quest games that use OpenGL ES draw with, even though AXRB asks ANGLE for it.
 - Extra projection layers with a pose of their own are corrected for rotation
   only, and hand joints have no velocities.
 - **OpenGL ES in the headset.** ANGLE on Metal has no `GL_OVR_multiview2`,

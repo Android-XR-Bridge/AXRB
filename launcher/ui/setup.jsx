@@ -27,7 +27,36 @@ function DirectModeSkip({ setup, invoke, directory, licensed, accepted, setAccep
 
 export function SetupScreen({ setup }) {
   return setup.backend === 'frame' ? <FrameSetupScreen setup={setup} /> : setup.backend === 'waydroid' ? <WaydroidSetupScreen setup={setup} />
+    : setup.backend === 'hle' ? <HleSetupScreen setup={setup} />
     : !buildProfile.emulatorEnabled || setup.emulatorDisabled ? <DirectSetupScreen setup={setup} /> : <LegacySetupScreen setup={setup} />;
+}
+// macOS: what the HLE runtime needs (core/hle.mjs, HleSetup.inspectHle), for setup and Settings.
+export function HleFacts({ hle }) {
+  if (!hle) return null;
+  return <ul className="space-y-2 text-sm" data-hle-checks>{hle.checks.map(check => <li key={check.id} data-check={check.id} data-ok={check.ok}>
+    <div className="flex gap-2"><span aria-hidden="true">{check.ok ? '✓' : check.required ? '✗' : '–'}</span><span className="font-medium">{check.label}</span>
+      {!check.required && <span className="text-muted-foreground">(optional)</span>}</div>
+    {check.ok ? <p className="ml-6 break-all text-xs text-muted-foreground">{check.detail}</p> : <p className="ml-6 text-xs text-muted-foreground">{check.help}</p>}
+  </li>)}</ul>;
+}
+function HleSetupScreen({ setup }) {
+  const [checking, setChecking] = useState(false);
+  const [error, setError] = useState('');
+  const check = async () => {
+    setChecking(true); setError('');
+    try { await call('setupCheck'); } catch (e) { setError(e.message); } finally { setChecking(false); }
+  };
+  return <main className="flex min-h-screen items-center justify-center p-6"><section className="w-full max-w-xl space-y-5" aria-label="HLE runtime setup">
+    <h1 className="text-xl font-semibold">AXRB-Emulatorless for macOS</h1>
+    <p>Games run in AXRB's HLE runtime on this Mac: no emulator, no Android image. Quest games stream to your headset through RinCast's streamer.</p>
+    {setup.phase === 'checking' ? <div className="flex items-center gap-3" role="status"><Loader2 className="size-4 animate-spin" />Checking the HLE runtime…</div> : <>
+      {setup.phase === 'unsupported' && <p role="alert">At least {buildProfile.minimumMemoryGB} GB of system RAM is required. This Mac reports {Number(setup.memoryGB).toFixed(1)} GB.</p>}
+      {setup.phase === 'missing' && <p role="alert" className="font-medium">Some parts the HLE runtime needs are missing. See docs/macos_build.md.</p>}
+      <HleFacts hle={setup.hle} />
+      {error && <p role="alert">{error}</p>}
+      <Button variant="outline" disabled={checking} onClick={check}>{checking ? 'Checking…' : 'Check again'}</Button>
+    </>}
+  </section></main>;
 }
 const gigabytes = value => value === null || value === undefined ? 'unknown' : `${(value / 1024 ** 3).toFixed(1)} GB`;
 // The Steam Frame's state, for setup and Settings.

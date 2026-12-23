@@ -22,6 +22,16 @@ not included. It may be substantially slower than Dynarmic. Both translators
 are bundled and require no additional installation. This does not guarantee
 compatibility with every game; Batman has not been tested.
 
+## macOS
+
+On a Mac the launcher plays games in AXRB's HLE runtime: it installs each game
+into a container with `axrb-container` and starts it there, and Quest games
+stream to the headset through RinCast's streamer on the same Mac. There is no
+emulator, no Android image and no ART direct mode, and APKs need no ovrport
+patch. Build the runtime first ([docs/macos_build.md](../docs/macos_build.md)),
+then `npm ci && npm start` here. The code is `core/hle.mjs`; its tests are
+`tests/hle.test.mjs`.
+
 # AXRB launcher
 
 A native Windows desktop frontend for the AXRB runtime: your installed Android
