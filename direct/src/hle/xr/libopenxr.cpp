@@ -664,12 +664,33 @@ uint64_t CreateDebugUtilsMessengerEXT(const uint64_t* a) {
 
 // --- Vulkan enable2 ---------------------------------------------------------------
 
+// The instance and device are made by the host's Vulkan before the PC's runtime
+// sees the call, so what that runtime would refuse is refused here first: a
+// system xrGetSystem did not give (as when no headset came), and missing
+// create infos. An app that goes on after xrGetSystem failed would otherwise
+// hand a null VkPhysicalDevice to the host's Vulkan, which crashes on it.
+XrResult check_vulkan_create(XrInstance instance, XrSystemId system, const void* info, const void* vulkan_info, const void* out) {
+    if (!info || !vulkan_info || !out) return XR_ERROR_VALIDATION_FAILURE;
+    if (system == XR_NULL_SYSTEM_ID) return XR_ERROR_SYSTEM_INVALID;
+    if (auto get = XR_HOST(xrGetSystemProperties)) {
+        XrSystemProperties properties{XR_TYPE_SYSTEM_PROPERTIES};
+        const XrResult r = get(instance, system, &properties);
+        if (r == XR_ERROR_SYSTEM_INVALID || r == XR_ERROR_HANDLE_INVALID || r == XR_ERROR_INSTANCE_LOST) return r;
+    }
+    return XR_SUCCESS;
+}
+
 uint64_t CreateVulkanInstanceKHR(const uint64_t* a) {
     auto* info = p<const XrVulkanInstanceCreateInfoKHR>(a[1]);
     auto* out = p<VkInstance>(a[2]);
     auto* vk_result = p<VkResult>(a[3]);
     auto create = XR_HOST(xrCreateVulkanInstanceKHR);
     if (!create) return result(XR_ERROR_FUNCTION_UNSUPPORTED);
+    if (const XrResult refused = check_vulkan_create(reinterpret_cast<XrInstance>(a[0]), info ? info->systemId : XR_NULL_SYSTEM_ID, info,
+                                                     info ? info->vulkanCreateInfo : nullptr, out); XR_FAILED(refused)) {
+        if (vk_result) *vk_result = VK_ERROR_INITIALIZATION_FAILED;
+        return result(refused);
+    }
     XrResult xr = XR_SUCCESS;
     const int32_t vr = vulkan_create_instance_with(info->vulkanCreateInfo, [&](const void* host_info) {
         XrVulkanInstanceCreateInfoKHR ci = *info;
@@ -690,6 +711,13 @@ uint64_t CreateVulkanDeviceKHR(const uint64_t* a) {
     auto* vk_result = p<VkResult>(a[3]);
     auto create = XR_HOST(xrCreateVulkanDeviceKHR);
     if (!create) return result(XR_ERROR_FUNCTION_UNSUPPORTED);
+    XrResult refused = check_vulkan_create(reinterpret_cast<XrInstance>(a[0]), info ? info->systemId : XR_NULL_SYSTEM_ID, info,
+                                           info ? info->vulkanCreateInfo : nullptr, out);
+    if (XR_SUCCEEDED(refused) && !info->vulkanPhysicalDevice) refused = XR_ERROR_VALIDATION_FAILURE;
+    if (XR_FAILED(refused)) {
+        if (vk_result) *vk_result = VK_ERROR_INITIALIZATION_FAILED;
+        return result(refused);
+    }
     XrResult xr = XR_SUCCESS;
     const int32_t vr = vulkan_create_device_with(reinterpret_cast<uint64_t>(info->vulkanPhysicalDevice), info->vulkanCreateInfo,
                                                  [&](const void* host_info) {

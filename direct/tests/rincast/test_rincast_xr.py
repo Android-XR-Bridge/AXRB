@@ -159,6 +159,10 @@ class RinCast(unittest.TestCase):
         run = test_container.Run("layers", "wait 3000", label="layers-alone", env=env, size=None, limit=10)
         self.assertIn("RinCast is not there", run.log, run.log[-3000:])
         self.assertTrue(any("xrGetSystem" in f and "= -35 " in f for f in run.results.get("failed", [])), run.results)
+        # It goes on without a system: every later call is refused, none of them
+        # crashes the runtime (xrCreateVulkanDeviceKHR with no physical device did).
+        self.assertNotIn("E/crash", run.log, run.log[-3000:])
+        self.assertEqual(run.code, 0, run.log[-3000:])
 
 
 def main():
