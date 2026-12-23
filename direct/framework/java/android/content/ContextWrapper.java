@@ -25,6 +25,12 @@ public class ContextWrapper extends Context {
         return mBase;
     }
 
+    // The base's, never this one: AppCompat's wrappers take their resources from what this returns.
+    @Override
+    public Context createConfigurationContext(android.content.res.Configuration overrideConfiguration) {
+        return mBase.createConfigurationContext(overrideConfiguration);
+    }
+
     @Override
     public AssetManager getAssets() {
         return mBase.getAssets();

@@ -185,7 +185,12 @@ public final class Configuration implements Comparable<Configuration> {
 
     @Override
     public boolean equals(Object o) {
-        return o instanceof Configuration && compareTo((Configuration) o) == 0;
+        return o instanceof Configuration && equals((Configuration) o);
+    }
+
+    /** An overload of its own in Android's API: apps are compiled against it. */
+    public boolean equals(Configuration o) {
+        return o != null && compareTo(o) == 0;
     }
 
     @Override
