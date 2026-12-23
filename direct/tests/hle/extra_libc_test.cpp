@@ -3,8 +3,10 @@
 // arm64 library the runtime loads and runs. Expectations come from POSIX, C
 // and the NDK's reference.
 
+#include <android/choreographer.h>
 #include <android/configuration.h>
 #include <android/font.h>
+#include <android/looper.h>
 #include <android/sharedmem.h>
 #include <android/system_fonts.h>
 #include <arpa/inet.h>
@@ -21,6 +23,7 @@
 #include <iconv.h>
 #include <locale.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
 #include <regex.h>
 #include <search.h>
@@ -28,9 +31,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/mman.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
+#include <sys/timerfd.h>
 #include <time.h>
 #include <uchar.h>
 #include <unistd.h>
@@ -323,6 +329,74 @@ void test_configuration() {
     AConfiguration_delete(b);
 }
 
+// A descriptor another thread adds while epoll_wait sleeps counts at once.
+// Unity 6 adds its choreographer's pipe so and waits for the answer.
+void test_epoll_grows() {
+    struct State {
+        int epoll = epoll_create1(0);
+        int result = -1;
+        epoll_event event = {};
+    } state;
+    int early[2], late[2];
+    CHECK(!pipe(early) && !pipe(late));
+    epoll_event interest = {};
+    interest.events = EPOLLIN;
+    interest.data.u64 = 1;
+    CHECK(!epoll_ctl(state.epoll, EPOLL_CTL_ADD, early[0], &interest));
+    pthread_t thread;
+    pthread_create(&thread, nullptr, [](void* p) -> void* {
+        auto* s = static_cast<State*>(p);
+        s->result = epoll_wait(s->epoll, &s->event, 1, 5000);
+        return nullptr;
+    }, &state);
+    usleep(200000);  // asleep by now
+    interest.data.u64 = 2;
+    CHECK(!epoll_ctl(state.epoll, EPOLL_CTL_ADD, late[0], &interest));
+    usleep(50000);  // and again
+    CHECK(write(late[1], "x", 1) == 1);
+    timespec from, to;
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    pthread_join(thread, nullptr);
+    clock_gettime(CLOCK_MONOTONIC, &to);
+    CHECK(state.result == 1 && state.event.data.u64 == 2);
+    CHECK(to.tv_sec - from.tv_sec <= 2);  // woken, not timed out
+    for (int fd : {early[0], early[1], late[0], late[1], state.epoll}) close(fd);
+}
+
+// A timer ends a wait without a timeout of its own, and nothing else does.
+void test_timer_wakes() {
+    const int timer = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK), epoll = epoll_create1(0);
+    const itimerspec soon = {{0, 0}, {0, 50000000}};
+    uint64_t count = 0;
+    epoll_event interest = {}, event = {};
+    interest.events = EPOLLIN;
+    interest.data.u64 = 7;
+    CHECK(!epoll_ctl(epoll, EPOLL_CTL_ADD, timer, &interest));
+    CHECK(!timerfd_settime(timer, 0, &soon, nullptr) && epoll_wait(epoll, &event, 1, -1) == 1 && event.data.u64 == 7);
+    CHECK(read(timer, &count, 8) == 8 && count == 1);
+    pollfd waits[2] = {{timer, POLLIN, 0}, {epoll, POLLIN, 0}};
+    CHECK(!timerfd_settime(timer, 0, &soon, nullptr) && poll(waits, 1, -1) == 1 && read(timer, &count, 8) == 8);
+    CHECK(!timerfd_settime(timer, 0, &soon, nullptr) && poll(waits + 1, 1, -1) == 1 && read(timer, &count, 8) == 8);
+    fd_set set;
+    FD_ZERO(&set);
+    FD_SET(timer, &set);
+    CHECK(!timerfd_settime(timer, 0, &soon, nullptr) && select(timer + 1, &set, nullptr, nullptr, nullptr) == 1 && read(timer, &count, 8) == 8);
+    close(epoll);
+    close(timer);
+
+    // The same as a looper's frame callback.
+    pthread_t thread;
+    int frames = 0;
+    pthread_create(&thread, nullptr, [](void* p) -> void* {
+        ALooper_prepare(0);
+        AChoreographer_postFrameCallback64(AChoreographer_getInstance(), [](int64_t, void* data) { ++*static_cast<int*>(data); }, p);
+        ALooper_pollOnce(-1, nullptr, nullptr, nullptr);
+        return nullptr;
+    }, &frames);
+    pthread_join(thread, nullptr);
+    CHECK(frames == 1);
+}
+
 }  // namespace
 
 // A function of the app's own that bionic has too: the app's must be called.
@@ -339,6 +413,8 @@ extern "C" __attribute__((visibility("default"))) int axrb_extra_libc_test() {
     test_time();
     test_zlib();
     test_configuration();
+    test_epoll_grows();
+    test_timer_wakes();
     warnx("own");
     CHECK(own_warnings == 1);
     CHECK(getprogname() && *getprogname());

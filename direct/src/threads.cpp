@@ -46,7 +46,8 @@ static bool signal_ready(GuestThread& thread) {
     return (pending & ~thread.sigmask) != 0;
 }
 
-int64_t block_until(GuestThread& thread, const std::function<bool()>& ready, int64_t deadline, const char* why) {
+int64_t block_until(GuestThread& thread, const std::function<bool()>& ready, int64_t deadline, const char* why,
+                    const std::function<int64_t()>& next) {
     for (;;) {
         if (ready()) return 0;
         if (signal_ready(thread)) return -EINTR_;
@@ -57,6 +58,7 @@ int64_t block_until(GuestThread& thread, const std::function<bool()>& ready, int
             if (remaining <= 0) return ready() ? 0 : -ETIMEDOUT_;
             wait_ns = std::max<int64_t>(1, scale_time(remaining, 1000000000, ticks_per_second()));
         }
+        if (const int64_t again = next ? next() : -1; again >= 0 && (wait_ns == os::kForever || again < wait_ns)) wait_ns = again;
         thread.blocked_in.store(why, std::memory_order_relaxed);
         os::event_wait(thread.event, wait_ns);
         thread.blocked_in.store(nullptr, std::memory_order_relaxed);

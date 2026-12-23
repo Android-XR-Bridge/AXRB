@@ -596,6 +596,12 @@ uint32_t TimerFile::poll_mask() {
     return now >= next_ns_ ? (POLLIN_ | POLLRDNORM_) : 0;
 }
 
+int64_t TimerFile::readable_in_ns() {
+    std::lock_guard<std::mutex> held(lock_);
+    if (!next_ns_) return -1;
+    return std::max<int64_t>(1, next_ns_ - (clock_ == CLOCK_REALTIME_ ? realtime_ns() : monotonic_ns()));
+}
+
 int64_t TimerFile::read(GuestThread& t, uint64_t buf, uint64_t len) {
     if (len < 8) return -EINVAL_;
     for (;;) {
@@ -657,12 +663,15 @@ int64_t EpollFile::ctl(int op, int fd, const kepoll_event* event) {
         case EPOLL_CTL_ADD_:
             if (it != interests_.end() && !it->second.file.expired()) return -EEXIST_;
             interests_[fd] = {file, event->events, event->data, false};
+            ++changes_;
+            waiters_.wake_all();
             return 0;
         case EPOLL_CTL_MOD_:
             if (it == interests_.end()) return -ENOENT_;
             it->second.events = event->events;
             it->second.data = event->data;
             it->second.disabled = false;
+            waiters_.wake_all();
             return 0;
         case EPOLL_CTL_DEL_:
             if (it == interests_.end()) return -ENOENT_;
@@ -681,12 +690,38 @@ uint32_t EpollFile::poll_mask() {
     return 0;
 }
 
+// The earlier of two readable_in_ns().
+static int64_t sooner(int64_t a, int64_t b) { return a < 0 ? b : b < 0 ? a : std::min(a, b); }
+
+int64_t EpollFile::readable_in_ns() {
+    std::lock_guard<std::mutex> held(lock_);
+    int64_t first = -1;
+    for (auto& [fd, interest] : interests_) {
+        if (interest.disabled || !(interest.events & POLLIN_)) continue;
+        if (auto file = interest.file.lock()) first = sooner(first, file->readable_in_ns());
+    }
+    return first;
+}
+
 int64_t EpollFile::wait(GuestThread& t, uint64_t events, int max, int64_t deadline) {
     if (max <= 0) return -EINVAL_;
     std::vector<kepoll_event> ready;
+    // Registered with everything watched, so readiness changes wake us; also
+    // with what another thread adds during the wait, as the kernel's epoll is.
+    std::vector<std::shared_ptr<OpenFile>> watched;
+    uint64_t seen = ~0ull;
     auto collect = [&]() {
         ready.clear();
         std::lock_guard<std::mutex> held(lock_);
+        if (seen != changes_) {
+            seen = changes_;
+            for (auto& [fd, in] : interests_) {
+                auto file = in.file.lock();
+                if (!file || std::find(watched.begin(), watched.end(), file) != watched.end()) continue;
+                if (auto* q = file->wait_queue()) q->add(&t);
+                watched.push_back(std::move(file));
+            }
+        }
         for (auto it = interests_.begin(); it != interests_.end();) {
             auto file = it->second.file.lock();
             if (!file) {
@@ -703,20 +738,13 @@ int64_t EpollFile::wait(GuestThread& t, uint64_t events, int max, int64_t deadli
         }
         return !ready.empty();
     };
-    // Register with everything watched so readiness changes wake us.
-    std::vector<std::shared_ptr<OpenFile>> watched;
-    {
-        std::lock_guard<std::mutex> held(lock_);
-        for (auto& [fd, in] : interests_)
-            if (auto file = in.file.lock()) watched.push_back(file);
-    }
-    for (auto& file : watched)
-        if (auto* q = file->wait_queue()) q->add(&t);
+    waiters_.add(&t);
     int64_t r = 0;
     if (!collect()) {
         if (deadline == -1) r = -ETIMEDOUT_;
-        else r = block_until(t, collect, deadline, "epoll_wait");
+        else r = block_until(t, collect, deadline, "epoll_wait", [this] { return readable_in_ns(); });
     }
+    waiters_.remove(&t);
     for (auto& file : watched)
         if (auto* q = file->wait_queue()) q->remove(&t);
     if (r == -EINTR_) return r;
@@ -1039,7 +1067,13 @@ static int64_t poll_files(GuestThread& t, uint64_t fds_addr, uint64_t count, int
         if (f)
             if (auto* q = f->wait_queue()) q->add(&t);
     int64_t r = 0;
-    if (!check() && deadline != -1) r = block_until(t, check, deadline, "poll");
+    const auto next = [&] {
+        int64_t first = -1;
+        for (size_t i = 0; i < files.size(); ++i)
+            if (files[i] && (polls[i].events & POLLIN_)) first = sooner(first, files[i]->readable_in_ns());
+        return first;
+    };
+    if (!check() && deadline != -1) r = block_until(t, check, deadline, "poll", next);
     for (auto& f : files)
         if (f)
             if (auto* q = f->wait_queue()) q->remove(&t);
@@ -1096,7 +1130,13 @@ static int64_t select_files(GuestThread& t, int n, const uint64_t sets[3], int64
     for (const Selected& e : selected)
         if (auto* q = e.file->wait_queue()) q->add(&t);
     int64_t r = 0;
-    if (!check() && deadline != -1) r = block_until(t, check, deadline, "select");
+    const auto next = [&] {
+        int64_t first = -1;
+        for (const Selected& e : selected)
+            if (bits[0][static_cast<size_t>(e.fd) / 64] & (1ull << (e.fd % 64))) first = sooner(first, e.file->readable_in_ns());
+        return first;
+    };
+    if (!check() && deadline != -1) r = block_until(t, check, deadline, "select", next);
     for (const Selected& e : selected)
         if (auto* q = e.file->wait_queue()) q->remove(&t);
     if (r == -EINTR_) return r;

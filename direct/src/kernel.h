@@ -164,9 +164,10 @@ uint64_t guest_free_memory();
 
 // Interruptible blocking. Returns 0 if `ready` became true, -EINTR when a
 // signal must be handled, -ETIMEDOUT on timeout (deadline in QPC ticks, 0 =
-// forever, -1 = poll once).
+// forever, -1 = poll once). What comes true by the clock alone wakes nobody:
+// `next` says in how many nanoseconds to ask `ready` again (-1: no need to).
 int64_t block_until(GuestThread& thread, const std::function<bool()>& ready, int64_t deadline_ticks,
-                    const char* why);
+                    const char* why, const std::function<int64_t()>& next = {});
 using os::ticks_now;
 using os::ticks_per_second;
 int64_t ticks_from_timespec_relative(const linux_abi::ktimespec& ts);

@@ -44,6 +44,9 @@ public:
     virtual uint32_t poll_mask() { return linux_abi::POLLIN_ | linux_abi::POLLOUT_; }
     // Where to register to be woken when readiness may change (null: never changes).
     virtual WaitQueue* wait_queue() { return nullptr; }
+    // Nanoseconds until it is readable by the clock alone, which wakes nobody
+    // (a timer); at least 1. -1: never.
+    virtual int64_t readable_in_ns() { return -1; }
 
     // Host-level access for mmap.
     virtual int64_t pread_host(void* buf, uint64_t len, uint64_t offset);
@@ -216,6 +219,7 @@ public:
     int64_t stat(linux_abi::kstat& st) override;
     uint32_t poll_mask() override;
     WaitQueue* wait_queue() override { return &waiters_; }
+    int64_t readable_in_ns() override;
     int64_t settime(int flags, const linux_abi::kitimerspec& value, linux_abi::kitimerspec* old);
     int64_t gettime(linux_abi::kitimerspec& out);
 
@@ -240,10 +244,13 @@ public:
     int64_t wait(GuestThread& t, uint64_t events, int max, int64_t deadline_ticks);
     int64_t stat(linux_abi::kstat& st) override;
     uint32_t poll_mask() override;
+    int64_t readable_in_ns() override;
 
 private:
     std::mutex lock_;
     std::map<int, Interest> interests_;
+    uint64_t changes_ = 0;  // of the interests, so that a wait sees new ones
+    WaitQueue waiters_;     // in wait(), for a change of the interests
 };
 
 // The process's descriptor table.
