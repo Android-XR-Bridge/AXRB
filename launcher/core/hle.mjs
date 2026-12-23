@@ -204,6 +204,7 @@ export class HleRuntime extends Runtime {
     const sessionId = options?.sessionId;
     if (sessionId !== undefined && !/^[a-f0-9]{8}$/.test(sessionId)) throw new Error('Invalid session identifier.');
     const env = { ANDROID_HOME: this.env.ANDROID_HOME || this.resources.sdk, RINCAST_BRIDGE_SOCKET: this.resources.socket,
+      ...(this.settings.gameplayWindow === false ? { AXRB_XR_GAMEPLAY_WINDOW: '0' } : {}),
       ...(this.settings.hleAngleDir ? { AXRB_ANGLE_DIR: this.settings.hleAngleDir } : {}) };
     const child = this.hle.start(game.package, { env });
     this.child = child; this.game = game.id; this.hlePackage = game.package; this.direct = false;

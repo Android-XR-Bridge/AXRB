@@ -129,6 +129,17 @@ test('launch runs the container until it ends; stop asks it to end', { skip: !po
   assert.match(f.output.join(''), /quest3 device/);
 });
 
+test('the gameplay window is on unless the setting turns it off', { skip: !posix }, async t => {
+  const f = await setupFake(t, { FAKE_RUN_MS: '50' });
+  await f.runtime.install({ package: game.package, apk: await f.apk('base.apk', game) });
+  for (const value of [undefined, true, false]) {
+    f.runtime.settings.gameplayWindow = value;
+    await new Promise(resolve => f.runtime.launch({ id: 'g1', package: game.package }, resolve));
+  }
+  const runs = (await f.calls()).filter(call => call.args.includes('run'));
+  assert.deepEqual(runs.map(call => call.env.AXRB_XR_GAMEPLAY_WINDOW), [undefined, undefined, '0']);
+});
+
 test('a game that fails reports its exit code and log tail', { skip: !posix }, async t => {
   const f = await setupFake(t, { FAKE_EXIT: '7', FAKE_RUN_MS: '50' });
   await f.runtime.install({ package: game.package, apk: await f.apk('base.apk', game) });

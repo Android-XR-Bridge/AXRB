@@ -172,6 +172,11 @@ needed. Containers already on the Mac appear in the library by themselves.
 The Quest tab, the emulator, Quest Bridge and the performance scan are Windows
 features and are not shown.
 
+A window on the Mac shows the left eye meanwhile, cut to the window's shape. It
+costs the headset nothing while it is hidden or minimized, and closing it ends
+the game. `AXRB_XR_GAMEPLAY_WINDOW=0` (in the launcher: Settings, Gameplay
+window) leaves it out.
+
 ## How the parts work
 
 ### OpenXR without a runtime: `direct/src/hle/xr/rincast`

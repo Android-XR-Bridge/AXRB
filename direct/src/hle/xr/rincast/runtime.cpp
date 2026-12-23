@@ -196,6 +196,7 @@ struct Instance {
 std::mutex g_lock;
 std::shared_ptr<Instance> g_instance;
 PFN_vkGetInstanceProcAddr g_vulkan = nullptr;
+std::function<void(const MirrorFrame&)> g_mirror;  // set once
 
 std::shared_ptr<Instance> current() {
     std::lock_guard<std::mutex> held(g_lock);
@@ -878,6 +879,7 @@ XrResult XRAPI_CALL CreateSession(XrInstance handle, const XrSessionCreateInfo* 
     vk.family = binding->queueFamilyIndex;
     s->compositor = Compositor::make(vulkan_of(*in), vk, binding->queueIndex, in->client, *in->surfaces, log_line);
     if (!s->compositor) return XR_ERROR_GRAPHICS_DEVICE_INVALID;
+    s->compositor->set_mirror(g_mirror);
     std::lock_guard<std::mutex> held(in->lock);
     if (in->session) return XR_ERROR_LIMIT_REACHED;
     in->session = s;
@@ -1646,6 +1648,11 @@ PFN_xrGetInstanceProcAddr xr_entry() { return &GetInstanceProcAddr; }
 void use_vulkan(PFN_vkGetInstanceProcAddr gipa) {
     std::lock_guard<std::mutex> held(g_lock);
     g_vulkan = gipa;
+}
+
+void set_mirror(std::function<void(const MirrorFrame&)> mirror) {
+    std::lock_guard<std::mutex> held(g_lock);
+    g_mirror = std::move(mirror);
 }
 
 void* iosurface_of(XrSwapchain swapchain, uint32_t index) {

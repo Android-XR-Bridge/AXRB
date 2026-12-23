@@ -65,6 +65,11 @@ function HleSettings({ state, run, pending }) {
     </div>
     <HleFacts hle={hle} />
     <p className="text-xs text-muted-foreground">Games are installed into containers in {hle?.containers || '~/Library/Application Support/AXRB/containers'} and keep their saves there. VR games stream to your headset through RinCast's streamer on this Mac.</p>
+    <label className="flex items-center justify-between gap-4" htmlFor="gameplay-window">
+      <span>Gameplay window<span className="block text-xs text-muted-foreground">Shows what the headset shows in a window on this Mac. Closing it ends the game. Applies on the next game launch.</span></span>
+      <input id="gameplay-window" type="checkbox" role="switch" checked={state.settings.gameplayWindow !== false} disabled={pending.has('gameplayWindow')}
+        className="size-4 accent-primary" onChange={e => { const enabled = e.target.checked; run('gameplayWindow', () => call('gameplayWindow', enabled)); }} />
+    </label>
   </div>;
 }
 

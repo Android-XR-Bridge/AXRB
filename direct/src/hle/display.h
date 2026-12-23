@@ -106,6 +106,19 @@ struct Question;
 void display_ask(int64_t id, const Question& question);
 void display_ask_no_more(int64_t id);
 
+// --- the headset's picture (any thread) -------------------------------------------------
+
+// A window of kind none's that shows what the headset does, for those who
+// watch: opened with the first frame, and closing it ends the app. macOS only.
+struct GameplayFrame {
+    void* surface = nullptr;  // IOSurfaceRef; retained as long as needed
+    bool rgba = false;        // R first, instead of B
+    bool linear = false;      // 16-bit float, linear light; otherwise 8 bits, sRGB-encoded
+    int x = 0, y = 0, width = 0, height = 0;
+};
+// Never waits: a frame that comes while the last is on its way is left out.
+void display_gameplay(const GameplayFrame& frame, const std::string& title);
+
 // --- surfaces (any thread) ----------------------------------------------------------
 
 // `surface` is android.view.Surface.mNativeObject. A surface without a

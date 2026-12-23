@@ -20,9 +20,11 @@
 #include "meta_extensions.h"
 #include "mixed_reality.h"
 #include "rincast/runtime.h"
+#include "rincast_axrb_bridge.h"
 #include "xr_api.h"
 #include "xr_frame.h"
 
+#include "../display.h"
 #include "../hle.h"
 #include "../libgles.h"
 
@@ -118,6 +120,8 @@ bool emulated() {
     return (g_emulated.load(std::memory_order_relaxed) & bit) != 0;
 }
 
+std::mutex g_app_name_lock;
+std::string g_app_name;  // of the newest instance
 bool g_own_runtime = false;  // rincast/runtime.h, not the PC's; set by load_loader()
 
 bool load_loader() {
@@ -134,6 +138,20 @@ bool load_loader() {
         if (own) {
             g_own_runtime = true;
             rincast::use_vulkan(reinterpret_cast<PFN_vkGetInstanceProcAddr>(vulkan_host_get_instance_proc_addr()));
+#ifdef __APPLE__
+            // AXRB_XR_GAMEPLAY_WINDOW=0: no window with the headset's picture.
+            const char* window = std::getenv("AXRB_XR_GAMEPLAY_WINDOW");
+            if ((!window || std::strcmp(window, "0") != 0) && display_info().kind == DisplayKind::kNone)
+                rincast::set_mirror([](const rincast::MirrorFrame& f) {
+                    std::string title;
+                    {
+                        std::lock_guard<std::mutex> held(g_app_name_lock);
+                        title = g_app_name;
+                    }
+                    display_gameplay({f.surface.get(), f.format == RCAX_FORMAT_RGBA8_UNORM, f.format == RCAX_FORMAT_RGBA16_FLOAT, f.x, f.y,
+                                      static_cast<int>(f.width), static_cast<int>(f.height)}, title);
+                });
+#endif
             g_host_gipa = rincast::xr_entry();
             return;
         }
@@ -512,6 +530,10 @@ uint64_t CreateInstance(const uint64_t* a) {
     }
     LOGI("xr", "xrCreateInstance(%s, %u extensions) = %d", info->applicationInfo.applicationName, ci.enabledExtensionCount, r);
     if (XR_SUCCEEDED(r)) {
+        {
+            std::lock_guard<std::mutex> held(g_app_name_lock);
+            g_app_name = info->applicationInfo.applicationName;
+        }
         std::lock_guard<std::mutex> held(g_lock);
         const uint64_t answers = xrmeta::answered_by_host([&](const char* extension) {
             return std::any_of(names.begin(), names.end(), [&](const char* n) { return std::strcmp(n, extension) == 0; });

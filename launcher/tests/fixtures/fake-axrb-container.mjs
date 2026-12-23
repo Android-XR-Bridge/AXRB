@@ -19,7 +19,7 @@ for (let i = 0; i < given.length; i++) {
 }
 root = options.root;
 const [command, what] = words;
-const record = { args: given, env: { RINCAST_BRIDGE_SOCKET: process.env.RINCAST_BRIDGE_SOCKET, AXRB_ANGLE_DIR: process.env.AXRB_ANGLE_DIR, ANDROID_HOME: process.env.ANDROID_HOME } };
+const record = { args: given, env: { RINCAST_BRIDGE_SOCKET: process.env.RINCAST_BRIDGE_SOCKET, AXRB_ANGLE_DIR: process.env.AXRB_ANGLE_DIR, ANDROID_HOME: process.env.ANDROID_HOME, AXRB_XR_GAMEPLAY_WINDOW: process.env.AXRB_XR_GAMEPLAY_WINDOW } };
 if (options.obb) record.obb = fs.readdirSync(options.obb, { recursive: true }).sort().map(name => [name, fs.statSync(path.join(options.obb, name)).isFile() ? fs.readFileSync(path.join(options.obb, name), 'utf8') : null]);
 fs.appendFileSync(process.env.FAKE_LOG, `${JSON.stringify(record)}\n`);
 const fail = text => { console.error(`axrb-container: ${text}`); process.exit(1); };

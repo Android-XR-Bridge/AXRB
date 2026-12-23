@@ -9,6 +9,7 @@
 
 #include "client.h"
 #include "frame_plan.h"
+#include "runtime.h"
 #include "surfaces.h"
 #include "vulkan.h"
 
@@ -73,6 +74,8 @@ public:
     // Carries out the plan of a frame; FRAME_SUBMIT is sent when the GPU has
     // done it. `frame` has everything but the eyes. `chains`: those the plan names.
     void present(const Plan& plan, const RcaxFrameSubmit& frame, const RcaxConfig& config, std::vector<std::shared_ptr<Chain>> chains);
+    // Gets each frame's left eye (runtime.h). Before the first frame.
+    void set_mirror(std::function<void(const MirrorFrame&)> mirror) { mirror_ = std::move(mirror); }
     // Until the GPU has at most `frames` of them to do; false after the timeout.
     bool wait_behind(size_t frames, std::chrono::nanoseconds timeout);
 
@@ -103,6 +106,7 @@ private:
         std::vector<std::shared_ptr<void>> holds;
         bool has_frame = false;
         RcaxFrameSubmit frame{};
+        MirrorFrame mirror;
         std::vector<Client::ImageName> taken;
         // The probe's texels.
         VkBuffer buffer = VK_NULL_HANDLE;
@@ -138,6 +142,7 @@ private:
     std::vector<int64_t> formats_;
     std::vector<std::pair<float, float>> points_;  // AXRB_RINCAST_PROBE
     std::string last_probe_;
+    std::function<void(const MirrorFrame&)> mirror_;
 
     std::mutex said_lock_;
     std::set<std::string> said_;

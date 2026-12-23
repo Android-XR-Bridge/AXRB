@@ -975,6 +975,12 @@ handler('fpsHud', async enabled => {
   state.data.settings.fpsHud = enabled;
   await persist();
 });
+// macOS: the window that shows a VR game's picture on the Mac, from the next Play on.
+handler('gameplayWindow', async enabled => {
+  if (typeof enabled !== 'boolean') throw new Error('Invalid gameplay window setting.');
+  state.data.settings.gameplayWindow = enabled;
+  await persist();
+});
 handler('settings', async values => {
   const allowed = ['sdk', 'avd', 'port', 'memoryMB', 'cpuCores', 'textureMode', 'downloadDir', 'ovrportCli', 'diagnosticsEndpoint', 'precomposeProjectionLayers', 'directTranslator', 'directGles'];
   if (!values || typeof values !== 'object') throw new Error('Invalid settings.');

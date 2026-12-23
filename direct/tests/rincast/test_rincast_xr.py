@@ -60,7 +60,7 @@ class RinCast(unittest.TestCase):
                                      "--until-bye", "--seconds", str(limit + 40), *server], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             try:
                 environment = {k: v for k, v in os.environ.items() if not k.startswith(("AXRB_", "XR_"))}
-                environment.update({"AXRB_XR_BACKEND": "rincast", "RINCAST_BRIDGE_SOCKET": str(path),
+                environment.update({"AXRB_XR_BACKEND": "rincast", "AXRB_XR_GAMEPLAY_WINDOW": "0", "RINCAST_BRIDGE_SOCKET": str(path),
                                     "AXRB_RINCAST_PROBE": " ".join(f"{x},{y}" for x, y in points)}, **env)
                 run = test_container.Run(app, script, label=label, env=environment, size=None, limit=limit)
                 said = fake.communicate(timeout=20)[0].decode("utf-8", "replace")
@@ -155,7 +155,7 @@ class RinCast(unittest.TestCase):
         test_container.OPTIONS.build, test_container.OPTIONS.work, test_container.OPTIONS.apps = OPTIONS.build, OPTIONS.work, OPTIONS.apps
         test_container.OPTIONS.display = "none"
         env = {k: v for k, v in os.environ.items() if not k.startswith(("AXRB_", "XR_"))}
-        env.update({"AXRB_XR_BACKEND": "rincast", "RINCAST_BRIDGE_SOCKET": str(OPTIONS.work / "nobody"), "AXRB_RINCAST_WAIT": "1"})
+        env.update({"AXRB_XR_BACKEND": "rincast", "AXRB_XR_GAMEPLAY_WINDOW": "0", "RINCAST_BRIDGE_SOCKET": str(OPTIONS.work / "nobody"), "AXRB_RINCAST_WAIT": "1"})
         run = test_container.Run("layers", "wait 3000", label="layers-alone", env=env, size=None, limit=10)
         self.assertIn("RinCast is not there", run.log, run.log[-3000:])
         self.assertTrue(any("xrGetSystem" in f and "= -35 " in f for f in run.results.get("failed", [])), run.results)

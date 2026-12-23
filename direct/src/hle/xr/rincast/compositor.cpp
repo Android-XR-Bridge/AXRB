@@ -343,11 +343,13 @@ void Compositor::present(const Plan& plan, const RcaxFrameSubmit& frame, const R
                         to_rcax(plan.eyes[eye].fov)};
         if (std::find(names.begin(), names.end(), name) == names.end()) names.push_back(name);
     };
+    std::shared_ptr<void> mirrored;  // the left eye's
     if (plan.kind == Plan::Kind::Direct) {
         for (int eye = 0; eye < 2; ++eye) {
             const Chain& chain = chain_of(plan.eyes[eye].chain);
             put_eye(eye, {chain.id, static_cast<uint32_t>(chain.current)}, plan.eyes[eye].rect);
             images[eye] = chain.images[chain.current].shared.image;
+            if (eye == 0) mirrored = chain.images[chain.current].shared.surface;
             format = chain.bits;
         }
     } else {
@@ -365,6 +367,7 @@ void Compositor::present(const Plan& plan, const RcaxFrameSubmit& frame, const R
         for (int eye = 0; eye < 2; ++eye) {
             put_eye(eye, {ring->id, slot}, {{static_cast<int32_t>(plan.width) * eye, 0}, {static_cast<int32_t>(plan.width), static_cast<int32_t>(plan.height)}});
             images[eye] = ring->images[slot].shared.image;
+            mirrored = ring->images[slot].shared.surface;
         }
     }
 
@@ -388,6 +391,12 @@ void Compositor::present(const Plan& plan, const RcaxFrameSubmit& frame, const R
     }
     work->has_frame = true;
     work->frame = out;
+    work->mirror = {};
+    if (mirror_ && mirrored) {
+        const XrRect2Di rect = plan.eyes[0].rect;
+        if (ring) work->mirror = {std::move(mirrored), format, 0, 0, plan.width, plan.height};
+        else work->mirror = {std::move(mirrored), format, rect.offset.x, rect.offset.y, static_cast<uint32_t>(rect.extent.width), static_cast<uint32_t>(rect.extent.height)};
+    }
     work->taken = names;
     for (auto& chain : chains) work->holds.push_back(std::move(chain));
     if (ring) work->holds.push_back(ring);
@@ -565,11 +574,13 @@ void Compositor::wait_for_gpu() {
         if (work->has_frame && r == VK_SUCCESS) {
             work->frame.submit_time_ns = now_ns();
             client_.submit(work->frame);
+            if (work->mirror.surface) mirror_(work->mirror);
             if (work->probe_format) read_probe(*work);
         } else if (work->has_frame) {
             once("the Vulkan device is lost (" + std::to_string(r) + ")");
             for (const Client::ImageName& name : work->taken) client_.give_back(name);
         }
+        work->mirror = {};
         work->holds.clear();  // may free a swapchain
         work->taken.clear();
         held.lock();

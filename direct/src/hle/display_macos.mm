@@ -23,6 +23,7 @@
 #include "../window.h"
 
 #import <AppKit/AppKit.h>
+#import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 
@@ -88,6 +89,12 @@ std::atomic<bool> g_capture{false};
 @interface AXRBKeyboardView : AXRBInputView
 @end
 
+// The headset's picture (display_gameplay). It fills the window; what does not
+// fit its shape is cut off evenly.
+@interface AXRBGameplayView : NSView
+@property(nonatomic, strong) CAMetalLayer* metal;
+@end
+
 @interface AXRBWindowDelegate : NSObject <NSWindowDelegate>
 @end
 
@@ -118,6 +125,24 @@ struct Desktop {
     char16_t high_surrogate = 0;
     int repeats = 0;
 };
+
+// The window of display_gameplay. `queue` draws, one frame at a time.
+struct Gameplay {
+    std::atomic<bool> visible{true};  // on a screen, as far as macOS says
+    std::atomic<bool> busy{false};
+    NSWindow* window = nil;           // the main thread's
+    dispatch_queue_t queue = dispatch_queue_create("AXRB gameplay window", DISPATCH_QUEUE_SERIAL);
+    // The queue's:
+    bool failed = false;
+    CAMetalLayer* layer = nil;
+    id<MTLCommandQueue> commands = nil;
+    id<MTLRenderPipelineState> pipeline = nil;
+};
+
+Gameplay& gameplay() {
+    static Gameplay* g = new Gameplay();
+    return *g;
+}
 
 Desktop& desktop() {
     static Desktop* d = new Desktop();
@@ -605,7 +630,32 @@ using namespace axrb::hle;
 }
 @end
 
+@implementation AXRBGameplayView
+- (void)fit {
+    const NSSize size = [self convertSizeToBacking:self.bounds.size];
+    if (size.width < 1 || size.height < 1) return;
+    self.metal.contentsScale = self.window ? self.window.backingScaleFactor : 1;
+    self.metal.drawableSize = size;
+}
+- (void)setFrameSize:(NSSize)size {
+    [super setFrameSize:size];
+    [self fit];
+}
+- (void)viewDidChangeBackingProperties {
+    [super viewDidChangeBackingProperties];
+    [self fit];
+}
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    [self fit];
+}
+@end
+
 @implementation AXRBWindowDelegate
+- (void)windowDidChangeOcclusionState:(NSNotification*)notification {
+    if (NSWindow* window = notification.object; window == gameplay().window)
+        gameplay().visible = (window.occlusionState & NSWindowOcclusionStateVisible) != 0;
+}
 - (BOOL)windowShouldClose:(NSWindow*)window {
     Desktop& d = desktop();
     if (window == d.keyboard) {  // no text after all; the app hides the keyboard
@@ -730,6 +780,129 @@ void display_wait_for_thread(os::Thread thread) {
         }
     }
     [NSProcessInfo.processInfo endActivity:activity];
+}
+
+// --- the headset's picture ----------------------------------------------------------------
+
+namespace {
+
+constexpr const char* kGameplayShader = R"(
+#include <metal_stdlib>
+using namespace metal;
+struct Corner { float4 position [[position]]; float2 at; };
+vertex Corner corner(uint id [[vertex_id]], constant float4& part [[buffer(0)]]) {
+    const float2 p = float2((id << 1) & 2, id & 2);  // one triangle over everything
+    return {float4(p.x * 2 - 1, 1 - p.y * 2, 0, 1), part.xy + p * part.zw};
+}
+fragment float4 picture(Corner in [[stage_in]], texture2d<float> from [[texture(0)]], constant bool& linear_light [[buffer(0)]]) {
+    constexpr sampler smooth(filter::linear, address::clamp_to_edge);
+    float3 c = saturate(from.sample(smooth, in.at).rgb);
+    if (linear_light) c = select(1.055 * pow(c, 1 / 2.4) - 0.055, c * 12.92, c <= 0.0031308);
+    return float4(c, 1);
+})";
+
+// On the gameplay queue. False: there will be no window.
+bool open_gameplay(const GameplayFrame& frame, const std::string& title) {
+    Gameplay& g = gameplay();
+    if (g.layer) return true;
+    if (g.failed || !desktop().has_application) return false;
+    g.failed = true;
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    NSError* error = nil;
+    id<MTLLibrary> library = [device newLibraryWithSource:@(kGameplayShader) options:nil error:&error];
+    if (library) {
+        MTLRenderPipelineDescriptor* d = [[MTLRenderPipelineDescriptor alloc] init];
+        d.vertexFunction = [library newFunctionWithName:@"corner"];
+        d.fragmentFunction = [library newFunctionWithName:@"picture"];
+        d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        g.pipeline = [device newRenderPipelineStateWithDescriptor:d error:&error];
+    }
+    g.commands = [device newCommandQueue];
+    if (!g.pipeline || !g.commands) {
+        LOGW("display", "no gameplay window: %s", error ? error.localizedDescription.UTF8String : "no Metal device");
+        return false;
+    }
+    on_main_thread([&] {
+        // 4:3, half the screen's height or so.
+        const NSRect room = NSScreen.mainScreen ? NSScreen.mainScreen.visibleFrame : NSMakeRect(0, 0, 1440, 900);
+        const CGFloat height = std::floor(std::min(room.size.height * 0.65, room.size.width * 0.65 * 3 / 4));
+        const NSSize size = NSMakeSize(std::floor(height * 4 / 3), height);
+        g.window = make_window(string_of(title.empty() ? "AXRB" : title), size,
+                               NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable);
+        g.window.contentMinSize = NSMakeSize(240, 180);
+        g.window.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
+        CAMetalLayer* layer = [CAMetalLayer layer];
+        layer.device = device;
+        layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        layer.colorspace = srgb();
+        layer.opaque = YES;
+        AXRBGameplayView* view = [[AXRBGameplayView alloc] initWithFrame:NSMakeRect(0, 0, size.width, size.height)];
+        view.metal = layer;
+        view.layer = layer;
+        view.wantsLayer = YES;
+        g.window.contentView = view;
+        become_regular();
+        [g.window orderFrontRegardless];  // the keys stay where they are
+        g.layer = layer;
+    });
+    g.failed = false;
+    LOGI("display", "gameplay window: the left eye, %dx%d", frame.width, frame.height);
+    return true;
+}
+
+void draw_gameplay(const GameplayFrame& frame, const std::string& title) {
+    Gameplay& g = gameplay();
+    if (!open_gameplay(frame, title)) return;
+    IOSurfaceRef surface = static_cast<IOSurfaceRef>(frame.surface);
+    const size_t width = IOSurfaceGetWidth(surface), height = IOSurfaceGetHeight(surface);
+    MTLTextureDescriptor* d = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:frame.linear ? MTLPixelFormatRGBA16Float : frame.rgba ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatBGRA8Unorm
+                                     width:width
+                                    height:height
+                                 mipmapped:NO];
+    d.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> from = [g.layer.device newTextureWithDescriptor:d iosurface:surface plane:0];
+    id<CAMetalDrawable> drawable = from ? [g.layer nextDrawable] : nil;
+    if (!drawable) return;
+    // The middle of the eye's picture, in the window's shape.
+    const float shape = static_cast<float>(drawable.texture.width) / static_cast<float>(drawable.texture.height);
+    float w = static_cast<float>(frame.width), h = static_cast<float>(frame.height);
+    if (w > h * shape) w = h * shape;
+    else h = w / shape;
+    const float part[4] = {(static_cast<float>(frame.x) + (static_cast<float>(frame.width) - w) / 2) / static_cast<float>(width),
+                           (static_cast<float>(frame.y) + (static_cast<float>(frame.height) - h) / 2) / static_cast<float>(height),
+                           w / static_cast<float>(width), h / static_cast<float>(height)};
+    MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = drawable.texture;
+    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandBuffer> commands = [g.commands commandBuffer];
+    id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+    [encoder setRenderPipelineState:g.pipeline];
+    [encoder setVertexBytes:part length:sizeof part atIndex:0];
+    [encoder setFragmentTexture:from atIndex:0];
+    [encoder setFragmentBytes:&frame.linear length:sizeof frame.linear atIndex:0];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [encoder endEncoding];
+    [commands presentDrawable:drawable];
+    [commands commit];
+}
+
+}  // namespace
+
+void display_gameplay(const GameplayFrame& frame, const std::string& title) {
+    Gameplay& g = gameplay();
+    if (!frame.surface || !g.visible || g.busy.exchange(true)) return;
+    CFRetain(frame.surface);
+    const GameplayFrame f = frame;
+    const std::string name = title;
+    dispatch_async(g.queue, ^{
+        @autoreleasepool {
+            draw_gameplay(f, name);
+        }
+        CFRelease(f.surface);
+        gameplay().busy = false;
+    });
 }
 
 // --- the app's window --------------------------------------------------------------------

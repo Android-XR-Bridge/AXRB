@@ -14,6 +14,10 @@
 
 #include <openxr/openxr.h>
 
+#include <cstdint>
+#include <functional>
+#include <memory>
+
 namespace axrb::hle::rincast {
 
 // The runtime's only entrance.
@@ -28,5 +32,17 @@ void use_vulkan(PFN_vkGetInstanceProcAddr gipa);
 // owns it. Null: it has none, as it is not one the server can be given, or
 // this is not macOS.
 void* iosurface_of(XrSwapchain swapchain, uint32_t index);
+
+// The left eye of a frame the GPU has finished, as the server gets it: an
+// IOSurfaceRef with a RcaxPixelFormat and the eye's rectangle in it.
+struct MirrorFrame {
+    std::shared_ptr<void> surface;
+    uint32_t format = 0;
+    int32_t x = 0, y = 0;
+    uint32_t width = 0, height = 0;
+};
+// Called for every frame, on the thread that tells the server of it: must not
+// wait. Once, before the first session.
+void set_mirror(std::function<void(const MirrorFrame&)> mirror);
 
 }  // namespace axrb::hle::rincast
