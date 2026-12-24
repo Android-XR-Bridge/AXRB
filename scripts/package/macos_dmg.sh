@@ -49,8 +49,8 @@ if [ "${AXRB_SKIP_NATIVE:-}" != 1 ]; then
   echo "== Third-party sources"
   "$root/scripts/build/direct_deps.sh"
   echo "== HLE runtime"
-  cmake --preset macos -S "$root/direct"
-  cmake --build --preset macos -j"$jobs"
+  # The presets are those of direct/; the repository root has others.
+  (cd "$root/direct" && cmake --preset macos && cmake --build --preset macos -j"$jobs")
   echo "== Framework"
   python3 "$root/direct/framework/build.py" --out "$root/build/macos/framework" --jdk "$JAVA_HOME"
 fi
@@ -77,6 +77,9 @@ if [ -z "$molten_dylib" ]; then
   if [ ! -f "$archive" ]; then
     curl -fL --retry 4 -o "$archive" "https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-macos.tar"
   fi
+  # It goes into the app: only the release this script was made for.
+  echo "f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e  $archive" | shasum -a 256 -c - \
+    || { rm -f "$archive"; fail "MoltenVK-macos.tar has another SHA-256"; }
   rm -rf "$molten_dir"
   mkdir -p "$molten_dir"
   tar -xf "$archive" -C "$molten_dir"

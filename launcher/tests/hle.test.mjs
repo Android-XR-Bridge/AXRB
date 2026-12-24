@@ -49,15 +49,15 @@ test('platform: macOS is the hle backend, Windows and Linux keep theirs', () => 
 
 test('resources follow the build, a packaged app and the variables', () => {
   const source = hleResources({ root: '/src/AXRB', env: {}, home: '/Users/a' });
-  assert.equal(source.container, '/src/AXRB/build/macos/bin/axrb-container');
-  assert.equal(source.runtime, '/src/AXRB/build/macos/bin/axrb-hle');
-  assert.equal(source.containers, '/Users/a/Library/Application Support/AXRB/containers');
-  assert.equal(source.sdk, '/Users/a/Library/Android/sdk');
+  assert.equal(source.container, path.normalize('/src/AXRB/build/macos/bin/axrb-container'));
+  assert.equal(source.runtime, path.normalize('/src/AXRB/build/macos/bin/axrb-hle'));
+  assert.equal(source.containers, path.normalize('/Users/a/Library/Application Support/AXRB/containers'));
+  assert.equal(source.sdk, path.normalize('/Users/a/Library/Android/sdk'));
   assert.equal(source.socket, '/tmp/rincast-axrb-bridge.sock');
   const packaged = hleResources({ packaged: true, resourcesPath: '/App/Resources', env: { AXRB_CONTAINERS: '/c', ANDROID_HOME: '/sdk', RINCAST_BRIDGE_SOCKET: '/tmp/x.sock' } });
-  assert.equal(packaged.container, '/App/Resources/hle/bin/axrb-container');
+  assert.equal(packaged.container, path.normalize('/App/Resources/hle/bin/axrb-container'));
   assert.deepEqual([packaged.containers, packaged.sdk, packaged.socket], ['/c', '/sdk', '/tmp/x.sock']);
-  assert.equal(hleResources({ root: '/r', env: { AXRB_HLE_BIN: '/b' } }).container, '/b/axrb-container');
+  assert.equal(hleResources({ root: '/r', env: { AXRB_HLE_BIN: '/b' } }).container, path.normalize('/b/axrb-container'));
 });
 
 test('expansion files go to --obb, app storage files are seeded, foreign paths are refused', () => {

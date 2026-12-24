@@ -349,7 +349,7 @@ test('platform helpers keep Windows defaults and use XDG paths on Linux', async 
   // macOS is its own host (the HLE runtime); every other platform stays Windows.
   assert.equal(hostKind('win32'), 'windows'); assert.equal(hostKind('linux'), 'linux'); assert.equal(hostKind('darwin'), 'macos'); assert.equal(hostKind('freebsd'), 'windows');
   assert.equal(pythonCommand('win32'), 'python'); assert.equal(pythonCommand('linux'), 'python3'); assert.equal(pythonCommand('darwin'), 'python3');
-  assert.equal(localDataDirectory('darwin', {}, '/Users/a'), '/Users/a/Library/Application Support');
+  assert.equal(localDataDirectory('darwin', {}, '/Users/a'), path.normalize('/Users/a/Library/Application Support'));
   assert.equal(localDataDirectory('win32', { LOCALAPPDATA: 'C:\\Users\\a\\AppData\\Local' }), 'C:\\Users\\a\\AppData\\Local');
   assert.equal(localDataDirectory('linux', { XDG_DATA_HOME: '/data/home' }, '/home/a'), '/data/home');
   assert.equal(localDataDirectory('linux', { XDG_DATA_HOME: 'relative' }, '/home/a'), path.join('/home/a', '.local/share'));

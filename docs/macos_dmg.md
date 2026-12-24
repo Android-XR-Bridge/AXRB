@@ -37,7 +37,7 @@ The DMG is `out/releases/macos/AXRB-Emulatorless-<version>-mac-<arch>.dmg`.
 The script ad-hoc signs the app (`codesign -s -`). There is no Developer ID
 and the DMG is not notarised.
 
-GitHub Actions builds the same DMG on `macos-14` (`.github/workflows/macos-dmg.yml`).
+GitHub Actions builds the same DMG on `macos-26` (`.github/workflows/macos-dmg.yml`).
 
 ## First open (Gatekeeper)
 
