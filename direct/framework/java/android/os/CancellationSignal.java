@@ -7,6 +7,7 @@ public final class CancellationSignal {
 
     private boolean mCanceled;
     private OnCancelListener mListener;
+    private Thread mCanceling;  // The thread that runs the listener.
 
     public CancellationSignal() {}
 
@@ -23,14 +24,32 @@ public final class CancellationSignal {
         synchronized (this) {
             if (mCanceled) return;
             mCanceled = true;
+            mCanceling = Thread.currentThread();
             l = mListener;
         }
-        if (l != null) l.onCancel();
+        try {
+            if (l != null) l.onCancel();
+        } finally {
+            synchronized (this) {
+                mCanceling = null;
+                notifyAll();
+            }
+        }
     }
 
+    /** Waits until the old listener has returned: what it cancels may be gone after this. */
     public void setOnCancelListener(OnCancelListener listener) {
         boolean fire;
         synchronized (this) {
+            boolean interrupted = false;
+            while (mCanceling != null && mCanceling != Thread.currentThread()) {
+                try {
+                    wait();
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+            if (interrupted) Thread.currentThread().interrupt();
             mListener = listener;
             fire = mCanceled && listener != null;
         }

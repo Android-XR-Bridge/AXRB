@@ -64,7 +64,7 @@ import org.json.JSONTokener;
 
 /** The parts of Android's Java API that are more than a call to nowhere. Each area reports "ok" or what went wrong. */
 public class MainActivity extends Activity {
-    private interface Test {
+    interface Test {
         void run() throws Exception;
     }
 
@@ -89,11 +89,11 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static void same(Object got, Object want) {
+    static void same(Object got, Object want) {
         if (got == null ? want != null : !got.equals(want)) throw new AssertionError("got <" + got + ">, want <" + want + ">");
     }
 
-    private static void fails(Class<? extends Throwable> how, Test test) {
+    static void fails(Class<? extends Throwable> how, Test test) {
         try {
             test.run();
         } catch (Throwable e) {
@@ -120,6 +120,13 @@ public class MainActivity extends Activity {
             test("sqlite_helper", this::helper);
             test("sqlite_threads", this::threads);
             test("sqlite_errors", this::errors);
+            final WalTest wal = new WalTest(this);
+            test("sqlite_wal", wal::readDuringTransaction);
+            test("sqlite_wal_connections", wal::connections);
+            test("sqlite_wal_schema", wal::schema);
+            test("sqlite_wal_cancel", wal::cancel);
+            test("sqlite_wal_modes", wal::modes);
+            test("sqlite_wal_stress", wal::stress);
             test("os_files", this::files);
             test("os_sockets", this::sockets);
             test("text", this::text);
