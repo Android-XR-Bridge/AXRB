@@ -204,6 +204,7 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual(r["typed"], ["Hello 1"])
         self.assertEqual(r["checked"], ["true"])
         self.assertIn("true", r["scrolled"])
+        self.assertEqual((r["text_lines"], r["text_typing"], r["text_strips"]), (["ok"], ["ok"], ["ok"]))
         self.assertEqual(r["jnigraphics"], ["4:ff112233"])
         self.assertEqual(r["native"], ["ok"])
         self.assertEqual((r["looper"], r["frames"]), (["ping"], ["ok"]))

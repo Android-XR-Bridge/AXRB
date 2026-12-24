@@ -77,6 +77,9 @@ public class MainActivity extends Activity {
         final ScrollView scroll = findViewById(R.id.scroll);
         scroll.setOnScrollChangeListener((v, x, y, ox, oy) -> Report.result("scrolled", y > 0));
 
+        Report.result("text_lines", TextLayout.lines(this));
+        Report.result("text_typing", TextLayout.typing(this));
+        Report.result("text_strips", TextLayout.strips(this));
         Bitmap bitmap = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888);
         Report.result("jnigraphics", fillBitmap(bitmap, 0xff112233) + ":" + Integer.toHexString(bitmap.getPixel(3, 3)));
         Report.result("native", selfTest(getFilesDir().getAbsolutePath()));
