@@ -342,7 +342,7 @@ class ContainerTest(unittest.TestCase):
             colours(last, *((yellow, others) if yuv else (rgb[1], rgb[2])))
         self.assertEqual((r["hardware_buffer_35"], r["hardware_buffer_1"], r["ndk_buffer"]), (["320x240"],) * 3)
         self.assertEqual(r["texture_updates"], ["true/true/0"])
-        self.assertEqual(r["ndk_async"], ["90/1/0"])
+        self.assertEqual((r["ndk_async"], r["ndk_threads_ended"]), (["90/1/0"], ["2"]))
         self.assertEqual(r["metadata"], ["320 3000 yes"])
         before, after, size = r["frames"][0].split()
         colours(before, rgb[0], [])
@@ -372,6 +372,19 @@ class ContainerTest(unittest.TestCase):
         areas = ("json sqlite sqlite_helper sqlite_threads sqlite_errors os_files os_sockets text services broadcasts managers package web plugin").split()
         self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
         self.assertEqual((run.results["recreated"], run.results["retained"]), (["yes"], ["object"]))
+
+    def test_java_threads_that_end(self):
+        run = Run("threads", "wait 50000", limit=60)
+        self.finished(run)
+        r = run.results
+        self.assertNotIn("error", r)
+        self.assertEqual(r["one_by_one"], ["600 keys, 600 locals, 0 wrong, 0 more threads"])
+        self.assertEqual(r["exception"], ["20 keys, 20 locals, 0 wrong, 20 caught, 0 more threads"])
+        self.assertEqual(r["attached"], ["1 keys, 1 locals, 0 wrong, 20 calls, 0 more threads"])
+        self.assertEqual(r["join"], ["EINVAL"])
+        self.assertEqual(r["looper"], ["10 pipes, 0 more threads"])
+        self.assertEqual(r["pool"], ["ok, 0 more threads, signalled"])
+        self.assertEqual(r["done"], ["0 wrong"])
 
     def test_hardware_buffers_in_vulkan(self):
         run = Run("buffers", "wait 15000", limit=20)

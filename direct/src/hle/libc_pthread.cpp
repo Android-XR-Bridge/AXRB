@@ -39,6 +39,7 @@ struct ThreadInfo {
     uint64_t retval = 0;
     uint64_t stack_base = 0, stack_size = 0, guard_size = 0;
     bool own_stack = false;
+    bool adopted = false;  // a host thread's (adopt_current_thread), not of pthread_create
     uint64_t area = 0;  // TLS area mapping
     uint64_t start_routine = 0, start_arg = 0;
     std::vector<std::pair<uint64_t, uint64_t>> thread_atexit;  // (dtor, obj)
@@ -761,6 +762,22 @@ void release_thread(ThreadInfo* info) {
     delete info;
 }
 
+// The end of a guest thread, on its host thread, after its last guest code. The
+// record stays: whoever holds it may still ask for the result.
+void end_thread(GuestThread& t, ThreadInfo& info) {
+    tls_thread_exited(t.tpidr);
+    {
+        // Others reach the thread through its pthread_t only under this lock.
+        std::lock_guard<std::mutex> held(process().threads_lock);
+        info.thread = nullptr;
+    }
+    finish_thread(t);
+    detach_cpu(t);
+    if (t.host_thread) os::thread_close(t.host_thread);
+    t.host_thread = nullptr;
+    delete &t;
+}
+
 void thread_main(void* param) {
     auto* info = static_cast<ThreadInfo*>(param);
     GuestThread& t = *info->thread;
@@ -777,17 +794,7 @@ void thread_main(void* param) {
         run_guest(t, false);
     } catch (const ThreadExit&) {
     }
-    tls_thread_exited(t.tpidr);
-    {
-        // Others reach the thread through its pthread_t only under this lock.
-        std::lock_guard<std::mutex> held(process().threads_lock);
-        info->thread = nullptr;
-    }
-    finish_thread(t);
-    detach_cpu(t);
-    if (t.host_thread) os::thread_close(t.host_thread);
-    t.host_thread = nullptr;
-    delete &t;
+    end_thread(t, *info);
     // The record belongs to the joiner or the detacher from here on, unless
     // the thread was detached before: they may release it at once, so the
     // thread signals through its own handle.
@@ -1038,10 +1045,25 @@ GuestThread* adopt_current_thread() {
                                                nullptr, 0, "[anon:java thread stack]");
     if (stack < 0) fatal("cannot map a stack for a Java thread");
     init_main_thread(*t, static_cast<uint64_t>(stack), kStack);
+    ThreadInfo* info = thread_info(*t);
+    info->own_stack = info->adopted = true;
+    info->lifecycle.store(kDetached);  // as Android's Java threads: nobody can join them
     CpuContext context{};
     context.sp = static_cast<uint64_t>(stack) + kStack - 64;
     load_context(*t, context);
     return t;
+}
+
+void release_adopted_thread() {
+    GuestThread* t = current_thread();
+    ThreadInfo* info = t ? thread_info(*t) : nullptr;
+    if (!info || !info->adopted || t->call_depth) return;
+    try {
+        run_thread_exit(*t, *info);
+    } catch (const ThreadExit&) {  // pthread_exit in a destructor
+    }
+    end_thread(*t, *info);
+    release_thread(info);
 }
 
 void register_libc_pthread(HostLibrary& lib) {

@@ -193,8 +193,9 @@ the pixels of their screenshots: views, dialogs and a second activity; a
 `SurfaceView`; native code with files, sockets and threads; `NativeActivity`
 with software, Vulkan and OpenGL ES; Java-only OpenGL ES; video and audio;
 hardware buffers; databases, services, broadcasts, system calls and DEX loaded
-at run time; both profiles; saved data; an app for another processor; and `axrb-container` from install to
-uninstall. The tests of Vulkan and OpenGL ES measure frame rates and fail while
+at run time; hundreds of Java threads that call native code and end; both
+profiles; saved data; an app for another processor; and `axrb-container` from
+install to uninstall. The tests of Vulkan and OpenGL ES measure frame rates and fail while
 the monitor sleeps: Windows then composes about 4 frames a second.
 
 The XR side is checked with `direct/tests/xr/test_xr.py` and, for whole games,

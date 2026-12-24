@@ -431,7 +431,11 @@ void deliver_events(NdkCodec* c) {
 int AMediaCodec_start_(NdkCodec* c) {
     if (!c) return kInvalidObject;
     if (!c->session->start()) return kInvalidOperation;
-    if (c->callbacks.input && !c->events.joinable()) c->events = std::thread([c] { deliver_events(c); });
+    if (c->callbacks.input && !c->events.joinable())
+        c->events = std::thread([c] {
+            deliver_events(c);
+            libc::release_adopted_thread();
+        });
     return kOk;
 }
 int AMediaCodec_stop_(NdkCodec* c) {
@@ -673,7 +677,11 @@ int AImageReader_setImageListener_(ImageReader* r, const ImageListener* listener
         std::unique_lock<std::mutex> held(r->lock);
         r->listener = listener ? *listener : ImageListener{};
         if (r->thread.get_id() != std::this_thread::get_id()) r->changed.wait(held, [&] { return !r->calling; });
-        if (listener && !r->thread.joinable()) r->thread = std::thread([r] { tell_images(r); });
+        if (listener && !r->thread.joinable())
+            r->thread = std::thread([r] {
+                tell_images(r);
+                libc::release_adopted_thread();
+            });
     }
     r->queue->set_listener([r] {
         std::lock_guard<std::mutex> held(r->lock);
