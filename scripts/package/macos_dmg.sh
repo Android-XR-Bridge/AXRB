@@ -30,6 +30,10 @@ dmg_name="AXRB-Emulatorless-${version}-mac-${builder_arch}.dmg"
 
 export ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
 export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+# The runtime needs NDK 29; ANDROID_NDK_HOME may name an older one, as on
+# GitHub's runners.
+ndk="$ANDROID_HOME/ndk/29.0.14206865"
+if [ -d "$ndk" ]; then export ANDROID_NDK_HOME="$ndk"; fi
 if [ -z "${JAVA_HOME:-}" ]; then
   if [ -x /usr/libexec/java_home ]; then
     JAVA_HOME="$(/usr/libexec/java_home -v 21 2>/dev/null || true)"
@@ -87,7 +91,9 @@ if [ -z "$molten_dylib" ]; then
 fi
 [ -f "$molten_dylib" ] || fail "libMoltenVK.dylib not found"
 mkdir -p "$root/out/deps/moltenvk"
-cp -f "$molten_dylib" "$root/out/deps/moltenvk/libMoltenVK.dylib"
+# On a second run it may be that copy already, which cp refuses.
+[ "$molten_dylib" -ef "$root/out/deps/moltenvk/libMoltenVK.dylib" ] ||
+  cp -f "$molten_dylib" "$root/out/deps/moltenvk/libMoltenVK.dylib"
 install_name_tool -id "@rpath/libMoltenVK.dylib" "$root/out/deps/moltenvk/libMoltenVK.dylib" 2>/dev/null || true
 
 echo "== Launcher"
