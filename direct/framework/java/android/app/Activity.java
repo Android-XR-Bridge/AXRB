@@ -243,6 +243,7 @@ public class Activity extends ContextThemeWrapper
         onPause();
         checkCalled("onPause");
         mResumed = false;
+        QueuedWork.waitToFinish();
     }
 
     final void performRestart() {
@@ -256,6 +257,7 @@ public class Activity extends ContextThemeWrapper
         onStop();
         checkCalled("onStop");
         mStopped = true;
+        QueuedWork.waitToFinish();
     }
 
     final void performDestroy() {

@@ -22,7 +22,9 @@ import subprocess
 import sys
 import time
 import unittest
+import xml.etree.ElementTree
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -373,6 +375,63 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
         self.assertEqual((run.results["recreated"], run.results["retained"]), (["yes"], ["object"]))
 
+    def test_preferences(self):
+        run = Run("prefs", "wait 30000", label="prefs-rules", options=["--env", "PREFS_TEST=rules"], limit=40)
+        self.finished(run)
+        self.assertNotIn("queued write failed", run.log)
+        areas = "thread commit threads listeners deleted sets errors".split()
+        self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
+
+    def applied(self, data, name="end"):
+        """The last of 300 apply() calls is in the file, and the file is whole."""
+        file = data / "data" / "data" / "axrb.test.prefs" / "shared_prefs" / f"{name}.xml"
+        entries = {e.get("name"): e.get("value") for e in xml.etree.ElementTree.parse(file).getroot()}
+        self.assertEqual((entries.get("counter"), len(entries)), ("299", 20001))
+        self.assertFalse(file.with_name(file.name + ".bak").exists())
+
+    def test_preferences_outlive_the_app(self):
+        """However it ends, right after apply()."""
+        ends = {"finish": 0, "steps": 0, "service": 0, "exit": 3, "exit_hook": 3, "exit_first": 3, "kill": 9, "crash": 1, "crash_thread": 10,
+                "end": 0, "limit": 0}
+        scripts = {"steps": "wait 100\nclose", "end": "wait 100\nclose"}  # as closing the window
+        convert("prefs")  # not in each thread
+
+        def session(end):
+            return Run("prefs", scripts.get(end, "wait 20000"), label=f"prefs-{end}", limit=3 if end == "limit" else 20,
+                       options=["--env", f"PREFS_TEST={'end' if end == 'limit' else end}"])
+        with ThreadPoolExecutor(4) as pool:
+            runs = dict(zip(ends, pool.map(session, ends), strict=True))
+        for end, run in runs.items():
+            with self.subTest(end):
+                self.assertEqual(run.code, ends[end], run.log[-3000:])
+                if end != "limit":
+                    self.assertNotIn("time limit", run.log)
+                for name in {"steps": ("paused", "stopped"), "service": ("started", "stopped")}.get(end, ("end",)):
+                    self.applied(run.dir / "data", name)
+        self.assertEqual([runs["steps"].results.get(name) for name in ("pause", "stop")], [["ok"]] * 2)
+        self.assertEqual([runs["service"].results.get(name) for name in ("service_start", "service_stop")], [["ok"]] * 2)
+
+    def test_preferences_survive_a_kill(self):
+        """The last changes may be lost then, but not the file."""
+        for count in range(4):
+            run = Run("prefs", "wait 20000", label="prefs-torn", options=["--env", "PREFS_TEST=torn"], fresh=count == 0)
+            self.assertEqual(run.code, 4, run.log[-3000:])
+            self.assertEqual(run.results.get("loaded"), ["ok"] if count else None)
+
+    def test_preferences_and_container_stop(self):
+        jdk = build_apps.find_jdk(OPTIONS.jdk)
+        root, name = OPTIONS.work / "store-prefs", "axrb.test.prefs"
+        shutil.rmtree(root, ignore_errors=True)
+        self.tool("install", build_app("prefs", jdk), "--display", OPTIONS.display, "--audio", "none", "--jdk", jdk, root=root)
+        self.tool("run", name, "--detach", "--jdk", jdk, "--", "--time-limit", 60, "--env", "PREFS_TEST=end", root=root)
+        log = root / name / "log.txt"
+        for _ in range(100):
+            if "RESULT ready=yes" in log.read_text(encoding="utf-8", errors="replace"):
+                break
+            time.sleep(0.1)
+        self.tool("stop", name, root=root)
+        self.applied(root / name / "data")
+
     def test_hardware_buffers_in_vulkan(self):
         run = Run("buffers", "wait 15000", limit=20)
         r = run.results
@@ -407,9 +466,9 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual(run.code, 8)
         self.assertIn("x86_64", run.log)
 
-    def tool(self, *arguments, code=0):
+    def tool(self, *arguments, code=0, root=None):
         """axrb-container with a store of its own."""
-        done = subprocess.run([str(program("axrb-container")), "--root", str(OPTIONS.work / "store"), *map(str, arguments)],
+        done = subprocess.run([str(program("axrb-container")), "--root", str(root or OPTIONS.work / "store"), *map(str, arguments)],
                               stdin=subprocess.DEVNULL, capture_output=True, timeout=90, encoding="utf-8")
         self.assertEqual(done.returncode, code, done.stdout[-1500:] + done.stderr[-1500:])
         return done.stdout + done.stderr

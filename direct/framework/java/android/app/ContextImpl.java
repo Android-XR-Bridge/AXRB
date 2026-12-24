@@ -142,11 +142,8 @@ final class ContextImpl extends Context {
     public boolean deleteSharedPreferences(String name) {
         synchronized (ContextImpl.class) {
             File prefs = getSharedPreferencesPath(name);
-            File backup = SharedPreferencesImpl.makeBackupFile(prefs);
             sSharedPrefs.remove(prefs.getPath());
-            prefs.delete();
-            backup.delete();
-            return !prefs.exists() && !backup.exists();
+            return SharedPreferencesImpl.delete(prefs);
         }
     }
 
