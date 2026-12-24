@@ -22,6 +22,7 @@ import subprocess
 import sys
 import time
 import unittest
+import zipfile
 import zlib
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -99,14 +100,18 @@ def convert(name):
     jdk = build_apps.find_jdk(OPTIONS.jdk)
     apk = build_app(name, jdk)
     jar, stamp = apk.with_suffix(".jar"), apk.with_suffix(".jar.stamp")
-    framework = OPTIONS.build / "framework"
-    converter = framework / "axrb-converter.jar"
-    key = f"{apk.with_suffix('.stamp').read_text()} {converter.stat().st_mtime_ns}"
+    key = f"{apk.with_suffix('.stamp').read_text()} {(OPTIONS.build / 'framework' / 'axrb-converter.jar').stat().st_mtime_ns}"
     if not jar.exists() or not stamp.exists() or stamp.read_text() != key:
-        subprocess.run([str(jdk / "bin" / f"java{build_apps.EXE}"), "-cp", os.pathsep.join([str(converter), str(framework / "lib" / "*")]),
-                        "com.axrb.converter.Main", str(apk), str(jar)], check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        run_converter(jdk, apk, jar).check_returncode()
         stamp.write_text(key)
     return apk, jar, jdk
+
+
+def run_converter(jdk, code, jar, *options, errors=None):
+    framework = OPTIONS.build / "framework"
+    return subprocess.run([str(jdk / "bin" / f"java{build_apps.EXE}"), *options, "-cp",
+                           os.pathsep.join([str(framework / "axrb-converter.jar"), str(framework / "lib" / "*")]), "com.axrb.converter.Main",
+                           str(code), str(jar)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors)
 
 
 class Run:
@@ -406,6 +411,44 @@ class ContainerTest(unittest.TestCase):
         run = Run("x86", "close")
         self.assertEqual(run.code, 8)
         self.assertIn("x86_64", run.log)
+
+    def test_converter(self):
+        jdk = build_apps.find_jdk(OPTIONS.jdk)
+        work = OPTIONS.work / "converter"
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True)
+        dexes = []
+        for app in ("views", "platform", "media", "glview", "x86"):  # x86 has the classes of views
+            with zipfile.ZipFile(build_app(app, jdk)) as apk:
+                dexes.append(apk.read("classes.dex"))
+
+        def apk(name, dexes):
+            with zipfile.ZipFile(work / name, "w") as out:
+                for i, dex in reversed(list(enumerate(dexes, 1))):
+                    out.writestr(f"classes{i if i > 1 else ''}.dex", dex)
+                for file in ("res/raw/text", "META-INF/MANIFEST.MF", "META-INF/services/a.Service", "a/b.properties"):
+                    out.writestr(file, file)
+            return work / name
+
+        jar, again = work / "app.jar", work / "again.jar"
+        app = apk("app.apk", dexes)
+        run_converter(jdk, app, jar, "-XX:ActiveProcessorCount=8").check_returncode()
+        run_converter(jdk, app, again, "-XX:ActiveProcessorCount=1").check_returncode()
+        good = jar.read_bytes()
+        self.assertEqual(good, again.read_bytes(), "the jar does not depend on the number of threads")
+        with zipfile.ZipFile(jar) as done:
+            names = done.namelist()
+            self.assertEqual(done.read("a/b.properties"), b"a/b.properties")
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual([n for n in names if not n.endswith(".class")], ["META-INF/services/a.Service", "a/b.properties"])
+        for expected in ("axrb/test/views/MainActivity.class", "axrb/test/platform/MainActivity.class"):
+            self.assertIn(expected, names)
+
+        # The jar that is there stays if the new one cannot be made.
+        for name, broken in (("cut.apk", dexes[1][:len(dexes[1]) // 2]), ("empty.apk", b""), ("noise.apk", b"dex\n035\0" + b"\xff" * 4096)):
+            self.assertNotEqual(run_converter(jdk, apk(name, [dexes[0], broken]), jar, errors=subprocess.DEVNULL).returncode, 0, name)
+            self.assertEqual(jar.read_bytes(), good, name)
+        self.assertEqual(sorted(p.name for p in work.iterdir()), ["again.jar", "app.apk", "app.jar", "cut.apk", "empty.apk", "noise.apk"])
 
     def tool(self, *arguments, code=0):
         """axrb-container with a store of its own."""
