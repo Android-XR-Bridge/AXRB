@@ -30,7 +30,8 @@ stream to the headset through RinCast's streamer on the same Mac. There is no
 emulator, no Android image and no ART direct mode, and APKs need no ovrport
 patch. Build the runtime first ([docs/macos_build.md](../docs/macos_build.md)),
 then `npm ci && npm start` here. The code is `core/hle.mjs`; its tests are
-`tests/hle.test.mjs`.
+`tests/hle.test.mjs`. A distributable app and DMG are built with
+`scripts/package/macos_dmg.sh` (`docs/macos_dmg.md`).
 
 # AXRB launcher
 

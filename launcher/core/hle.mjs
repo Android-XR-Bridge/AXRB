@@ -15,6 +15,7 @@ import { safeName } from './download.mjs';
 import { seedExternalStorage } from './direct.mjs';
 import { buildProfile } from './build-profile.mjs';
 import { pythonCommand } from './platform.mjs';
+import { findSupportAngle, findSupportJdk, installAngle, installTemurin, isolateDeps, jdkHome, readReceipt, writeReceipt } from './hle-deps.mjs';
 
 const QUICK_TIMEOUT = 60 * 1000;
 // install copies the APK and its expansion files, which can be gigabytes.
@@ -36,6 +37,7 @@ export function hleResources({ packaged = false, resourcesPath = '', root = '', 
     containers: env.AXRB_CONTAINERS || path.join(home, 'Library', 'Application Support', 'AXRB', 'containers'),
     sdk: env.ANDROID_HOME || env.ANDROID_SDK_ROOT || path.join(home, 'Library', 'Android', 'sdk'),
     socket: env.RINCAST_BRIDGE_SOCKET || RINCAST_SOCKET,
+    bundledJdk: packaged ? path.join(resourcesPath, 'hle', 'jdk') : path.join(root, 'out', 'deps', 'temurin'),
   };
 }
 
@@ -44,9 +46,17 @@ const firstFile = async files => { for (const file of files) if (file && await i
 
 // The runtime's own search orders (docs/macos_build.md), so setup reports what
 // the runtime will find rather than guessing.
-export async function findJdk({ env = process.env, home = os.homedir(), roots } = {}) {
-  const usable = async directory => directory && await isFile(path.join(directory, 'lib', 'server', 'libjvm.dylib')) && await isFile(path.join(directory, 'bin', 'java'));
-  for (const name of ['AXRB_JDK', 'JAVA_HOME']) if (await usable(env[name])) return env[name];
+export async function findJdk({ env = process.env, home = os.homedir(), roots, extras = [] } = {}) {
+  const usable = async directory => Boolean(await jdkHome(directory));
+  for (const name of ['AXRB_JDK', 'JAVA_HOME']) {
+    const found = await jdkHome(env[name]);
+    if (found) return found;
+  }
+  for (const extra of extras) {
+    const found = await jdkHome(extra);
+    if (found) return found;
+  }
+  if (isolateDeps(env)) return '';
   for (const [parent, below] of roots ?? [['/Library/Java/JavaVirtualMachines', 'Contents/Home'], [path.join(home, 'Library/Java/JavaVirtualMachines'), 'Contents/Home'],
     ['/opt/homebrew/opt', 'libexec/openjdk.jdk/Contents/Home'], ['/usr/local/opt', 'libexec/openjdk.jdk/Contents/Home']]) {
     const entries = (await fs.readdir(parent).catch(() => [])).filter(name => name.includes('21')).sort().reverse();
@@ -54,12 +64,19 @@ export async function findJdk({ env = process.env, home = os.homedir(), roots } 
   }
   return '';
 }
-export function findVulkan({ bin, sdk, env = process.env }) {
-  const places = [bin, path.join(bin, '..', 'Frameworks'), env.VULKAN_SDK && path.join(env.VULKAN_SDK, 'lib'), '/opt/homebrew/lib', '/usr/local/lib', path.join(sdk, 'emulator', 'lib64', 'vulkan')].filter(Boolean);
-  return firstFile([env.AXRB_VULKAN_LIBRARY, ...places.map(p => path.join(p, 'libMoltenVK.dylib')), ...places.map(p => path.join(p, 'libvulkan.1.dylib'))]);
+export function findVulkan({ bin, sdk, env = process.env, extras = [] }) {
+  const places = isolateDeps(env)
+    ? [bin, path.join(bin, '..', 'Frameworks'), ...extras]
+    : [bin, path.join(bin, '..', 'Frameworks'), env.VULKAN_SDK && path.join(env.VULKAN_SDK, 'lib'), '/opt/homebrew/lib', '/usr/local/lib', path.join(sdk, 'emulator', 'lib64', 'vulkan'), ...extras];
+  return firstFile([env.AXRB_VULKAN_LIBRARY, ...places.filter(Boolean).map(p => path.join(p, 'libMoltenVK.dylib')), ...places.filter(Boolean).map(p => path.join(p, 'libvulkan.1.dylib'))]);
 }
-export async function findAngle({ bin, sdk, env = process.env }) {
-  for (const directory of [env.AXRB_ANGLE_DIR, path.join(bin, 'angle'), path.join(sdk, 'emulator', 'lib64', 'gles_angle')].filter(Boolean)) {
+export async function findAngle({ bin, sdk, env = process.env, extras = [] }) {
+  const directories = isolateDeps(env)
+    ? [env.AXRB_ANGLE_DIR, path.join(bin, 'angle'), ...extras]
+    : [env.AXRB_ANGLE_DIR, path.join(bin, 'angle'), ...extras, path.join(sdk, 'emulator', 'lib64', 'gles_angle'),
+      '/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/Current/Libraries',
+      '/Applications/Microsoft Edge.app/Contents/Frameworks/Microsoft Edge Framework.framework/Versions/Current/Libraries'];
+  for (const directory of directories.filter(Boolean)) {
     if (await isFile(path.join(directory, 'libEGL.dylib')) && await isFile(path.join(directory, 'libGLESv2.dylib'))) return directory;
   }
   return '';
@@ -204,6 +221,9 @@ export class HleRuntime extends Runtime {
     const sessionId = options?.sessionId;
     if (sessionId !== undefined && !/^[a-f0-9]{8}$/.test(sessionId)) throw new Error('Invalid session identifier.');
     const env = { ANDROID_HOME: this.env.ANDROID_HOME || this.resources.sdk, RINCAST_BRIDGE_SOCKET: this.resources.socket,
+      ...(this.env.AXRB_JDK ? { AXRB_JDK: this.env.AXRB_JDK } : {}),
+      ...(this.env.AXRB_VULKAN_LIBRARY ? { AXRB_VULKAN_LIBRARY: this.env.AXRB_VULKAN_LIBRARY } : {}),
+      ...(this.env.AXRB_ANGLE_DIR ? { AXRB_ANGLE_DIR: this.env.AXRB_ANGLE_DIR } : {}),
       ...(this.settings.gameplayWindow === false ? { AXRB_XR_GAMEPLAY_WINDOW: '0' } : {}),
       ...(this.settings.hleAngleDir ? { AXRB_ANGLE_DIR: this.settings.hleAngleDir } : {}) };
     const child = this.hle.start(game.package, { env });
@@ -244,9 +264,10 @@ export class HleRuntime extends Runtime {
   }
 }
 
-// First-run setup of the macOS build: nothing is downloaded or installed. It
-// checks that the HLE build and what it loads at run time are there
-// (docs/macos_build.md, "What it needs"), and says what is missing.
+// First-run setup of the macOS build. The app bundles the HLE runtime,
+// framework, guest libraries and MoltenVK. A JDK 21 and, for OpenGL ES games,
+// ANGLE are installed into the runtime folder on first launch when they are
+// not already on the Mac (docs/macos_dmg.md).
 export class HleSetup {
   constructor({ directory, runtime, resources, changed = () => {}, portableRoot, onOutput = () => {},
     recommendedDirectory = directory, recommendedDownloadDirectory = runtime?.settings?.downloadDir,
@@ -254,39 +275,101 @@ export class HleSetup {
     Object.assign(this, { directory, runtime, resources, changed, portableRoot, onOutput, totalMemory, env });
     this.status = { backend: 'hle', phase: 'checking', directory, recommendedDirectory, recommendedDownloadDirectory,
       downloadDirectory: runtime?.settings?.downloadDir || recommendedDownloadDirectory,
-      hle: null, emulatorDisabled: true, active: false, logs: [] };
+      hle: null, emulatorDisabled: true, active: false, logs: [], received: 0, total: 0 };
+    this.abort = null;
   }
   environment() { process.env.AXRB_DATA_HOME = path.join(this.directory, 'output'); }
+  extras() {
+    return {
+      jdks: [this.resources.bundledJdk, path.join(this.directory, 'hle-deps', 'jdk')].filter(Boolean),
+      angles: [path.join(this.directory, 'hle-deps', 'angle')],
+    };
+  }
+  async applyRuntimeEnv(hle) {
+    const jdk = hle.checks.find(check => check.id === 'jdk');
+    const vulkan = hle.checks.find(check => check.id === 'vulkan');
+    const angle = hle.checks.find(check => check.id === 'angle');
+    if (jdk?.ok) { this.env.AXRB_JDK = jdk.detail; process.env.AXRB_JDK = jdk.detail; }
+    if (vulkan?.ok) { this.env.AXRB_VULKAN_LIBRARY = vulkan.detail; process.env.AXRB_VULKAN_LIBRARY = vulkan.detail; }
+    if (angle?.ok) { this.env.AXRB_ANGLE_DIR = angle.detail; process.env.AXRB_ANGLE_DIR = angle.detail; }
+  }
+  log(text) {
+    this.status = { ...this.status, logs: [...(this.status.logs || []), text].slice(-40) };
+    this.onOutput(text);
+    this.changed();
+  }
   // What the runtime needs, each with where it was found. required: Play is
   // refused without it. The rest is reported but does not block.
   async inspectHle() {
-    const { bin, sdk } = this.resources, env = this.env;
+    const { bin, sdk } = this.resources, env = this.env, extras = this.extras();
     const files = await findRuntimeFiles(bin);
+    const supportJdk = await findSupportJdk(this.directory);
+    const supportAngle = await findSupportAngle(this.directory);
     const [container, runtime, jdk, vulkan, angle, rincast] = await Promise.all([isFile(this.resources.container), isFile(this.resources.runtime),
-      findJdk({ env }), findVulkan({ bin, sdk, env }), findAngle({ bin, sdk, env }), rincastListening(this.resources.socket)]);
+      findJdk({ env, extras: [...extras.jdks, supportJdk] }), findVulkan({ bin, sdk, env }), findAngle({ bin, sdk, env, extras: [...extras.angles, supportAngle] }),
+      rincastListening(this.resources.socket)]);
     const item = (id, label, found, required, detail, help) => ({ id, label, ok: Boolean(found), required, detail: found ? detail || String(found) : '', help });
-    return { bin, containers: this.resources.containers, checks: [
-      item('container', 'axrb-container', container, true, this.resources.container, 'Build AXRB for macOS: cmake --preset macos && cmake --build --preset macos -j3 (in direct/).'),
-      item('runtime', 'HLE runtime (axrb-hle)', runtime, true, this.resources.runtime, 'Build AXRB for macOS (see above).'),
-      item('framework', 'AXRB Android framework', files.framework, true, files.framework, 'python3 direct/framework/build.py --out build/macos/framework'),
-      item('guest', 'AXRB guest libraries', files.guest, true, files.guest, 'Build AXRB with the Android NDK 29 (see docs/macos_build.md).'),
-      item('jdk', 'JDK 21', jdk, true, jdk, 'brew install openjdk@21'),
-      item('vulkan', 'Vulkan (MoltenVK)', vulkan, true, vulkan, 'brew install molten-vk'),
-      item('angle', 'OpenGL ES (ANGLE on Metal)', angle, false, angle, 'For OpenGL ES games: install the Android SDK emulator package, or set AXRB_ANGLE_DIR.'),
+    return { bin, containers: this.resources.containers, deps: path.join(this.directory, 'hle-deps'), checks: [
+      item('container', 'axrb-container', container, true, this.resources.container, 'The packaged app should include axrb-container. Rebuild with scripts/package/macos_dmg.sh.'),
+      item('runtime', 'HLE runtime (axrb-hle)', runtime, true, this.resources.runtime, 'The packaged app should include axrb-hle. Rebuild with scripts/package/macos_dmg.sh.'),
+      item('framework', 'AXRB Android framework', files.framework, true, files.framework, 'The packaged app should include the framework. Rebuild with scripts/package/macos_dmg.sh.'),
+      item('guest', 'AXRB guest libraries', files.guest, true, files.guest, 'The packaged app should include the guest libraries. Rebuild with scripts/package/macos_dmg.sh.'),
+      item('jdk', 'JDK 21', jdk, true, jdk, 'Install Eclipse Temurin 21 with the button below. Homebrew is not required.'),
+      item('vulkan', 'Vulkan (MoltenVK)', vulkan, true, vulkan, 'MoltenVK should be beside the runtime in the app bundle.'),
+      item('angle', 'OpenGL ES (ANGLE on Metal)', angle, false, angle, 'Optional for Vulkan games. Install ANGLE below for OpenGL ES games.'),
       item('rincast', 'RinCast streamer', rincast, false, `listening on ${this.resources.socket}`, 'For VR in a headset: start rincast-streamer from Terminal before Play.'),
     ] };
   }
   async inspect() { return { ready: (await this.check()).phase === 'ready' }; }
   async check() {
     const hle = await this.inspectHle();
+    await this.applyRuntimeEnv(hle);
+    const receipt = await readReceipt(this.directory);
     const memoryGB = this.totalMemory() / 1024 ** 3;
-    const phase = memoryGB < buildProfile.minimumMemoryGB ? 'unsupported' : hle.checks.some(check => check.required && !check.ok) ? 'missing' : 'ready';
-    this.status = { ...this.status, hle, memoryGB, phase, directory: this.directory };
+    const missingRequired = hle.checks.some(check => check.required && !check.ok);
+    const angle = hle.checks.find(check => check.id === 'angle');
+    const needsAngleChoice = angle && !angle.ok && !receipt.angleSkipped;
+    const phase = memoryGB < buildProfile.minimumMemoryGB ? 'unsupported' : missingRequired ? 'missing' : needsAngleChoice ? 'deps' : 'ready';
+    this.status = { ...this.status, hle, memoryGB, phase, directory: this.directory, receipt };
     this.changed();
     return this.status;
   }
-  // Nothing to install: "Continue" and "Check again" look again.
-  start() { return this.check(); }
-  skipEmulator() { return this.check(); }
-  cancel() {}
+  async start({ accepted = false, skipAngle = false } = {}) {
+    if (this.status.active) throw new Error('Setup is already running.');
+    await this.check();
+    if (this.status.phase === 'unsupported') return this.status;
+    const jdkMissing = this.status.hle.checks.some(check => check.id === 'jdk' && !check.ok);
+    const angleMissing = this.status.hle.checks.some(check => check.id === 'angle' && !check.ok);
+    if (!jdkMissing && (!angleMissing || skipAngle || this.status.receipt?.angleSkipped)) {
+      if (skipAngle) await writeReceipt(this.directory, { ...await readReceipt(this.directory), angleSkipped: true, updated: new Date().toISOString() });
+      return this.check();
+    }
+    if (angleMissing && !jdkMissing && !skipAngle && !accepted) throw new Error('Accept the Android SDK license to install OpenGL ES (ANGLE), or skip OpenGL ES for now.');
+    this.abort = new AbortController();
+    this.status = { ...this.status, active: true, phase: 'installing', error: '', received: 0, total: 0 };
+    this.changed();
+    try {
+      const progress = ({ received, total }) => { this.status = { ...this.status, received, total }; this.changed(); };
+      if (jdkMissing) {
+        const home = await installTemurin({ runtimeDirectory: this.directory, onOutput: text => this.log(text), onProgress: progress, signal: this.abort.signal });
+        await writeReceipt(this.directory, { ...await readReceipt(this.directory), jdk: home, jdkVersion: 'temurin-21', updated: new Date().toISOString() });
+      }
+      if (angleMissing && !skipAngle && accepted) {
+        const directory = await installAngle({ runtimeDirectory: this.directory, onOutput: text => this.log(text), onProgress: progress, signal: this.abort.signal });
+        await writeReceipt(this.directory, { ...await readReceipt(this.directory), angle: directory, angleSkipped: false, updated: new Date().toISOString() });
+      } else if (skipAngle) {
+        await writeReceipt(this.directory, { ...await readReceipt(this.directory), angleSkipped: true, updated: new Date().toISOString() });
+      }
+    } catch (error) {
+      this.status = { ...this.status, error: error.message, phase: 'missing' };
+      this.log(`Setup failed: ${error.message}\n`);
+      throw error;
+    } finally {
+      this.status = { ...this.status, active: false };
+      this.abort = null;
+    }
+    return this.check();
+  }
+  skipEmulator() { return this.start({ skipAngle: true }); }
+  cancel() { this.abort?.abort(); }
 }

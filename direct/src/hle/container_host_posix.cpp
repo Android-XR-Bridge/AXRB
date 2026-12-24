@@ -69,7 +69,17 @@ std::vector<fs::path> installed_jdks() {
     };
 #ifdef __APPLE__
     look_in("/Library/Java/JavaVirtualMachines", "Contents/Home");
-    if (const std::wstring home = environment(L"HOME"); !home.empty()) look_in(os::fs_path(home) / "Library/Java/JavaVirtualMachines", "Contents/Home");
+    if (const std::wstring home = environment(L"HOME"); !home.empty()) {
+        look_in(os::fs_path(home) / "Library/Java/JavaVirtualMachines", "Contents/Home");
+        const fs::path installed = os::fs_path(home) / "Library/Application Support/AXRB-Emulatorless Runtime/hle-deps/jdk";
+        if (usable_jdk(installed)) found.push_back(installed);
+        if (usable_jdk(installed / "Contents/Home")) found.push_back(installed / "Contents/Home");
+    }
+    {
+        const fs::path beside = program_file().parent_path();
+        for (const fs::path& candidate : {beside / "jdk", beside.parent_path() / "jdk", beside / "jdk/Contents/Home", beside.parent_path() / "jdk/Contents/Home"})
+            if (usable_jdk(candidate)) found.push_back(candidate);
+    }
     look_in("/opt/homebrew/opt", "libexec/openjdk.jdk/Contents/Home");
     look_in("/usr/local/opt", "libexec/openjdk.jdk/Contents/Home");
 #else

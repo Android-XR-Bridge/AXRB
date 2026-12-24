@@ -99,6 +99,8 @@ std::vector<std::wstring> angle_directories() {
     add(L"LOCALAPPDATA", L"/Android/Sdk/emulator/lib64/gles_angle");
 #elif defined(__APPLE__)
     add(L"HOME", L"/Library/Android/sdk/emulator/lib64/gles_angle");
+    add(L"HOME", L"/Library/Application Support/AXRB-Emulatorless Runtime/hle-deps/angle");
+    out.push_back(os::program_directory() + L"../angle");
     out.push_back(L"/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/Current/Libraries");
     out.push_back(L"/Applications/Microsoft Edge.app/Contents/Frameworks/Microsoft Edge Framework.framework/Versions/Current/Libraries");
     out.push_back(L"/Applications/Chromium.app/Contents/Frameworks/Chromium Framework.framework/Versions/Current/Libraries");

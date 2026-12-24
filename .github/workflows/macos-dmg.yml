@@ -1,0 +1,46 @@
+name: macOS DMG
+# Builds the HLE runtime, the Electron launcher and a drag-and-drop DMG.
+# Windows release jobs stay in release.yml and are not changed here.
+on:
+  push:
+    branches: [t3/macos-hle-bridge, t3/macos-dmg]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: macos-dmg-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  dmg:
+    runs-on: macos-14
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: launcher/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+      - name: Install build tools
+        run: |
+          brew install ninja
+          sdkmanager --install "platforms;android-36" "build-tools;35.0.0" "ndk;29.0.14206865"
+      - name: Build DMG
+        env:
+          AXRB_BUILD_JOBS: 3
+        run: ./scripts/package/macos_dmg.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AXRB-Emulatorless-mac-${{ github.run_id }}
+          if-no-files-found: error
+          path: out/releases/macos/AXRB-Emulatorless-*-mac-*.dmg

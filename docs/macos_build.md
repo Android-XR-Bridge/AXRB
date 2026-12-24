@@ -165,7 +165,8 @@ npm start
 Its setup screen lists what the runtime needs and where it found it: this
 build's `build/macos/bin` (or `AXRB_HLE_BIN`), the framework and guest
 libraries, a JDK 21, MoltenVK and, optionally, ANGLE and a running RinCast
-streamer. **Import APK** adds a game, **Install** puts it in a container (with
+streamer. A packaged DMG (`docs/macos_dmg.md`) bundles the runtime and
+MoltenVK; first launch can install Temurin 21 and ANGLE without Homebrew. **Import APK** adds a game, **Install** puts it in a container (with
 its expansion files) and **Play** starts it; a game whose APK changed is
 installed again first. The store APK runs as it is: no ovrport patch is
 needed. Containers already on the Mac appear in the library by themselves.

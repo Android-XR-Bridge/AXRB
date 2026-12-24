@@ -173,6 +173,10 @@ test('setup reports what the runtime needs and is ready only with all of it', { 
   assert.equal(status.phase, 'ready', JSON.stringify(status.hle.checks.filter(check => !check.ok)));
   assert.equal((await setup.inspect()).ready, true);
   assert.equal(status.hle.checks.find(check => check.id === 'framework').detail, path.join(f.bin, '..', 'framework', 'framework.jar'));
-  assert.equal(await findAngle({ bin: f.bin, sdk: '/none', env: {} }), '');
-  assert.equal(await findJdk({ env: {}, roots: [[path.join(f.dir, 'nothing'), '.']] }), '');
+  assert.equal(await findAngle({ bin: f.bin, sdk: '/none', env: { AXRB_HLE_ISOLATE_DEPS: '1' } }), '');
+  assert.equal(await findJdk({ env: { AXRB_HLE_ISOLATE_DEPS: '1' }, roots: [[path.join(f.dir, 'nothing'), '.']] }), '');
+  const isolated = new HleSetup({ directory: f.dir, runtime: f.runtime, resources: f.resources, env: { AXRB_HLE_ISOLATE_DEPS: '1' }, totalMemory: () => 8 * 1024 ** 3 });
+  isolated.env = { AXRB_HLE_ISOLATE_DEPS: '1', AXRB_JDK: path.join(f.dir, 'jdk'), AXRB_VULKAN_LIBRARY: path.join(f.dir, 'vk/libMoltenVK.dylib'), AXRB_ANGLE_DIR: path.join(f.dir, 'angle') };
+  status = await isolated.check();
+  assert.equal(status.phase, 'ready', JSON.stringify(status.hle.checks.filter(check => !check.ok)));
 });

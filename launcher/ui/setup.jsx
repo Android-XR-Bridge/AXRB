@@ -41,20 +41,41 @@ export function HleFacts({ hle }) {
 }
 function HleSetupScreen({ setup }) {
   const [checking, setChecking] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [accepted, setAccepted] = useState(false);
   const [error, setError] = useState('');
   const check = async () => {
     setChecking(true); setError('');
     try { await call('setupCheck'); } catch (e) { setError(e.message); } finally { setChecking(false); }
   };
+  const start = async skipAngle => {
+    setStarting(true); setError('');
+    try { await call('setupStart', { accepted, skipAngle }); } catch (e) { setError(e.message); } finally { setStarting(false); }
+  };
+  const jdkMissing = setup.hle?.checks?.some(check => check.id === 'jdk' && !check.ok);
+  const angleMissing = setup.hle?.checks?.some(check => check.id === 'angle' && !check.ok);
+  const busy = checking || starting || setup.active;
+  const percent = setup.total ? Math.min(100, Math.round(100 * setup.received / setup.total)) : 0;
   return <main className="flex min-h-screen items-center justify-center p-6"><section className="w-full max-w-xl space-y-5" aria-label="HLE runtime setup">
     <h1 className="text-xl font-semibold">AXRB-Emulatorless for macOS</h1>
-    <p>Games run in AXRB's HLE runtime on this Mac: no emulator, no Android image. Quest games stream to your headset through RinCast's streamer.</p>
+    <p>Games run in AXRB's HLE runtime on this Mac: no emulator, no Android image. Quest games stream to your headset through RinCast's streamer. The app already includes the runtime, framework and MoltenVK. A Java runtime and, for OpenGL ES games, ANGLE are installed into your Application Support folder on first launch. Homebrew is not required.</p>
     {setup.phase === 'checking' ? <div className="flex items-center gap-3" role="status"><Loader2 className="size-4 animate-spin" />Checking the HLE runtime…</div> : <>
       {setup.phase === 'unsupported' && <p role="alert">At least {buildProfile.minimumMemoryGB} GB of system RAM is required. This Mac reports {Number(setup.memoryGB).toFixed(1)} GB.</p>}
-      {setup.phase === 'missing' && <p role="alert" className="font-medium">Some parts the HLE runtime needs are missing. See docs/macos_build.md.</p>}
+      {setup.phase === 'missing' && <p role="alert" className="font-medium">Some parts the HLE runtime needs are missing. Install them below; they are remembered for later launches.</p>}
+      {setup.phase === 'deps' && <p className="font-medium">The runtime is ready for Vulkan games. OpenGL ES games need ANGLE, which can be installed now or later.</p>}
+      {setup.phase === 'installing' && <div className="space-y-2" role="status"><div className="flex items-center gap-3"><Loader2 className="size-4 animate-spin" />Installing runtime components…</div>
+        {setup.total > 0 && <progress max="100" value={percent} aria-label="Download progress" />}</div>}
       <HleFacts hle={setup.hle} />
-      {error && <p role="alert">{error}</p>}
-      <Button variant="outline" disabled={checking} onClick={check}>{checking ? 'Checking…' : 'Check again'}</Button>
+      {jdkMissing && <p className="text-sm text-muted-foreground">Eclipse Temurin 21 is downloaded from Adoptium (about 200 MB) and kept in {setup.hle?.deps || 'the runtime folder'}.</p>}
+      {angleMissing && <label className="flex items-start gap-3 text-sm"><input id="hle-sdk-license" type="checkbox" checked={accepted} onChange={e => setAccepted(e.target.checked)} className="mt-1" /><span>I accept the <a className="underline" href="https://developer.android.com/studio/terms" target="_blank" rel="noreferrer">Android SDK license</a> so AXRB can download Google's emulator package and keep its ANGLE libraries (about 400 MB download, 15 MB kept).</span></label>}
+      {(error || setup.error) && <p role="alert">{error || setup.error}</p>}
+      {setup.logs?.length > 0 && <pre className="max-h-32 overflow-auto rounded border p-2 text-xs text-muted-foreground">{setup.logs.join('')}</pre>}
+      <div className="flex flex-wrap gap-2">
+        {jdkMissing && setup.phase !== 'unsupported' && <Button data-setup-start disabled={busy} onClick={() => start(false)}>{busy ? 'Installing…' : 'Install Java and continue'}</Button>}
+        {!jdkMissing && angleMissing && setup.phase !== 'unsupported' && <Button data-setup-start disabled={busy || !accepted} onClick={() => start(false)}>{busy ? 'Installing…' : 'Install OpenGL ES (ANGLE)'}</Button>}
+        {angleMissing && !jdkMissing && <Button variant="outline" disabled={busy} onClick={() => start(true)}>Skip OpenGL ES for now</Button>}
+        <Button variant="outline" disabled={busy} onClick={check}>{checking ? 'Checking…' : 'Check again'}</Button>
+      </div>
     </>}
   </section></main>;
 }
