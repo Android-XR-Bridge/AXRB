@@ -31,6 +31,8 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'  # the default also asks for 'tools', which is gone
       - name: Install build tools
         run: |
           brew install ninja
