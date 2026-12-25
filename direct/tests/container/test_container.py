@@ -372,6 +372,7 @@ class ContainerTest(unittest.TestCase):
         areas = ("json sqlite sqlite_helper sqlite_threads sqlite_errors os_files os_sockets text services broadcasts managers package web plugin").split()
         self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
         self.assertEqual((run.results["recreated"], run.results["retained"]), (["yes"], ["object"]))
+        self.assertEqual(run.results["sqlite_large"], ["ok"])
 
     def test_hardware_buffers_in_vulkan(self):
         run = Run("buffers", "wait 15000", limit=20)

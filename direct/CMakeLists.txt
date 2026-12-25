@@ -182,6 +182,15 @@ add_test(NAME ifunc-arg COMMAND axrb-ifunc-arg-test)
 add_executable(axrb-dl-api-test tests/hle/dl_api_test.cpp)
 target_include_directories(axrb-dl-api-test PRIVATE src)
 add_test(NAME dl-api COMMAND axrb-dl-api-test)
+# Scattered reads of databases from a mapping (src/hle/sqlite_mapping.h), with
+# the system's SQLite and disk errors made by the test.
+add_executable(axrb-sqlite-mapping-test tests/hle/sqlite_mapping_test.cpp src/hle/sqlite_mapping.cpp)
+target_include_directories(axrb-sqlite-mapping-test PRIVATE src)
+target_compile_definitions(axrb-sqlite-mapping-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(axrb-sqlite-mapping-test PRIVATE /W3 /utf-8 /EHsc)
+target_link_libraries(axrb-sqlite-mapping-test PRIVATE winsqlite3 psapi)
+add_test(NAME sqlite-mapping COMMAND axrb-sqlite-mapping-test)
+
 # The opt-in advertisement of the LSE atomics (src/hle/lse_advertise.h) and the
 # fallback interpreter's side of it, with the CPU stubbed by the test.
 add_executable(axrb-lse-advertise-test tests/hle/lse_advertise_test.cpp src/fallback.cpp ${AXRB_PLATFORM_SOURCES})
@@ -234,6 +243,7 @@ add_executable(axrb-direct
   src/hle/angle_vulkan.cpp
   src/hle/display_windows.cpp
   src/hle/question.cpp
+  src/hle/sqlite_mapping.cpp
   src/hle/native_entry.asm
   # The ART mode's.
   src/exec.cpp
