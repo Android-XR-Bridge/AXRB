@@ -156,6 +156,12 @@ void barrier_all_threads();
 // --- process ------------------------------------------------------------------
 
 uint32_t process_id();
+// Timed waits stay exact when nobody sees the process's windows. Windows 11 ignores
+// timeBeginPeriod from the time they are minimised, covered or closed: a wait of
+// 1 ms then takes up to 15.6. False where the system does not know the setting
+// (Windows 10, which does not do that either). Nothing to do on macOS, where
+// display_macos.mm keeps App Nap away, and on Linux.
+bool keep_timer_resolution_when_hidden();
 // Ends the process at once: no destructors, no atexit.
 [[noreturn]] void exit_process(int code);
 void random_bytes(void* out, size_t size);

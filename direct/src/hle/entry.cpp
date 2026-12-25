@@ -157,6 +157,7 @@ void warm_start_profile(const LaunchOptions& options, const std::wstring& data) 
 int launch(LaunchOptions& options) {
     arun::pkg::UseFastZipReading(true);
     os::set_file_read_ahead(true);  // before the first file
+    os::keep_timer_resolution_when_hidden();
     std::wstring data = options.data.empty() ? data_root() : options.data;
     os::make_directories(data + L"\\hle-root");
     os::make_directories(data + L"\\data\\local\\tmp");
