@@ -8,6 +8,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
+#include <errno.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -24,10 +25,12 @@ namespace axrb::os {
 using Socket = SOCKET;
 constexpr Socket kNoSocket = INVALID_SOCKET;
 using AddressLength = int;
+constexpr int kConnectionReset = WSAECONNRESET;
 #else
 using Socket = int;
 constexpr Socket kNoSocket = -1;
 using AddressLength = socklen_t;
+constexpr int kConnectionReset = ECONNRESET;
 #endif
 
 void sockets_init();
