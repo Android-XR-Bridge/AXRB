@@ -336,6 +336,15 @@ except that a matching pair of `setX` and `getX` keeps its value. The first use
 of each is logged as `not implemented, did nothing`: **look for this line first
 when a game misses something.**
 
+A database with write-ahead logging has up to three more connections, as on
+Android, so that a read does not wait for another thread's transaction: it sees
+what was committed last. They are opened when two threads want the database at
+the same time. If one of them fails, or the app does what belongs to a single
+connection (SQL functions of its own, attached files, `SAVEPOINT` outside a
+transaction, a PRAGMA that changes what queries return), that database goes back
+to one connection for good and the log says `One connection for all threads that
+use <path>` and why. `AXRB_DIRECT_SQLITE_READERS=0` does so for all databases.
+
 `WebView` exists, but every page fails to load as without a network. Services
 that ask for a process of their own run in the app's. Android's other apps and
 Google Play services do not exist.

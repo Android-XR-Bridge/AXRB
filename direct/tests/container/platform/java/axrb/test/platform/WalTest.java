@@ -10,10 +10,12 @@ import android.database.sqlite.SQLiteConstraintException;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteDoneException;
 import android.database.sqlite.SQLiteException;
+import android.database.sqlite.SQLiteFullException;
 import android.os.CancellationSignal;
 import android.os.OperationCanceledException;
 import android.util.Log;
 import java.io.File;
+import java.lang.reflect.Field;
 import java.util.Arrays;
 import java.util.Random;
 import java.util.concurrent.CountDownLatch;
@@ -22,6 +24,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 /** A database with write-ahead logging: threads read on connections of their own while another one writes. */
 final class WalTest {
@@ -101,77 +104,179 @@ final class WalTest {
             db.execSQL("UPDATE n SET x = " + i);
             same(number(db, "SELECT x FROM n"), (long) i);
         }
-        // Written by SAVEPOINT, which is no transaction of beginTransaction().
-        db.execSQL("SAVEPOINT s");
-        db.execSQL("UPDATE n SET x = -1");
-        same(number(db, "SELECT x FROM n"), -1L);
-        db.execSQL("ROLLBACK TO s");
-        db.execSQL("RELEASE s");
-        same(number(db, "SELECT x FROM n"), 299L);
         fails(SQLiteDoneException.class, () -> number(db, "SELECT x FROM n WHERE x = 7"));
+
+        // A transaction that yields lets the thread go first that waits for it.
+        db.beginTransaction();
+        same(db.yieldIfContendedSafely(), false);
+        final Thread writer = new Thread(() -> db.execSQL("UPDATE n SET x = 500"));
+        writer.start();
+        while (writer.getState() != Thread.State.WAITING) pause(1);
+        pause(5);
+        same(db.yieldIfContendedSafely(), true);
+        same(number(db, "SELECT x FROM n"), 500L);
+        db.endTransaction();
+        writer.join();
+
+        // Nor does one that writes without a pause keep the others out, where reads have to wait.
+        db.disableWriteAheadLogging();
+        final AtomicInteger transactions = new AtomicInteger();
+        final int[] waited = new int[21];
+        final Thread reader = new Thread(() -> {
+            for (int i = 0; i < waited.length; i++) {
+                pause(1);
+                final int before = transactions.get();
+                number(db, "SELECT x FROM n");
+                waited[i] = transactions.get() - before;
+            }
+        });
+        reader.start();
+        for (; reader.isAlive() && transactions.get() < 3000; transactions.incrementAndGet()) {
+            db.beginTransaction();
+            pause(2);
+            db.endTransaction();
+        }
+        reader.join();
+        Arrays.sort(waited);
+        if (waited[10] > 3) throw new AssertionError("reads waited for " + Arrays.toString(waited) + " transactions");
         db.close();
     }
 
-    /** What only the writing connection has, or every connection has to be told. */
-    void connections() throws Exception {
-        final SQLiteDatabase db = open("connections.db");
-        db.execSQL("CREATE TEMP TABLE own (y)");
-        db.execSQL("INSERT INTO own VALUES (5), (6)");
+    /** That `task` waits for the transaction of this thread, which ends here. What it returns then. */
+    private static <T> T afterwards(SQLiteDatabase db, Task<T> task) throws Exception {
+        final FutureTask<T> result = new FutureTask<>(task::run);
+        final Thread thread = new Thread(result);
+        thread.start();
+        pause(50);
+        same(result.isDone(), false);
+        db.setTransactionSuccessful();
+        db.endTransaction();
+        thread.join();
+        return result.get();
+    }
+
+    /** What belongs to the connection that writes is asked there, and other reads go on without waiting. */
+    void own() throws Exception {
+        final SQLiteDatabase db = open("own_connection.db");
+        db.execSQL("CREATE TABLE y (y)");
+        db.execSQL("CREATE TEMP TABLE Y (y)");
+        db.execSQL("INSERT INTO y VALUES (5), (6)");
         same(number(db, "SELECT changes()"), 2L);
         same(number(db, "SELECT last_insert_rowid()"), 2L);
-        same(number(db, "SELECT sum(y) FROM own"), 11L);
-        db.execSQL("CREATE TEMP VIEW both AS SELECT x, y FROM n, own");
+        same(number(db, "SELECT sum(y) FROM y"), 11L);
+        db.execSQL("CREATE TEMP VIEW both AS SELECT x, y FROM n, temp.y");
         same(number(db, "SELECT count(*) FROM both"), 2L);
         same(number(db, "SELECT count(*) FROM sqlite_temp_master"), 2L);
-        same(elsewhere(() -> number(db, "SELECT count(*) FROM both")), 2L);
+        for (String sql : new String[] {"PRAGMA cache_size = -100", "PRAGMA foreign_keys = ON", "PRAGMA user_version = 3", "ANALYZE", "PRAGMA optimize",
+                "CREATE UNIQUE INDEX n_x ON n (x)", "CREATE TABLE child (parent REFERENCES n (x))", "PRAGMA wal_checkpoint"}) {
+            db.execSQL(sql);
+            db.beginTransaction();
+            db.execSQL("UPDATE n SET x = 9");
+            same(elsewhere(() -> number(db, "SELECT x FROM n")), 0L);
+            for (String own : new String[] {"UNICODE", "LOCALIZED"}) same(elsewhere(() -> number(db, "SELECT 'b' < 'A' COLLATE " + own)), 0L);
+            db.endTransaction();
+        }
+        db.beginTransaction();
+        same(afterwards(db, () -> number(db, "SELECT sum(\"y\") FROM Y")), 11L);
+        db.beginTransaction();
+        same(afterwards(db, () -> number(db, "SELECT count(*) FROM both")), 2L);
+        fails(SQLiteConstraintException.class, () -> db.execSQL("INSERT INTO child VALUES (77)"));
+        same(number(db, "SELECT foreign_keys FROM pragma_foreign_keys"), 1L);
+        db.setMaxSqlCacheSize(1);
+        for (int i = 0; i < 10; i++) same(number(db, "SELECT x + " + i + " FROM n"), (long) i);
+        db.close();
+    }
 
-        fails(SQLiteException.class, () -> number(db, "SELECT twice(x) FROM n"));
-        db.setCustomScalarFunction("twice", s -> s + s);
-        same(DatabaseUtils.stringForQuery(db, "SELECT twice('ab')", null), "abab");
-        db.setCustomScalarFunction("twice", s -> s + "," + s);
-        db.setCustomScalarFunction("read", s -> "" + number(db, "SELECT x + ? FROM n", s));
+    /** What makes one connection serve every thread: each of them gets the same answers and waits for transactions. */
+    void oneConnection() throws Exception {
+        final String second = mContext.getDatabasePath("second.db").getPath();
+        final Object[][] cases = {
+                {"SELECT twice(x + 1) FROM n", "11", (Consumer<SQLiteDatabase>) db -> {
+                    db.setCustomScalarFunction("twice", s -> "wrong");
+                    db.setCustomScalarFunction("twice", s -> s + number(db, "SELECT x + ? FROM n", s));
+                }},
+                {"SELECT 'a' LIKE 'A'", "0", (Consumer<SQLiteDatabase>) db -> db.execSQL("PRAGMA case_sensitive_like = 1")},
+                {"SELECT x FROM n", "0", (Consumer<SQLiteDatabase>) db -> db.execPerConnectionSQL("SELECT ?", new Object[] {1})},
+                {"SELECT count(*) FROM s", "0", (Consumer<SQLiteDatabase>) db -> {
+                    db.execSQL("ATTACH DATABASE '" + second + "' AS second");
+                    db.execSQL("CREATE TABLE IF NOT EXISTS second.s (x)");
+                }},
+                {"SELECT x FROM n", "7", (Consumer<SQLiteDatabase>) db -> {
+                    db.execSQL("SAVEPOINT s");
+                    db.execSQL("UPDATE n SET x = 7");
+                    same(number(db, "SELECT x FROM n"), 7L);
+                    db.execSQL("RELEASE s");
+                }},
+                {"SELECT count(*) FROM \"odd \"\"name\"", "1", (Consumer<SQLiteDatabase>) db -> {
+                    db.execSQL("CREATE TABLE \"odd \"\"name\" (x)");
+                    db.execSQL("CREATE TEMP TABLE \"odd \"\"name\" (x)");
+                    db.execSQL("INSERT INTO \"odd \"\"name\" VALUES (1)");
+                }},
+                {"SELECT x FROM n", "0", (Consumer<SQLiteDatabase>) db ->
+                        same(DatabaseUtils.stringForQuery(db, "PRAGMA locking_mode = EXCLUSIVE", null), "exclusive")},
+        };
+        for (int i = 0; i < cases.length; i++) {
+            final SQLiteDatabase db = open("one" + i + ".db");
+            final String sql = (String) cases[i][0];
+            final Object want = cases[i][1];
+            @SuppressWarnings("unchecked") final Consumer<SQLiteDatabase> setup = (Consumer<SQLiteDatabase>) cases[i][2];
+            setup.accept(db);
+            same(DatabaseUtils.stringForQuery(db, sql, null), want);
+            same(elsewhere(() -> DatabaseUtils.stringForQuery(db, sql, null)), want);
+            db.beginTransactionNonExclusive();
+            same(afterwards(db, () -> DatabaseUtils.stringForQuery(db, sql, null)), want);
+            same(db.isWriteAheadLoggingEnabled(), true);
+            db.close();
+        }
+        // A function of the app may write.
+        final SQLiteDatabase db = open("one" + cases.length + ".db");
         db.setCustomScalarFunction("write", s -> {
             db.execSQL("UPDATE n SET x = x + " + s);
             return "" + number(db, "SELECT x FROM n");
         });
-        db.beginTransactionNonExclusive();
-        same(elsewhere(() -> DatabaseUtils.stringForQuery(db, "SELECT twice('ab')", null)), "ab,ab");
-        same(elsewhere(() -> DatabaseUtils.stringForQuery(db, "SELECT read('3')", null)), "3");
-        same(elsewhere(() -> DatabaseUtils.stringForQuery(db, "SELECT 'b' < 'A' COLLATE UNICODE", null)), "0");
-        same(elsewhere(() -> DatabaseUtils.stringForQuery(db, "SELECT 'b' < 'A' COLLATE LOCALIZED", null)), "0");
-        db.endTransaction();
-        same(DatabaseUtils.stringForQuery(db, "SELECT write('4') FROM n", null), "4");
-        db.execSQL("UPDATE n SET x = 0");
-
-        same(number(db, "SELECT 'a' LIKE 'A'"), 1L);
-        db.execSQL("PRAGMA case_sensitive_like = 1");
-        same(number(db, "SELECT 'a' LIKE 'A'"), 0L);
-        db.execPerConnectionSQL("PRAGMA case_sensitive_like = 0", null);
-        same(elsewhere(() -> number(db, "SELECT 'b' LIKE 'B'")), 1L);
-
-        db.execSQL("CREATE TABLE child (parent REFERENCES n (x))");
-        db.execSQL("CREATE UNIQUE INDEX n_x ON n (x)");
-        db.setForeignKeyConstraintsEnabled(true);
-        fails(SQLiteConstraintException.class, () -> db.execSQL("INSERT INTO child VALUES (77)"));
-        same(number(db, "SELECT foreign_keys FROM pragma_foreign_keys"), 1L);
-
-        db.setMaxSqlCacheSize(1);
-        for (int i = 0; i < 10; i++) same(number(db, "SELECT x + " + i + " FROM n"), (long) i);
-
-        // A connection that cannot be set up is done without.
-        db.execPerConnectionSQL("CREATE TABLE once (x)", null);
-        same(elsewhere(() -> number(db, "SELECT x FROM n")), 0L);
-        same(number(db, "SELECT count(*) FROM once"), 0L);
+        same(elsewhere(() -> DatabaseUtils.stringForQuery(db, "SELECT write('4') FROM n", null)), "4");
+        // So does whoever writes the transaction out.
+        try (Cursor c = db.rawQuery("BEGIN", null)) {
+            same(c.getCount(), 0);
+        }
+        same(db.inTransaction(), true);
+        db.execSQL("UPDATE n SET x = 5");
+        db.execSQL("ROLLBACK");
+        same(number(db, "SELECT x FROM n"), 4L);
         db.close();
+    }
+
+    /** ANALYZE changes in which order a query without ORDER BY finds its rows, on every connection. */
+    void statistics() throws Exception {
+        final SQLiteDatabase db = open("statistics.db");
+        db.execSQL("CREATE TABLE t (a, b)");
+        db.execSQL("CREATE INDEX t_a ON t (a)");
+        db.execSQL("CREATE INDEX t_b ON t (b)");
+        db.execSQL("INSERT INTO t WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 5000) SELECT 1, -x FROM c");
+        db.execSQL("ANALYZE");
+        db.execSQL("UPDATE t SET a = _rowid_ / 2");
+        final Task<String> order = () -> DatabaseUtils.stringForQuery(db, "SELECT group_concat(r) FROM (SELECT _rowid_ AS r FROM t WHERE a = 1 AND b BETWEEN -9 AND 0)", null);
+        for (String want : new String[] {"3,2", "2,3"}) {
+            db.beginTransaction();
+            same(order.run(), want);
+            for (int i = 0; i < 3; i++) same(elsewhere(order), want);
+            db.endTransaction();
+            db.execSQL("ANALYZE");
+        }
+        db.close();
+    }
+
+    private static String columns(SQLiteDatabase db, String sql) {
+        try (Cursor c = db.rawQuery(sql, null)) {
+            return Arrays.toString(c.getColumnNames());
+        }
     }
 
     /** The names of a changed table's columns, asked for before the first row. */
     void schema() throws Exception {
         final SQLiteDatabase db = open("schema.db");
         final String all = "SELECT * FROM n";
-        try (Cursor c = db.rawQuery(all, null)) {
-            same(Arrays.toString(c.getColumnNames()), "[x]");
-        }
+        same(columns(db, all), "[x]");
         elsewhere(() -> number(db, all));
         db.execSQL("ALTER TABLE n ADD COLUMN y DEFAULT 1");
         try (Cursor c = db.rawQuery(all, null)) {
@@ -180,16 +285,21 @@ final class WalTest {
         }
         db.beginTransaction();
         db.execSQL("ALTER TABLE n ADD COLUMN z DEFAULT 2");
-        same(elsewhere(() -> {
-            try (Cursor c = db.rawQuery(all, null)) {
-                return c.getColumnIndex("z");
-            }
-        }), -1);
+        same(elsewhere(() -> columns(db, all)), "[x, y]");
         db.setTransactionSuccessful();
         db.endTransaction();
-        try (Cursor c = db.rawQuery(all, null)) {
-            same(c.getColumnIndex("z"), 2);
+        same(columns(db, all), "[x, y, z]");
+        // The connection that writes forgets what it undoes, too.
+        db.beginTransaction();
+        db.execSQL("SAVEPOINT s");
+        for (int i = 0; i < 2; i++) {
+            db.execSQL("ALTER TABLE n ADD COLUMN w");
+            same(columns(db, all), "[x, y, z, w]");
+            if (i > 0) db.endTransaction(); else db.execSQL("ROLLBACK TO s");
+            if (i > 0) db.beginTransaction();
+            same(columns(db, all), "[x, y, z]");
         }
+        db.endTransaction();
         db.execSQL("DROP TABLE n");
         fails(SQLiteException.class, () -> number(db, all));
         db.close();
@@ -223,7 +333,7 @@ final class WalTest {
         called.await();
         slow.setOnCancelListener(null);
         same(returned.get(), true);
-        for (int i = 0; i < 500; i++) {
+        for (final long end = System.nanoTime() + 2_000_000_000L; System.nanoTime() < end; ) {
             final CancellationSignal signal = new CancellationSignal();
             final Thread now = new Thread(signal::cancel);
             now.start();
@@ -235,6 +345,27 @@ final class WalTest {
             same(number(db, "SELECT x FROM n"), 0L);
             now.join();
         }
+        // Nor is a cancel lost that comes just before the query starts. This one is compiled for milliseconds and then runs for seconds.
+        final SQLiteDatabase slowly = mContext.openOrCreateDatabase("slowly.db", 0, null);
+        slowly.setMaxSqlCacheSize(0);
+        final String seconds = ENDLESS.replace("2000000000", "50000000") + "WHERE'" + "a".repeat(2 << 20) + "'<>''";
+        slowly.validateSql(seconds, null);
+        final long before = System.nanoTime();
+        slowly.validateSql(seconds, null);
+        final long compiling = System.nanoTime() - before;
+        final Random random = new Random(1);
+        for (final long end = System.nanoTime() + 2_000_000_000L; System.nanoTime() < end; ) {
+            final CancellationSignal signal = new CancellationSignal();
+            final long at = System.nanoTime() + (long) (compiling * 4 * random.nextDouble());
+            final Thread now = new Thread(() -> {
+                while (System.nanoTime() < at) Thread.onSpinWait();
+                signal.cancel();
+            });
+            now.start();
+            fails(OperationCanceledException.class, () -> slowly.rawQuery(seconds, null, signal).getCount());
+            now.join();
+        }
+        slowly.close();
         // An interrupted thread reads as any other and stays interrupted.
         Thread.currentThread().interrupt();
         same(number(db, "SELECT x FROM n"), 0L);
@@ -293,22 +424,82 @@ final class WalTest {
         same(wrong.get(), 0);
         for (String suffix : new String[] {"-wal", "-shm"}) same(new File(file + suffix).exists(), false);
         same(mContext.deleteDatabase("modes.db") && !file.exists(), true);
+    }
 
-        final SQLiteDatabase again = open("modes.db");
-        same(number(again, "SELECT count(*) FROM n"), 1L);
-        again.execSQL("ATTACH DATABASE '" + mContext.getDatabasePath("second.db").getPath() + "' AS second");
-        again.execSQL("CREATE TABLE IF NOT EXISTS second.s (x)");
-        same(elsewhere(() -> number(again, "SELECT count(*) FROM s")), 0L);
-        same(again.isWriteAheadLoggingEnabled(), true);
-        same(again.isDatabaseIntegrityOk(), true);
-        again.close();
+    private static int count(SQLiteDatabase db, String sql) {
+        try (Cursor c = db.rawQuery(sql, null)) {
+            return c.getCount();
+        }
+    }
 
-        // Every other connection would find the file locked.
-        final SQLiteDatabase exclusive = open("modes.db");
-        same(DatabaseUtils.stringForQuery(exclusive, "PRAGMA locking_mode = EXCLUSIVE", null), "exclusive");
-        exclusive.execSQL("UPDATE n SET x = 1");
-        same(elsewhere(() -> number(exclusive, "SELECT x FROM n")), 1L);
-        exclusive.close();
+    /** The log does not grow without end if there is always somebody who reads. */
+    void log() throws Exception {
+        final SQLiteDatabase db = open("log.db");
+        db.execSQL("PRAGMA synchronous = OFF");
+        db.execSQL("CREATE TABLE big (_id INTEGER PRIMARY KEY, data BLOB)");
+        final AtomicBoolean stop = new AtomicBoolean();
+        final Thread[] threads = new Thread[2];
+        final AtomicInteger reads = new AtomicInteger();
+        for (int t = 0; t < threads.length; t++) {
+            (threads[t] = new Thread(() -> {
+                while (!stop.get()) {
+                    number(db, "SELECT count(*) FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 100000) SELECT x FROM c), n");
+                    reads.incrementAndGet();
+                }
+            })).start();
+        }
+        final File log = new File(db.getPath() + "-wal");
+        final byte[] data = new byte[1 << 20];
+        long longest = 0;
+        for (int i = 0; i < 100; i++) {
+            db.execSQL("REPLACE INTO big VALUES (?, ?)", new Object[] {i % 5, data});
+            longest = Math.max(longest, log.length());
+            pause(5);
+        }
+        stop.set(true);
+        for (Thread t : threads) t.join();
+        same(reads.get() > 10, true);
+        if (longest > 48 << 20) throw new AssertionError("the log had " + longest + " bytes");
+        db.close();
+    }
+
+    /** With a full file, one that cannot be opened again and one that may only be read. */
+    void failures() throws Exception {
+        final SQLiteDatabase db = open("full.db");
+        db.setMaximumSize(100 << 10);
+        db.beginTransaction();
+        db.execSQL("UPDATE n SET x = 1");
+        fails(SQLiteFullException.class, () -> db.execSQL("INSERT INTO n VALUES (zeroblob(200000))"));
+        same(elsewhere(() -> number(db, "SELECT sum(x) FROM n")), 0L);
+        db.endTransaction();
+        same(number(db, "SELECT count(*) FROM n"), 1L);
+        db.close();
+
+        // A reader opens this instead. It has no table n, or there is no such file.
+        final SQLiteDatabase empty = open("empty.db");
+        empty.execSQL("DROP TABLE n");
+        final Field path = SQLiteDatabase.class.getDeclaredField("mPath");
+        path.setAccessible(true);
+        for (String other : new String[] {empty.getPath(), empty.getPath() + "/none"}) {
+            final SQLiteDatabase failing = open("failing" + other.length() % 2 + ".db");
+            final String own = failing.getPath();
+            failing.execSQL("PRAGMA journal_mode = WAL");  // Closes the readers there are.
+            path.set(failing, other);
+            for (int i = 1; i < 4; i++) {
+                failing.beginTransaction();
+                failing.execSQL("UPDATE n SET x = " + i);
+                same(afterwards(failing, () -> number(failing, "SELECT x FROM n")), (long) i);
+                fails(SQLiteException.class, () -> number(failing, "SELECT x FROM nothing"));
+            }
+            path.set(failing, own);
+            failing.close();
+            final SQLiteDatabase reading = SQLiteDatabase.openDatabase(own, null,
+                    SQLiteDatabase.OPEN_READONLY | SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING);
+            for (int i = 0; i < 3; i++) same(elsewhere(() -> number(reading, "SELECT x FROM n")), 3L);
+            fails(SQLiteException.class, () -> reading.execSQL("UPDATE n SET x = 0"));
+            reading.close();
+        }
+        empty.close();
     }
 
     /** Transfers between accounts, whose sum every reader finds unchanged. */
@@ -344,7 +535,6 @@ final class WalTest {
                             }
                         } else if (me == 3 && i % 50 == 0) {
                             db.execSQL("CREATE INDEX IF NOT EXISTS account_note ON account (note)");
-                            db.setCustomScalarFunction("same", s -> s);
                             db.execSQL("DROP INDEX account_note");
                         } else {
                             same(number(db, "SELECT sum(amount) FROM account"), 100000L);
