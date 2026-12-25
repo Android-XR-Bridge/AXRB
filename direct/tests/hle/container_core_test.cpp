@@ -352,9 +352,10 @@ void compressed_entries() {
     CHECK(content({"stored", 0, {'h', 'i'}, 0xd8932aac, 3, {}}) == "refused");
 }
 
-// Opening an archive does not read the entries' local headers. A damaged one is
-// an error for whoever uses that entry, and for nobody else.
-void damaged_local_headers() {
+// With fast reading, opening an archive does not read the entries' local headers:
+// a damaged one is an error for whoever uses that entry, and for nobody else.
+// Without, it makes the whole archive unreadable.
+void damaged_local_headers(bool fast) {
     const Entry hi{"hi", 0, {'h', 'i'}, 0xd8932aac, 2, "extra"};
     const Entry text{"text", 8, kDeflated, kPlainCrc, static_cast<std::uint32_t>(kPlain.size()), {}};
     const Bytes good = archive({text, hi});
@@ -362,6 +363,10 @@ void damaged_local_headers() {
 
     const auto check = [&](const Bytes& bytes, bool readable) {
         const auto zip = arun::pkg::ZipReader::FromBytes(bytes, "two entries");
+        if (!fast && !readable) {
+            CHECK(!zip.ok() && zip.status().code() == arun::ReasonCode::kPackageMalformed);
+            return;
+        }
         CHECK(zip.ok() && zip->entries().size() == 2);
         if (!zip.ok()) return;
         const auto* first = zip->Find("text");
@@ -383,6 +388,14 @@ void damaged_local_headers() {
     bytes = good;
     bytes[bytes.size() - 22 - 48 + 23] = 0x7f;  // hi's compressed size
     CHECK(!arun::pkg::ZipReader::FromBytes(bytes, "false size").ok());
+
+    // A reader stays as it was opened.
+    bytes = good;
+    bytes[second] = 'X';
+    const auto zip = arun::pkg::ZipReader::FromBytes(fast ? bytes : good, "either");
+    arun::pkg::UseFastZipReading(!fast);
+    CHECK(zip.ok() && (zip->Find("hi") == nullptr) == fast && zip->Extract(zip->entries()[1]).ok() == !fast);
+    arun::pkg::UseFastZipReading(fast);
 }
 
 void entry_names() {
@@ -405,6 +418,19 @@ void entry_names() {
     CHECK(empty.ok() && empty->entries().empty() && !empty->Find("a"));
 }
 
+// Both ways of reading: the one the HLE runtime chooses, and the default.
+void apk_reader() {
+    for (const bool fast : {false, true}) {
+        const int before = failures;
+        arun::pkg::UseFastZipReading(fast);
+        compression_ratios();
+        compressed_entries();
+        damaged_local_headers(fast);
+        entry_names();
+        if (failures != before) std::printf("... with fast reading %s\n", fast ? "on" : "off");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -417,10 +443,7 @@ int main() {
     records();
     store();
     scripts();
-    compression_ratios();
-    compressed_entries();
-    damaged_local_headers();
-    entry_names();
+    apk_reader();
     std::printf("container core: %d failure(s)\n", failures);
     return failures != 0;
 }

@@ -7,6 +7,8 @@
 #include "platform/host_fs.h"
 #include "platform/os.h"
 
+#include "arun/zip_reader.h"
+
 #ifndef _WIN32
 #include <unistd.h>
 #endif
@@ -121,6 +123,7 @@ int failures = 0;
 }  // namespace
 
 int main() {
+    arun::pkg::UseFastZipReading(true);  // as hle::launch() does
     const fs::path root = fs::temp_directory_path() / ("axrb-native-libs-test-" + std::to_string(os::process_id()));
     fs::remove_all(root);
     fs::create_directories(root);

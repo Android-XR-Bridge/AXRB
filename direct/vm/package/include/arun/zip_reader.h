@@ -40,22 +40,32 @@ enum class CompressionMethod : std::uint16_t {
   kDeflate = 8,
 };
 
-// The offset of an entry's data in the archive, or 0 if the entry's local header
-// is damaged or the data does not fit the archive. The local header has it, and
-// those headers are spread over the whole file: reading them all is most of what
-// opening an archive of many entries costs, so each is read when it is needed.
+// How the readers opened from now on read their archives. Off by default: opening
+// one reads the local header of every entry, and fails if one is damaged; names
+// are searched one by one; inflate.cc and a CRC table unpack. On, which the HLE
+// runtime and axrb-container choose at their start: a local header is read when
+// its entry is used, and damage is an error of that entry; Find has an index;
+// zlib unpacks. The results are the same but for damaged local headers, and a
+// few damaged streams that only zlib refuses.
+void UseFastZipReading(bool on);
+
+// The offset of an entry's data in the archive.
 class ZipDataOffset {
  public:
   ZipDataOffset() = default;
-  // `local_header` is the offset of an entry's local header, within `archive`.
+  ZipDataOffset(std::uint64_t offset) : offset_(offset) {}
+  // Read from the entry's local header, at `local_header` in `archive`, each time
+  // it is asked for. 0 if that header is damaged or the data does not fit.
   ZipDataOffset(std::span<const std::uint8_t> archive, std::uint64_t local_header,
                 std::uint64_t data_size)
-      : archive_(archive), local_header_(local_header), data_size_(data_size) {}
-  operator std::uint64_t() const;
+      : archive_(archive), offset_(local_header), data_size_(data_size) {}
+  operator std::uint64_t() const { return archive_.empty() ? offset_ : Read(); }
 
  private:
-  std::span<const std::uint8_t> archive_;
-  std::uint64_t local_header_ = 0;
+  std::uint64_t Read() const;
+
+  std::span<const std::uint8_t> archive_;  // empty: offset_ is the data's
+  std::uint64_t offset_ = 0;
   std::uint64_t data_size_ = 0;
 };
 
@@ -68,6 +78,9 @@ struct ZipEntry {
   std::uint32_t crc32 = 0;
   std::uint64_t local_header_offset = 0;
   bool is_directory = false;
+  // Offset of the entry's data, resolved from the local header. Only valid after
+  // ResolveDataOffset; 0 means not yet resolved. With fast reading it is resolved
+  // here, and 0 means a damaged local header.
   ZipDataOffset data_offset;
 };
 
@@ -82,8 +95,8 @@ class ZipReader {
   const std::string& name() const { return name_; }
   std::uint64_t archive_size() const { return bytes_.size(); }
 
-  // The first entry of that name. Null as well, with a line in the log, when its
-  // local header is damaged: its data_offset is never 0.
+  // The first entry of that name. With fast reading null as well, and a line in the
+  // log, when its local header is damaged: its data_offset is never 0.
   const ZipEntry* Find(std::string_view entry_name) const;
 
   // Returns the stored bytes WITHOUT decompressing. Valid only for kStore
@@ -99,14 +112,16 @@ class ZipReader {
 
  private:
   Status ParseCentralDirectory();
+  Status ResolveDataOffset(ZipEntry& entry);
 
   elf::MappedFile file_;                 // empty for FromBytes
   std::span<const std::uint8_t> bytes_;
   std::string name_;
   ZipLimits limits_;
   std::vector<ZipEntry> entries_;
-  // Hash of the name and position in entries_, sorted. Not a hash table: names
-  // chosen to collide would make filling one quadratic.
+  bool fast_ = false;  // UseFastZipReading when it was opened
+  // Only with fast reading: hash of the name and position in entries_, sorted. Not
+  // a hash table: names chosen to collide would make filling one quadratic.
   std::vector<std::pair<std::size_t, std::uint32_t>> index_;
 };
 
