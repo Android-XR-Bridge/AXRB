@@ -275,6 +275,7 @@ public:
             (void)error;
             return POLLERR_ | POLLHUP_ | POLLOUT_ | POLLIN_;
         }
+        if (watch_->connecting()) return 0;
         if (type_ == SOCK_STREAM_ && state_ == State::Fresh) return POLLOUT_ | POLLHUP_;
         const os::SocketState now = os::socket_state(socket_);
         uint32_t mask = 0;
@@ -341,7 +342,7 @@ public:
 
     int64_t connect(GuestThread& t, const sockaddr* address, os::AddressLength len) {
         connect_error_ = 0;
-        const int64_t r = os::socket_connect(socket_, address, len);
+        const int64_t r = watch_->connect(address, len);
         if (r == 0) {
             state_ = State::Connected;
             return 0;
@@ -363,6 +364,7 @@ public:
             state_ = State::Fresh;
             return os::socket_errno(error);
         }
+        if (watch_->connecting()) return 0;
         int value = 0;
         os::AddressLength len = sizeof value;
         getsockopt(socket_, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&value), &len);

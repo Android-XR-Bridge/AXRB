@@ -6,6 +6,9 @@
 #include "libc.h"
 
 #include "../log.h"
+#include "../platform/text.h"
+
+#include <algorithm>
 
 #ifndef _WIN32
 #include <arpa/inet.h>
@@ -81,7 +84,13 @@ int getaddrinfo_(const char* node, const char* service, const GuestAddrinfo* hin
     if (r != 0) return gai_error(r);
     GuestAddrinfo* first = nullptr;
     GuestAddrinfo** tail = &first;
-    for (addrinfo* a = list; a; a = a->ai_next) {
+    // Android's hosts file gives "localhost" 127.0.0.1 alone, and servers on it
+    // listen there; Windows puts ::1 first. (It stays, as the second choice.)
+    const bool localhost = node && compare_no_case(node, "localhost") == 0;
+    std::vector<addrinfo*> found;
+    for (addrinfo* a = list; a; a = a->ai_next) found.push_back(a);
+    if (localhost) std::stable_partition(found.begin(), found.end(), [](const addrinfo* a) { return a->ai_family == AF_INET; });
+    for (const addrinfo* a : found) {
         if (a->ai_family != AF_INET && a->ai_family != AF_INET6) continue;
         auto* g = static_cast<GuestAddrinfo*>(gcalloc(1, sizeof(GuestAddrinfo)));
         g->flags = a->ai_flags;
