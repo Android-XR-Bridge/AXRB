@@ -151,6 +151,21 @@ host calls per frame for the same work (North Star's main thread 926 against
 1512 with the new companion), which `compare.py` reports as different work.
 Compare two runtimes with the same companion beside both.
 
+## Connecting to the same PC
+
+Windows takes two seconds to refuse a TCP client where nobody listens, except
+that AXRB asks for a quick answer on 127.0.0.1. `SocketWatch::connect`
+(`platform/sockets_windows.cpp`) asks for it on every loopback address. Windows
+gives the same answer when the listener's queue is full, where Linux lets the
+client wait. The watch then finds the port in the system's list of listeners and
+connects again after 10 to 320 ms, for as long as Linux does (127 s); the guest
+sees one connect in progress. The ART-based mode keeps the plain connect, and
+`AXRB_DIRECT_LINUX_LOOPBACK=0` gives the same in the HLE runtime.
+
+`getaddrinfo("localhost")` returns 127.0.0.1 first. Android's hosts file has only
+that address for the name; Windows puts `::1` first, where an app's server on
+127.0.0.1 is not found.
+
 ## Loader: `dlopen(NULL)`
 
 `dlopen(NULL)` returns the handle of the main program (`hle/dl_api.h`): not

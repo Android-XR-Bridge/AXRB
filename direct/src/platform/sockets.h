@@ -14,6 +14,7 @@
 #include <sys/socket.h>
 #endif
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -41,6 +42,11 @@ int64_t socket_open(int host_family, int host_type, int protocol, Socket& out);
 int64_t socket_accept(Socket listener, Socket& out, sockaddr_storage& from, AddressLength& from_length);
 void socket_close(Socket socket);
 int64_t socket_connect(Socket socket, const sockaddr* to, AddressLength length);  // -EINPROGRESS: poll it
+// For the HLE runtime, before its first connect: SocketWatch::connect to any
+// loopback address behaves as on Linux, which refuses it at once when nobody
+// listens, and waits when the listener's queue is full. Without this, on
+// Windows, only 127.0.0.1 refuses at once, and there a full queue does so, too.
+void use_linux_loopback();
 struct SocketBuffer {
     void* data;
     size_t bytes;
@@ -70,13 +76,33 @@ public:
     SocketWatch(const SocketWatch&) = delete;
     SocketWatch& operator=(const SocketWatch&) = delete;
 
+    // socket_connect() for the watched socket. Until the outcome is known,
+    // connecting() may be set: then what the socket itself says is about an
+    // attempt that failed and is repeated (use_linux_loopback).
+    int64_t connect(const sockaddr* to, AddressLength length);
+#ifdef _WIN32
+    bool connecting() const { return connecting_; }
+#else
+    bool connecting() const { return false; }
+#endif
+
 private:
     Socket socket_;
     std::function<void(int)> changed_;
 #ifdef _WIN32
     static void CALLBACK on_event(void* self, BOOLEAN);
+    static void CALLBACK on_timer(PTP_CALLBACK_INSTANCE, void* self, PTP_TIMER);
+    void on_connect();
+    int refused();
+    void connected(int error);
     HANDLE event_ = nullptr;
     HANDLE wait_ = nullptr;
+    std::atomic<bool> connecting_{false};
+    PTP_TIMER again_ = nullptr;  // the next attempt
+    sockaddr_storage to_{};
+    AddressLength to_length_ = 0;
+    uint64_t connect_start_ms_ = 0;
+    uint32_t pause_ms_ = 0;
 #else
     uint64_t id_ = 0;
 #endif

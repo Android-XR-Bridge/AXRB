@@ -1,3 +1,5 @@
+#include "../platform/sockets.h"  // before windows.h
+
 #include "entry.h"
 
 #include "native_libs.h"
@@ -160,6 +162,9 @@ int launch(LaunchOptions& options) {
     vfs().add_mount("/storage/emulated/0", data + L"\\sdcard", false);
     vfs().add_symlink("/sdcard", "/storage/emulated/0");
     mount_system_fonts();
+    // AXRB_DIRECT_LINUX_LOOPBACK=0: local connects as in the ART-based mode.
+    const char* loopback = std::getenv("AXRB_DIRECT_LINUX_LOOPBACK");
+    if (!loopback || loopback[0] != '0') os::use_linux_loopback();
     for (const auto& [guest, host] : options.read_only_mounts) {
         bool directory = false;
         if (!os::path_exists(host, &directory)) {
