@@ -47,13 +47,14 @@ Containers are in `%LOCALAPPDATA%\AXRB\containers`, or `--root` or
 ```
 <root>\<name>\container.txt   what is installed, and its settings
               app\            base.apk, app.jar (its converted code), obb\
-              data\           what the app wrote
+              data\           what the app wrote, and data\code-cache: its translated
+                              code, which the app itself cannot reach
               log.txt         the last session run with --detach
 ```
 
 An update is put together beside the installed version and takes its place in
 one step. A container runs once at a time. After an update of the runtime the
-app's code is converted again at the next start. `list --json` and
+app's code is converted and translated again at the next start. `list --json` and
 `info --json` are for programs.
 
 **A container is not a sandbox.** It keeps apps' files and settings apart. An

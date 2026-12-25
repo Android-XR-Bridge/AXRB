@@ -166,6 +166,13 @@ target_compile_options(axrb-jit-fallbacks-test PRIVATE /W3 /utf-8 /EHa)
 target_link_libraries(axrb-jit-fallbacks-test PRIVATE dynarmic)
 add_test(NAME jit-fallbacks COMMAND axrb-jit-fallbacks-test)
 set_tests_properties(jit-fallbacks PROPERTIES TIMEOUT 600 PASS_REGULAR_EXPRESSION "JIT_FALLBACKS_PASS")
+# The file translated code is kept in, damaged in every way (src/code_store_file.h).
+add_executable(axrb-code-store-file-test tests/code_store_file.cpp)
+target_include_directories(axrb-code-store-file-test PRIVATE src)
+target_compile_definitions(axrb-code-store-file-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_options(axrb-code-store-file-test PRIVATE /W3 /utf-8)
+add_test(NAME code-store-file COMMAND axrb-code-store-file-test)
+set_tests_properties(code-store-file PROPERTIES TIMEOUT 300 PASS_REGULAR_EXPRESSION "CODE_STORE_FILE_PASS")
 # The sampling profiler's units, cadence, block cache and guest address mapping.
 add_executable(axrb-profiler-support-test tests/profiler_support.cpp)
 target_include_directories(axrb-profiler-support-test PRIVATE src)
@@ -326,6 +333,23 @@ foreach(_translator dynarmic digitalis)
   set_tests_properties(${_name} PROPERTIES TIMEOUT 300 ENVIRONMENT "AXRB_DIRECT_TRANSLATOR=${_translator}"
     PASS_REGULAR_EXPRESSION "syscall gate test: 0 failure")
 endforeach()
+
+# Translated code kept between starts (src/code_store.h): one guest program
+# (tests/hle/code_store_test.cpp) started again and again, with blocks from the
+# file, killed while it is written, with damaged files and so on.
+set(_code_store_so "${CMAKE_BINARY_DIR}/tests/libaxrb_code_store_test.so")
+add_custom_command(OUTPUT "${_code_store_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_code_store_test.so "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/code_store_test.cpp"
+    -o "${_code_store_so}"
+  DEPENDS tests/hle/code_store_test.cpp VERBATIM)
+add_custom_target(axrb-code-store-test ALL DEPENDS "${_code_store_so}")
+add_dependencies(axrb-code-store-test axrb-direct)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(NAME code-store COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/test_code_store.py"
+  --program "$<TARGET_FILE:axrb-direct>" --companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --library "${_code_store_so}" --work "${CMAKE_BINARY_DIR}/tests/code-store-data")
+set_tests_properties(code-store PROPERTIES TIMEOUT 600 PASS_REGULAR_EXPRESSION "CODE_STORE_PASS")
 
 # The rarely used functions of libc, libm, libz and libandroid, called from
 # guest code (tests/hle/extra_libc_test.cpp).

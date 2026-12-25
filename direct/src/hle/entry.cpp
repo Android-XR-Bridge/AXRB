@@ -3,6 +3,7 @@
 #include "native_libs.h"
 #include "system_fonts.h"
 
+#include "../code_store.h"
 #include "../jit_warm.h"
 #include "../log.h"
 #include "../platform/host_fs.h"
@@ -148,6 +149,16 @@ void warm_start_profile(const LaunchOptions& options, const std::wstring& data) 
     warm_start(data + L"\\jit-profiles\\" + widen(name) + L".hle.axrbjit", warm);
 }
 
+// Translated code kept between starts (code_store.h): a folder per app, outside
+// of what is mounted for the app, with one file for its version. Called while
+// the library's path is still the host's.
+void code_store_start_for(const LaunchOptions& options, const std::wstring& data) {
+    std::string name;
+    if (!profile_name(options.hle, name)) return;
+    const size_t fingerprint = name.rfind('-');
+    code_store_start(data + L"\\code-cache", name.substr(0, fingerprint), name.substr(fingerprint + 1));
+}
+
 }  // namespace
 
 int launch(LaunchOptions& options) {
@@ -194,6 +205,7 @@ int launch(LaunchOptions& options) {
         h.screenshot_dir = std::filesystem::absolute(os::fs_path(options.input_script)).parent_path().wstring();
     }
     h.data_root = data;
+    code_store_start_for(options, data);
     warm_start_profile(options, data);
     if (h.apk.empty()) {
         mount_host(h.library, "/data/local/tmp/axrb-host");
@@ -207,6 +219,7 @@ int launch(LaunchOptions& options) {
     for (auto& e : options.env) h.env.push_back(e);
     h.props = options.props;
     const int code = hle_main(h);
+    code_store_report();
     LOGI("main", "HLE runtime exited (%d)", code);
     log_flush();
     return code;

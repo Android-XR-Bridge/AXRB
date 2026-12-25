@@ -3,6 +3,7 @@
 #include "hle.h"
 #include "ifunc_arg.h"
 
+#include "../code_store.h"
 #include "../cpu.h"
 #include "../files.h"
 #include "../log.h"
@@ -469,7 +470,12 @@ private:
         align = std::min<uint64_t>(align, 64 * 1024);
         // Reserve the image (aligned like the largest segment alignment, as
         // libraries built for 16 KiB pages expect), then map segments into it.
-        int64_t at = address_space().mmap(0, hi - lo + align, PROT_NONE_, MAP_PRIVATE_ | MAP_ANONYMOUS_, nullptr, 0);
+        const uint64_t length = hi - lo + align;
+        // With a store of translated code, at the same address in every run.
+        int64_t at = -1;
+        if (const uint64_t place = code_store_library_address(library.path, length))
+            at = address_space().mmap(place, length, PROT_NONE_, MAP_PRIVATE_ | MAP_ANONYMOUS_ | MAP_FIXED_, nullptr, 0);
+        if (at < 0) at = address_space().mmap(0, length, PROT_NONE_, MAP_PRIVATE_ | MAP_ANONYMOUS_, nullptr, 0);
         if (at < 0) return fail("out of address space");
         uint64_t start = (static_cast<uint64_t>(at) + align - 1) & ~(align - 1);
         library.bias = start - lo;

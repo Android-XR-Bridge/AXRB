@@ -1074,6 +1074,89 @@ Working on the translator:
 `powershell -NoProfile -ExecutionPolicy Bypass -File tests/integration/test_direct_deps.ps1`
 tests these cases against a throwaway repository in the temp directory.
 
+### Translated code kept between starts
+
+A game translates the same few hundred thousand blocks at every start (Pinball
+FX VR 850,000 until its first frame). With `direct/src/code_store.cpp` they are
+kept in a file and copied from it at the next start. HLE runtime with Dynarmic
+on x64 Windows only: the arm64 translator, the ART-based direct mode and the
+emulator's ARM service do not have a store, and `UserConfig::block_store` is
+null there.
+
+- `AXRB_DIRECT_CODE_CACHE=0` turns it off. `=check` is for tests: every block
+  taken from the file is translated as well and compared, and the first
+  difference ends the process.
+- The file is `<data>\code-cache\<package>\<fingerprint>.axrbcode`, beside the
+  folders that are mounted for the app and not in one of them. The fingerprint
+  is made of the names, sizes and CRC-32s of the APK's arm64 libraries. Files
+  of other versions of the app are deleted at the start, and the folder goes
+  with the container or when its data is cleared.
+- Its size is 380 bytes per block, 340 MiB for Pinball, and at most 768 MiB.
+  Nothing is written when less than 1 GiB is free on the drive.
+
+**Writing.** A thread that has translated a block copies it, with notes of every
+address in it, into a queue (at most 64 MiB; what does not fit is not kept).
+One thread below normal priority checks the blocks and appends them in pieces
+of 512 KiB, or after a second. What was written is mapped and used at once, so
+that threads of one run take blocks from each other as well. The end of an app
+does not wait for the thread: what is not written by then is translated and
+written at the next start.
+
+**What an address in a block becomes** (`stored_block.h` in our Dynarmic). The
+emitter notes each when it writes it, by what it is: an offset in the program,
+in the code buffer's fixed part or in its constants; a link to another block; a
+place that is patched when an access faults; a pointer to the translator's own
+objects. A block with something nobody noted is not kept, for instance one that
+calls a host function by a pointer made at run time. The writer decodes the code
+once more and refuses a block with an immediate or displacement that looks like
+an address of the host and has no note.
+
+**Reading.** At the start a thread maps the file and builds the index
+(0.2 s for Pinball's); until it has come to a block, that block is translated.
+A thread that needs a block copies it out of the mapping, and uses the copy if
+
+- the file's header names this very build (a hash of the program's code), and
+  the same processor features and translator options;
+- its checksum is right, and every offset and size in it is within bounds;
+- all instructions the translation was made from are in memory now, in a
+  mapping of a file that is executable and no longer writable. Code a game
+  generates, or a library it has patched, is translated as before and never
+  written: the writer compares a block's instructions with the library's file.
+
+From there on the block is one the translator made itself: it is linked,
+patched when an access faults, and thrown away by `mprotect`, `munmap`, an
+instruction cache flush or a full code buffer in the same way.
+
+Blocks have guest addresses in them, so the loader puts each library at an
+address that depends on its path alone, in 4 GiB at 253 GiB that are kept free
+for that. If Windows has put something there, the run has no store.
+
+**Protection.** The file holds x64 code that runs as it is. The app's file
+system has no path that leads to it: there is no store if the folder lies in a
+directory mounted for the app, also by another name (`Vfs::reaches`), and the
+test tries the ways around that. The checksums find damage, not intent: a
+program with the user's rights can change the file, as it can change `app.jar`
+or AXRB itself. The same goes for an app that sets out to break AXRB, with or
+without the file (`docs/windows_container.md`: a container is not a sandbox).
+
+**Several at once, crashes, damage.** The first instance of an app has the file
+for writing; others use what is in it and add nothing. A piece that was not
+written completely fails its checksum and is overwritten at the next start. A
+file with another header is replaced.
+
+Tests: `direct/tests/code_store_file.cpp` (the format, every bit and every
+length), `direct/tests/hle/test_code_store.py` (a guest program killed while it
+writes, started several times at once, with damaged files, with another library
+of the same name), `run.py --store` and `jitfuzz stored-damage` in
+`direct/tests/jitfuzz`.
+
+Limitations:
+
+- A first start gains only what threads take from each other, and writes the
+  file while the game loads.
+- Code of the Java part of an app is not concerned: that is the JVM's.
+- `compare.py` starts every run without the file, so it measures first starts.
+
 ### Translation ahead of execution (experimental, off)
 
 `direct/src/jit_warm.cpp` (described for the ART path in `direct_mode.md`) can

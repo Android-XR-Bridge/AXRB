@@ -29,14 +29,23 @@ Indirect branches that remember their target (--new-env FUZZ_SITES=1, with or
 without --new-env FUZZ_CALLS=1) have a test and a benchmark of their own too:
     build/jitfuzz-new/Release/jitfuzz.exe indirect
     build/jitfuzz-new/Release/jitfuzz.exe indirect-bench [ITERATIONS]
+
+--store tests UserConfig::block_store instead, AXRB's side against itself: the
+programs as translated, then stored in a file, then taken from the file by
+another process, then taken and compared with a fresh translation. The special
+tests above run with blocks from a file too (FUZZ_STORE, see jitfuzz.cpp), and
+    FUZZ_STORE=<file> build/jitfuzz-new/Release/jitfuzz.exe stored-damage [SEED] [TIMES]
+reads damaged copies of a file's blocks.
 """
 
 import argparse
 import concurrent.futures
 import os
 import pathlib
+import re
 import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 ORIG = ROOT / "build" / "jitfuzz-orig" / "Release" / "jitfuzz.exe"
@@ -47,6 +56,28 @@ def run(exe, seed, count, env, index=None):
     command = [str(exe), str(seed), str(count)] + ([str(index)] if index is not None else [])
     result = subprocess.run(command, capture_output=True, text=True, env=env)
     return result.returncode, result.stdout, result.stderr
+
+
+def store_test(seed, count, env):
+    """What is wrong with one seed, or None, and the blocks taken from the file."""
+    with tempfile.TemporaryDirectory() as folder:
+        store = {**env, "FUZZ_STORE": str(pathlib.Path(folder) / "blocks")}
+        code, expected, errors = run(NEW, seed, count, env)
+        if code or len(expected.splitlines()) != count:
+            return f"translated: exit {code} {errors[-300:]}", 0
+        taken = 0
+        for name, extra in (("stored", {"FUZZ_STORE_WRITE": "1"}), ("taken", {}), ("checked", {"FUZZ_STORE_CHECK": "1"})):
+            code, out, errors = run(NEW, seed, count, {**store, **extra})
+            if code:
+                return f"{name}: exit {code} {out[-300:] if code == 5 else ''} {errors[-300:]}", taken
+            different = [i for i, (x, y) in enumerate(zip(expected.splitlines(), out.splitlines())) if x != y]
+            if different or len(out) != len(expected):
+                return f"{name}: {len(different)} programs differ (first: {different[:8]})", taken
+            found = re.search(r"store: (\d+) blocks taken", errors)
+            taken = int(found[1]) if found else 0
+            if name != "stored" and not taken:
+                return f"{name}: no block was taken from the file", 0
+        return None, taken
 
 
 def disassemble(words):
@@ -71,6 +102,7 @@ def main():
     parser.add_argument("--env", action="append", default=[])
     parser.add_argument("--new-env", action="append", default=[])
     parser.add_argument("--show", type=int, default=1, help="differing programs shown in full")
+    parser.add_argument("--store", action="store_true", help="blocks taken from a file against translated ones, AXRB's side only")
     parser.add_argument("--decode", action="store_true", help="only report how many generated words a disassembler rejects")
     parser.add_argument("--new-build", help="AXRB's side from this build directory instead of build/jitfuzz-new")
     parser.add_argument("--orig-build", help="the reference from this build directory instead of build/jitfuzz-orig")
@@ -108,6 +140,14 @@ def main():
         print(f"{bad} of {total} words undecodable; {len(names)} distinct mnemonics")
         print(" ".join(f"{n}:{c}" for n, c in names.most_common()))
         return 0
+
+    if args.store:
+        failures = 0
+        with concurrent.futures.ThreadPoolExecutor(max(1, min(len(seeds), (os.cpu_count() or 4) // 2))) as pool:
+            for seed, (wrong, taken) in zip(seeds, pool.map(lambda s: store_test(s, args.count, new_env), seeds)):
+                print(f"seed {seed}: " + (wrong or f"the same, {taken} blocks taken from the file"))
+                failures += wrong is not None
+        return 1 if failures else 0
 
     def one(seed):
         with concurrent.futures.ThreadPoolExecutor(2) as pool:

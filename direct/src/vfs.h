@@ -75,6 +75,10 @@ public:
     // The guest path of a host path inside a mount (false if in none).
     bool guest_for_host(const std::string& host_path, std::string& guest) const;
 
+    // Whether an existing directory of the host lies in a mounted one, whatever
+    // names the two were given by.
+    bool reaches(const std::wstring& host_directory) const;
+
 private:
     int resolve_once(const std::string& path, Resolved& out) const;
     bool dynamic_link(const std::string& path, std::string& target) const;

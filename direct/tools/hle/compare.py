@@ -318,7 +318,9 @@ def fresh_copy(source, target, directory):
     if target.exists():
         shutil.rmtree(target)
     if source.is_dir():
-        shutil.copytree(source, target)
+        # Without the translated code of earlier starts: it is large, and each
+        # build makes its own (docs/hle_runtime.md).
+        shutil.copytree(source, target, ignore=lambda folder, names: {"code-cache"} & set(names) if pathlib.Path(folder) == source else set())
     else:
         target.mkdir(parents=True)
 
