@@ -228,6 +228,59 @@ void store() {
     fs::remove_all(root);
 }
 
+// Expansion files are gigabytes that may be nowhere else: whatever goes wrong, they are somewhere.
+void expansion_files() {
+    const fs::path root = fs::temp_directory_path() / ("axrb-container-obb-test-" + std::to_string(std::hash<std::string>()(__TIME__ __DATE__)));
+    fs::remove_all(root);
+    const ContainerStore store(root / "store");
+    const fs::path given = root / "given", app = store.directory("one") / "app", old = store.directory("one") / "app.old";
+    std::string error;
+    Container c, found;
+    c.name = "one";
+    c.package = "com.example.app";
+    const auto stage = [&](const char* version) { write(store.staging("one") / "base.apk", version); };
+
+    // Nothing staged: neither a first installation nor an update takes the folder.
+    write(given / "sub" / "main.obb", "first");
+    CHECK(!store.commit(c, error, given) && read(given / "sub" / "main.obb") == "first" && !fs::exists(app));
+    stage("v1");
+    CHECK(store.commit(c, error, given) && read(store.obb("one") / "sub" / "main.obb") == "first" && !fs::exists(given));
+    write(given / "main.obb", "second");
+    CHECK(!store.commit(c, error, given) && read(given / "main.obb") == "second" && read(store.obb("one") / "sub" / "main.obb") == "first");
+
+    // An update keeps them, takes another folder, or fails and changes nothing.
+    stage("v2");
+    CHECK(store.commit(c, error) && read(store.apk("one")) == "v2" && read(store.obb("one") / "sub" / "main.obb") == "first");
+    stage("v3");
+    c.version_code = 3;
+    CHECK(!store.commit(c, error, root / "missing") && error.find("missing") != std::string::npos);
+    CHECK(read(store.apk("one")) == "v2" && read(store.obb("one") / "sub" / "main.obb") == "first" && store.find("one", found, error) && found.version_code == 0);
+    fs::create_directories(store.directory("one") / "container.new");  // the record cannot be written
+    stage("v3");
+    CHECK(!store.commit(c, error, given) && read(given / "main.obb") == "second");
+    CHECK(read(store.apk("one")) == "v2" && read(store.obb("one") / "sub" / "main.obb") == "first");
+    stage("v3");
+    CHECK(!store.commit(c, error) && read(store.obb("one") / "sub" / "main.obb") == "first");
+    fs::remove(store.directory("one") / "container.new");
+    stage("v3");
+    CHECK(store.commit(c, error, given) && read(store.obb("one") / "main.obb") == "second" && !fs::exists(store.obb("one") / "sub") && !fs::exists(old));
+
+    // Cut short before the new version was in place, and before it had the files.
+    fs::rename(app, old);
+    stage("v4");
+    CHECK(store.commit(c, error) && read(store.apk("one")) == "v4" && read(store.obb("one") / "main.obb") == "second");
+    fs::rename(app, old);
+    write(store.apk("one"), "v5");
+    stage("v6");
+    CHECK(store.commit(c, error) && read(store.apk("one")) == "v6" && read(store.obb("one") / "main.obb") == "second" && !fs::exists(old));
+
+    // Staged ones (a copy) replace those it had.
+    stage("v7");
+    write(store.staging("one") / "obb" / "main.obb", "third");
+    CHECK(store.commit(c, error) && read(store.obb("one") / "main.obb") == "third");
+    fs::remove_all(root);
+}
+
 void scripts() {
     ScriptCommand c;
     bool empty = false;
@@ -297,6 +350,7 @@ int main() {
     names();
     records();
     store();
+    expansion_files();
     scripts();
     compression_ratios();
     std::printf("container core: %d failure(s)\n", failures);

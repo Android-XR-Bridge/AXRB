@@ -60,7 +60,7 @@ test('resources follow the build, a packaged app and the variables', () => {
   assert.equal(hleResources({ root: '/r', env: { AXRB_HLE_BIN: '/b' } }).container, path.normalize('/b/axrb-container'));
 });
 
-test('expansion files go to --obb, app storage files are seeded, foreign paths are refused', () => {
+test('expansion files go to --move-obb, app storage files are seeded, foreign paths are refused', () => {
   const files = [{ kind: 'apk', path: '/g/base.apk' }, { kind: 'obb', name: 'main.1.com.example.vr.obb', path: '/g/main.obb' },
     { kind: 'asset', destination: 'Android/obb/com.example.vr/sub/x.bundle', path: '/g/x.bundle' },
     { kind: 'asset', destination: 'Android/data/com.example.vr/files/save.dat', path: '/g/save.dat' }];

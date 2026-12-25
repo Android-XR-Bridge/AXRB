@@ -17,6 +17,8 @@ import os
 import pathlib
 import re
 import shutil
+import sqlite3
+import stat
 import struct
 import subprocess
 import sys
@@ -369,7 +371,7 @@ class ContainerTest(unittest.TestCase):
     def test_platform(self):
         run = Run("platform", "wait 20000", limit=40)
         self.finished(run)
-        areas = ("json sqlite sqlite_helper sqlite_threads sqlite_errors os_files os_sockets text services broadcasts managers package web plugin").split()
+        areas = ("json sqlite sqlite_helper sqlite_threads sqlite_errors os_files expansion os_sockets text services broadcasts managers package web plugin").split()
         self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
         self.assertEqual((run.results["recreated"], run.results["retained"]), (["yes"], ["object"]))
 
@@ -410,7 +412,7 @@ class ContainerTest(unittest.TestCase):
     def tool(self, *arguments, code=0):
         """axrb-container with a store of its own."""
         done = subprocess.run([str(program("axrb-container")), "--root", str(OPTIONS.work / "store"), *map(str, arguments)],
-                              stdin=subprocess.DEVNULL, capture_output=True, timeout=90, encoding="utf-8")
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=90, encoding="utf-8", errors="replace")
         self.assertEqual(done.returncode, code, done.stdout[-1500:] + done.stderr[-1500:])
         return done.stdout + done.stderr
 
@@ -463,6 +465,84 @@ class ContainerTest(unittest.TestCase):
         self.assertFalse((OPTIONS.work / "store" / name / "data").exists())
         self.tool("uninstall", name)
         self.assertFalse((OPTIONS.work / "store" / name).exists())
+
+    # What the platform app does to its expansion files, one file for each.
+    WRITES = "open truncate append map descriptor nio database time readonly rename delete".split()
+
+    def expansion_folder(self, name):
+        folder = OPTIONS.work / name
+        if folder.exists():
+            for file in folder.rglob("*"):
+                file.chmod(stat.S_IREAD | stat.S_IWRITE | stat.S_IEXEC)
+            shutil.rmtree(folder)
+        folder.mkdir(parents=True)
+        for write in self.WRITES:
+            if write == "database":
+                db = sqlite3.connect(folder / write)
+                db.execute("CREATE TABLE t(x)")
+                db.commit()
+                db.close()
+            else:
+                (folder / write).write_bytes(write.encode() * 2000)
+        return folder
+
+    @staticmethod
+    def contents(folder):
+        files = sorted(p for p in folder.rglob("*") if p.is_file())
+        return {str(p.relative_to(folder)): (p.read_bytes(), p.stat().st_mtime_ns, p.stat().st_mode) for p in files}
+
+    def run_platform(self, jdk):
+        out = self.tool("run", "axrb.test.platform", "--jdk", jdk, "--", "--input-script", OPTIONS.work / "wait.txt", "--time-limit", 60)
+        self.assertIn("RESULT expansion=ok", out)
+
+    def test_expansion_files(self):
+        jdk = build_apps.find_jdk(OPTIONS.jdk)
+        app, name = build_app("platform", jdk), "axrb.test.platform"
+        shutil.rmtree(OPTIONS.work / "store", ignore_errors=True)
+        (OPTIONS.work / "wait.txt").write_text("wait 20000", encoding="utf-8")
+        installed = OPTIONS.work / "store" / name / "app" / "obb"
+        install = ("install", app, "--display", OPTIONS.display, "--audio", "none", "--jdk", jdk)
+
+        # A copy is the app's own: whatever it does, the files it came from stay as they are.
+        folder = self.expansion_folder("expansion")
+        before = self.contents(folder)
+        self.tool(*install, "--obb", folder)
+        self.assertEqual({k: v[0] for k, v in self.contents(installed).items()}, {k: v[0] for k, v in before.items()})
+        self.run_platform(jdk)
+        self.assertEqual(self.contents(folder), before)
+        written = self.contents(installed)
+        for write in self.WRITES:
+            if write in ("rename", "delete"):
+                self.assertNotIn(write, written)
+            else:
+                self.assertNotEqual(written[write], before[write], write)
+        self.tool(*install)  # an update keeps what the app made of them
+        self.assertEqual(self.contents(installed), written)
+
+        # Moving: refused with everything as it was, or the folder is the app's.
+        self.assertIn("not both", self.tool(*install, "--obb", folder, "--move-obb", folder, code=1))
+        self.assertIn("no folder", self.tool(*install, "--move-obb", OPTIONS.work / "missing", code=1))
+        os.link(folder / "open", folder / "linked")
+        self.assertIn("is a link", self.tool(*install, "--move-obb", folder, code=1))
+        (folder / "linked").unlink()
+        if os.name == "nt":  # a file somebody has open keeps the folder where it is
+            with open(folder / "open", "rb"):
+                self.assertIn(str(folder), self.tool(*install, "--move-obb", folder, code=1))
+        self.assertEqual(self.contents(folder), before)
+        self.assertEqual(self.contents(installed), written)
+        self.tool(*install, "--move-obb", str(folder) + os.sep)
+        self.assertFalse(folder.exists())
+        self.assertEqual(self.contents(installed), before)
+        self.tool("clear", name)
+        self.run_platform(jdk)
+
+        # On a first installation too; uninstalling deletes them.
+        self.tool("uninstall", name)
+        folder = self.expansion_folder("expansion")
+        self.tool(*install, "--move-obb", folder)
+        self.assertEqual(sorted(self.contents(installed)), sorted(self.WRITES))
+        self.tool("uninstall", name)
+        self.assertFalse(installed.parent.parent.exists() or folder.exists())
 
     def test_script_error_fails_the_run(self):
         run = Run("software", "tpa 1 2\nclose", label="bad-script")

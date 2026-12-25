@@ -50,8 +50,13 @@ import android.webkit.WebViewClient;
 import java.io.File;
 import java.io.FileDescriptor;
 import java.io.FileOutputStream;
+import java.io.RandomAccessFile;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.nio.MappedByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -121,6 +126,7 @@ public class MainActivity extends Activity {
             test("sqlite_threads", this::threads);
             test("sqlite_errors", this::errors);
             test("os_files", this::files);
+            test("expansion", this::expansion);
             test("os_sockets", this::sockets);
             test("text", this::text);
             test("services", this::services);
@@ -146,6 +152,56 @@ public class MainActivity extends Activity {
     }
 
     // ------------------------------------------------------------------------------
+
+    /** Changes each expansion file in the way it is named after (test_container.py: the originals must not change). */
+    private void expansion() throws Exception {
+        final File[] files = getObbDir().listFiles();
+        final byte[] text = "app".getBytes();
+        for (File file : files != null ? files : new File[0]) {
+            switch (file.getName()) {
+                case "open": {
+                    final FileDescriptor fd = Os.open(file.getPath(), OsConstants.O_RDWR, 0);
+                    Os.pwrite(fd, text, 0, text.length, 100);
+                    Os.close(fd);
+                    break;
+                }
+                case "truncate": {
+                    final FileDescriptor fd = Os.open(file.getPath(), OsConstants.O_WRONLY | OsConstants.O_TRUNC, 0);
+                    Os.close(fd);
+                    break;
+                }
+                case "append":
+                    try (FileOutputStream out = new FileOutputStream(file, true)) { out.write(text); }
+                    break;
+                case "map":
+                    try (RandomAccessFile f = new RandomAccessFile(file, "rw")) {
+                        final MappedByteBuffer map = f.getChannel().map(FileChannel.MapMode.READ_WRITE, 0, 4096);
+                        map.put(text);
+                        map.force();
+                    }
+                    break;
+                case "descriptor":
+                    try (ParcelFileDescriptor fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_WRITE);
+                            FileOutputStream out = new FileOutputStream(fd.getFileDescriptor())) {
+                        out.write(text);
+                    }
+                    break;
+                case "nio":
+                    Files.write(file.toPath(), text, StandardOpenOption.APPEND);
+                    break;
+                case "database":
+                    try (SQLiteDatabase db = SQLiteDatabase.openDatabase(file.getPath(), null, SQLiteDatabase.OPEN_READWRITE)) {
+                        db.execSQL("INSERT INTO t VALUES (2)");
+                    }
+                    break;
+                case "time": same(file.setLastModified(1000000000000L), true); break;
+                case "readonly": same(file.setReadOnly(), true); break;
+                case "rename": same(file.renameTo(new File(getFilesDir(), "renamed")), true); break;
+                case "delete": same(file.delete(), true); break;
+                default: throw new IllegalStateException(file.getName());
+            }
+        }
+    }
 
     private void json() throws Exception {
         final JSONObject o = new JSONObject("{\"a\":1,\"b\":[true,null,2.5,\"x\\u0041\\n\"],\"c\":{\"d\":\"1234567890123\"},\"e\":'single'}");
