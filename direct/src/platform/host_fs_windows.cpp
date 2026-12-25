@@ -7,7 +7,9 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 namespace axrb::os {
@@ -83,47 +85,127 @@ int64_t transfer(HANDLE handle, bool write, void* buf, uint64_t len, uint64_t of
     return static_cast<int64_t>(done);
 }
 
+std::atomic<bool> g_read_ahead{false};
+
+// What a File points at. An overlapped handle is all there is by default. But
+// Windows reads ahead only on a synchronous one, which makes small reads in
+// order many times faster when the file is not in its cache. With read-ahead
+// on, a read takes the synchronous handle if no other thread is using it and
+// the overlapped one otherwise. A file opened only for reading starts with the
+// synchronous handle, one opened for writing too gets it when it is read in
+// order. All other calls on a file that can be written stay on the overlapped
+// handle, as without read-ahead.
+struct FileHandles {
+    HANDLE overlapped = INVALID_HANDLE_VALUE;  // or a directory's only handle
+    HANDLE synchronous = INVALID_HANDLE_VALUE;
+    bool read_ahead = false;
+    bool read_only = false;             // with read_ahead: synchronous came first
+    std::mutex turn;                    // held to use synchronous and the next two
+    uint64_t next = 0;                  // where the last read ended
+    bool synchronous_tried = false;
+    std::once_flag overlapped_tried;    // of a read_only file
+
+    ~FileHandles() {
+        if (synchronous != INVALID_HANDLE_VALUE) CloseHandle(synchronous);
+        if (overlapped != INVALID_HANDLE_VALUE) CloseHandle(overlapped);
+    }
+};
+
+FileHandles& handles(File file) { return *static_cast<FileHandles*>(file); }
+
+// A second handle of the same file, whatever its name is by now, if any.
+HANDLE reopen(HANDLE handle, DWORD flags) { return ReOpenFile(handle, GENERIC_READ, kShareAll, flags); }
+
+// The handle for one call, as long as this object lives.
+class Use {
+public:
+    explicit Use(File file, bool reading = false) {
+        FileHandles& f = handles(file);
+        if (f.read_ahead && (reading || f.read_only)) {
+            turn_ = std::unique_lock<std::mutex>(f.turn, std::try_to_lock);
+            if (turn_ && f.synchronous != INVALID_HANDLE_VALUE) {
+                handle = f.synchronous;
+                return;
+            }
+            if (turn_) turn_.unlock();
+        }
+        if (f.read_only)
+            std::call_once(f.overlapped_tried, [&f] { f.overlapped = reopen(f.synchronous, FILE_FLAG_OVERLAPPED); });
+        handle = f.overlapped;
+        if (f.read_only && handle == INVALID_HANDLE_VALUE) {  // one call after the other, then
+            turn_.lock();
+            handle = f.synchronous;
+        }
+    }
+    HANDLE handle = INVALID_HANDLE_VALUE;
+
+private:
+    std::unique_lock<std::mutex> turn_;
+};
+
 }  // namespace
 
 int64_t last_errno() { return errno_from_win32(GetLastError()); }
 
+void set_file_read_ahead(bool on) { g_read_ahead = on; }
+
 int64_t file_open(const std::wstring& path, const OpenHow& how, File& out) {
+    out = kNoFile;
     DWORD desired = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     if (how.read) desired |= GENERIC_READ;
     if (how.write) desired |= GENERIC_WRITE;
     DWORD disposition = OPEN_EXISTING;
     if (how.create) disposition = how.exclusive ? CREATE_NEW : OPEN_ALWAYS;
     else if (how.truncate && how.write) disposition = TRUNCATE_EXISTING;
-    out = CreateFileW(path.c_str(), desired, kShareAll, nullptr, disposition,
-                      FILE_ATTRIBUTE_NORMAL | (how.directory ? FILE_FLAG_BACKUP_SEMANTICS : FILE_FLAG_OVERLAPPED), nullptr);
-    if (out == INVALID_HANDLE_VALUE) return last_errno();
+    const bool read_ahead = g_read_ahead && how.read && !how.directory, read_only = read_ahead && !how.write;
+    const DWORD kind = how.directory ? FILE_FLAG_BACKUP_SEMANTICS : read_only ? 0 : FILE_FLAG_OVERLAPPED;
+    HANDLE handle = CreateFileW(path.c_str(), desired, kShareAll, nullptr, disposition, FILE_ATTRIBUTE_NORMAL | kind, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return last_errno();
+    auto* file = new FileHandles;
+    (read_only ? file->synchronous : file->overlapped) = handle;
+    file->read_ahead = read_ahead;
+    file->read_only = read_only;
+    out = file;
     if (how.create && how.truncate && how.write) file_resize(out, 0);
     return 0;
 }
 
-void file_close(File file) { CloseHandle(file); }
-int64_t file_read(File file, void* buffer, uint64_t bytes, uint64_t offset) { return transfer(file, false, buffer, bytes, offset); }
+void file_close(File file) { delete &handles(file); }
+
+int64_t file_read(File file, void* buffer, uint64_t bytes, uint64_t offset) {
+    FileHandles& f = handles(file);
+    if (f.read_ahead && !f.read_only) {
+        std::unique_lock<std::mutex> turn(f.turn, std::try_to_lock);
+        if (turn && !f.synchronous_tried && offset && offset == f.next) {
+            f.synchronous = reopen(f.overlapped, 0);
+            f.synchronous_tried = true;
+        }
+        if (turn) f.next = offset + bytes;
+    }
+    return transfer(Use(file, true).handle, false, buffer, bytes, offset);
+}
+
 int64_t file_write(File file, const void* buffer, uint64_t bytes, uint64_t offset) {
-    return transfer(file, true, const_cast<void*>(buffer), bytes, offset);
+    return transfer(Use(file).handle, true, const_cast<void*>(buffer), bytes, offset);
 }
 
 int64_t file_size(File file) {
     LARGE_INTEGER size{};
-    GetFileSizeEx(file, &size);
+    GetFileSizeEx(Use(file).handle, &size);
     return size.QuadPart;
 }
 
 int64_t file_resize(File file, uint64_t bytes) {
     FILE_END_OF_FILE_INFO info{};
     info.EndOfFile.QuadPart = static_cast<LONGLONG>(bytes);
-    return SetFileInformationByHandle(file, FileEndOfFileInfo, &info, sizeof info) ? 0 : last_errno();
+    return SetFileInformationByHandle(Use(file).handle, FileEndOfFileInfo, &info, sizeof info) ? 0 : last_errno();
 }
 
-void file_sync(File file) { FlushFileBuffers(file); }
+void file_sync(File file) { FlushFileBuffers(Use(file).handle); }
 
 int64_t file_info(File file, FileInfo& out) {
     BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(file, &info)) return last_errno();
+    if (!GetFileInformationByHandle(Use(file).handle, &info)) return last_errno();
     out = {(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0, join(info.nFileSizeHigh, info.nFileSizeLow), info.nNumberOfLinks,
            unix_ns(info.ftLastWriteTime), unix_ns(info.ftLastAccessTime), unix_ns(info.ftCreationTime)};
     return 0;
@@ -132,9 +214,13 @@ int64_t file_info(File file, FileInfo& out) {
 int64_t file_temporary(File& out, std::wstring& path) {
     wchar_t name[MAX_PATH];
     GetTempFileNameW(temporary_directory().c_str(), L"amf", 0, name);
-    out = CreateFileW(name, GENERIC_READ | GENERIC_WRITE | DELETE, kShareAll, nullptr, CREATE_ALWAYS,
-                      FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OVERLAPPED, nullptr);
-    if (out == INVALID_HANDLE_VALUE) return -ENOMEM_;
+    out = kNoFile;
+    HANDLE handle = CreateFileW(name, GENERIC_READ | GENERIC_WRITE | DELETE, kShareAll, nullptr, CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OVERLAPPED, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return -ENOMEM_;
+    auto* file = new FileHandles;  // in memory anyway: never read ahead
+    file->overlapped = handle;
+    out = file;
     path = name;
     return 0;
 }

@@ -45,6 +45,8 @@
 
 #include <atomic>
 #include <string>
+#include <thread>
+#include <vector>
 
 // <complex.h> and wcstoimax: libc++'s headers leave the C functions out.
 extern "C" {
@@ -153,6 +155,94 @@ void test_streams() {
     CHECK(ungetwc(0x20ac, f) == 0x20ac && fgetwc(f) == 0x20ac);
     fclose(f);
     unlink("/data/local/tmp/extra-wide.txt");
+}
+
+// One descriptor used by several threads, and files that grow or are gone.
+void test_descriptors() {
+    const char* path = "/data/local/tmp/extra-shared.bin";
+    constexpr int kBlocks = 1500, kInts = 1024;  // 4 KB blocks, full of their number
+    const auto block = [](int number) { return std::vector<int>(kInts, number); };
+    const auto whole = [](const std::vector<int>& b, int number) { return b.front() == number && b.back() == number; };
+    for (const bool gone : {false, true}) {
+        int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0600);
+        CHECK(fd >= 0);
+        for (int i = 0; i < kBlocks; ++i) CHECK(write(fd, block(i).data(), 4096) == 4096);
+        if (gone) CHECK(unlink(path) == 0 && access(path, F_OK) != 0);
+        CHECK(lseek(fd, 0, SEEK_SET) == 0);
+        // read() hands every block to one of the threads, whatever the others do.
+        std::vector<std::atomic<int>> seen(kBlocks);
+        std::vector<std::thread> threads;
+        const int again = dup(fd);
+        for (int t = 0; t < 3; ++t)
+            threads.emplace_back([&, t] {
+                std::vector<int> b(kInts);
+                while (read(t ? fd : again, b.data(), 4096) == 4096) {
+                    CHECK(b[0] >= 0 && b[0] < kBlocks && whole(b, b[0]));
+                    if (b[0] >= 0 && b[0] < kBlocks) ++seen[b[0]];
+                }
+            });
+        for (int t = 0; t < 2; ++t)
+            threads.emplace_back([&, t] {
+                std::vector<int> b(kInts);
+                for (int i = 0; i < kBlocks; ++i) {
+                    const int number = t ? i : i * 787 % kBlocks;
+                    CHECK(pread(fd, b.data(), 4096, off_t(number) * 4096) == 4096 && whole(b, number));
+                }
+            });
+        threads.emplace_back([&] {  // the same content again, and the size never changes
+            struct stat st;
+            for (int i = 0; i < kBlocks; i += 3) {
+                CHECK(pwrite(fd, block(i).data(), 4096, off_t(i) * 4096) == 4096);
+                CHECK(fstat(fd, &st) == 0 && st.st_size == off_t(kBlocks) * 4096);
+                const off_t at = lseek(fd, 0, SEEK_CUR);
+                CHECK(at >= 0 && at <= st.st_size && at % 4096 == 0);
+            }
+        });
+        for (std::thread& t : threads) t.join();
+        for (const std::atomic<int>& count : seen) CHECK(count == 1);
+        CHECK(lseek(again, 0, SEEK_CUR) == off_t(kBlocks) * 4096 && lseek(fd, -4096, SEEK_END) == off_t(kBlocks - 1) * 4096);
+        std::vector<int> last(kInts);
+        CHECK(read(again, last.data(), 4096) == 4096 && whole(last, kBlocks - 1) && read(fd, last.data(), 4096) == 0);
+        close(again);
+        close(fd);
+    }
+
+    // Appended to by two threads while a third reads what is there so far.
+    unlink(path);
+    const int out = open(path, O_CREAT | O_WRONLY | O_APPEND, 0600), in = open(path, O_RDONLY);
+    CHECK(out >= 0 && in >= 0);
+    std::vector<std::thread> writers;
+    for (int t = 0; t < 2; ++t)
+        writers.emplace_back([&, t] {
+            char line[16];
+            for (int i = t; i < 2000; i += 2) {
+                snprintf(line, sizeof line, "%07d\n", i);
+                CHECK(write(out, line, 8) == 8);
+            }
+        });
+    std::vector<int> found(2000);
+    size_t have = 0;
+    char lines[104];
+    while (have < 2000 * 8) {
+        const ssize_t n = read(in, lines + have % 8, sizeof lines - 8);
+        CHECK(n >= 0);
+        if (n < 0) break;
+        const size_t end = have % 8 + static_cast<size_t>(n);
+        for (size_t at = 0; at + 8 <= end; at += 8) {
+            const int number = atoi(std::string(lines + at, 7).c_str());
+            CHECK(lines[at + 7] == '\n' && number >= 0 && number < 2000);
+            if (number >= 0 && number < 2000) ++found[number];
+        }
+        memmove(lines, lines + end / 8 * 8, end % 8);
+        have += static_cast<size_t>(n);
+        if (!n) usleep(200);
+    }
+    for (std::thread& t : writers) t.join();
+    for (int count : found) CHECK(count == 1);
+    CHECK(read(in, lines, sizeof lines) == 0);
+    close(in);
+    close(out);
+    unlink(path);
 }
 
 int visited = 0;
@@ -408,6 +498,7 @@ extern "C" __attribute__((visibility("default"))) int axrb_extra_libc_test() {
     test_options();
     test_streams();
     test_files();
+    test_descriptors();
     test_search();
     test_math();
     test_time();

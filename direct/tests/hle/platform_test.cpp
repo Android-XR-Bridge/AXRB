@@ -505,6 +505,105 @@ void test_files() {
     CHECK(!os::path_exists(root));
 }
 
+// Reads in order, anywhere and from several threads at once, as one file has
+// them in games: Windows takes different handles for them.
+void file_reads(bool read_ahead) {
+    os::set_file_read_ahead(read_ahead);
+    const std::wstring path = os::temporary_directory() + L"axrb platform reads " + std::to_wstring(os::process_id());
+    constexpr uint64_t kSize = (1u << 20) + 1234;  // and as much again that the writer below owns
+    const auto byte_at = [](uint64_t at) { return static_cast<uint8_t>(at * 7 + (at >> 12) * 13); };
+    std::vector<uint8_t> content(2 * kSize);
+    for (uint64_t i = 0; i < content.size(); ++i) content[i] = byte_at(i);
+    const auto right = [&](const uint8_t* data, uint64_t bytes, uint64_t offset) { return !std::memcmp(data, &content[offset], bytes); };
+    // The whole file in small pieces, up to its end.
+    const auto in_order = [&](os::File file, uint64_t size, uint64_t piece) {
+        std::vector<uint8_t> data(piece);
+        for (uint64_t at = 0;;) {
+            const int64_t got = os::file_read(file, data.data(), piece, at);
+            if (got <= 0 || !right(data.data(), static_cast<uint64_t>(got), at)) return got == 0 && at == size;
+            at += static_cast<uint64_t>(got);
+        }
+    };
+    enum State { Named, Renamed, Removed, Temporary };
+    for (const bool write : {false, true})
+        for (const State state : {Named, Renamed, Removed, Temporary}) {
+            os::File file = os::kNoFile;
+            std::wstring name = path;
+            if (state == Temporary) {
+                if (!write) continue;
+                CHECK(os::file_temporary(file, name) == 0);
+                CHECK(os::file_write(file, content.data(), content.size(), 0) == static_cast<int64_t>(content.size()));
+            } else {
+                CHECK(os::write_file_atomically(path + L".new", path, content.data(), content.size()));
+                CHECK(os::file_open(path, {.read = true, .write = write}, file) == 0);
+            }
+            if (state == Renamed) {
+                name = path + L".renamed";
+                CHECK(os::rename_path(path, name, true) == 0);
+            }
+            if (state == Removed) CHECK(os::remove_file(path) == 0);
+            // A file keeps what it was opened with.
+            os::set_file_read_ahead(!read_ahead);
+            std::vector<std::thread> threads;
+            for (uint32_t t = 0; t < 6; ++t)
+                threads.emplace_back([&, t] {
+                    if (t < 2) CHECK(in_order(file, content.size(), t ? 4096 : 10000));
+                    std::vector<uint8_t> data(70000);
+                    uint32_t random = t + 1;
+                    for (int i = 0; i < 1000; ++i) {
+                        random = random * 1664525 + 1013904223;
+                        const uint64_t at = random % kSize, bytes = (random >> 8) % data.size();
+                        CHECK(os::file_read(file, data.data(), bytes, at) == static_cast<int64_t>(bytes) && right(data.data(), bytes, at));
+                    }
+                });
+            threads.emplace_back([&] {
+                for (uint64_t i = 0; i < 200; ++i) {
+                    os::FileInfo info;
+                    CHECK(os::file_size(file) == static_cast<int64_t>(content.size()));
+                    CHECK(os::file_info(file, info) == 0 && info.size == content.size());
+                    const uint64_t at = kSize + i * 4999;
+                    const int64_t wrote = os::file_write(file, &content[at], 3000, at);
+                    CHECK(write ? wrote == 3000 : wrote < 0);
+                }
+            });
+            for (std::thread& t : threads) t.join();
+            CHECK(in_order(file, content.size(), 65536));
+            os::file_close(file);
+            CHECK(os::path_exists(name) == (state == Named || state == Renamed));
+            if (state != Temporary) os::remove_file(name);
+            os::set_file_read_ahead(read_ahead);
+        }
+
+    // What was written since is there for the next read, and in the size and
+    // the time of change at once; so is what was cut off.
+    CHECK(os::write_file_atomically(path + L".new", path, content.data(), 16384));
+    os::File file = os::kNoFile, reader = os::kNoFile;
+    CHECK(os::file_open(path, {.read = true, .write = true}, file) == 0 && os::file_open(path, {.read = true}, reader) == 0);
+    CHECK(in_order(file, 16384, 1000) && in_order(reader, 16384, 1000));
+    os::FileInfo before, after;
+    CHECK(os::file_info(file, before) == 0);
+    os::sleep_ms(30);
+    for (uint64_t at = 16384; at < 80000; at += 777) {
+        CHECK(os::file_write(file, &content[at], 777, at) == 777);
+        CHECK(in_order(file, at + 777, 9000) && in_order(reader, at + 777, 9000));
+    }
+    CHECK(os::file_info(file, after) == 0 && after.modified_ns > before.modified_ns);
+    CHECK(os::file_resize(file, 5000) == 0 && in_order(file, 5000, 4096) && in_order(reader, 5000, 4096));
+    os::file_close(reader);
+    os::file_close(file);
+    // Reading what is open only for writing stays an error.
+    CHECK(os::file_open(path, {.write = true}, file) == 0);
+    uint8_t data[64];
+    for (uint64_t at = 0; at < sizeof data * 4; at += sizeof data) CHECK(os::file_read(file, data, sizeof data, at) < 0);
+    os::file_close(file);
+    CHECK(os::remove_file(path) == 0 && !os::path_exists(path));
+    os::set_file_read_ahead(false);
+}
+
+// As the other runtimes read (one handle), and as the HLE runtime does.
+void test_file_reads() { file_reads(false); }
+void test_file_read_ahead() { file_reads(true); }
+
 // A socket and its watch, as net.cpp has them.
 struct Watched {
     os::Socket socket = os::kNoSocket;
@@ -673,7 +772,8 @@ int main() {
     } tests[] = {
         {"time", test_time},       {"events", test_events}, {"locks", test_locks}, {"threads", test_threads},
         {"faults", test_faults},   {"atomics", test_atomics}, {"pages", test_pages}, {"code", test_code},
-        {"files", test_files},     {"sockets", test_sockets}, {"text and process", test_text_and_process},
+        {"files", test_files},     {"file reads", test_file_reads}, {"file read-ahead", test_file_read_ahead},
+        {"sockets", test_sockets}, {"text and process", test_text_and_process},
     };
     for (const auto& t : tests) {
         const int before = failures.load();
