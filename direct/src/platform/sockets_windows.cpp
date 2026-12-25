@@ -282,7 +282,7 @@ void SocketWatch::on_connect() {
 // The outcome: 0 or Winsock's error.
 void SocketWatch::connected(int error) {
     connecting_ = false;
-    changed_(error);
+    changed_(error, ~0u);
 }
 
 void CALLBACK SocketWatch::on_event(void* param, BOOLEAN) {
