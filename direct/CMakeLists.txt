@@ -166,6 +166,13 @@ target_compile_definitions(axrb-platform-test PRIVATE WIN32_LEAN_AND_MEAN NOMINM
 target_compile_options(axrb-platform-test PRIVATE /W3 /utf-8 /EHa)
 target_link_libraries(axrb-platform-test PRIVATE bcrypt psapi iphlpapi ws2_32 advapi32 synchronization onecore)
 add_test(NAME platform COMMAND axrb-platform-test)
+# Which translations of an app's generated code are discarded (src/code_areas.h).
+add_executable(axrb-code-areas-test tests/hle/code_areas_test.cpp src/code_areas.cpp src/memory.cpp src/log.cpp ${AXRB_PLATFORM_SOURCES})
+target_include_directories(axrb-code-areas-test PRIVATE src)
+target_compile_definitions(axrb-code-areas-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
+target_compile_options(axrb-code-areas-test PRIVATE /W3 /utf-8 /EHa)
+target_link_libraries(axrb-code-areas-test PRIVATE bcrypt psapi iphlpapi ws2_32 advapi32 synchronization onecore)
+add_test(NAME code-areas COMMAND axrb-code-areas-test)
 # What android.graphics draws (vm/framework-host/src/render.h), pixel by pixel.
 add_executable(axrb-canvas-test tests/canvas/canvas_test.cpp vm/framework-host/src/render.cc)
 target_include_directories(axrb-canvas-test PRIVATE vm/framework-host/src)
@@ -307,6 +314,28 @@ foreach(_translator dynarmic digitalis)
     --hle "${_syscall_gate_so}" --hle-entry axrb_syscall_gate_test)
   set_tests_properties(${_name} PROPERTIES TIMEOUT 300 ENVIRONMENT "AXRB_DIRECT_TRANSLATOR=${_translator}"
     PASS_REGULAR_EXPRESSION "syscall gate test: 0 failure")
+endforeach()
+
+# Code the guest generates, changes and runs from several threads, against an
+# interpreter (tests/hle/generated_code_test.cpp): with only what changed
+# translated anew (src/code_areas.h), with everything, and with jit_warm on.
+set(_generated_code_so "${CMAKE_BINARY_DIR}/tests/libaxrb_generated_code_test.so")
+add_custom_command(OUTPUT "${_generated_code_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_generated_code_test.so "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/generated_code_test.cpp"
+    -o "${_generated_code_so}"
+  DEPENDS tests/hle/generated_code_test.cpp VERBATIM)
+add_custom_target(axrb-generated-code-test ALL DEPENDS "${_generated_code_so}")
+add_dependencies(axrb-generated-code-test axrb-direct)
+foreach(_variant "generated-code=AXRB_DIRECT_CODE_AREAS=1" "generated-code-off=AXRB_DIRECT_CODE_AREAS=0" "generated-code-warm=AXRB_DIRECT_HLE_JIT_WARM=1")
+  string(REGEX MATCH "^([^=]+)=(.*)$" _ "${_variant}")
+  set(_name "${CMAKE_MATCH_1}")
+  set(_environment "${CMAKE_MATCH_2}")
+  add_test(NAME ${_name} COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/${_name}-data"
+    --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+    --hle "${_generated_code_so}" --hle-entry axrb_generated_code_test)
+  set_tests_properties(${_name} PROPERTIES TIMEOUT 300 ENVIRONMENT "${_environment}"
+    PASS_REGULAR_EXPRESSION "generated code test: 0 failure")
 endforeach()
 
 # The rarely used functions of libc, libm, libz and libandroid, called from
