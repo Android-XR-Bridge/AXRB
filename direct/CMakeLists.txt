@@ -74,6 +74,11 @@ add_test(NAME package-cookies COMMAND axrb-package-cookies-test)
 add_executable(axrb-spirv-init-test tests/spirv_init.cpp)
 target_include_directories(axrb-spirv-init-test PRIVATE src)
 add_test(NAME spirv-init COMMAND axrb-spirv-init-test)
+# The descriptor sets of the GPU's ASTC transcoder (runtime/vulkan/texture/gpu_astc.h).
+add_executable(axrb-gpu-astc-test tests/gpu_astc.cpp)
+target_include_directories(axrb-gpu-astc-test PRIVATE "${CMAKE_BINARY_DIR}/vulkan-headers" "${AXRB_ROOT}/runtime/vulkan")
+target_compile_options(axrb-gpu-astc-test PRIVATE /W3 /utf-8 /EHsc)
+add_test(NAME gpu-astc COMMAND axrb-gpu-astc-test)
 # The OpenXR frame helpers of the HLE runtime (src/hle/xr/xr_frame.h).
 add_executable(axrb-xr-frame-test tests/xr_frame.cpp)
 target_include_directories(axrb-xr-frame-test PRIVATE src "${AXRB_ROOT}/third_party/openxr-headers/include")

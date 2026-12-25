@@ -20,6 +20,7 @@
 #include "../platform/host_fs.h"
 #include "../platform/os.h"
 #include "../vfs.h"
+#include "../vk_host.h"
 
 #include <thread>
 
@@ -175,6 +176,7 @@ int hle_main(const HleOptions& input) {
         const char* tbi = std::getenv("AXRB_DIRECT_TBI");
         configure_hle_cpu(tbi && tbi[0] == '1');
     }
+    configure_hle_textures();
     AppTraits traits;
     ContainerPlan plan;
     if (!o.apk.empty()) {
