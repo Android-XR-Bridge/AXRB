@@ -402,6 +402,13 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual(r["reader"], [" ".join((red, green, blue, yellow)) + " 1234000"])
         self.assertGreater(int(r["edge"][0]), 20, "multisampled edges have colours between the two sides'")
 
+    def test_http_bodies(self):
+        run = Run("httpbody", "wait 40000", limit=60)
+        self.finished(run)
+        areas = "unseen app_asks no_body errors redirects ways_to_read ways_to_ask broken cut_short reuse disconnect slow".split()
+        areas += [name + "_https" for name in areas] + ["https"]
+        self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
+
     def test_wrong_abi_is_refused(self):
         run = Run("x86", "close")
         self.assertEqual(run.code, 8)
