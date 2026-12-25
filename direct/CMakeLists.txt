@@ -190,6 +190,11 @@ target_compile_definitions(axrb-lse-advertise-test PRIVATE WIN32_LEAN_AND_MEAN N
 target_compile_options(axrb-lse-advertise-test PRIVATE /W3 /utf-8 /EHsc)
 target_link_libraries(axrb-lse-advertise-test PRIVATE bcrypt psapi iphlpapi ws2_32 advapi32 synchronization onecore)
 add_test(NAME lse-advertise COMMAND axrb-lse-advertise-test)
+# What ANGLE keeps of the driver's pipeline data (src/hle/pipeline_data.h), over a
+# fake driver.
+add_executable(axrb-pipeline-data-test tests/hle/pipeline_data_test.cpp)
+target_include_directories(axrb-pipeline-data-test PRIVATE src "${CMAKE_BINARY_DIR}/vulkan-headers")
+add_test(NAME pipeline-data COMMAND axrb-pipeline-data-test)
 
 # Which device, modules, display and audio an app gets (src/hle/container_plan.h):
 # the declarative half of the HLE runtime, without guest or JVM, shared with

@@ -305,6 +305,28 @@ class ContainerTest(unittest.TestCase):
             self.near(image, width * 5 // 8, height // 4, yellow, f"{name}, ES 1, the rectangle")
             self.near(image, width * 7 // 8, height * 3 // 4, blue, f"{name}, ES 1, the background")
 
+    def test_program_binaries_of_opengl_es(self):
+        """Programs draw the same whether or not their binaries hold the driver's pipeline data (hle/angle_vulkan.cpp),
+        and binaries of either kind load with either setting: an update of AXRB meets those an app has kept."""
+        def start(kept_by, setting, fresh):
+            run = Run("glprograms", "wait 15000", label=f"glprograms-{kept_by}", env={"AXRB_DIRECT_GLES_TRIM_BINARIES": setting}, fresh=fresh)
+            self.finished(run)
+            self.assertNotIn("failed", run.results, run.results.get("failed"))
+            if fresh and os.name == "nt" and " on Vulkan: " in run.log:  # ANGLE asks when it has compiled a program
+                self.assertEqual("program binaries without the driver's" in run.log, setting == "all")
+            return run.results
+
+        whole, trimmed = start("whole", "0", True), start("trimmed", "all", True)
+        self.assertEqual((whole["loaded"], trimmed["loaded"]), (["0/0"], ["0/0"]))
+        tiles = whole["tiles"][0].split()
+        self.assertEqual((len(tiles), len(set(tiles))), (16, 16))
+        self.assertEqual(trimmed["tiles"], whole["tiles"])
+        self.assertLessEqual(int(trimmed["binaries"][0]), int(whole["binaries"][0]))
+        for kept_by in ("whole", "trimmed"):
+            for setting in ("0", "all"):
+                again = start(kept_by, setting, False)
+                self.assertEqual((again["loaded"], again["tiles"]), (["16/16"], whole["tiles"]), f"{kept_by} binaries, {setting}")
+
     @needs_codecs
     def test_media(self):
         run = Run("media", "\n".join(f"wait 600\nscreenshot {i:02}.png" for i in range(80)), limit=40, env={"AXRB_MICROPHONE": "tone"})
