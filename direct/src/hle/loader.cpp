@@ -2,6 +2,7 @@
 
 #include "hle.h"
 #include "ifunc_arg.h"
+#include "library_scope.h"
 
 #include "../cpu.h"
 #include "../files.h"
@@ -9,8 +10,8 @@
 #include "../memory.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -99,6 +100,7 @@ struct Library {
     bool symbolic = false;
     std::vector<std::string> needed_names;
     std::vector<Library*> needed;
+    uint64_t walk = 0;  // library_scope.h
     uint64_t init = 0, fini = 0;
     uint64_t init_array = 0, init_array_count = 0, fini_array = 0, fini_array_count = 0;
 
@@ -150,6 +152,7 @@ struct Loader {
     Library* last_resort = nullptr;  // set_last_resort
     uint64_t ifunc_arg = 0;  // the guest's __ifunc_arg_t (ifunc_arg.h)
     uint64_t adds = 0;
+    uint64_t walks = 0;  // library_scope.h
 
     // TLS
     uint64_t next_tls_module = 1;
@@ -268,27 +271,16 @@ std::string Library::symbol_near(uint64_t address, uint64_t& at) const {
 
 namespace {
 
-// The libraries searched for an import of `library`: the global group, then
-// the library's own dependency tree breadth-first (bionic's order).
-std::vector<Library*> lookup_scope(Library* library) {
-    std::vector<Library*> scope;
-    std::set<Library*> seen;
-    if (library && library->symbolic) {
-        scope.push_back(library);
-        seen.insert(library);
-    }
-    for (auto& candidate : loader().libraries)
-        if (candidate->global && seen.insert(candidate.get()).second) scope.push_back(candidate.get());
-    if (library) {
-        std::deque<Library*> queue{library};
-        while (!queue.empty()) {
-            Library* next = queue.front();
-            queue.pop_front();
-            if (seen.insert(next).second) scope.push_back(next);
-            for (Library* dependency : next->needed) queue.push_back(dependency);
-        }
-    }
-    return scope;
+// The libraries searched for an import of `library` (null: the global group
+// alone) or, with `tree_only`, for dlsym on its handle.
+std::vector<Library*> lookup_scope(Library* library, bool tree_only = false) {
+    Loader& l = loader();
+    // AXRB_DIRECT_QUICK_LIBRARIES=0 follows every path from library to library, as it was once done.
+    static const bool quick = [] {
+        const char* value = std::getenv("AXRB_DIRECT_QUICK_LIBRARIES");
+        return !(value && value[0] == '0');
+    }();
+    return quick ? library_scope(l.libraries, library, tree_only, l.walks) : library_scope_by_paths(l.libraries, library, tree_only);
 }
 
 struct Found {
@@ -820,20 +812,8 @@ uint64_t find_symbol(Library* handle, const std::string& name, uint64_t next_aft
             if (library.get() == caller) after = true;
         }
     } else if (handle) {
-        scope = lookup_scope(handle);
         // dlsym(handle) searches the handle's tree only (not the global group first).
-        scope.erase(std::remove_if(scope.begin(), scope.end(), [&](Library* candidate) {
-            std::deque<Library*> queue{handle};
-            std::set<Library*> seen;
-            while (!queue.empty()) {
-                Library* next = queue.front();
-                queue.pop_front();
-                if (next == candidate) return false;
-                if (seen.insert(next).second)
-                    for (Library* d : next->needed) queue.push_back(d);
-            }
-            return true;
-        }), scope.end());
+        scope = lookup_scope(handle, true);
     } else {
         for (auto& library : l.libraries) scope.push_back(library.get());
     }

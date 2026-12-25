@@ -4,12 +4,18 @@
 // "this should never fail: DlOpenUnknown", which killed the SDK's background
 // thread and with it every haptic clip of the game.
 //
+// Then the order in which libraries are searched (src/hle/library_scope.h), on
+// generated graphs of libraries against the walk over every path.
+//
 //   cl /std:c++20 /EHsc /O2 /I direct/src direct/tests/hle/dl_api_test.cpp
 #include "hle/dl_api.h"
+#include "hle/library_scope.h"
 
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
+#include <random>
 #include <set>
 #include <string>
 #include <vector>
@@ -98,6 +104,94 @@ struct FakeLoader {
 };
 
 bool contains(const char* text, const char* part) { return text && std::strstr(text, part); }
+
+// Libraries that need each other, as the loader keeps them.
+struct Node {
+    std::vector<Node*> needed;
+    bool global = false, symbolic = false;
+    uint64_t walk = 0;
+};
+using Graph = std::vector<std::unique_ptr<Node>>;
+
+// What the order means, also where libraries need each other in a circle: all
+// paths from `library`, shorter ones first, up to a length that reaches every
+// library; the global group is searched before what the paths find.
+std::vector<Node*> scope_by_definition(const Graph& graph, Node* library, bool tree_only) {
+    std::vector<Node*> found, scope;
+    auto add = [](std::vector<Node*>& list, Node* node) {
+        for (Node* n : list)
+            if (n == node) return;
+        list.push_back(node);
+    };
+    std::vector<Node*> ends;  // of all paths of one length
+    if (library) ends.push_back(library);
+    for (size_t length = 0; length <= graph.size(); ++length) {
+        std::vector<Node*> longer;
+        for (Node* end : ends) {
+            add(found, end);
+            longer.insert(longer.end(), end->needed.begin(), end->needed.end());
+        }
+        ends = std::move(longer);
+    }
+    if (library && library->symbolic) add(scope, library);
+    for (auto& node : graph) {
+        bool in_tree = false;
+        for (Node* n : found) in_tree |= n == node.get();
+        if (node->global && (in_tree || !tree_only)) add(scope, node.get());
+    }
+    for (Node* n : found) add(scope, n);
+    return scope;
+}
+
+void check_scopes() {
+    using namespace axrb::hle;
+    std::mt19937 random(20261225);
+    auto pick = [&](int below) { return static_cast<int>(random() % static_cast<unsigned>(below)); };
+    int compared = 0, circles = 0;
+    for (int round = 0; round < 6000; ++round) {
+        const bool circular = round % 2;
+        const int count = 1 + pick(circular ? 6 : 12), most = circular ? 2 : 4;
+        Graph graph;
+        uint64_t walks = 0;
+        // Loaded one after the other, and all handles asked again after each.
+        for (int i = 0; i < count; ++i) {
+            graph.push_back(std::make_unique<Node>());
+            Node* node = graph.back().get();
+            node->global = pick(5) == 0;
+            node->symbolic = pick(6) == 0;
+            // Those before it, some twice; in a circular graph itself and later ones too.
+            for (int d = i ? pick(most + 1) : 0; d > 0; --d) node->needed.push_back(graph[pick(i)].get());
+            if (circular && pick(2)) {
+                graph[pick(i + 1)]->needed.push_back(node);
+                ++circles;
+            }
+            if (pick(8) == 0) graph[pick(i + 1)]->global = true;  // dlopen again, with RTLD_GLOBAL
+            for (int handle = -1; handle <= i; ++handle)
+                for (bool tree_only : {false, true}) {
+                    Node* library = handle < 0 ? nullptr : graph[handle].get();
+                    if (!library && tree_only) continue;
+                    const auto scope = library_scope(graph, library, tree_only, walks);
+                    if (scope != scope_by_definition(graph, library, tree_only)) return check(false, "scope of a generated graph");
+                    if (!circular && scope != library_scope_by_paths(graph, library, tree_only))
+                        return check(false, "scope of a generated graph, against the walk over every path");
+                    ++compared;
+                }
+        }
+    }
+    check(compared > 100000 && circles > 1000, "enough graphs compared");
+
+    // 60 libraries that need the 8 before them: 10^17 paths.
+    Graph dense;
+    for (int i = 0; i < 60; ++i) {
+        dense.push_back(std::make_unique<Node>());
+        for (int d = 1; d <= 8 && d <= i; ++d) dense[i]->needed.push_back(dense[i - d].get());
+    }
+    uint64_t walks = 0;
+    const auto scope = library_scope(dense, dense[59].get(), true, walks);
+    bool ordered = scope.size() == 60;
+    for (size_t i = 0; ordered && i < 60; ++i) ordered = scope[i] == dense[59 - i].get();
+    check(ordered, "scope of 60 libraries that need 8 others each");
+}
 
 }  // namespace
 
@@ -225,6 +319,8 @@ int main() {
         check(dl_close(loader, error, game) == 0 && loader.closes == 1 && loader.libs[2].refs == refs - 1 && !error.pending(),
               "dlclose of a library handle");
     }
+
+    check_scopes();
 
     if (failures) {
         std::printf("%d failure(s)\n", failures);

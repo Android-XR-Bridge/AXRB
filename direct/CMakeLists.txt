@@ -324,6 +324,21 @@ add_test(NAME extra-libc COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/e
   --hle "${_extra_libc_so}" --hle-entry axrb_extra_libc_test)
 set_tests_properties(extra-libc PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "extra libc test: 0 failure")
 
+# Libraries that need each other in every shape, circles included: which one an
+# import and dlsym find (tests/hle/library_graph_test.cpp).
+set(_library_graph_so "${CMAKE_BINARY_DIR}/tests/libaxrb_library_graph_test.so")
+add_custom_command(OUTPUT "${_library_graph_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_library_graph_test.so "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/library_graph_test.cpp"
+    -o "${_library_graph_so}"
+  DEPENDS tests/hle/library_graph_test.cpp VERBATIM)
+add_custom_target(axrb-library-graph-test ALL DEPENDS "${_library_graph_so}")
+add_dependencies(axrb-library-graph-test axrb-direct)
+add_test(NAME library-graph COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/library-graph-data"
+  --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --hle "${_library_graph_so}" --hle-entry axrb_library_graph_test)
+set_tests_properties(library-graph PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "library graph test: 0 failure")
+
 # AXRB's OpenXR runtime (arm64, built with the NDK) and the host GPU-share layer,
 # installed beside the runner when they have been built.
 set(AXRB_OPENXR_RUNTIME_SO "${AXRB_ROOT}/build/runtime-arm64/runtime/src/libopenxr_runtime.so" CACHE FILEPATH
