@@ -301,6 +301,10 @@ public:
             return !(v && v[0] == '0');
         }();
         config.exclusive_loops_as_atomics = g_hle_cpu.load() && atomic_loops;
+        // A thread's translator makes the routines for accesses that fault when
+        // a block needs them, not all at its start (see
+        // UserConfig::memory_fallbacks_on_demand).
+        config.memory_fallbacks_on_demand = g_hle_cpu.load();
         config.block_side_exits = side_exits;
         config.block_instruction_limit = block_size;
         config.recompile_on_exclusive_fastmem_failure = true;
