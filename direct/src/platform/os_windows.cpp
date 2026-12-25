@@ -180,6 +180,7 @@ uint32_t current_processor() { return GetCurrentProcessorNumber(); }
 void barrier_all_threads() { FlushProcessWriteBuffers(); }
 
 void exit_process(int code) {
+    before_exit();
     TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
     std::abort();  // not reached
 }

@@ -2,13 +2,15 @@
 what they report and show.
 
 usage: test_container.py [--build DIR] [--work DIR] [-k NAME]... [--display window] [--apps DIR]
+                         [--seeds FIRST-END]
 
 Each test starts the runtime (axrb-direct.exe, or axrb-hle on macOS and Linux)
 with an input script (hle/input_script.h), reads the app's "RESULT name=value"
 lines from the log and compares pixels of the script's screenshots. Needs a
 built runtime and framework in --build. --apps: the APKs of a build elsewhere
 (build_apps.py --out), which are the same on every system, instead of building
-them with the Android SDK and NDK.
+them with the Android SDK and NDK. --seeds: more random edits for
+test_preferences_written_like_before.
 """
 
 import argparse
@@ -32,7 +34,7 @@ ROOT = HERE.parents[2]
 sys.path[:0] = [str(HERE), str(ROOT / "direct" / "framework")]
 import build_apps  # noqa: E402
 
-OPTIONS = argparse.Namespace(build=ROOT / "build" / "direct", work=ROOT / "build" / "container", display="headless", jdk=None, apps=None)
+OPTIONS = argparse.Namespace(build=ROOT / "build" / "direct", work=ROOT / "build" / "container", display="headless", jdk=None, apps=None, seeds=range(1, 4))
 
 
 def read_png(path):
@@ -391,10 +393,36 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual((entries.get("counter"), len(entries)), ("299", 20001))
         self.assertFalse(file.with_name(file.name + ".bak").exists())
 
+    def test_preferences_written_like_before(self):
+        """Random edits leave the same in the files as when apply() writes them itself."""
+        def session(seed, on):
+            run = Run("prefs", "wait 60000", label=f"prefs-random-{seed}-{on}", limit=60, env={"AXRB_DIRECT_ASYNC_PREFERENCES": on},
+                      options=["--env", "PREFS_TEST=random", "--env", f"PREFS_SEED={seed}"])
+            folder = run.dir / "data" / "data" / "data" / "axrb.test.prefs" / "shared_prefs"
+            return run, {file.name: sorted((e.tag, e.get("name"), e.get("value"), e.text, sorted(s.text for s in e))
+                                           for e in xml.etree.ElementTree.parse(file).getroot()) for file in folder.iterdir()}
+        convert("prefs")  # not in each thread
+        seeds = OPTIONS.seeds
+        with ThreadPoolExecutor(4) as pool:
+            later, before = (list(pool.map(session, seeds, [on] * len(seeds))) for on in "10")
+        for seed, (run, files), (reference, wanted) in zip(seeds, later, before, strict=True):
+            with self.subTest(seed=seed):
+                for each in (run, reference):
+                    self.assertEqual((each.code, each.results.get("random")), (5 if seed % 3 == 2 else 0, ["ok"]), each.log[-3000:])
+                self.assertEqual(run.results["heard"], reference.results["heard"])
+                self.assertTrue(any(wanted.values()))
+                self.assertEqual(files, wanted)
+
+    def test_preferences_switched_off(self):
+        run = Run("prefs", "wait 20000", label="prefs-off", options=["--env", "PREFS_TEST=off"], env={"AXRB_DIRECT_ASYNC_PREFERENCES": "0"})
+        self.finished(run)
+        self.assertEqual(run.results.get("off"), ["ok"])
+
     def test_preferences_outlive_the_app(self):
         """However it ends, right after apply()."""
         ends = {"finish": 0, "steps": 0, "service": 0, "exit": 3, "exit_hook": 3, "exit_first": 3, "kill": 9, "crash": 1, "crash_thread": 10,
-                "end": 0, "limit": 0}
+                "end": 0, "limit": 0, "native_exit": 5, "native__exit": 5, "native_quick_exit": 5, "native_exit_group": 5, "native_thread": 5,
+                "native_abort": 134, "native_fault": 139, "native_kill": 137}
         scripts = {"steps": "wait 100\nclose", "end": "wait 100\nclose"}  # as closing the window
         convert("prefs")  # not in each thread
 
@@ -406,6 +434,7 @@ class ContainerTest(unittest.TestCase):
         for end, run in runs.items():
             with self.subTest(end):
                 self.assertEqual(run.code, ends[end], run.log[-3000:])
+                self.assertNotIn("preference files are not written", run.log)  # after waiting in vain
                 if end != "limit":
                     self.assertNotIn("time limit", run.log)
                 for name in {"steps": ("paused", "stopped"), "service": ("started", "stopped")}.get(end, ("end",)):
@@ -537,6 +566,7 @@ def main():
     parser.add_argument("--apps", type=pathlib.Path)
     parser.add_argument("--jdk")
     parser.add_argument("--display", choices=["headless", "window"])
+    parser.add_argument("--seeds", type=lambda text: range(*map(int, text.split("-"))))
     given, rest = parser.parse_known_args()
     for name, value in vars(given).items():
         if value is not None:

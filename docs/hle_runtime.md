@@ -347,6 +347,13 @@ loads every class of `framework.jar`.
 The microphone is the PC's default one for apps with the permission;
 `AXRB_MICROPHONE=0` is silence and `tone` a test tone.
 
+`SharedPreferences.apply()` changes the values at once and leaves the file to a
+background thread, which begins without delay. An app or AXRB ending the process
+waits for it, also with native `exit()`, `abort()` and fatal signals (there
+until no file gets finished for 5 s). `Runtime.halt()`, a crash in the Java VM
+or in one of the runtime's own functions and a kill from outside do not wait.
+`AXRB_DIRECT_ASYNC_PREFERENCES=0` writes the file before `apply()` returns.
+
 ### What is missing
 
 - What only Meta's servers or a real headset can answer: attestation,

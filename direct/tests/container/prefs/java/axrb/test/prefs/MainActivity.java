@@ -21,9 +21,10 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * SharedPreferences.apply(), which writes the file later. PREFS_TEST names what
- * to do: "rules" (each area reports "ok" or what went wrong), "torn" (dies while
- * a file is written) or a way to end right after 300 calls. test_container.py
- * then looks for the last value in the file.
+ * to do: "rules" (each area reports "ok" or what went wrong), "random" (edits
+ * from the seed PREFS_SEED), "off" (AXRB_DIRECT_ASYNC_PREFERENCES=0), "torn"
+ * (dies while a file is written) or a way to end right after 300 calls.
+ * test_container.py then looks for the last value in the file.
  */
 public class MainActivity extends Activity {
     private interface Test {
@@ -33,6 +34,8 @@ public class MainActivity extends Activity {
     private static final int KEYS = 20000;  // so that a write takes some milliseconds
 
     private String mode;
+
+    private static native void nativeEnd(String how);
 
     static void report(String name, Object value) {
         Log.i("Test", "RESULT " + name + "=" + value);
@@ -103,6 +106,13 @@ public class MainActivity extends Activity {
             case "rules":
                 new Thread(this::rules).start();
                 break;
+            case "random":
+                new Thread(this::random).start();
+                break;
+            case "off":
+                test("off", this::off);
+                finish();
+                break;
             case "torn":
                 torn();
                 break;
@@ -138,8 +148,13 @@ public class MainActivity extends Activity {
                     throw new IllegalStateException("on purpose");
                 }).start();
                 break;
-            default:  // "end": from outside, see onDestroy()
-                report("ready", "yes");
+            default:
+                if (mode.startsWith("native_")) {
+                    System.loadLibrary("prefstest");
+                    applyLast();
+                    nativeEnd(mode.substring(7));
+                }
+                report("ready", "yes");  // "end": from outside, see onDestroy()
         }
     }
 
@@ -235,6 +250,33 @@ public class MainActivity extends Activity {
         test("sets", this::sets);
         test("errors", this::errors);
         runOnUiThread(this::finish);
+    }
+
+    /** The file is there when apply() returns, and no thread is. */
+    private void off() throws Exception {
+        final SharedPreferences p = filled(getSharedPreferences("off", MODE_PRIVATE));
+        for (int i = 0; i < 20; i++) {
+            p.edit().putInt("counter", i).apply();
+            saved("off", "counter", i);
+        }
+        same(writer(), null);
+    }
+
+    private void random() {
+        final RandomEdits edits = new RandomEdits(this);
+        final long seed = Long.parseLong(Os.getenv("PREFS_SEED"));
+        test("random", () -> edits.run(seed));
+        new Handler(Looper.getMainLooper()).post(() -> {  // after the last listener was called
+            report("heard", edits.heard.length() + " " + edits.heard.toString().hashCode());
+            if (seed % 3 == 0) {
+                finish();
+            } else if (seed % 3 == 1) {
+                System.exit(0);
+            } else {
+                System.loadLibrary("prefstest");
+                nativeEnd("exit");
+            }
+        });
     }
 
     private void threads() throws Exception {

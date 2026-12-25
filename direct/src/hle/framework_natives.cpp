@@ -33,6 +33,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -515,6 +516,30 @@ void JNICALL wait_for_stop(JNIEnv*, jclass) {
     else for (;;) os::sleep_ms(1u << 30);  // no stop request can arrive
     request_session_end("stop requested");
 }
+// The files SharedPreferences.apply() left to a thread of its own
+// (android.app.QueuedWork). The thread that ends the process may be in no state
+// to call Java, so it only gives the other one the time.
+std::atomic<int64_t> g_writes_queued{0}, g_writes_done{0};  // since the start
+void finish_queued_writes() {
+    const int64_t last = g_writes_queued.load();
+    int64_t done = g_writes_done.load(), since = os::ticks_now();
+    while (done < last) {
+        os::sleep_ms(1);
+        if (const int64_t now = g_writes_done.load(); now != done) {
+            done = now;
+            since = os::ticks_now();
+        } else if (os::ticks_now() - since > 5 * os::ticks_per_second()) {
+            LOGW("app", "%d preference files are not written: the thread that writes them is stuck", static_cast<int>(last - done));
+            log_flush();
+            return;
+        }
+    }
+}
+void JNICALL qw_setCounts(JNIEnv*, jclass, jlong queued, jlong done) {
+    g_writes_queued = queued;
+    g_writes_done = done;
+    os::g_before_exit = &finish_queued_writes;
+}
 void JNICALL rh_displayInfo(JNIEnv* env, jclass, jintArray out) {
     const DisplayInfo display = display_info();
     const jint values[3] = {display.width, display.height, display.density};
@@ -643,6 +668,7 @@ bool register_framework_natives(JNIEnv* env) {
         {"android/app/ActivityManager", "nativeTotalMemory", "()J", (void*)&total_memory},
         {"android/app/ActivityManager", "nativeAvailableMemory", "()J", (void*)&available_memory},
         {"android/app/ActivityThread", "nativeWaitForStopRequest", "()V", (void*)&wait_for_stop},
+        {"android/app/QueuedWork", "nativeSetCounts", "(JJ)V", (void*)&qw_setCounts},
         {"android/content/res/ResourcesHost", "nativeDisplayInfo", "([I)V", (void*)&rh_displayInfo},
         {"android/os/ParcelFileDescriptor", "nativeOpen", "(Ljava/lang/String;I)I", (void*)&pfd_open},
         {"com/axrb/runtime/FileDescriptors", "nativeHostHandle", "(I)J", (void*)&fd_host_handle},
