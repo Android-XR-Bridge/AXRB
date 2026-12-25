@@ -128,6 +128,12 @@ A picture has layers: the views of all windows, and the surfaces beneath them
 Every producer of frames is held to the display's refresh rate with two frames
 ahead (`display_frame_turn`), as Android's queue of buffers does.
 
+Bitmaps are kept as Direct2D has them, with blue first. For OpenGL ES textures
+(`GLUtils`), `copyPixelsToBuffer`, `copyPixelsFromBuffer` and
+`AndroidBitmap_lockPixels` they are converted in one pass
+(`hle/bitmap_pixels.h`). `AXRB_DIRECT_QUICK_PIXELS=0` converts them step by
+step, as before; the bytes are the same.
+
 Java's message loop also serves the descriptors native code gives its thread's
 `ALooper`, and `AChoreographer` (`looper_watch`).
 
@@ -192,8 +198,9 @@ SDK, an NDK and a JDK), runs them with scripts and checks what they report and
 the pixels of their screenshots: views, dialogs and a second activity; a
 `SurfaceView`; native code with files, sockets and threads; `NativeActivity`
 with software, Vulkan and OpenGL ES; Java-only OpenGL ES; video and audio;
-hardware buffers; databases, services, broadcasts, system calls and DEX loaded
-at run time; both profiles; saved data; an app for another processor; and `axrb-container` from install to
+hardware buffers; bitmaps in buffers, native code and textures; databases,
+services, broadcasts, system calls and DEX loaded at run time; both profiles;
+saved data; an app for another processor; and `axrb-container` from install to
 uninstall. The tests of Vulkan and OpenGL ES measure frame rates and fail while
 the monitor sleeps: Windows then composes about 4 frames a second.
 

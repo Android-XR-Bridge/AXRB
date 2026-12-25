@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -112,6 +113,11 @@ class Graphics {
   // and pixels of the bitmap's size (`stride` in pixels) in.
   bool CopyPixels(NativeBitmap* b, std::vector<std::uint32_t>* out);
   bool StorePixels(NativeBitmap* b, const std::uint32_t* in, int stride);
+  // Hands `use` every row of premultiplied 0xAARRGGBB as stored, to read or, with `write`,
+  // to replace. The lock is held, so it must not call Graphics. False, without a call, if
+  // `b` is not (or no longer) a live bitmap of this size, or cannot be reached.
+  using RowUse = std::function<void(int y, std::uint32_t* row, bool has_alpha)>;
+  bool ForEachRow(NativeBitmap* b, int width, int height, bool write, const RowUse& use);
   // format: 0 JPEG, 1 PNG. Empty on failure.
   std::vector<std::uint8_t> Encode(NativeBitmap* b, int format, int quality, std::string* error);
   std::string WritePng(NativeBitmap* b, const std::filesystem::path& path);

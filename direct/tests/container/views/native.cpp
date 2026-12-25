@@ -29,6 +29,21 @@ extern "C" JNIEXPORT jint JNICALL Java_axrb_test_views_MainActivity_fillBitmap(J
     return AndroidBitmap_unlockPixels(env, bitmap) == 0 ? static_cast<jint>(info.width) : -3;
 }
 
+// Locked twice, as nested code does: both see the same memory.
+extern "C" JNIEXPORT jint JNICALL Java_axrb_test_views_PixelCopies_changeBitmap(JNIEnv* env, jclass, jobject bitmap, jint seed) {
+    AndroidBitmapInfo info;
+    void *pixels = nullptr, *again = nullptr;
+    if (AndroidBitmap_getInfo(env, bitmap, &info) != 0 || AndroidBitmap_lockPixels(env, bitmap, &pixels) != 0) return -1;
+    if (AndroidBitmap_lockPixels(env, bitmap, &again) != 0 || again != pixels || AndroidBitmap_unlockPixels(env, bitmap) != 0) return -2;
+    auto* rgba = static_cast<uint32_t*>(pixels);
+    uint32_t hash = info.flags;
+    for (uint32_t i = 0; i < info.width * info.height; ++i) {
+        hash = hash * 16777619u ^ rgba[i];
+        if (i % 3 == 0) rgba[i] = seed ? hash : 0xff000000u;
+    }
+    return AndroidBitmap_unlockPixels(env, bitmap) == 0 ? static_cast<jint>(hash) : -3;
+}
+
 static std::string files(const std::string& directory) {
     const std::string path = directory + "/native.txt";
     FILE* f = fopen(path.c_str(), "w");

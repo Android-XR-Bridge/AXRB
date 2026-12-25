@@ -164,9 +164,35 @@ public final class Bitmap {
         return bytes;
     }
 
+    /**
+     * Copies between the bitmap and the buffer's own memory. False, and nothing is done, for a buffer in the other byte
+     * order, a read-only one that is to be written, and a view of another kind of array.
+     */
+    private boolean copyPixels(java.nio.Buffer buffer, int bytes, boolean toBitmap) {
+        java.nio.ByteOrder order = java.nio.ByteOrder.nativeOrder();
+        int shift = 0;
+        if (buffer instanceof java.nio.ShortBuffer) {
+            order = ((java.nio.ShortBuffer) buffer).order();
+            shift = 1;
+        } else if (buffer instanceof java.nio.IntBuffer) {
+            order = ((java.nio.IntBuffer) buffer).order();
+            shift = 2;
+        }
+        boolean array = buffer.hasArray();
+        if (order != java.nio.ByteOrder.nativeOrder() || !array && (!buffer.isDirect() || buffer.isReadOnly() && !toBitmap)) {
+            return false;
+        }
+        long start = ((long) buffer.position() + (array ? buffer.arrayOffset() : 0)) << shift;
+        if (!nativeCopyPixels(mNativePtr, mWidth, mHeight, array ? buffer.array() : buffer, array, start, toBitmap)) return false;
+        buffer.position(buffer.position() + (bytes >> shift));
+        return true;
+    }
+
     /** Pixels are premultiplied RGBA in memory whatever the Config: every bitmap here is ARGB_8888. */
     public void copyPixelsToBuffer(java.nio.Buffer dst) {
-        byte[] pixels = new byte[pixelBytes(dst, "copyPixelsToBuffer")];
+        int bytes = pixelBytes(dst, "copyPixelsToBuffer");
+        if (copyPixels(dst, bytes, false)) return;
+        byte[] pixels = new byte[bytes];
         nativeReadRgba(mNativePtr, pixels);
         if (dst instanceof java.nio.ByteBuffer) {
             ((java.nio.ByteBuffer) dst).put(pixels);
@@ -178,7 +204,9 @@ public final class Bitmap {
     }
 
     public void copyPixelsFromBuffer(java.nio.Buffer src) {
-        byte[] pixels = new byte[pixelBytes(src, "copyPixelsFromBuffer")];
+        int bytes = pixelBytes(src, "copyPixelsFromBuffer");
+        if (copyPixels(src, bytes, true)) return;
+        byte[] pixels = new byte[bytes];
         if (src instanceof java.nio.ByteBuffer) {
             ((java.nio.ByteBuffer) src).get(pixels);
         } else {
@@ -399,6 +427,10 @@ public final class Bitmap {
     static native void nativeReadRgba(long ptr, byte[] out);
 
     static native void nativeWriteRgba(long ptr, byte[] in);
+
+    /** The same in one pass with a direct buffer or an array, from byte `start` of it; false if it was not done. */
+    static native boolean nativeCopyPixels(long ptr, int width, int height, Object memory, boolean array, long start,
+            boolean toBitmap);
 
     /** Hidden: the host's handle, for Surface.unlockCanvasAndPost. */
     public long getNativeInstance() {

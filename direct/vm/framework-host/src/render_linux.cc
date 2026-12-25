@@ -567,6 +567,14 @@ bool Graphics::StorePixels(NativeBitmap* b, const std::uint32_t* in, int stride)
   return true;
 }
 
+bool Graphics::ForEachRow(NativeBitmap* b, int width, int height, bool write, const RowUse& use) {
+  std::lock_guard<std::mutex> hold(impl_->lock);
+  if (impl_->live.count(b) == 0 || b->width != width || b->height != height) return false;
+  if (write) ++b->generation;
+  for (int y = 0; y < height; ++y) use(y, b->Row(y), b->has_alpha);
+  return true;
+}
+
 std::vector<std::uint8_t> Graphics::Encode(NativeBitmap* b, int format, int, std::string* error) {
   if (format == 0) {
     *error = "JPEG encoding is not supported";
