@@ -130,7 +130,7 @@ final class DexConverter extends ExDex2Asm {
                 try {
                     return super.getCommonSuperClass(a, b);
                 } catch (Throwable notInTheJdk) {
-                    return "java/util/Object";
+                    return "java/util/Object";  // sic: so does Dex2jar
                 }
             }
         };
