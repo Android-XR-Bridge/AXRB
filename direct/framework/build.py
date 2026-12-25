@@ -5,6 +5,7 @@ Output (in --out):
   framework-res.apk    the framework resource package (@android:... resources)
   java-base-patch.jar  java.io with Android path semantics (--patch-module java.base)
   axrb-converter.jar   the DEX-to-JVM converter (direct/converter) and its libraries in lib/
+                       (two of dex2jar's are changed, see Main.patchDex2jar)
 
 java-base-patch.jar is made for one system (Windows, or macOS and Linux) and from
 the stream classes of one JDK: the JDK of the build, or the one named by
@@ -164,10 +165,6 @@ def main():
     shutil.copyfile(resources, out / "framework-res.apk")
 
     # The converter (also patches the JDK's java.io streams).
-    lib_out = out / "lib"
-    lib_out.mkdir(exist_ok=True)
-    for lib in libs:
-        shutil.copyfile(lib, lib_out / lib.name)
     conv_classes = work / "converter-classes"
     if conv_classes.exists():
         shutil.rmtree(conv_classes)
@@ -175,6 +172,13 @@ def main():
     tool("javac", "--release", "21", "-cp", classpath, "-d", conv_classes, *(HERE.parent / "converter" / "src").rglob("*.java"))
     converter = out / "axrb-converter.jar"
     tool("jar", "cf", converter, "-C", conv_classes, ".")
+    lib_out = out / "lib"
+    lib_out.mkdir(exist_ok=True)
+    for lib in libs:
+        if lib.name.startswith(("dex-ir-", "dex-translator-")):  # so that the same code is always converted to the same classes
+            tool("java", "-cp", f"{converter}{os.pathsep}{classpath}", "com.axrb.converter.Main", "--patch-dex2jar", lib, lib_out / lib.name)
+        else:
+            shutil.copyfile(lib, lib_out / lib.name)
 
     # java.base patch: our java.io file system and the rewritten streams.
     target = jdk_home(args.target_jdk).resolve() if args.target_jdk else jdk

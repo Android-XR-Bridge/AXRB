@@ -110,7 +110,7 @@ def app_jar(game, jdk):
     framework = BUILD / "framework"
     classpath = os.pathsep.join([str(framework / "axrb-converter.jar"), str(framework / "lib" / "*")])
     print(f"converting {apk.name} ...", file=sys.stderr, flush=True)
-    subprocess.run([str(jdk / "bin" / "java.exe"), "-Xmx4g", "-cp", classpath, "com.axrb.converter.Main", str(apk), str(jar)],
+    subprocess.run([str(jdk / "bin" / "java.exe"), "-Xmx4g", "-XX:TieredStopAtLevel=1", "-cp", classpath, "com.axrb.converter.Main", str(apk), str(jar)],
                    check=True, stdout=sys.stderr)
     stamp.write_text(key)
     return jar
