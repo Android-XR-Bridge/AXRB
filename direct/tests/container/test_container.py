@@ -260,6 +260,12 @@ class ContainerTest(unittest.TestCase):
                 self.near(image, image[0] - 20, y, right, f"{name}, right half")
         return run
 
+    def test_http_keep_alive(self):
+        run = Run("keepalive", "wait 40000", limit=60)
+        self.finished(run)
+        areas = "http https named_time named_time_over closed_put closed_put_https closed_post limits".split()
+        self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
+
     def test_native_software(self):
         self.drawing("software")
 
