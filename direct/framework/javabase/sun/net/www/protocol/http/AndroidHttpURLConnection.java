@@ -14,6 +14,11 @@ final class AndroidHttpURLConnection extends HttpURLConnection {
     }
 
     @Override
+    public String getRequestProperty(String key) {
+        return AndroidBody.seen(super.getRequestProperty(key));
+    }
+
+    @Override
     public void connect() throws IOException {
         body.ask();
         super.connect();
@@ -23,15 +28,15 @@ final class AndroidHttpURLConnection extends HttpURLConnection {
     public InputStream getInputStream() throws IOException {
         if (isLockHeldByCurrentThread()) return super.getInputStream();  // its own call, on the way to the last answer
         try {
-            return body.of(super.getInputStream(), responseCode);
+            return body.of(super.getInputStream());
         } catch (IOException e) {
-            body.of(null, responseCode);
+            body.of(null);
             throw e;
         }
     }
 
     @Override
     public InputStream getErrorStream() {
-        return body.of(super.getErrorStream(), responseCode);
+        return body.of(super.getErrorStream());
     }
 }
