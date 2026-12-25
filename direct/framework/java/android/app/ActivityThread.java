@@ -123,6 +123,10 @@ public final class ActivityThread {
         com.axrb.runtime.NativeLoader.setAppClassLoader(mClassLoader);
 
         ContextImpl appContext = createContext();
+        // Before the app's first code runs: apps size their caches by it.
+        ApplicationInfo declared = ((ApplicationPackageManager) appContext.getPackageManager()).manifest().application;
+        boolean large = (declared.flags & ApplicationInfo.FLAG_LARGE_HEAP) != 0;
+        ActivityManager.nativeSetMaxMemory((long) (large ? ActivityManager.LARGE_MEMORY_CLASS : ActivityManager.MEMORY_CLASS) << 20);
         Application app;
         if (info.className == null) {
             app = new Application();
