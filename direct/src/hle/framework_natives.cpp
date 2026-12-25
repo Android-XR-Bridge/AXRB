@@ -4,6 +4,7 @@
 
 #include "jni_bridge.h"
 
+#include "asset_stream.h"
 #include "display.h"
 #include "jni_util.h"
 #include "media/hardware_buffer.h"
@@ -48,7 +49,6 @@ AppEnvironment g_app;
 // --- resources -------------------------------------------------------------------
 
 constexpr uint64_t kMaxResourceFileBytes = 64ull << 20;
-constexpr uint64_t kMaxAssetBytes = 512ull << 20;
 
 struct Resources {
     std::shared_ptr<arun::pkg::ZipReader> apks[kPackageCount];
@@ -391,14 +391,41 @@ bool asset_name(JNIEnv* env, jstring text, std::string& name) {
     return true;
 }
 
-jbyteArray JNICALL am_openAsset(JNIEnv* env, jclass, jstring text) {
+// The content of a small asset. Of a larger one null, and {an AssetStream, the
+// length} in `stream`. Null and nothing there: no such asset.
+jbyteArray JNICALL am_openAsset(JNIEnv* env, jclass, jstring text, jlongArray stream) {
     std::string name;
     if (!init_resources() || !asset_name(env, text, name) || name.empty() || !g_res->apks[1]) return nullptr;
     const arun::pkg::ZipEntry* e = g_res->apks[1]->Find("assets/" + name);
     if (!e || e->is_directory) return nullptr;
-    auto bytes = read_package_file(env, kAppPackage, "assets/" + name, kMaxAssetBytes);
+    if (e->uncompressed_size > AssetStream::kSmall) {
+        auto* asset = new AssetStream(g_res->apks[1], *e);
+        const jlong values[2] = {reinterpret_cast<jlong>(asset), static_cast<jlong>(asset->length())};
+        env->SetLongArrayRegion(stream, 0, 2, values);
+        return nullptr;
+    }
+    auto bytes = read_package_file(env, kAppPackage, "assets/" + name, AssetStream::kSmall);
     return bytes ? byte_array(env, *bytes) : nullptr;
 }
+// Fills out[at, at + count) from `position` on as far as the asset goes.
+jint JNICALL am_readAsset(JNIEnv* env, jclass, jlong ptr, jlong position, jbyteArray out, jint at, jint count) {
+    auto* asset = reinterpret_cast<AssetStream*>(ptr);
+    if (!asset->seek(position)) return 0;
+    jint done = 0;
+    while (done < count) {
+        const auto bytes = asset->next(static_cast<size_t>(count - done));
+        if (!bytes) {
+            throw_new(env, "java/io/IOException", "The asset is damaged at or after byte " + std::to_string(asset->position()));
+            return done;
+        }
+        if (bytes->empty()) break;
+        const auto size = static_cast<jsize>(bytes->size());
+        env->SetByteArrayRegion(out, at + done, size, reinterpret_cast<const jbyte*>(bytes->data()));
+        done += size;
+    }
+    return done;
+}
+void JNICALL am_closeAsset(JNIEnv*, jclass, jlong ptr) { delete reinterpret_cast<AssetStream*>(ptr); }
 
 jobjectArray JNICALL am_list(JNIEnv* env, jclass, jstring text) {
     std::string dir;
@@ -628,7 +655,9 @@ bool register_framework_natives(JNIEnv* env) {
         {"android/content/res/AssetManager", "nativeRetrieveAttributes", "([I[I[I[I[I[I)V", (void*)&am_retrieveAttributes},
         {"android/content/res/AssetManager", "nativeOpenNonAsset", "(ILjava/lang/String;)[B", (void*)&am_openNonAsset},
         {"android/content/res/AssetManager", "nativeOpenXmlBlock", "(ILjava/lang/String;)[Ljava/lang/Object;", (void*)&am_openXmlBlock},
-        {"android/content/res/AssetManager", "nativeOpenAsset", "(Ljava/lang/String;)[B", (void*)&am_openAsset},
+        {"android/content/res/AssetManager", "nativeOpenAsset", "(Ljava/lang/String;[J)[B", (void*)&am_openAsset},
+        {"android/content/res/AssetManager", "nativeReadAsset", "(JJ[BII)I", (void*)&am_readAsset},
+        {"android/content/res/AssetManager", "nativeCloseAsset", "(J)V", (void*)&am_closeAsset},
         {"android/content/res/AssetManager", "nativeList", "(Ljava/lang/String;)[Ljava/lang/String;", (void*)&am_list},
         {"android/content/res/AssetManager", "nativeOpenAssetFd", "(Ljava/lang/String;)[J", (void*)&am_openAssetFd},
         {"android/content/res/AssetManager", "nativeOpenNonAssetFd", "(Ljava/lang/String;)[J", (void*)&am_openNonAssetFd},

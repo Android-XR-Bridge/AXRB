@@ -1,10 +1,12 @@
 package android.content.res;
 
 import android.util.TypedValue;
-import java.io.ByteArrayInputStream;
+import com.axrb.runtime.NativeCleaner;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.ref.Cleaner;
+import java.util.Objects;
 
 /**
  * Access to the process's resource tables and the application's assets/.
@@ -54,9 +56,11 @@ public final class AssetManager implements AutoCloseable {
     public InputStream open(String fileName, int accessMode) throws IOException {
         if (fileName == null) throw new NullPointerException("fileName");
         ensureOpen();
-        byte[] data = nativeOpenAsset(fileName);
-        if (data == null) throw new FileNotFoundException(fileName);
-        return new AssetInputStream(data);
+        long[] stream = new long[2];
+        byte[] data = nativeOpenAsset(fileName, stream);
+        if (data != null) return new AssetInputStream(data);
+        if (stream[0] == 0) throw new FileNotFoundException(fileName);
+        return new AssetInputStream(stream[0], stream[1]);
     }
 
     /** An uncompressed asset as (descriptor of the APK, offset, length). */
@@ -205,30 +209,74 @@ public final class AssetManager implements AutoCloseable {
     }
 
     public final class AssetInputStream extends InputStream {
-        private final ByteArrayInputStream in;
+        private static final int PIECE = 16 * 1024;
+
+        /** Where native code reads a large file, piece by piece; 0 when `piece` is all of the file. */
+        private final long stream;
+        private final Cleaner.Cleanable cleanable;
+        private final long length;
+        /** The file's bytes from `start` on, `count` of them, of which the next one is at `next`. Null when closed. */
+        private byte[] piece;
+        private long start;
+        private int next;
+        private int count;
+        private long mark;
 
         AssetInputStream(byte[] data) {
-            in = new ByteArrayInputStream(data);
+            stream = 0;
+            cleanable = null;
+            length = data.length;
+            piece = data;
+            count = data.length;
+        }
+
+        AssetInputStream(long stream, long length) {
+            this.stream = stream;
+            this.length = length;
+            piece = new byte[PIECE];
+            cleanable = NativeCleaner.register(this, stream, 128 * 1024, AssetManager::nativeCloseAsset);
         }
 
         @Override
-        public int read() {
-            return in.read();
+        public synchronized int read() throws IOException {
+            ensureOpen();
+            return next < count || fetch() ? piece[next++] & 0xff : -1;
+        }
+
+        /** Less than `len` bytes only at the end of the file, which some callers rely on. */
+        @Override
+        public synchronized int read(byte[] b, int off, int len) throws IOException {
+            ensureOpen();
+            Objects.checkFromIndexSize(off, len, b.length);
+            int done = 0;
+            while (done < len) {
+                if (next == count && stream != 0 && len - done >= PIECE) {  // not by way of `piece`
+                    final int n = nativeReadAsset(stream, position(), b, off + done, len - done);
+                    moveTo(position() + n);
+                    done += n;
+                    break;
+                }
+                if (next == count && !fetch()) break;
+                final int n = Math.min(count - next, len - done);
+                System.arraycopy(piece, next, b, off + done, n);
+                next += n;
+                done += n;
+            }
+            return done > 0 || len == 0 ? done : -1;
         }
 
         @Override
-        public int read(byte[] b, int off, int len) {
-            return in.read(b, off, len);
+        public synchronized long skip(long n) {
+            ensureOpen();
+            final long skipped = Math.max(0, Math.min(n, length - position()));
+            moveTo(position() + skipped);
+            return skipped;
         }
 
         @Override
-        public long skip(long n) {
-            return in.skip(n);
-        }
-
-        @Override
-        public int available() {
-            return in.available();
+        public synchronized int available() {
+            ensureOpen();
+            return (int) Math.min(length - position(), Integer.MAX_VALUE);
         }
 
         @Override
@@ -237,21 +285,61 @@ public final class AssetManager implements AutoCloseable {
         }
 
         @Override
-        public void mark(int readlimit) {
-            in.mark(readlimit);
+        public synchronized void mark(int readlimit) {
+            ensureOpen();
+            mark = position();
         }
 
         @Override
-        public void reset() {
-            in.reset();
+        public synchronized void reset() {
+            ensureOpen();
+            moveTo(mark);
         }
 
         @Override
-        public void close() {}
+        public synchronized void close() {
+            piece = null;
+            if (cleanable != null) cleanable.clean();
+        }
+
+        private void ensureOpen() {
+            if (piece == null) throw new IllegalStateException("AssetInputStream is closed");
+        }
+
+        private long position() {
+            return start + next;
+        }
+
+        private void moveTo(long position) {
+            if (position >= start && position <= start + count) {
+                next = (int) (position - start);
+            } else {
+                start = position;
+                next = count = 0;
+            }
+        }
+
+        /** Replaces the piece, which is used up, by the one after it. False at the end. */
+        private boolean fetch() throws IOException {
+            if (stream == 0) return false;
+            start += count;
+            next = count = 0;
+            count = nativeReadAsset(stream, start, piece, 0, piece.length);
+            return count > 0;
+        }
     }
 
-    /** The entry assets/<name> of the application APK, or null if absent. */
-    private static native byte[] nativeOpenAsset(String name);
+    /**
+     * The entry assets/<name> of the application APK. Of a large one null, and in `stream` the
+     * native stream and the length; null and nothing there if the entry is absent.
+     */
+    private static native byte[] nativeOpenAsset(String name, long[] stream);
+
+    /** Reads as many of `len` bytes as there are from `position` on. */
+    private static native int nativeReadAsset(long stream, long position, byte[] b, int off, int len)
+            throws IOException;
+
+    private static native void nativeCloseAsset(long stream);
 
     private static native String[] nativeList(String path);
 

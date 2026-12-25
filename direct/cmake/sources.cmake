@@ -25,6 +25,7 @@ set(AXRB_HLE_SOURCES
   src/hle/entry.cpp
   src/hle/runtime.cpp
   src/hle/native_libs.cpp
+  src/hle/asset_stream.cpp
   src/hle/libc.cpp
   src/hle/libc_format.cpp
   src/hle/libc_memory.cpp
