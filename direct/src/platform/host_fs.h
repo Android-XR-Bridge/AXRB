@@ -44,6 +44,10 @@ struct OpenHow {
     bool directory = false;            // it is one (path_info)
 };
 
+// Windows: files opened from now on are read ahead when they are read in order
+// (see FileHandles in host_fs_windows.cpp). Off by default; the HLE runtime
+// turns it on before its first file. The other hosts always read ahead.
+void set_file_read_ahead(bool on);
 int64_t file_open(const std::wstring& path, const OpenHow& how, File& out);
 void file_close(File file);
 // Positioned; several threads may use one file at once. A read is shorter
