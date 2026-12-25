@@ -344,6 +344,12 @@ Tools: `direct/converter/tools/FrameworkGaps.java` lists what a converted app
 refers to and the framework lacks; `direct/framework/tools/VerifyClasses.java`
 loads every class of `framework.jar`.
 
+Several threads convert the classes of an app. If they cannot, dex2jar does it
+alone, one DEX file after another, and the converter says so in one line (for a
+container in its `convert.log`). `AXRB_DIRECT_PARALLEL_DEX=0` leaves it to
+dex2jar at once. The converter's `--check <app.apk>...` does both and compares
+every class: do this after a change to `DexConverter.java` or a new dex2jar.
+
 The microphone is the PC's default one for apps with the permission;
 `AXRB_MICROPHONE=0` is silence and `tone` a test tone.
 

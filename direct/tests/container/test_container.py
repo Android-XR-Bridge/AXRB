@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 import pathlib
+import random
 import re
 import shutil
 import struct
@@ -107,11 +108,17 @@ def convert(name):
     return apk, jar, jdk
 
 
-def run_converter(jdk, code, jar, *options, errors=None):
+def converter(jdk, *arguments, options=(), first=()):
+    """The command that runs the converter; `first` is for classes before its own."""
     framework = OPTIONS.build / "framework"
-    return subprocess.run([str(jdk / "bin" / f"java{build_apps.EXE}"), *options, "-cp",
-                           os.pathsep.join([str(framework / "axrb-converter.jar"), str(framework / "lib" / "*")]), "com.axrb.converter.Main",
-                           str(code), str(jar)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors)
+    classpath = os.pathsep.join(map(str, [*first, framework / "axrb-converter.jar", framework / "lib" / "*"]))
+    return [str(jdk / "bin" / f"java{build_apps.EXE}"), *options, "-cp", classpath, "com.axrb.converter.Main", *map(str, arguments)]
+
+
+def run_converter(jdk, *arguments, options=(), first=(), parallel=True):
+    env = {**os.environ, "AXRB_DIRECT_PARALLEL_DEX": "1" if parallel else "0"}
+    return subprocess.run(converter(jdk, *arguments, options=options, first=first), stdin=subprocess.DEVNULL, capture_output=True,
+                          encoding="utf-8", errors="replace", env=env)
 
 
 class Run:
@@ -412,28 +419,31 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual(run.code, 8)
         self.assertIn("x86_64", run.log)
 
-    def test_converter(self):
-        jdk = build_apps.find_jdk(OPTIONS.jdk)
-        work = OPTIONS.work / "converter"
+    def converter_work(self, name):
+        work = OPTIONS.work / name
         shutil.rmtree(work, ignore_errors=True)
         work.mkdir(parents=True)
-        dexes = []
-        for app in ("views", "platform", "media", "glview", "x86"):  # x86 has the classes of views
-            with zipfile.ZipFile(build_app(app, jdk)) as apk:
-                dexes.append(apk.read("classes.dex"))
+        return build_apps.find_jdk(OPTIONS.jdk), work
 
-        def apk(name, dexes):
-            with zipfile.ZipFile(work / name, "w") as out:
-                for i, dex in reversed(list(enumerate(dexes, 1))):
-                    out.writestr(f"classes{i if i > 1 else ''}.dex", dex)
-                for file in ("res/raw/text", "META-INF/MANIFEST.MF", "META-INF/services/a.Service", "a/b.properties"):
-                    out.writestr(file, file)
-            return work / name
+    def apk(self, path, *dexes):
+        with zipfile.ZipFile(path, "w") as out:
+            for i, dex in reversed(list(enumerate(dexes, 1))):
+                out.writestr(f"classes{i if i > 1 else ''}.dex", dex)
+            for file in ("res/raw/text", "META-INF/MANIFEST.MF", "META-INF/services/a.Service", "a/b.properties"):
+                out.writestr(file, file)
+        return path
 
+    def dex(self, name, jdk):
+        with zipfile.ZipFile(build_app(name, jdk)) as apk:
+            return apk.read("classes.dex")
+
+    def test_converter(self):
+        jdk, work = self.converter_work("converter")
+        dexes = [self.dex(app, jdk) for app in ("views", "platform", "media", "glview", "x86")]  # x86 has the classes of views
         jar, again = work / "app.jar", work / "again.jar"
-        app = apk("app.apk", dexes)
-        run_converter(jdk, app, jar, "-XX:ActiveProcessorCount=8").check_returncode()
-        run_converter(jdk, app, again, "-XX:ActiveProcessorCount=1").check_returncode()
+        app = self.apk(work / "app.apk", *dexes)
+        run_converter(jdk, app, jar, options=["-XX:ActiveProcessorCount=8"]).check_returncode()
+        run_converter(jdk, app, again, options=["-XX:ActiveProcessorCount=1"]).check_returncode()
         good = jar.read_bytes()
         self.assertEqual(good, again.read_bytes(), "the jar does not depend on the number of threads")
         with zipfile.ZipFile(jar) as done:
@@ -446,9 +456,109 @@ class ContainerTest(unittest.TestCase):
 
         # The jar that is there stays if the new one cannot be made.
         for name, broken in (("cut.apk", dexes[1][:len(dexes[1]) // 2]), ("empty.apk", b""), ("noise.apk", b"dex\n035\0" + b"\xff" * 4096)):
-            self.assertNotEqual(run_converter(jdk, apk(name, [dexes[0], broken]), jar, errors=subprocess.DEVNULL).returncode, 0, name)
+            self.assertNotEqual(run_converter(jdk, self.apk(work / name, dexes[0], broken), jar).returncode, 0, name)
             self.assertEqual(jar.read_bytes(), good, name)
         self.assertEqual(sorted(p.name for p in work.iterdir()), ["again.jar", "app.apk", "app.jar", "cut.apk", "empty.apk", "noise.apk"])
+
+    def test_converter_does_what_dex2jar_does(self):
+        """Every class of a lot of code, as several threads and as dex2jar itself convert it."""
+        jdk, work = self.converter_work("converter-check")
+        platform = self.dex("platform", jdk)
+        whole = [self.apk(work / f"{app}.apk", self.dex(app, jdk)) for app in ("views", "platform", "media", "glview")]
+        if OPTIONS.apps is None:  # There is an SDK: the framework and the converter's own libraries as an app's code.
+            framework = OPTIONS.build / "framework"
+            code = {"framework": [framework / "framework.jar"], "libraries": sorted((framework / "lib").glob("d*.jar"))}
+            tools = build_apps.newest(build_apps.sdk_home() / "build-tools", "*") / "lib" / "d8.jar"
+            made = [(work / f"{name}-{mode}.zip", mode, jars) for name, jars in code.items() for mode in ("release", "debug")]
+            running = [subprocess.Popen([str(jdk / "bin" / f"java{build_apps.EXE}"), "-cp", str(tools), "com.android.tools.r8.D8", f"--{mode}",
+                                         "--min-api", "29", "--output", str(out), *map(str, jars)], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                       for out, mode, jars in made]
+            self.assertEqual([process.wait() for process in running], [0] * len(running))
+            whole += [out for out, _, _ in made]
+            # Classes that two DEX files have, with other code in the second.
+            with zipfile.ZipFile(made[2][0]) as release, zipfile.ZipFile(made[3][0]) as debug:
+                first, second = release.read("classes.dex"), debug.read("classes.dex")
+            twice = self.apk(work / "twice.apk", first, second)
+            whole.append(twice)
+            once, both = work / "once.jar", work / "both.jar"
+            run_converter(jdk, self.apk(work / "once.apk", first), once).check_returncode()
+            run_converter(jdk, twice, both).check_returncode()
+            with zipfile.ZipFile(once) as a, zipfile.ZipFile(both) as b:
+                self.assertEqual([n for n in a.namelist() if a.read(n) != b.read(n)], [], "the class of the first DEX file counts")
+        done = run_converter(jdk, "--check", *whole)
+        self.assertEqual(done.returncode, 0, done.stdout[-3000:])
+        self.assertRegex(done.stdout, rf"[1-9]\d* files the same, 0 different; of {len(whole)} inputs 0 work in neither way, 0 only in parallel, "
+                                      "0 only in dex2jar's own")
+
+        # Damaged code: what dex2jar can convert must come out the same, and what it cannot must fail.
+        chance, damaged, later = random.Random(1), [], []
+        for i in range(60):
+            dex = bytearray(platform)
+            for _ in range(chance.choice((1, 4, 30))):
+                dex[chance.randrange(0x70, len(dex))] = chance.randrange(256)
+            damaged.append(self.apk(work / f"damaged{i}.apk", dex))
+            later.append(self.apk(work / f"later{i}.apk", platform, dex))
+        alone, after = run_converter(jdk, "--check", *damaged), run_converter(jdk, "--check", *later)
+        self.assertEqual(alone.returncode, 0, alone.stdout[-3000:])
+        self.assertRegex(alone.stdout, r", 0 different; of 60 inputs [1-9]\d* work in neither way, 0 only in parallel, 0 only in dex2jar's own")
+        # A broken class that an earlier DEX file has as well does no harm any more.
+        self.assertEqual(after.returncode, 0, after.stdout[-3000:])
+        self.assertRegex(after.stdout, r", 0 different; of 60 inputs \d+ work in neither way, [1-9]\d* only in parallel, 0 only in dex2jar's own")
+
+    def test_converter_falls_back(self):
+        """When the threads fail in the middle, dex2jar's own way makes the jar; and it alone when that is asked for."""
+        jdk, work = self.converter_work("converter-fallback")
+        (work / "DexConverter.java").write_text("""package com.axrb.converter;
+            final class DexConverter {
+                DexConverter(byte[] dex) {}
+                java.util.List<String> names() {
+                    return java.util.stream.IntStream.range(0, 2000).mapToObj(i -> "axrb/test/views/Wrong" + i + ".class").toList();
+                }
+                byte[] convert(int index) throws java.io.IOException {
+                    if (index == 1500) throw new OutOfMemoryError("as the test wants");
+                    return Object.class.getResourceAsStream("Object.class").readAllBytes();
+                }
+            }""")
+        subprocess.run([str(jdk / "bin" / f"javac{build_apps.EXE}"), "-d", str(work / "failing"), str(work / "DexConverter.java")], check=True)
+        app, line = self.apk(work / "app.apk", self.dex("views", jdk), self.dex("platform", jdk)), "Several threads could not convert this"
+        jars = {}
+        for name, options in (("threads", {}), ("dex2jar", {"parallel": False}), ("fallback", {"first": [work / "failing"]}),
+                              ("off", {"first": [work / "failing"], "parallel": False})):
+            done = run_converter(jdk, app, work / "app.jar", **options)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(done.stderr.count(line), 1 if name == "fallback" else 0, f"{name}: {done.stderr}")
+            with zipfile.ZipFile(work / "app.jar") as jar:
+                jars[name] = {entry: jar.read(entry) for entry in jar.namelist()}
+        self.assertIn("axrb/test/views/MainActivity.class", jars["threads"])
+        for name in ("dex2jar", "fallback", "off"):
+            self.assertEqual(jars[name], jars["threads"], name)
+
+    def test_converter_is_interrupted(self):
+        """After a kill, and with two at the same time, there is a whole jar or the one from before."""
+        jdk, work = self.converter_work("converter-interrupted")
+        dexes = [self.dex(app, jdk) for app in ("views", "platform", "media", "glview")]
+        apps = [self.apk(work / "a.apk", *dexes), self.apk(work / "b.apk", *dexes[1:])]
+        jar, whole = work / "app.jar", []
+        for app in apps:
+            start = time.monotonic()
+            run_converter(jdk, app, jar).check_returncode()
+            takes = time.monotonic() - start
+            whole.append(jar.read_bytes())
+        killed = 0
+        for i in range(16):
+            process = subprocess.Popen(converter(jdk, apps[i % 2], jar), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(takes * (0.2 + 0.05 * i))
+            process.kill()
+            killed += process.wait() != 0
+            self.assertIn(jar.read_bytes(), whole)
+        self.assertGreater(killed, 0)
+        for _ in range(4):
+            both = [subprocess.Popen(converter(jdk, app, jar), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for app in apps]
+            self.assertIn(0, [process.wait() for process in both])
+            self.assertIn(jar.read_bytes(), whole)
+        run_converter(jdk, apps[0], jar).check_returncode()
+        self.assertEqual(jar.read_bytes(), whole[0])
+        self.assertEqual(sorted(p.name for p in work.iterdir()), ["a.apk", "app.jar", "b.apk"], "nothing is left of those that were killed")
 
     def tool(self, *arguments, code=0):
         """axrb-container with a store of its own."""

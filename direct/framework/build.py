@@ -31,6 +31,13 @@ import framework_res
 
 HERE = pathlib.Path(__file__).resolve().parent
 TOOLCHAIN = json.loads((HERE / "toolchain.json").read_text(encoding="utf-8"))
+# DexConverter.java repeats what Dex2jar and ExDex2Asm do with a class, so another version must not come in unnoticed.
+DEX_CONVERTER_IS_FOR = {
+    "dex-ir": "ecac2eb44ad9393ac579d5d4e48520b485e90ab6536becdb061466fef92d9bb8",
+    "dex-reader": "177a7ddc7a9b7cc1e9a86603f93599461bc64ed8d5574b80f42391390ea9ec7d",
+    "dex-reader-api": "490cac37ca090db759295eae2c279536bca7c77e8cfa3be4372210a6a4ca9d2a",
+    "dex-translator": "9bb5a7852cfc9698d130cc780513bb202a8b0c59bf8dd43c3f25cf32c587741d",
+}
 WINDOWS, MACOS = os.name == "nt", sys.platform == "darwin"
 EXE = ".exe" if WINDOWS else ""
 
@@ -126,6 +133,12 @@ def dex2jar_libraries():
     jars = sorted(libs.glob("*.jar"))
     if not jars:
         sys.exit(f"dex2jar libraries missing in {libs}")
+    for name, expected in DEX_CONVERTER_IS_FOR.items():
+        jar = libs / f"{name}-{pin['version']}.jar"
+        digest = hashlib.sha256(jar.read_bytes()).hexdigest() if jar.is_file() else "missing"
+        if digest != expected:
+            sys.exit(f"{jar}: SHA-256 {digest}, expected {expected}\nBring DexConverter.java in line with this version's Dex2jar and ExDex2Asm, "
+                     "compare both ways with the converter's --check over some apps, then change DEX_CONVERTER_IS_FOR.")
     return jars
 
 

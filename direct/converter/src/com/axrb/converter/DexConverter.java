@@ -24,6 +24,7 @@ import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.stream.Collectors;
+import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.MethodVisitor;
@@ -110,6 +111,8 @@ final class DexConverter extends ExDex2Asm {
         readers.add(reader);
         byte[][] result = {null};
         convertClass(version, file.clzs.get(0), name -> writer(result), infos);
+        String name = new ClassReader(result[0]).getClassName() + ".class";
+        if (!name.equals(names.get(index))) throw new IllegalStateException(name + " instead of " + names.get(index));
         return result[0];
     }
 
