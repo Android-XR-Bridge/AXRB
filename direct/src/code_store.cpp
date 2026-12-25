@@ -247,6 +247,30 @@ HANDLE open_file(const std::wstring& path, bool write, DWORD share, DWORD how) {
     return CreateFileW(path.c_str(), GENERIC_READ | (write ? GENERIC_WRITE : 0), share, nullptr, how, FILE_ATTRIBUTE_NORMAL, nullptr);
 }
 
+// On this file's own handle: the os:: functions of these names take what os::file_open gives.
+bool write_at(HANDLE file, const void* data, uint64_t bytes, uint64_t offset) {
+    while (bytes) {
+        OVERLAPPED at{};
+        at.Offset = static_cast<DWORD>(offset);
+        at.OffsetHigh = static_cast<DWORD>(offset >> 32);
+        DWORD written = 0;
+        if (!WriteFile(file, data, static_cast<DWORD>(std::min<uint64_t>(bytes, 64u << 20)), &written, &at) || !written) return false;
+        data = static_cast<const uint8_t*>(data) + written;
+        bytes -= written;
+        offset += written;
+    }
+    return true;
+}
+uint64_t size_of(HANDLE file) {
+    LARGE_INTEGER size{};
+    return GetFileSizeEx(file, &size) ? static_cast<uint64_t>(size.QuadPart) : 0;
+}
+void cut_off(HANDLE file, uint64_t bytes) {
+    FILE_END_OF_FILE_INFO info{};
+    info.EndOfFile.QuadPart = static_cast<LONGLONG>(bytes);
+    SetFileInformationByHandle(file, FileEndOfFileInfo, &info, sizeof info);
+}
+
 // Makes an empty file, if no other process has it open.
 bool start_file(Store& s) {
     if (s.file != INVALID_HANDLE_VALUE) CloseHandle(s.file);
@@ -262,7 +286,7 @@ bool start_file(Store& s) {
     s.header.id = mix(static_cast<uint64_t>(now.QuadPart) ^ static_cast<uint64_t>(GetCurrentProcessId()) << 40 ^ static_cast<uint64_t>(os::realtime_ns()));
     s.header.seal();
     s.end = sizeof s.header;
-    return os::file_write(s.file, &s.header, sizeof s.header, 0) == sizeof s.header;
+    return write_at(s.file, &s.header, sizeof s.header, 0);
 }
 
 void load(Store& s) {
@@ -278,7 +302,7 @@ void load(Store& s) {
     const uint8_t* bytes = nullptr;
     void* whole = nullptr;
     if (s.file != INVALID_HANDLE_VALUE) {
-        size = static_cast<uint64_t>(std::max<int64_t>(os::file_size(s.file), 0));
+        size = size_of(s.file);
         if (size >= sizeof(FileHeader) && size < (1ull << 40) && (bytes = map_file(s.file, 0, size, &whole).at)) {
             if (read_header(bytes, size, s.program.id, Index::read, s.header)) s.end = sizeof s.header;
         }
@@ -408,8 +432,8 @@ void write_chunk(Store& s, std::vector<uint8_t>& chunk, uint32_t blocks) {
     std::memcpy(chunk.data(), &header, sizeof header);
     if (s.end + chunk.size() > kSizeLimit) return stop_writing(s, "the file has its full size");
     if (!disk_has_room(s.directory)) return stop_writing(s, "the disk is nearly full");
-    if (os::file_write(s.file, chunk.data(), chunk.size(), s.end) != static_cast<int64_t>(chunk.size())) {
-        os::file_resize(s.file, s.end);
+    if (!write_at(s.file, chunk.data(), chunk.size(), s.end)) {
+        cut_off(s.file, s.end);
         return stop_writing(s, "the file cannot be written");
     }
     // From here on the file's own bytes: other threads can use the blocks.
