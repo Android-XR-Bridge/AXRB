@@ -17,8 +17,8 @@
 // the bytes that were transcoded (and transcoding again if not). A GPU
 // transcode from a buffer the game keeps mapped reads the bytes once, at
 // submit (or when the game unmaps or frees that memory first), since that
-// mapping is usually uncached memory. Staging memory returns to a pool when
-// the command buffer is reset or freed.
+// mapping is usually uncached memory (mapped_copy.h). Staging memory returns
+// to a pool when the command buffer is reset or freed.
 //
 // Images that could be viewed or copied as another format, images with
 // extension structures this code does not know, and uploads whose source is
@@ -41,6 +41,7 @@
 #include "etc2_to_bc.h"
 #include "transcode_workers.h"
 #include "gpu_astc.h"
+#include "mapped_copy.h"
 
 namespace axrb::texture {
 
@@ -385,7 +386,7 @@ public:
         // The game's mapping is often uncached memory, slow to read: a GPU
         // transcode reads it once, at submit (see before_submit).
         if (mappedHere || dump_limit() > 0)
-            upload->source = std::make_shared<std::vector<uint8_t>>(bytes, bytes + upload->sourceSize);
+            upload->source = read(bytes, upload->sourceSize);
         if (mappedHere) state->calls.unmapMemory(device, buffer.memory);
         for (auto& region : planned) region.sourceOffset = region.copy.bufferOffset - first;
         upload->regions = planned;
@@ -432,7 +433,7 @@ public:
             }
         }
         if (!upload->gpu) {
-            if (!upload->source) upload->source = std::make_shared<std::vector<uint8_t>>(bytes, bytes + upload->sourceSize);
+            if (!upload->source) upload->source = read(bytes, upload->sourceSize);
             start(*upload);
         }
         command_.uploads.push_back(upload);
@@ -468,8 +469,8 @@ public:
                 auto m = memories_.find(upload->liveMemory);
                 readable = m != memories_.end() && m->second.mapped == upload->liveMapping;
             }
-            if (readable && std::memcmp(upload->live, upload->source->data(), upload->sourceSize)) {
-                std::memcpy(upload->source->data(), upload->live, upload->sourceSize);
+            if (readable && !mapped_equals(upload->live, upload->source->data(), upload->sourceSize)) {
+                copy_mapped(upload->source->data(), upload->live, upload->sourceSize);
                 if (upload->gpu) std::memcpy(upload->gpuSource, upload->source->data(), upload->sourceSize);
                 else { start(*upload); upload->batch->wait(); }
                 std::lock_guard lock(mutex_);
@@ -761,13 +762,21 @@ private:
         }
     }
 
+    // The game's bytes as they are now.
+    static std::shared_ptr<std::vector<uint8_t>> read(const uint8_t* mapped, VkDeviceSize size) {
+        if (!hle_textures()) return std::make_shared<std::vector<uint8_t>>(mapped, mapped + size);
+        auto copy = std::make_shared<std::vector<uint8_t>>(size_t(size));
+        copy_mapped(copy->data(), mapped, size_t(size));
+        return copy;
+    }
+
     // Fills a deferred upload's transcode input from the game's mapping, if
     // still mapped there. Called with mutex_ held.
     void take_live(Upload& upload) {
         if (!upload.deferred.exchange(false)) return;
         auto m = memories_.find(upload.liveMemory);
         if (m != memories_.end() && m->second.mapped == upload.liveMapping)
-            std::memcpy(upload.gpuSource, upload.live, upload.sourceSize);
+            copy_mapped(upload.gpuSource, upload.live, upload.sourceSize);
     }
     // Before the game's mapping goes away.
     void take_live(VkDeviceMemory memory) {

@@ -100,6 +100,12 @@ add_test(NAME media-engine COMMAND axrb-media-engine-test)
 add_executable(axrb-vk-cache-test tests/vk_cache.cpp)
 target_include_directories(axrb-vk-cache-test PRIVATE src)
 add_test(NAME vk-cache COMMAND axrb-vk-cache-test)
+# Reading the game's mapped upload memory (runtime/vulkan/texture/mapped_copy.h).
+add_executable(axrb-mapped-copy-test tests/mapped_copy.cpp)
+target_include_directories(axrb-mapped-copy-test PRIVATE "${AXRB_ROOT}/runtime/vulkan")
+target_compile_definitions(axrb-mapped-copy-test PRIVATE NOMINMAX)
+target_compile_options(axrb-mapped-copy-test PRIVATE /W3 /utf-8 /EHsc)
+add_test(NAME mapped-copy COMMAND axrb-mapped-copy-test)
 # The HLE call ABI, libm and the guest heap against a fake HostCall: the real
 # sources, with no translator and no guest.
 add_executable(axrb-host-abi-test tests/hle/host_abi_test.cpp src/hle/libm.cpp src/hle/libc_memory.cpp)
