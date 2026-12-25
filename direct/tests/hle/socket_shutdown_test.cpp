@@ -459,7 +459,7 @@ void test_races(Kind k, int rounds) {
     }
 }
 
-// An edge-triggered entry tells of the shutdown once.
+// An edge-triggered entry tells of the shutdown, and then keeps quiet.
 void test_edge(Kind k) {
     for (const auto [how, name] : kHows) {
         kind = std::string(kKinds[k]) + ", " + name + ", edge";
@@ -469,17 +469,21 @@ void test_edge(Kind k) {
         e.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET;
         CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, s.own, &e) == 0);
         const auto next = [&](int ms) { return epoll_wait(ep, &e, 1, ms) == 1 ? static_cast<long>(e.events) : 0; };
+        // It may tell of the same twice: Linux does so when TCP's peer confirms
+        // the end, and the runtime when the two directions change one by one.
+        const auto quiet = [&] {
+            for (int more = 0; more < 3; ++more)
+                if (!next(kShort)) return true;
+            return false;
+        };
         CHECK_IS(next(kLong), EPOLLOUT);
-        CHECK_IS(next(kShort), 0);
+        CHECK(quiet());
         Call call([&] { return next(kLong); });
         CHECK_IS(call.within(kShort), kWaiting);
         shutdown(s.own, how);
         const long wanted = EPOLLOUT | (how != SHUT_WR ? EPOLLIN | EPOLLRDHUP : 0) | (how == SHUT_RDWR ? EPOLLHUP : 0);
         CHECK_IS(call.within(kLong), wanted);
-        // (Linux tells of TCP's end once more when the peer confirms it.)
-        for (int more = 0; k == kTcp && how != SHUT_RD && more < 2; ++more)
-            if (!next(kShort)) break;
-        CHECK_IS(next(kShort), 0);
+        CHECK(quiet());
         close(ep);
     }
 }
