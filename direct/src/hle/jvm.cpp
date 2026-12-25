@@ -21,8 +21,10 @@
 #include <locale.h>
 #endif
 
+#include <chrono>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <mutex>
 
@@ -205,6 +207,27 @@ jstring JNICALL native_host_path(JNIEnv* env, jclass, jstring path) {
     return java_path(env, out.host);
 }
 
+// One fact about a guest path's file for java.io.File (AxrbPaths.query): what
+// the JDK would find out from the host path, without the way over it.
+jlong JNICALL native_query(JNIEnv* env, jclass, jstring path, jint what) {
+    constexpr jlong kUnanswered = std::numeric_limits<jlong>::min();
+    enum { kAttributes, kLength, kModified };
+    enum { kExists = 1, kRegular = 2, kDirectory = 4 };  // java.io.FileSystem.BA_...
+    Resolved out;
+    if (!vfs().quick() || vfs().resolve(utf8(env, path), true, out) < 0 || out.kind != Resolved::Host) return kUnanswered;
+    os::FileInfo info;
+    bool certain = false;
+    const int64_t error = os::quick_path_info(out.host, info, &certain);
+    if (!certain || (info.directory && what == kLength)) return kUnanswered;
+    if (error) return 0;
+    switch (what) {
+        case kAttributes: return kExists | (info.directory ? kDirectory : kRegular);
+        case kLength: return static_cast<jlong>(info.size);
+        case kModified: return std::chrono::floor<std::chrono::milliseconds>(std::chrono::nanoseconds(info.modified_ns)).count();
+        default: return kUnanswered;
+    }
+}
+
 }  // namespace
 
 std::string bind_library(GuestThread& thread, Library* library, void* loader_object) {
@@ -369,6 +392,7 @@ bool start_jvm(const JvmOptions& o) {
         const JNINativeMethod path_methods[] = {
             {const_cast<char*>("hostPath"), const_cast<char*>("(Ljava/lang/String;)Ljava/lang/String;"), (void*)&native_host_path},
             {const_cast<char*>("canonicalPath"), const_cast<char*>("(Ljava/lang/String;)Ljava/lang/String;"), (void*)&native_canonical_path},
+            {const_cast<char*>("queryPath"), const_cast<char*>("(Ljava/lang/String;I)J"), (void*)&native_query},
 #ifndef _WIN32
             {const_cast<char*>("isHostPath"), const_cast<char*>("(Ljava/lang/String;)Z"), (void*)&native_is_host_path},
 #endif

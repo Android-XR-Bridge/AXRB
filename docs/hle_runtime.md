@@ -131,6 +131,21 @@ that shows in Pinball. This is by difference only. The runs did not set
 in the two builds is known to change the number of calls. The differences are
 inside `compare.py`'s tolerance of 10 %, so the comparisons stand.
 
+### Questions about files
+
+`stat`, `access`, `open`, `java.io.File` and the like first turn the guest's
+path into the host's (`vfs.cpp`) and then ask Windows about it. The HLE runtime
+asks once: the mapping needs an answer only for directories that may exist just
+because something is mounted below them (`/storage`), and the question goes to
+`GetFileInformationByName`, which does not open the file (Windows 11 24H2 and
+later; `GetFileAttributesEx` elsewhere, for links and on file systems without
+it). `File.exists`, `isDirectory`, `length` and `lastModified` are one native
+call each (`AxrbPaths.query`); links, paths over 260 characters and the length
+of a directory, for which the two calls give different numbers, still go to the
+JDK. Nothing is remembered between two questions. An app's `stat` takes 7.5
+instead of 46 microseconds. `AXRB_DIRECT_QUICK_PATHS=0` asks as before, which is
+what the ART-based mode does (`Vfs::set_quick`).
+
 ### The libc companion
 
 Small functions that games call all the time run as guest code

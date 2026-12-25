@@ -893,7 +893,7 @@ int64_t stat_path(const std::string& path, bool follow, kstat& st) {
     switch (r.kind) {
         case Resolved::Host: {
             os::FileInfo info;
-            if (int64_t error = os::path_info(r.host, info)) return error;
+            if (int64_t error = vfs().host_info(r.host, info)) return error;
             fill_stat(st, info, r.guest);
             if (r.read_only) {
                 // Read-only mounts are the system image: root-owned, as on a device.
@@ -947,7 +947,7 @@ int64_t open_path(GuestThread&, const std::string& path, uint32_t flags, uint32_
         }
         case Resolved::Host: {
             bool directory = false;
-            const bool exists = os::path_exists(r.host, &directory);
+            const bool exists = vfs().host_exists(r.host, &directory);
             if ((flags & O_DIRECTORY_) && exists && !directory) return -ENOTDIR_;
             if (directory && access != O_RDONLY_) return -EISDIR_;
             if (r.read_only && (wants_write || (!exists && (flags & O_CREAT_)))) return exists ? -EROFS_ : (flags & O_CREAT_) ? -EROFS_ : -ENOENT_;

@@ -121,6 +121,7 @@ public class MainActivity extends Activity {
             test("sqlite_threads", this::threads);
             test("sqlite_errors", this::errors);
             test("os_files", this::files);
+            test("java_files", this::javaFiles);
             test("os_sockets", this::sockets);
             test("text", this::text);
             test("services", this::services);
@@ -388,6 +389,53 @@ public class MainActivity extends Activity {
         try (ParcelFileDescriptor.AutoCloseInputStream in = new ParcelFileDescriptor.AutoCloseInputStream(pipe[0])) {
             same(Arrays.equals(in.readAllBytes(), big), true);
         }
+    }
+
+    /** java.io.File's attributes, which one native call answers or, for the odd ones, the JDK by the host path. */
+    private void javaFiles() throws Exception {
+        final File dir = new File(getFilesDir(), "queries");
+        same(dir.exists() || dir.isDirectory() || dir.isFile() || dir.length() != 0 || dir.lastModified() != 0, false);
+        same(dir.mkdir(), true);
+        same(dir.exists() && dir.isDirectory() && !dir.isFile() && dir.lastModified() > 0, true);
+        // Names Windows does not have, and one of its devices.
+        for (String name : new String[] {"plain.txt", ".hidden", "a:b?", "dot.", "w\u00f6rd \u4e2d", "aux"}) {
+            final File file = new File(dir, name);
+            same(file.exists() || file.length() != 0 || file.lastModified() != 0, false);
+            same(file.isHidden(), name.startsWith("."));
+            try (FileOutputStream out = new FileOutputStream(file)) {
+                for (int size = 1; size <= 3; size++) {
+                    out.write(size);  // seen while it is open, as on Android
+                    same(file.length(), (long) size);
+                }
+            }
+            same(file.isFile() && !file.isDirectory() && file.canRead() && file.canWrite(), true);
+            same(Os.stat(file.getPath()).st_size, 3L);
+            for (long time : new long[] {1234567890123L, 0}) {
+                same(file.setLastModified(time), true);
+                same(file.lastModified(), time);
+            }
+            same(file.delete(), true);
+            same(file.exists() || file.length() != 0 || file.lastModified() != 0, false);
+        }
+        // Longer than Windows' 260 characters.
+        File deep = dir;
+        while (deep.getPath().length() < 400) deep = new File(deep, "a directory with a long name, one of several");
+        same(deep.mkdirs() && deep.isDirectory() && deep.lastModified() > 0, true);
+        final File below = new File(deep, "file");
+        try (FileOutputStream out = new FileOutputStream(below)) {
+            out.write(new byte[7]);
+        }
+        same(below.isFile() && below.length() == 7 && below.lastModified() > 0, true);
+        for (File f = below; !f.equals(getFilesDir()); f = f.getParentFile()) same(f.delete(), true);
+        // No file of the host behind these, and a link before one.
+        same(new File("/proc/self/status").isFile(), true);
+        same(new File("/data").isDirectory(), true);
+        final File shared = new File("/sdcard/queries.txt");
+        try (FileOutputStream out = new FileOutputStream(shared)) {
+            out.write(1);
+        }
+        same(new File("/storage/emulated/0/queries.txt").length(), 1L);
+        same(shared.delete() && !new File("/storage/emulated/0/queries.txt").exists(), true);
     }
 
     private void sockets() throws Exception {

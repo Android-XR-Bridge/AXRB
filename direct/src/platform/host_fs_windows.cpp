@@ -83,6 +83,42 @@ int64_t transfer(HANDLE handle, bool write, void* buf, uint64_t len, uint64_t of
     return static_cast<int64_t>(done);
 }
 
+// GetFileInformationByName (Windows 11 24H2) answers from the file's name.
+// The older calls open and close the file for it, which costs several times
+// as much. The declarations are in newer SDKs only.
+struct StatBasicInformation {  // FILE_STAT_BASIC_INFORMATION
+    LARGE_INTEGER file_id, created, accessed, modified, changed, allocated, size;
+    ULONG attributes, reparse_tag, links, device_type, device_characteristics, reserved;
+    LARGE_INTEGER volume;
+    BYTE file_id_128[16];
+};
+static_assert(sizeof(StatBasicInformation) == 104);
+
+enum class ByName { Found, Missing, AskOtherwise };
+
+// AskOtherwise: Windows does not have the call, the file system does not
+// support it (exFAT, some network drives), the path is a link, or an error the
+// older calls may report differently.
+ByName query_by_name(const std::wstring& path, StatBasicInformation& info) {
+    using Query = BOOL(WINAPI*)(PCWSTR, int, PVOID, ULONG);
+    static const Query query =
+        reinterpret_cast<Query>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "GetFileInformationByName"));
+    constexpr int kStatBasicByName = 3;  // FileStatBasicByNameInfo
+    if (!query) return ByName::AskOtherwise;
+    if (query(path.c_str(), kStatBasicByName, &info, sizeof info))
+        return info.attributes & FILE_ATTRIBUTE_REPARSE_POINT ? ByName::AskOtherwise : ByName::Found;
+    const DWORD error = GetLastError();
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ByName::Missing : ByName::AskOtherwise;
+}
+
+FILETIME filetime(LARGE_INTEGER t) { return {t.LowPart, static_cast<DWORD>(t.HighPart)}; }
+
+// Whether unix_ns holds this time: 1678 to 2261.
+bool fits_ns(const FILETIME& ft) {
+    const uint64_t t = join(ft.dwHighDateTime, ft.dwLowDateTime);
+    return t > 116444736000000000ull - 92000000000000000ull && t < 116444736000000000ull + 92000000000000000ull;
+}
+
 }  // namespace
 
 int64_t last_errno() { return errno_from_win32(GetLastError()); }
@@ -152,6 +188,38 @@ bool path_exists(const std::wstring& path, bool* directory) {
     const DWORD attributes = GetFileAttributesW(path.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES) return false;
     if (directory) *directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    return true;
+}
+
+int64_t quick_path_info(const std::wstring& path, FileInfo& out, bool* certain) {
+    if (certain) *certain = false;
+    StatBasicInformation info;
+    const ByName found = query_by_name(path, info);
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (found == ByName::Found) {
+        data = {info.attributes, filetime(info.created), filetime(info.accessed), filetime(info.modified),
+                static_cast<DWORD>(info.size.HighPart), info.size.LowPart};
+    } else if (found == ByName::Missing || !GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
+        const int64_t error = found == ByName::Missing ? -ENOENT_ : last_errno();
+        // Java can use paths that are too long here.
+        if (certain) *certain = error == -ENOENT_ && path.size() < MAX_PATH;
+        return error;
+    }
+    const bool directory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    out = {directory, join(data.nFileSizeHigh, data.nFileSizeLow), directory ? 2u : 1u, unix_ns(data.ftLastWriteTime),
+           unix_ns(data.ftLastAccessTime), unix_ns(data.ftCreationTime)};
+    if (certain) *certain = !(data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && fits_ns(data.ftLastWriteTime);
+    return 0;
+}
+
+bool quick_path_exists(const std::wstring& path, bool* directory) {
+    StatBasicInformation info;
+    switch (query_by_name(path, info)) {
+        case ByName::Missing: return false;
+        case ByName::AskOtherwise: return path_exists(path, directory);
+        case ByName::Found: break;
+    }
+    if (directory) *directory = (info.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     return true;
 }
 

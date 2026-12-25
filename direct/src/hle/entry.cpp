@@ -155,6 +155,9 @@ int launch(LaunchOptions& options) {
     os::make_directories(data + L"\\hle-root");
     os::make_directories(data + L"\\data\\local\\tmp");
     os::make_directories(data + L"\\sdcard");
+    // AXRB_DIRECT_QUICK_PATHS=0 asks the host as the ART-based mode does.
+    const char* quick = std::getenv("AXRB_DIRECT_QUICK_PATHS");
+    vfs().set_quick(!(quick && quick[0] == '0'));
     vfs().add_mount("/", data + L"\\hle-root", true);
     vfs().add_mount("/data", data + L"\\data", false);
     vfs().add_mount("/storage/emulated/0", data + L"\\sdcard", false);
