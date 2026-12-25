@@ -237,6 +237,7 @@ target_compile_options(axrb-gpu-etc2-test PRIVATE -ffp-contract=off)  # the shad
 set_tests_properties(gpu-etc2 PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL ON)  # it keeps the GPU busy, rincast-runtime measures frame times
 axrb_test(dl-api SOURCES tests/hle/dl_api_test.cpp)
 axrb_test(lse-advertise SOURCES tests/hle/lse_advertise_test.cpp src/fallback.cpp ${AXRB_PLATFORM_SOURCES})
+axrb_test(jit-tables SOURCES tests/jit_tables.cpp LIBRARIES dynarmic fmt::fmt merry::mcl tsl::robin_map INCLUDES "${DYNARMIC_SOURCE}/src")
 axrb_test(host-abi SOURCES tests/hle/host_abi_test.cpp src/hle/libm.cpp src/hle/libc_memory.cpp LIBRARIES mimalloc-static)
 axrb_test(sched SOURCES tests/hle/sched_test.cpp src/threads.cpp src/signals.cpp ${AXRB_PLATFORM_SOURCES})
 set_tests_properties(sched PROPERTIES TIMEOUT 600 FAIL_REGULAR_EXPRESSION "SCHED_HANG;SCHED_FATAL")
