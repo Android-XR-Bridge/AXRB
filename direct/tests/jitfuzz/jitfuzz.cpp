@@ -1150,6 +1150,9 @@ Dynarmic::A64::UserConfig make_config(Env& env, Dynarmic::ExclusiveMonitor& moni
 #ifdef JITFUZZ_HAS_ATOMIC_LOOPS
     if (const char* loops = std::getenv("FUZZ_LOOPS"); loops && loops[0] == '1') config.exclusive_loops_as_atomics = true;
 #endif
+#ifdef JITFUZZ_HAS_FALLBACKS_ON_DEMAND
+    if (const char* fallbacks = std::getenv("FUZZ_FALLBACKS"); fallbacks && fallbacks[0] == '1') config.memory_fallbacks_on_demand = true;
+#endif
 #ifdef JITFUZZ_HAS_CALL_STACK
     if (const char* calls = std::getenv("FUZZ_CALLS"); calls && calls[0] == '1') config.guest_call_stack = true;
 #endif
