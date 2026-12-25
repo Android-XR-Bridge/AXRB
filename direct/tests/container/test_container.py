@@ -233,6 +233,12 @@ class ContainerTest(unittest.TestCase):
         self.finished(run)
         self.assertEqual(run.results["runs"], ["2"])
 
+    def test_assets(self):
+        run = Run("assets", "wait 20000", limit=40)
+        self.finished(run)
+        areas = "content positions closed missing damaged descriptors threads abandoned native".split()
+        self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
+
     def test_phone_profile(self):
         run = Run("views", "screenshot phone.png\nclose", label="views-phone", options=["--profile", "phone"], size=None)
         self.finished(run)

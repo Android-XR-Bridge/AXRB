@@ -234,6 +234,7 @@ axrb_test(host-abi SOURCES tests/hle/host_abi_test.cpp src/hle/libm.cpp src/hle/
 axrb_test(sched SOURCES tests/hle/sched_test.cpp src/threads.cpp src/signals.cpp ${AXRB_PLATFORM_SOURCES})
 set_tests_properties(sched PROPERTIES TIMEOUT 600 FAIL_REGULAR_EXPRESSION "SCHED_HANG;SCHED_FATAL")
 axrb_test(native-libs SOURCES tests/hle/native_libs_test.cpp src/hle/native_libs.cpp src/log.cpp ${AXRB_PLATFORM_SOURCES} LIBRARIES arun_package)
+axrb_test(asset-stream SOURCES tests/hle/asset_stream_test.cpp src/hle/asset_stream.cpp LIBRARIES arun_package axrb_zlib)
 axrb_test(container-core SOURCES tests/hle/container_core_test.cpp LIBRARIES axrb-container-core)
 if(APPLE)
   axrb_test(canvas SOURCES tests/canvas/canvas_test.cpp LIBRARIES axrb-canvas)
