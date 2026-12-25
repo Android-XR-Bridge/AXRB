@@ -18,6 +18,7 @@
 #include "../platform/os.h"
 
 #include <jni.h>
+#include <jvmti.h>
 
 #include <mutex>
 #include <set>
@@ -35,6 +36,7 @@ uint64_t g_guest_table = 0;   // const JNINativeInterface* for guest code
 
 // The calling thread's HotSpot JNIEnv; cleared when the thread detaches.
 thread_local JNIEnv* t_env = nullptr;
+thread_local bool t_ending = false;  // in thread_ended
 
 JNIEnv* env() {
     if (t_env) return t_env;
@@ -419,6 +421,9 @@ jint vm_AttachCurrentThreadAsDaemon(uint64_t, uint64_t* out, const JavaVMAttachA
     return r;
 }
 jint vm_DetachCurrentThread(uint64_t) {
+    // Many pthread-key destructors detach. When a Java thread ends, HotSpot is
+    // doing that already: a second time would free the thread it works on.
+    if (t_ending) return JNI_OK;
     t_env = nullptr;
     return g_vm->DetachCurrentThread();
 }
@@ -427,6 +432,25 @@ jint vm_GetEnv(uint64_t, uint64_t* out, jint version) {
     const jint r = g_vm->GetEnv(reinterpret_cast<void**>(&host), version > JNI_VERSION_1_6 ? JNI_VERSION_1_6 : version);
     *out = r == JNI_OK ? guest_env(*current_thread()) : 0;
     return r;
+}
+
+// HotSpot's notice that the calling thread ends: a Java thread returned from
+// run() (its uncaught exception is handled, Thread.join still waits) or a
+// native thread detaches. JNI still works here, and no lock is held.
+void JNICALL thread_ended(jvmtiEnv*, JNIEnv* host, jthread) {
+    t_ending = true;
+    libc::release_adopted_thread();
+    if (host->ExceptionCheck()) host->ExceptionClear();  // of a destructor
+    t_ending = false;
+}
+void watch_thread_ends(JavaVM* vm) {
+    jvmtiEnv* tools = nullptr;
+    jvmtiEventCallbacks callbacks{};
+    callbacks.ThreadEnd = &thread_ended;
+    if (vm->GetEnv(reinterpret_cast<void**>(&tools), JVMTI_VERSION_1_2) != JNI_OK ||
+        tools->SetEventCallbacks(&callbacks, sizeof callbacks) != JVMTI_ERROR_NONE ||
+        tools->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_THREAD_END, nullptr) != JVMTI_ERROR_NONE)
+        LOGW("jni", "the JVM does not tell when threads end: those that called native code are never released");
 }
 
 // --- natives called by Java -------------------------------------------------------
@@ -628,6 +652,7 @@ void register_libnativehelper() { host_library("libnativehelper.so").fn<&get_cre
 
 void install(JavaVM* vm) {
     g_vm = vm;
+    watch_thread_ends(vm);
     const std::vector<JniSlot> slots = jni_slots();
     g_guest_table = guest_static(slots.size() * 8, 16);
     auto* table = reinterpret_cast<uint64_t*>(g_guest_table);
