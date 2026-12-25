@@ -481,10 +481,13 @@ sections below.
   a block first needs one (`memory_fallbacks_on_demand`,
   `A64EmitX64::Fallback`), in the cold region, and made again after the code
   cache was emptied. Without the option, which only the HLE runtime sets, all
-  are made with the translator: 7 ms and 1.4 MB for every guest thread. Test:
-  `jit-fallbacks` in the build (`direct/tests/jit_fallbacks.cpp`) runs random
-  accesses once on memory and once on addresses without any, where every one
-  of them goes through these routines, and compares the results.
+  are made with the translator: 7 ms and 1.4 MB for every guest thread. With
+  it, the cache (1 GiB) is emptied 4 MiB earlier, so that a block that needs
+  many new ones finds room for them. Test in the build: `jit-fallbacks`
+  (`direct/tests/jit_fallbacks.cpp`) runs random accesses once on memory and
+  once on addresses without any, where every one of them goes through these
+  routines, and compares the results (`axrb-jit-fallbacks-test PROGRAMS SEED`
+  for more of them).
 - Condition flags that every path behind a block sets again before reading them
   are not stored (`omit_dead_flags`, `frontend/A64/nzcv_liveness.cpp`): a
   compare and branch is a compare and a branch. The code behind the block is

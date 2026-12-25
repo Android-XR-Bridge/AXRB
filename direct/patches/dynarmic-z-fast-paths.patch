@@ -1872,7 +1872,7 @@ index b643de50..2e7395f4 100644
  
  }  // namespace Dynarmic::Backend::X64
 diff --git a/src/dynarmic/backend/x64/a64_emit_x64.h b/src/dynarmic/backend/x64/a64_emit_x64.h
-index 97d4b8f9..c13dd757 100644
+index 97d4b8f9..8cd41d59 100644
 --- a/src/dynarmic/backend/x64/a64_emit_x64.h
 +++ b/src/dynarmic/backend/x64/a64_emit_x64.h
 @@ -6,9 +6,15 @@
@@ -1958,7 +1958,7 @@ index 97d4b8f9..c13dd757 100644
      static constexpr size_t fast_dispatch_table_size = 0x100000;
      // 16 MiB a JIT, of which only the pages its code reaches use memory: a
      // process has a JIT for every thread, and most threads run little code.
-@@ -84,14 +128,124 @@ protected:
+@@ -84,14 +128,125 @@ protected:
      void (*memory_exclusive_write_128)();
      void GenMemory128Accessors();
  
@@ -1976,7 +1976,8 @@ index 97d4b8f9..c13dd757 100644
 +    FallbackMap read_fallbacks;
 +    FallbackMap write_fallbacks;
 +    FallbackMap exclusive_write_fallbacks;
-+    void (*Fallback(FallbackMap& made, const FallbackKey& key, const char* name, const std::function<void()>& generate))();
++    using FallbackNames = std::array<const char*, 5>;  // for the perf map: of 8, 16, 32, 64 and 128 bits
++    void (*Fallback(FallbackMap& made, const FallbackKey& key, const FallbackNames& names, const std::function<void()>& generate))();
 +    void (*ReadFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))();
 +    void (*WriteFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))();
 +    void (*ExclusiveWriteFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))();
@@ -2086,7 +2087,7 @@ index 97d4b8f9..c13dd757 100644
      void GenTerminalHandlers();
  
      // Microinstruction emitters
-@@ -119,6 +273,10 @@ protected:
+@@ -119,6 +274,10 @@ protected:
      std::set<DoNotFastmemMarker> do_not_fastmem;
      std::optional<DoNotFastmemMarker> ShouldFastmem(A64EmitContext& ctx, IR::Inst* inst) const;
      FakeCall FastmemCallback(u64 rip);
@@ -2098,13 +2099,14 @@ index 97d4b8f9..c13dd757 100644
      // Memory access helpers
      void EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
 diff --git a/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp b/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp
-index 450b16d0..1bf51888 100644
+index 450b16d0..d150b33d 100644
 --- a/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp
 +++ b/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp
-@@ -4,9 +4,9 @@
+@@ -4,9 +4,10 @@
   */
  
  #include <array>
++#include <bit>
 +#include <functional>
  #include <initializer_list>
  #include <tuple>
@@ -2112,7 +2114,7 @@ index 450b16d0..1bf51888 100644
  
  #include <fmt/format.h>
  #include <fmt/ostream.h>
-@@ -110,173 +110,224 @@ void A64EmitX64::GenMemory128Accessors() {
+@@ -110,173 +111,231 @@ void A64EmitX64::GenMemory128Accessors() {
      PerfMapRegister(memory_exclusive_write_128, code.getCurr(), "a64_memory_exclusive_write_128");
  }
  
@@ -2246,19 +2248,23 @@ index 450b16d0..1bf51888 100644
 -                if (value_idx == 4 || value_idx == 15) {
 -                    continue;
 -                }
-+void (*A64EmitX64::Fallback(FallbackMap& made, const FallbackKey& key, const char* name, const std::function<void()>& generate))() {
++void (*A64EmitX64::Fallback(FallbackMap& made, const FallbackKey& key, const FallbackNames& names, const std::function<void()>& generate))() {
 +    const auto place = made.lower_bound(key);
 +    if (place != made.end() && place->first == key) {
 +        return place->second;
 +    }
 +    // Not in the middle of other cold code: a block asks while it emits hot code.
 +    ASSERT(!code.InColdRegion());
++    if (conf.memory_fallbacks_on_demand) {
++        // What was committed when the block began is for the block's own code.
++        code.EnsureMemoryCommitted(1024 * 1024);
++    }
 +    code.SwitchToCold();  // in the prelude there is none yet
 +    code.align();
 +    const auto routine = code.getCurr<void (*)()>();
 +    generate();
 +    code.ret();
-+    PerfMapRegister(routine, code.getCurr(), fmt::format("{}_{}", name, std::get<size_t>(key)));
++    PerfMapRegister(routine, code.getCurr(), names[std::countr_zero(std::get<size_t>(key)) - 3]);
 +    code.SwitchToHot();
 +    made.emplace_hint(place, key, routine);
 +    return routine;
@@ -2284,7 +2290,8 @@ index 450b16d0..1bf51888 100644
 -                    PerfMapRegister(read_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a64_read_fallback_{}", bitsize));
 -                }
 +void (*A64EmitX64::ReadFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))() {
-+    return Fallback(read_fallbacks, {ordered, bitsize, vaddr_idx, value_idx}, "a64_read_fallback", [&] {
++    static constexpr FallbackNames names{"a64_read_fallback_8", "a64_read_fallback_16", "a64_read_fallback_32", "a64_read_fallback_64", "a64_read_fallback_128"};
++    return Fallback(read_fallbacks, {ordered, bitsize, vaddr_idx, value_idx}, names, [&] {
 +        const HostLoc result = bitsize == 128 ? HostLocXmmIdx(value_idx) : HostLocRegIdx(value_idx);
 +        ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, result);
 +        if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
@@ -2402,7 +2409,8 @@ index 450b16d0..1bf51888 100644
 -                    PerfMapRegister(exclusive_write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a64_exclusive_write_fallback_{}", bitsize));
 -                }
 +void (*A64EmitX64::WriteFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))() {
-+    return Fallback(write_fallbacks, {ordered, bitsize, vaddr_idx, value_idx}, "a64_write_fallback", [&] {
++    static constexpr FallbackNames names{"a64_write_fallback_8", "a64_write_fallback_16", "a64_write_fallback_32", "a64_write_fallback_64", "a64_write_fallback_128"};
++    return Fallback(write_fallbacks, {ordered, bitsize, vaddr_idx, value_idx}, names, [&] {
 +        ABI_PushCallerSaveRegistersAndAdjustStack(code);
 +        if (bitsize != 128) {
 +            EmitFallbackArguments(bitsize, vaddr_idx, value_idx);
@@ -2442,7 +2450,8 @@ index 450b16d0..1bf51888 100644
 +}
 +
 +void (*A64EmitX64::ExclusiveWriteFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))() {
-+    return Fallback(exclusive_write_fallbacks, {ordered, bitsize, vaddr_idx, value_idx}, "a64_exclusive_write_fallback", [&] {
++    static constexpr FallbackNames names{"a64_exclusive_write_fallback_8", "a64_exclusive_write_fallback_16", "a64_exclusive_write_fallback_32", "a64_exclusive_write_fallback_64", "a64_exclusive_write_fallback_128"};
++    return Fallback(exclusive_write_fallbacks, {ordered, bitsize, vaddr_idx, value_idx}, names, [&] {
 +        ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
 +        if (bitsize != 128) {
 +            EmitFallbackArguments(bitsize, vaddr_idx, value_idx);
@@ -2488,7 +2497,7 @@ index 450b16d0..1bf51888 100644
  }
  
  #define Axx A64
-@@ -324,7 +375,7 @@ void A64EmitX64::EmitA64WriteMemory128(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -324,7 +383,7 @@ void A64EmitX64::EmitA64WriteMemory128(A64EmitContext& ctx, IR::Inst* inst) {
  }
  
  void A64EmitX64::EmitA64ClearExclusive(A64EmitContext&, IR::Inst*) {
@@ -2497,7 +2506,7 @@ index 450b16d0..1bf51888 100644
  }
  
  void A64EmitX64::EmitA64ExclusiveReadMemory8(A64EmitContext& ctx, IR::Inst* inst) {
-@@ -407,6 +458,199 @@ void A64EmitX64::EmitA64ExclusiveWriteMemory128(A64EmitContext& ctx, IR::Inst* i
+@@ -407,6 +466,199 @@ void A64EmitX64::EmitA64ExclusiveWriteMemory128(A64EmitContext& ctx, IR::Inst* i
      }
  }
  
@@ -2697,7 +2706,7 @@ index 450b16d0..1bf51888 100644
  void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext&, IR::Inst* inst, Xbyak::Label* end) {
      if (!conf.check_halt_on_memory_access) {
          return;
-@@ -416,14 +660,14 @@ void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext&, IR::Inst* inst, Xbyak::La
+@@ -416,14 +668,14 @@ void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext&, IR::Inst* inst, Xbyak::La
  
      const A64::LocationDescriptor current_location{IR::LocationDescriptor{inst->GetArg(0).GetU64()}};
  
@@ -2715,7 +2724,7 @@ index 450b16d0..1bf51888 100644
      code.L(skip);
  }
 diff --git a/src/dynarmic/backend/x64/a64_interface.cpp b/src/dynarmic/backend/x64/a64_interface.cpp
-index db6af199..0f8b3b23 100644
+index db6af199..9078baa6 100644
 --- a/src/dynarmic/backend/x64/a64_interface.cpp
 +++ b/src/dynarmic/backend/x64/a64_interface.cpp
 @@ -3,10 +3,12 @@
@@ -2768,6 +2777,15 @@ index db6af199..0f8b3b23 100644
      }
  
      ~Impl() = default;
+@@ -84,7 +89,7 @@ public:
+             return PrecompileResult::Busy;
+         if (emitter.GetBasicBlock(location) || emitter.IsDeferred(location))
+             return PrecompileResult::Present;
+-        if (block_of_code.SpaceRemaining() < std::max(min_free, 2 * MINIMUM_REMAINING_CODESIZE))
++        if (SpaceForBlocks() < std::max(min_free, 2 * MINIMUM_REMAINING_CODESIZE))
+             return PrecompileResult::Full;
+         precompiling = true;
+         emitter.report_first_use = true;
 @@ -106,8 +111,9 @@ public:
          return lock;
      }
@@ -2805,7 +2823,28 @@ index db6af199..0f8b3b23 100644
      std::array<u64, 31> GetRegisters() const {
          return jit_state.reg;
      }
-@@ -338,7 +352,18 @@ private:
+@@ -316,6 +330,13 @@ private:
+ 
+     static constexpr size_t MINIMUM_REMAINING_CODESIZE = 1 * 1024 * 1024;
+ 
++    // What is left of the code cache, less the room for the routines a block may
++    // be the first to need: all of them are less than 2 MiB of its cold half.
++    size_t SpaceForBlocks() const {
++        const size_t routines = conf.memory_fallbacks_on_demand ? 2 * 2 * 1024 * 1024 : 0;
++        return block_of_code.SpaceRemaining() - std::min(block_of_code.SpaceRemaining(), routines);
++    }
++
+     // On the thread running this JIT.
+     CodePtr GetBlock(IR::LocationDescriptor current_location) {
+         // Links blocks compiled by other threads when the compiler is free. A
+@@ -332,13 +353,24 @@ private:
+         if (auto block = emitter.GetBasicBlock(current_location))
+             return block->entrypoint;
+ 
+-        if (block_of_code.SpaceRemaining() < MINIMUM_REMAINING_CODESIZE) {
++        if (SpaceForBlocks() < MINIMUM_REMAINING_CODESIZE) {
+             // Immediately evacuate cache
+             invalidate_entire_cache = true;
              PerformRequestedCacheInvalidationLocked();
              conf.callbacks->CodeCacheCleared();
          }
@@ -2814,7 +2853,7 @@ index db6af199..0f8b3b23 100644
 +        // Where a call returns to runs as well, unless the callee does not
 +        // return: compiled now, it is where the return goes, not a jump away
 +        // behind the callee's code.
-+        for (int calls = 0; calls < 64 && block_of_code.SpaceRemaining() >= MINIMUM_REMAINING_CODESIZE / 2; ++calls) {
++        for (int calls = 0; calls < 64 && SpaceForBlocks() >= MINIMUM_REMAINING_CODESIZE / 2; ++calls) {
 +            const auto continuation = emitter.CallContinuation();
 +            if (!continuation) {
 +                break;
@@ -2825,7 +2864,7 @@ index db6af199..0f8b3b23 100644
      }
  
      // With compile_mutex held.
-@@ -348,8 +373,10 @@ private:
+@@ -348,8 +380,10 @@ private:
  
          // JIT Compile
          const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
@@ -2838,7 +2877,7 @@ index db6af199..0f8b3b23 100644
          Optimization::PolyfillPass(ir_block, polyfill_options);
          Optimization::A64CallbackConfigPass(ir_block, conf);
          Optimization::NamingPass(ir_block);
-@@ -364,11 +391,22 @@ private:
+@@ -364,11 +398,22 @@ private:
          if (conf.HasOptimization(OptimizationFlag::MiscIROpt)) {
              Optimization::A64MergeInterpretBlocksPass(ir_block, conf.callbacks);
          }
@@ -2862,7 +2901,7 @@ index db6af199..0f8b3b23 100644
          if (!precompiling) {
              const A64::LocationDescriptor descriptor{current_location};
              const auto elapsed = std::chrono::steady_clock::now() - started;
-@@ -378,6 +416,24 @@ private:
+@@ -378,6 +423,24 @@ private:
          return entrypoint;
      }
  
@@ -2887,7 +2926,7 @@ index db6af199..0f8b3b23 100644
      void PerformRequestedCacheInvalidation(HaltReason hr) {
          if (Has(hr, HaltReason::CacheInvalidation)) {
              const auto compile = LockForOwner();
-@@ -398,6 +454,7 @@ private:
+@@ -398,6 +461,7 @@ private:
          if (invalidate_entire_cache) {
              block_of_code.ClearCache();
              emitter.ClearCache();
@@ -2895,7 +2934,7 @@ index db6af199..0f8b3b23 100644
          } else {
              emitter.InvalidateCacheRanges(invalid_cache_ranges);
          }
-@@ -407,6 +464,7 @@ private:
+@@ -407,6 +471,7 @@ private:
  
      bool is_executing = false;
      bool precompiling = false;
@@ -2903,7 +2942,7 @@ index db6af199..0f8b3b23 100644
  
      const UserConfig conf;
      A64JitState jit_state;
-@@ -492,6 +550,14 @@ void Jit::SetRegister(size_t index, u64 value) {
+@@ -492,6 +557,14 @@ void Jit::SetRegister(size_t index, u64 value) {
      impl->SetRegister(index, value);
  }
  
@@ -7074,7 +7113,7 @@ index b455857b..b91b83d5 100644
      std::array<std::uint64_t, 31> GetRegisters() const;
      /// Modify all general-purpose registers.
 diff --git a/src/dynarmic/interface/A64/config.h b/src/dynarmic/interface/A64/config.h
-index f1b813ca..e4421af7 100644
+index f1b813ca..e89f982d 100644
 --- a/src/dynarmic/interface/A64/config.h
 +++ b/src/dynarmic/interface/A64/config.h
 @@ -51,6 +51,21 @@ enum class Exception {
@@ -7201,7 +7240,7 @@ index f1b813ca..e4421af7 100644
      virtual void ExceptionRaised(VAddr pc, Exception exception) = 0;
      virtual void DataCacheOperationRaised(DataCacheOperation /*op*/, VAddr /*value*/) {}
      virtual void InstructionCacheOperationRaised(InstructionCacheOperation /*op*/, VAddr /*value*/) {}
-@@ -185,6 +288,59 @@ struct UserConfig {
+@@ -185,6 +288,60 @@ struct UserConfig {
      /// instruction is executed.
      bool hook_hint_instructions = false;
  
@@ -7241,7 +7280,8 @@ index f1b813ca..e4421af7 100644
 +    /// each ordering, size and pair of host registers: about 6000. When false,
 +    /// all are made with the JIT, which takes about 7 ms and 1.4 MB. When true,
 +    /// each is made when a block first needs it, and again after the code cache
-+    /// was emptied. The arm64 backend has no such routines.
++    /// was emptied, which then happens 4 MiB earlier: a block that needs many
++    /// has room for them. The arm64 backend has no such routines.
 +    bool memory_fallbacks_on_demand = false;
 +
 +    /// A block normally ends at every branch. With these set, a conditional
