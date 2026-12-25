@@ -108,6 +108,15 @@ target_compile_definitions(axrb-host-abi-test PRIVATE WIN32_LEAN_AND_MEAN NOMINM
 target_compile_options(axrb-host-abi-test PRIVATE /W3 /utf-8 /EHa)
 target_link_libraries(axrb-host-abi-test PRIVATE mimalloc-static advapi32 bcrypt)
 add_test(NAME host-abi COMMAND axrb-host-abi-test)
+# sscanf's parsing against the way it was before, for many made-up texts; the
+# second run takes that way through its switch.
+add_executable(axrb-scan-test tests/hle/scan_test.cpp src/hle/libc_format.cpp)
+target_include_directories(axrb-scan-test PRIVATE src)
+target_compile_definitions(axrb-scan-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_options(axrb-scan-test PRIVATE /W3 /utf-8 /EHa)
+add_test(NAME scan COMMAND axrb-scan-test)
+add_test(NAME scan-copying COMMAND axrb-scan-test 20000)
+set_tests_properties(scan-copying PROPERTIES ENVIRONMENT "AXRB_DIRECT_SCANF=0")
 # Guest scheduling on plain host threads: the futex table, the pthread
 # primitives on it (libc_pthread.cpp, included by the test) and signals sent
 # to threads. Built as the test's header says (the DLL runtime).
