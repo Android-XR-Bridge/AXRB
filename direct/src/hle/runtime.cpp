@@ -167,6 +167,9 @@ void start_dump_thread() {
 
 int hle_main(const HleOptions& input) {
     HleOptions o = input;
+    // AXRB_DIRECT_LINUX_SHUTDOWN=0: the ART-based mode's shutdown(2), which wakes nobody.
+    const char* linux_shutdown_setting = std::getenv("AXRB_DIRECT_LINUX_SHUTDOWN");
+    if (!linux_shutdown_setting || linux_shutdown_setting[0] != '0') use_linux_shutdown();
     // The HLE runtime's CPU defaults (strict exclusive stores, guest call
     // stack). Nothing here tags pointers (the heap is the runtime's own), so
     // translated code need not clear address tags. AXRB_DIRECT_TBI=1 keeps the

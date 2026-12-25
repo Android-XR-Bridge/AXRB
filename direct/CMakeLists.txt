@@ -309,6 +309,27 @@ foreach(_translator dynarmic digitalis)
     PASS_REGULAR_EXPRESSION "syscall gate test: 0 failure")
 endforeach()
 
+# shutdown(2) and the threads that wait on the socket (tests/hle/socket_shutdown_test.cpp),
+# and the shutdown of the ART-based mode, which wakes nobody.
+set(_socket_shutdown_so "${CMAKE_BINARY_DIR}/tests/libaxrb_socket_shutdown_test.so")
+add_custom_command(OUTPUT "${_socket_shutdown_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -std=c++20 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_socket_shutdown_test.so "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/socket_shutdown_test.cpp" -o "${_socket_shutdown_so}"
+  DEPENDS tests/hle/socket_shutdown_test.cpp VERBATIM)
+add_custom_target(axrb-socket-shutdown-test ALL DEPENDS "${_socket_shutdown_so}")
+add_dependencies(axrb-socket-shutdown-test axrb-direct)
+foreach(_name socket-shutdown socket-shutdown-host)
+  set(_arguments)
+  if(_name STREQUAL "socket-shutdown-host")
+    set(_arguments -- host)
+  endif()
+  add_test(NAME ${_name} COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/${_name}-data"
+    --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+    --hle "${_socket_shutdown_so}" --hle-entry axrb_socket_shutdown_test ${_arguments})
+  set_tests_properties(${_name} PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "socket shutdown test: 0 failure")
+endforeach()
+set_tests_properties(socket-shutdown-host PROPERTIES ENVIRONMENT "AXRB_DIRECT_LINUX_SHUTDOWN=0")
+
 # The rarely used functions of libc, libm, libz and libandroid, called from
 # guest code (tests/hle/extra_libc_test.cpp).
 set(_extra_libc_so "${CMAKE_BINARY_DIR}/tests/libaxrb_extra_libc_test.so")
