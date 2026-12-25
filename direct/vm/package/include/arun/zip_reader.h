@@ -16,6 +16,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "arun/elf_image.h"  // MappedFile
@@ -39,6 +40,25 @@ enum class CompressionMethod : std::uint16_t {
   kDeflate = 8,
 };
 
+// The offset of an entry's data in the archive, or 0 if the entry's local header
+// is damaged or the data does not fit the archive. The local header has it, and
+// those headers are spread over the whole file: reading them all is most of what
+// opening an archive of many entries costs, so each is read when it is needed.
+class ZipDataOffset {
+ public:
+  ZipDataOffset() = default;
+  // `local_header` is the offset of an entry's local header, within `archive`.
+  ZipDataOffset(std::span<const std::uint8_t> archive, std::uint64_t local_header,
+                std::uint64_t data_size)
+      : archive_(archive), local_header_(local_header), data_size_(data_size) {}
+  operator std::uint64_t() const;
+
+ private:
+  std::span<const std::uint8_t> archive_;
+  std::uint64_t local_header_ = 0;
+  std::uint64_t data_size_ = 0;
+};
+
 struct ZipEntry {
   // Raw bytes from the archive. May contain anything; not a host path.
   std::string name;
@@ -48,9 +68,7 @@ struct ZipEntry {
   std::uint32_t crc32 = 0;
   std::uint64_t local_header_offset = 0;
   bool is_directory = false;
-  // Offset of the entry's data, resolved from the local header. Only valid after
-  // ResolveDataOffset; 0 means not yet resolved.
-  std::uint64_t data_offset = 0;
+  ZipDataOffset data_offset;
 };
 
 class ZipReader {
@@ -64,6 +82,8 @@ class ZipReader {
   const std::string& name() const { return name_; }
   std::uint64_t archive_size() const { return bytes_.size(); }
 
+  // The first entry of that name. Null as well, with a line in the log, when its
+  // local header is damaged: its data_offset is never 0.
   const ZipEntry* Find(std::string_view entry_name) const;
 
   // Returns the stored bytes WITHOUT decompressing. Valid only for kStore
@@ -79,13 +99,15 @@ class ZipReader {
 
  private:
   Status ParseCentralDirectory();
-  Status ResolveDataOffset(ZipEntry& entry);
 
   elf::MappedFile file_;                 // empty for FromBytes
   std::span<const std::uint8_t> bytes_;
   std::string name_;
   ZipLimits limits_;
   std::vector<ZipEntry> entries_;
+  // Hash of the name and position in entries_, sorted. Not a hash table: names
+  // chosen to collide would make filling one quadratic.
+  std::vector<std::pair<std::size_t, std::uint32_t>> index_;
 };
 
 // True if the name is safe to use as a relative path component sequence, i.e. no

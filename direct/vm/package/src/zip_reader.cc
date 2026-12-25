@@ -9,9 +9,11 @@
 #endif
 
 #include <algorithm>
-#include <array>
 #include <cstring>
 #include <format>
+#include <functional>
+
+#include <zlib.h>
 
 #include "arun/log.h"
 
@@ -50,23 +52,7 @@ std::uint64_t Read64(const std::uint8_t* p) {
          (static_cast<std::uint64_t>(Read32(p + 4)) << 32);
 }
 
-// Standard ZIP CRC-32 (IEEE 802.3 polynomial, reflected). Every archive entry
-// carries one, which makes it a free, archive-supplied correctness check on the
-// decompressor -- far stronger evidence than "the test expectations matched".
-std::uint32_t Crc32(std::span<const std::uint8_t> data) {
-  static const std::array<std::uint32_t, 256> table = [] {
-    std::array<std::uint32_t, 256> t{};
-    for (std::uint32_t i = 0; i < 256; ++i) {
-      std::uint32_t c = i;
-      for (int k = 0; k < 8; ++k) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-      t[i] = c;
-    }
-    return t;
-  }();
-  std::uint32_t crc = 0xFFFFFFFFu;
-  for (std::uint8_t b : data) crc = table[(crc ^ b) & 0xFF] ^ (crc >> 8);
-  return crc ^ 0xFFFFFFFFu;
-}
+std::size_t NameHash(std::string_view name) { return std::hash<std::string_view>{}(name); }
 
 }  // namespace
 
@@ -306,10 +292,16 @@ Status ZipReader::ParseCentralDirectory() {
       return Err(ReasonCode::kResourceExhausted,
                  "archive expands to more than the total uncompressed limit");
     }
+    // What the local header itself says is checked when the entry is used.
     if (!InBounds(bytes_.size(), local_offset, 30)) {
       return Err(ReasonCode::kPackageMalformed,
                  std::format("entry '{}' local header offset {:#x} is outside the archive",
                              entry.name, local_offset));
+    }
+    if (!InBounds(bytes_.size(), local_offset + 30, comp_size)) {
+      return Err(ReasonCode::kPackageMalformed,
+                 std::format("entry '{}' data [{:#x},+{:#x}) is outside the archive", entry.name,
+                             local_offset + 30, comp_size));
     }
 
     entry.method = static_cast<CompressionMethod>(method);
@@ -318,53 +310,57 @@ Status ZipReader::ParseCentralDirectory() {
     entry.uncompressed_size = uncomp_size;
     entry.local_header_offset = local_offset;
     entry.is_directory = !entry.name.empty() && entry.name.back() == '/';
+    entry.data_offset = ZipDataOffset(bytes_, local_offset, comp_size);
 
-    ARUN_RETURN_IF_ERROR(ResolveDataOffset(entry));
     entries_.push_back(std::move(entry));
     cursor += header_size;
   }
+
+  index_.reserve(entries_.size());
+  for (const ZipEntry& e : entries_) {
+    index_.emplace_back(NameHash(e.name), static_cast<std::uint32_t>(index_.size()));
+  }
+  std::sort(index_.begin(), index_.end());
 
   ARUN_LOG_DEBUG(log::Category::kInstall, "{}: {} entries, {} bytes", name_, entries_.size(),
                  bytes_.size());
   return Status::Ok();
 }
 
-Status ZipReader::ResolveDataOffset(ZipEntry& entry) {
+ZipDataOffset::operator std::uint64_t() const {
   // The local header repeats the name/extra lengths, and they can differ from the
   // central directory. The data starts after the LOCAL header, so it must be read
   // from there -- trusting the central directory's lengths here is a classic bug.
-  const std::uint8_t* lh = bytes_.data() + entry.local_header_offset;
-  if (Read32(lh) != kLocalSignature) {
-    return Err(ReasonCode::kPackageMalformed,
-               std::format("entry '{}' has a bad local header signature", entry.name));
-  }
-  const std::uint16_t name_len = Read16(lh + 26);
-  const std::uint16_t extra_len = Read16(lh + 28);
-  const std::uint64_t data_offset = entry.local_header_offset + 30ull + name_len + extra_len;
-  if (!InBounds(bytes_.size(), data_offset, entry.compressed_size)) {
-    return Err(ReasonCode::kPackageMalformed,
-               std::format("entry '{}' data [{:#x},+{:#x}) is outside the archive", entry.name,
-                           data_offset, entry.compressed_size));
-  }
-  entry.data_offset = data_offset;
-  return Status::Ok();
+  if (!InBounds(archive_.size(), local_header_, 30)) return 0;
+  const std::uint8_t* lh = archive_.data() + local_header_;
+  if (Read32(lh) != kLocalSignature) return 0;
+  const std::uint64_t data_offset = local_header_ + 30ull + Read16(lh + 26) + Read16(lh + 28);
+  return InBounds(archive_.size(), data_offset, data_size_) ? data_offset : 0;
 }
 
 const ZipEntry* ZipReader::Find(std::string_view entry_name) const {
-  for (const ZipEntry& e : entries_) {
-    if (e.name == entry_name) return &e;
+  const std::size_t hash = NameHash(entry_name);
+  for (auto it = std::lower_bound(index_.begin(), index_.end(), std::pair{hash, std::uint32_t{0}});
+       it != index_.end() && it->first == hash; ++it) {
+    const ZipEntry& e = entries_[it->second];
+    if (e.name != entry_name) continue;
+    if (e.data_offset == 0) {
+      ARUN_LOG_WARN(log::Category::kInstall, "{}: entry '{}' has a damaged local header", name_,
+                    e.name);
+      return nullptr;
+    }
+    return &e;
   }
   return nullptr;
 }
 
 Result<std::span<const std::uint8_t>> ZipReader::RawData(const ZipEntry& entry) const {
-  if (entry.data_offset == 0 && entry.compressed_size != 0) {
-    return Err(ReasonCode::kInternal, "entry data offset was not resolved");
+  const std::uint64_t data_offset = entry.data_offset;
+  if (data_offset == 0) {
+    return Err(ReasonCode::kPackageMalformed,
+               std::format("entry '{}' has a damaged local header", entry.name));
   }
-  if (!InBounds(bytes_.size(), entry.data_offset, entry.compressed_size)) {
-    return Err(ReasonCode::kPackageMalformed, "entry data is outside the archive");
-  }
-  return bytes_.subspan(static_cast<std::size_t>(entry.data_offset),
+  return bytes_.subspan(static_cast<std::size_t>(data_offset),
                         static_cast<std::size_t>(entry.compressed_size));
 }
 
@@ -389,7 +385,7 @@ Result<std::vector<std::uint8_t>> ZipReader::Extract(const ZipEntry& entry) cons
   // decompression bug or a tampered entry into a specific, loud failure.
   // Note: this is an INTEGRITY check, not a signature check. Spec 13.2 is explicit
   // that a CRC is not signature verification.
-  const std::uint32_t actual = Crc32(out);
+  const auto actual = static_cast<std::uint32_t>(crc32_z(0, out.data(), out.size()));
   if (actual != entry.crc32) {
     return Err(ReasonCode::kPackageMalformed,
                std::format("entry '{}' has CRC32 {:#010x} but the directory declared {:#010x}",

@@ -97,7 +97,7 @@ macro(axrb_add_bundled_libraries)
   set(MI_OVERRIDE OFF CACHE BOOL "" FORCE)
   set(MI_WIN_REDIRECT OFF CACHE BOOL "" FORCE)
   add_subdirectory("${AXRB_ROOT}/third_party/mimalloc" mimalloc EXCLUDE_FROM_ALL)
-  # libz.so of the HLE runtime.
+  # libz.so of the HLE runtime, and what the APK reader (vm/package) unpacks with.
   set(_zlib "${AXRB_ROOT}/third_party/zlib")
   add_library(axrb_zlib STATIC ${_zlib}/adler32.c ${_zlib}/compress.c ${_zlib}/crc32.c ${_zlib}/deflate.c ${_zlib}/infback.c
     ${_zlib}/inffast.c ${_zlib}/inflate.c ${_zlib}/inftrees.c ${_zlib}/trees.c ${_zlib}/uncompr.c ${_zlib}/zutil.c)

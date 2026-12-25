@@ -11,9 +11,12 @@
 #include "arun/zip_reader.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <set>
+#include <system_error>
+#include <thread>
 
 namespace axrb::hle {
 
@@ -54,9 +57,9 @@ Listing list(const arun::pkg::ZipReader& zip) {
     for (const arun::pkg::ZipEntry* entry : found) {
         NativeLibrary library{entry->name, {}, entry->uncompressed_size, entry->crc32};
         const std::string file = entry->name.substr(kPrefix.size());
-        // Of entries with one name, the one the reader finds by that name; of
-        // names Windows does not tell apart, the first.
-        const bool extract = safe_library_file_name(file) && zip.Find(entry->name) == entry && files.insert(folded(file)).second;
+        // Of entries with one name the first in the archive, which is the one the
+        // reader finds; of names Windows does not tell apart, the first by name.
+        const bool extract = safe_library_file_name(file) && files.insert(folded(file)).second;
         if (extract) library.file = file;
         listing.info.libraries.push_back(std::move(library));
         listing.entries.push_back(extract ? entry : nullptr);
@@ -106,6 +109,33 @@ bool complete(const std::wstring& dir, const std::wstring& marker, const NativeL
         if (!library.file.empty() && (!file_size(dir + L"\\" + wide(library.file), size) || size != library.size)) return false;
     }
     return true;
+}
+
+// Calls extract(i) for each i of `order` on up to four threads, starting them in
+// that order. False, without starting further ones, once a call returned false
+// or ran out of memory.
+template <typename Extract>
+bool extract_all(const std::vector<size_t>& order, const Extract& extract) {
+    std::atomic<size_t> next{0};
+    std::atomic<bool> ok{true};
+    const auto work = [&] {
+        try {
+            for (size_t at; ok && (at = next++) < order.size();)
+                if (!extract(order[at])) ok = false;
+        } catch (const std::exception&) {
+            ok = false;
+        }
+    };
+    std::vector<std::thread> threads;
+    threads.reserve(3);
+    try {
+        while (threads.size() < 3 && threads.size() + 1 < order.size()) threads.emplace_back(work);
+    } catch (const std::system_error&) {
+        // No more threads to be had: those there are do it.
+    }
+    work();
+    for (std::thread& thread : threads) thread.join();
+    return ok;
 }
 
 // Files of the folder that are not libraries of this version (a folder is only
@@ -184,19 +214,24 @@ NativeLibraryCache prepare_native_libraries(const std::wstring& apk, const std::
     if (const int64_t e = os::remove_file(marker); e != 0 && e != -linux_abi::ENOENT_) return NativeLibraryCache::kFailed;
     const std::wstring temp_prefix = base + L".tmp-";
     const std::wstring temp = temp_prefix + std::to_wstring(os::process_id()) + L"-";
-    for (size_t i = 0; i < listing.entries.size(); ++i) {
-        if (!listing.entries[i]) continue;
+    // The largest first: often one library is most of the work.
+    std::vector<size_t> order;
+    for (size_t i = 0; i < listing.entries.size(); ++i)
+        if (listing.entries[i]) order.push_back(i);
+    std::stable_sort(order.begin(), order.end(),
+                     [&](size_t a, size_t b) { return listing.info.libraries[a].size > listing.info.libraries[b].size; });
+    const bool extracted = extract_all(order, [&](size_t i) {
         const NativeLibrary& library = listing.info.libraries[i];
         auto bytes = zip->Extract(*listing.entries[i]);  // checks the CRC-32
-        if (!bytes.ok()) return NativeLibraryCache::kFailed;
+        if (!bytes.ok()) return false;
         const std::wstring target = dir + L"\\" + wide(library.file);
-        if (os::write_file_atomically(temp + std::to_wstring(i), target, bytes->data(), bytes->size())) continue;
+        if (os::write_file_atomically(temp + std::to_wstring(i), target, bytes->data(), bytes->size())) return true;
         // Not replaceable: mapped by another instance of the game, which then
         // extracted it. Good if it is the library, byte for byte.
         std::string existing;
-        if (!os::read_file(target, library.size, existing) || existing.size() != library.size || crc32_of(existing) != library.crc32)
-            return NativeLibraryCache::kFailed;
-    }
+        return os::read_file(target, library.size, existing) && existing.size() == library.size && crc32_of(existing) == library.crc32;
+    });
+    if (!extracted) return NativeLibraryCache::kFailed;
     remove_leftovers(dir, temp_prefix, listing.info);
     if (!os::write_file_atomically(temp + L"complete", marker, expected.data(), expected.size())) return NativeLibraryCache::kFailed;
     return NativeLibraryCache::kExtracted;
