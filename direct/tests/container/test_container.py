@@ -261,10 +261,53 @@ class ContainerTest(unittest.TestCase):
         return run
 
     def test_http_keep_alive(self):
-        run = Run("keepalive", "wait 40000", limit=60)
+        run = Run("keepalive", "wait 80000", limit=100)
         self.finished(run)
-        areas = "http https named_time named_time_over closed_put closed_put_https closed_post limits".split()
+        areas = "http https disconnect disconnect_https limits strangers named_time named_time_over post_after_pause closed_put closed_put_https closed_post".split()
         self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
+        # Without the connections that only Android keeps.
+        run = Run("keepalive", "wait 80000", label="keepalive-off", limit=100, env={"AXRB_DIRECT_HTTP_KEEP_ALIVE": "0"})
+        self.finished(run)
+        for name in areas:
+            self.assertRegex(run.results[name][0], "got <" if name in areas[:6] else "^ok$", name)
+
+    def test_http_keep_alive_fuzz(self):
+        """Made-up conversations (KeepAliveFuzz.java): what an app gets is the same with and without extra idle
+        connections, and only GET and HEAD, which can be repeated, arrive more often."""
+        jdk, here, work = build_apps.find_jdk(OPTIONS.jdk), HERE / "keepalive", OPTIONS.work / "keepalive-fuzz"
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True)
+        subprocess.run([str(jdk / "bin" / f"javac{build_apps.EXE}"), "-nowarn", "-XDsuppressNotes", "-d", str(work), str(here / "host" / "KeepAliveFuzz.java")], check=True)
+
+        def talk(seed, count):
+            command = [jdk / "bin" / f"java{build_apps.EXE}", "-XX:TieredStopAtLevel=1", "--patch-module", f"java.base={OPTIONS.build / 'framework' / 'java-base-patch.jar'}"]
+            for package in ("http", "protocol.http", "protocol.https"):
+                command += ["--add-opens", f"java.base/sun.net.www.{package}=ALL-UNNAMED"]
+            command = [str(c) for c in (*command, "-cp", work, "KeepAliveFuzz", here / "assets" / "server.p12", seed, count)]
+            sides = [subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
+                                      env={**os.environ, "AXRB_DIRECT_HTTP_KEEP_ALIVE": side}) for side in "10"]
+            found = []
+            for side in sides:
+                lines = [line.split(";") for line in side.communicate(timeout=300)[0].splitlines()]
+                found.append(({f[0]: f for f in lines if len(f) == 13}, [";".join(f) for f in lines if len(f) != 13]))
+            return found
+
+        def different(new, old):
+            """Requests with another result, that arrived more often on an extra connection, or that went over one of somebody else's."""
+            return [(f, old[n][9:]) for n, f in new.items()
+                    if f[9] != old[n][9] or f[12] or int(f[10]) > int(old[n][10]) and f[11] and f[2] not in ("GET", "HEAD")]
+
+        count = 150
+        (new, new_rest), (old, old_rest) = talk(1, count)
+        self.assertEqual((len(new), len(old)), (count * 9, count * 9), (new_rest, old_rest))
+        for rest in new_rest, old_rest:
+            self.assertRegex(" ".join(rest), r"^connections=\d+ hurried=\d+$")
+        used, before = (int(re.search(r"\d+", rest[0])[0]) for rest in (new_rest, old_rest))
+        self.assertLess(used, before - 100, "extra connections are used")
+        # A busy computer can make a pause so long that a connection is gone on one side: then the conversation is repeated.
+        for request, _ in different(new, old):
+            (new, _), (old, _) = talk(int(request[0].split(".")[0]), 1)
+            self.assertEqual(different(new, old), [])
 
     def test_native_software(self):
         self.drawing("software")
