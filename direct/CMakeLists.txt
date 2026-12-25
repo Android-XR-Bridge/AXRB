@@ -148,6 +148,14 @@ set_tests_properties(jit-block-jumps PROPERTIES
   ENVIRONMENT_MODIFICATION "AXRB_DIRECT_BLOCK_JUMPS=unset:;JUMPS_CYCLES=unset:")
 set_tests_properties(jit-block-jumps-cycles PROPERTIES
   ENVIRONMENT_MODIFICATION "AXRB_DIRECT_BLOCK_JUMPS=unset:;JUMPS_CYCLES=set:1")
+# The translator's calls of the memory callbacks for accesses that fault, made
+# when a block needs them (tests/jit_fallbacks.cpp).
+add_executable(axrb-jit-fallbacks-test tests/jit_fallbacks.cpp)
+target_compile_definitions(axrb-jit-fallbacks-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(axrb-jit-fallbacks-test PRIVATE /W3 /utf-8 /EHa)
+target_link_libraries(axrb-jit-fallbacks-test PRIVATE dynarmic)
+add_test(NAME jit-fallbacks COMMAND axrb-jit-fallbacks-test)
+set_tests_properties(jit-fallbacks PROPERTIES TIMEOUT 600 PASS_REGULAR_EXPRESSION "JIT_FALLBACKS_PASS")
 # The sampling profiler's units, cadence, block cache and guest address mapping.
 add_executable(axrb-profiler-support-test tests/profiler_support.cpp)
 target_include_directories(axrb-profiler-support-test PRIVATE src)
