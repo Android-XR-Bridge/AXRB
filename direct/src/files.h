@@ -44,9 +44,21 @@ public:
     virtual uint32_t poll_mask() { return linux_abi::POLLIN_ | linux_abi::POLLOUT_; }
     // Where to register to be woken when readiness may change (null: never changes).
     virtual WaitQueue* wait_queue() { return nullptr; }
+    // Adds the queues that are woken for `events`, for a file with several.
+    virtual void wait_queues(uint32_t events, std::vector<WaitQueue>& out) {
+        if (auto* q = wait_queue()) out.push_back(*q);
+    }
+    // Changes when one of `events` becomes ready anew (see WaitQueue::edges):
+    // more data counts, data that is still there does not.
+    virtual uint64_t edges(uint32_t events) {
+        auto* q = wait_queue();
+        return q ? q->edges(events) : 0;
+    }
     // Nanoseconds until it is readable by the clock alone, which wakes nobody
     // (a timer); at least 1. -1: never.
     virtual int64_t readable_in_ns() { return -1; }
+    // The same for edges(events), which was `seen` at the last look.
+    virtual int64_t edge_in_ns(uint32_t events, uint64_t seen) { return -1; }
 
     // Host-level access for mmap.
     virtual int64_t pread_host(void* buf, uint64_t len, uint64_t offset);
@@ -185,6 +197,8 @@ public:
     int64_t ioctl(GuestThread& t, uint64_t request, uint64_t arg) override;
     uint32_t poll_mask() override;
     WaitQueue* wait_queue() override;
+    void wait_queues(uint32_t events, std::vector<WaitQueue>& out) override;
+    uint64_t edges(uint32_t events) override;
     void shutdown(int how);
     bool is_socket() const { return socket_; }
 
@@ -219,14 +233,18 @@ public:
     int64_t stat(linux_abi::kstat& st) override;
     uint32_t poll_mask() override;
     WaitQueue* wait_queue() override { return &waiters_; }
+    uint64_t edges(uint32_t events) override;
     int64_t readable_in_ns() override;
+    int64_t edge_in_ns(uint32_t events, uint64_t seen) override;
     int64_t settime(int flags, const linux_abi::kitimerspec& value, linux_abi::kitimerspec* old);
     int64_t gettime(linux_abi::kitimerspec& out);
 
 private:
     uint64_t expirations_locked();
+    uint64_t edges_locked();
     std::mutex lock_;
     int clock_;
+    uint64_t rounds_ = 0;      // times it was set or read: each can expire once more
     int64_t next_ns_ = 0;      // absolute monotonic ns of the next expiry (0 = disarmed)
     int64_t interval_ns_ = 0;
     WaitQueue waiters_;
@@ -239,18 +257,39 @@ public:
         uint32_t events;
         uint64_t data;
         bool disabled = false;  // EPOLLONESHOT fired
+        // For LinuxEpollFile and EPOLLET: due if the file is ready, whatever
+        // happened before (after EPOLL_CTL_ADD and _MOD); otherwise only if
+        // its edges() are not `seen` any more.
+        bool armed = true;
+        uint64_t seen = 0;
+        uint64_t counted = 0;  // the file's edges() that this epoll's own edges() counted
     };
     int64_t ctl(int op, int fd, const linux_abi::kepoll_event* event);
-    int64_t wait(GuestThread& t, uint64_t events, int max, int64_t deadline_ticks);
+    virtual int64_t wait(GuestThread& t, uint64_t events, int max, int64_t deadline_ticks);
     int64_t stat(linux_abi::kstat& st) override;
     uint32_t poll_mask() override;
     int64_t readable_in_ns() override;
 
-private:
+protected:
     std::mutex lock_;
     std::map<int, Interest> interests_;
     uint64_t changes_ = 0;  // of the interests, so that a wait sees new ones
     WaitQueue waiters_;     // in wait(), for a change of the interests
+};
+
+// What epoll_create1 makes after use_linux_epoll(): EPOLLET reports an entry
+// once for each edge, and a waiting thread does not keep the files open.
+class LinuxEpollFile final : public EpollFile {
+public:
+    int64_t wait(GuestThread& t, uint64_t events, int max, int64_t deadline_ticks) override;
+    uint32_t poll_mask() override;
+    int64_t readable_in_ns() override;
+    void wait_queues(uint32_t events, std::vector<WaitQueue>& out) override;
+    uint64_t edges(uint32_t events) override;
+    int64_t edge_in_ns(uint32_t events, uint64_t seen) override;
+
+private:
+    uint64_t edges_ = 0;  // of the interests, see edges()
 };
 
 // The process's descriptor table.

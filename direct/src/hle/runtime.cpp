@@ -175,6 +175,9 @@ int hle_main(const HleOptions& input) {
         const char* tbi = std::getenv("AXRB_DIRECT_TBI");
         configure_hle_cpu(tbi && tbi[0] == '1');
     }
+    // AXRB_DIRECT_LINUX_EPOLL=0: the ART-based mode's epoll, without EPOLLET.
+    const char* linux_epoll_setting = std::getenv("AXRB_DIRECT_LINUX_EPOLL");
+    if (!linux_epoll_setting || linux_epoll_setting[0] != '0') use_linux_epoll();
     AppTraits traits;
     ContainerPlan plan;
     if (!o.apk.empty()) {

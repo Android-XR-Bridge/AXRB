@@ -183,6 +183,11 @@ TPIDR_EL0 points at a bionic-compatible TLS slot array (slot 1 = thread, slot 5 
 stack guard) followed by static ELF TLS of the loaded libraries. JVM threads
 that call native code become guest threads on first use.
 
+`epoll` is Linux's here: an entry with `EPOLLET` is reported once for each edge
+(`LinuxEpollFile`, `files.cpp`), so that event loops such as Boost.Asio's sleep.
+The ART-based mode ignores `EPOLLET` and reports whatever is ready at every
+call; `AXRB_DIRECT_LINUX_EPOLL=0` does the same in the HLE runtime.
+
 ## OpenXR extensions the runtime answers itself
 
 Some extensions Quest games expect are offered to the game even when the PC's
