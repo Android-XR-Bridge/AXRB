@@ -12,6 +12,7 @@
 #include "../vfs.h"
 
 #include "arun/zip_reader.h"
+#include "render.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -158,6 +159,7 @@ int launch(LaunchOptions& options) {
     arun::pkg::UseFastZipReading(true);
     os::set_file_read_ahead(true);  // before the first file
     os::keep_timer_resolution_when_hidden();
+    arun::fw::Graphics::parallel_images = true;
     std::wstring data = options.data.empty() ? data_root() : options.data;
     os::make_directories(data + L"\\hle-root");
     os::make_directories(data + L"\\data\\local\\tmp");
