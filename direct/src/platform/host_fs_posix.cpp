@@ -90,6 +90,8 @@ std::string native_path(const std::wstring& path) {
 
 int64_t last_errno() { return linux_errno(errno); }
 
+void set_file_read_ahead(bool) {}
+
 int64_t file_open(const std::wstring& path, const OpenHow& how, File& out) {
     int flags = O_CLOEXEC | (how.write ? (how.read ? O_RDWR : O_WRONLY) : O_RDONLY);
     if (how.create && !how.directory) flags |= O_CREAT | (how.exclusive ? O_EXCL : 0);
