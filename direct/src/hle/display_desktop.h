@@ -30,6 +30,12 @@ struct Rect {
 bool display_picture(std::vector<uint32_t>& pixels, int& width, int& height, std::vector<Rect>& holes);
 // The UI for above the native layers, premultiplied; false when no layer needs it.
 bool display_overlay_picture(std::vector<uint32_t>& pixels, int& width, int& height);
+// The same two without a copy: `draw` gets the pixels while the display holds
+// still, and calls nothing of it. The first asks for a part of the window only
+// (`area`, cut to the picture's size); pixels are rows of `width` from the
+// window's corner on, and valid inside it.
+bool display_paint(Rect area, const std::function<void(const uint32_t* pixels, int width, const Rect& area, const std::vector<Rect>& holes)>& draw);
+bool display_paint_overlay(const std::function<void(const uint32_t* pixels, int width, int height)>& draw);
 // SystemClock.uptimeMillis, the time of input events.
 int64_t display_now_ms();
 // The user closed the text entry window.

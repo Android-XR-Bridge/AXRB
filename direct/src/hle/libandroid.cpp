@@ -297,19 +297,20 @@ int ANativeWindow_lock_(NativeWindowHle* w, WindowBuffer* out, u64) {
 int ANativeWindow_unlockAndPost_(NativeWindowHle* w) {
     if (!w || w->locked_width <= 0) return -22;
     const size_t count = static_cast<size_t>(w->locked_width) * w->locked_height;
-    std::vector<uint32_t> argb(count);
-    if (w->format == kFormatRgb565) {
-        const auto* from = reinterpret_cast<const uint16_t*>(w->pixels.data());
-        for (size_t i = 0; i < count; ++i) {
-            const uint32_t p = from[i], r = p >> 11, g = p >> 5 & 63, b = p & 31;
-            argb[i] = 0xff000000u | (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2);
+    surface_post(w->handle, w->locked_width, w->locked_height, [&](std::vector<uint32_t>& argb) {
+        argb.resize(count);
+        if (w->format == kFormatRgb565) {
+            const auto* from = reinterpret_cast<const uint16_t*>(w->pixels.data());
+            for (size_t i = 0; i < count; ++i) {
+                const uint32_t p = from[i], r = p >> 11, g = p >> 5 & 63, b = p & 31;
+                argb[i] = 0xff000000u | (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2);
+            }
+        } else {
+            const auto* from = reinterpret_cast<const uint32_t*>(w->pixels.data());  // R, G, B, A bytes
+            const uint32_t opaque = w->format == kFormatRgba8 ? 0 : 0xff000000u;
+            for (size_t i = 0; i < count; ++i) argb[i] = opaque | (from[i] & 0xff00ff00u) | (from[i] & 0xff) << 16 | (from[i] >> 16 & 0xff);
         }
-    } else {
-        const auto* from = reinterpret_cast<const uint32_t*>(w->pixels.data());  // R, G, B, A bytes
-        const uint32_t opaque = w->format == kFormatRgba8 ? 0 : 0xff000000u;
-        for (size_t i = 0; i < count; ++i) argb[i] = opaque | (from[i] & 0xff00ff00u) | (from[i] & 0xff) << 16 | (from[i] >> 16 & 0xff);
-    }
-    surface_post(w->handle, argb.data(), w->locked_width, w->locked_height, w->locked_width);
+    });
     w->locked_width = w->locked_height = 0;
     return 0;
 }

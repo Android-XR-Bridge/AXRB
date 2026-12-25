@@ -31,6 +31,10 @@ struct Desktop {
     HWND runner = nullptr;   // message-only: runs functions on the thread
     HWND window = nullptr;
     HWND overlay = nullptr;  // the UI above swapchain windows
+    HDC overlay_dc = nullptr;  // with its bitmap, while the overlay shows
+    HBITMAP overlay_bitmap = nullptr;
+    uint32_t* overlay_pixels = nullptr;
+    SIZE overlay_size{};
     HICON icon = nullptr;
     bool pointer_down = false;
     std::map<int, std::pair<int, int>> keys_down;  // virtual key -> key code, unicode
@@ -102,30 +106,52 @@ void release_keys(Desktop& d) {
     d.keys_down.clear();
 }
 
-void paint(HDC dc) {
-    std::vector<uint32_t> pixels;
-    std::vector<Rect> holes;
-    int width = 0, height = 0;
-    if (!display_picture(pixels, width, height, holes)) return;
-    // Swapchain windows paint themselves; the UI is above them in the overlay.
-    for (const Rect& r : holes) ExcludeClipRect(dc, r.left, r.top, r.right, r.bottom);
-    BITMAPINFO info = bitmap_info(width, height);
-    SetDIBitsToDevice(dc, 0, 0, static_cast<DWORD>(width), static_cast<DWORD>(height), 0, 0, 0, static_cast<UINT>(height), pixels.data(),
-                      &info, DIB_RGB_COLORS);
+void paint(HDC dc, const RECT& part) {
+    display_paint({part.left, part.top, part.right, part.bottom}, [&](const uint32_t* pixels, int width, const Rect& area, const std::vector<Rect>& holes) {
+        // Swapchain windows paint themselves; the UI is above them in the overlay.
+        for (const Rect& r : holes) ExcludeClipRect(dc, r.left, r.top, r.right, r.bottom);
+        const BITMAPINFO info = bitmap_info(width, area.height());
+        SetDIBitsToDevice(dc, area.left, area.top, static_cast<DWORD>(area.width()), static_cast<DWORD>(area.height()), area.left, 0, 0,
+                          static_cast<UINT>(area.height()), pixels + static_cast<size_t>(area.top) * width, &info, DIB_RGB_COLORS);
+    });
+}
+
+void drop_overlay_bitmap(Desktop& d) {
+    if (d.overlay_dc) DeleteDC(d.overlay_dc);
+    if (d.overlay_bitmap) DeleteObject(d.overlay_bitmap);
+    d.overlay_dc = nullptr;
+    d.overlay_bitmap = nullptr;
+    d.overlay_size = {};
 }
 
 // Shows the UI above the swapchain windows, or hides the overlay when there are none.
 void update_overlay(Desktop& d) {
     if (!d.window) return;
-    std::vector<uint32_t> pixels;
-    int width = 0, height = 0;
-    if (!display_overlay_picture(pixels, width, height)) {
+    const bool wanted = display_paint_overlay([&](const uint32_t* pixels, int width, int height) {
+        if (d.overlay_size.cx != width || d.overlay_size.cy != height) {
+            drop_overlay_bitmap(d);
+            const BITMAPINFO info = bitmap_info(width, height);
+            void* bits = nullptr;
+            d.overlay_dc = CreateCompatibleDC(nullptr);
+            d.overlay_bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+            if (!d.overlay_dc || !d.overlay_bitmap) return drop_overlay_bitmap(d);
+            SelectObject(d.overlay_dc, d.overlay_bitmap);
+            d.overlay_pixels = static_cast<uint32_t*>(bits);
+            d.overlay_size = {width, height};
+        }
+        GdiFlush();
+        std::memcpy(d.overlay_pixels, pixels, static_cast<size_t>(width) * height * 4);
+    });
+    if (!wanted) {
         if (d.overlay) ShowWindow(d.overlay, SW_HIDE);
+        drop_overlay_bitmap(d);
         return;
     }
+    if (!d.overlay_dc) return;
+    SIZE size = d.overlay_size;
     if (!d.overlay) {
         d.overlay = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, kLayerClass, L"", WS_CHILD | WS_DISABLED, 0, 0,
-                                    width, height, d.window, nullptr, GetModuleHandleW(nullptr), nullptr);
+                                    size.cx, size.cy, d.window, nullptr, GetModuleHandleW(nullptr), nullptr);
         if (!d.overlay) {
             static std::once_flag once;
             std::call_once(once, [] { LOGW("display", "no overlay window (%lu): views over native surfaces are hidden", GetLastError()); });
@@ -133,21 +159,10 @@ void update_overlay(Desktop& d) {
         }
     }
     HDC screen = GetDC(nullptr);
-    HDC dc = CreateCompatibleDC(screen);
-    BITMAPINFO info = bitmap_info(width, height);
-    void* bits = nullptr;
-    if (HBITMAP bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0)) {
-        std::memcpy(bits, pixels.data(), pixels.size() * 4);
-        HGDIOBJ old = SelectObject(dc, bitmap);
-        SIZE size{width, height};
-        POINT source{0, 0}, target{0, 0};
-        BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-        SetWindowPos(d.overlay, HWND_TOP, 0, 0, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        UpdateLayeredWindow(d.overlay, screen, &target, &size, dc, &source, 0, &blend, ULW_ALPHA);
-        SelectObject(dc, old);
-        DeleteObject(bitmap);
-    }
-    DeleteDC(dc);
+    POINT source{0, 0}, target{0, 0};
+    BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    SetWindowPos(d.overlay, HWND_TOP, 0, 0, size.cx, size.cy, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    UpdateLayeredWindow(d.overlay, screen, &target, &size, d.overlay_dc, &source, 0, &blend, ULW_ALPHA);
     ReleaseDC(nullptr, screen);
 }
 
@@ -157,7 +172,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         case WM_PAINT: {
             PAINTSTRUCT ps;
             HDC dc = BeginPaint(window, &ps);
-            paint(dc);
+            paint(dc, ps.rcPaint);
             EndPaint(window, &ps);
             return 0;
         }
@@ -508,6 +523,7 @@ void desktop_close() {
     on_window_thread([&] {
         if (d.window) DestroyWindow(d.window);  // the layers' windows with it
         d.window = d.overlay = nullptr;
+        drop_overlay_bitmap(d);
     });
 }
 

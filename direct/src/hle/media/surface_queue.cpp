@@ -4,7 +4,6 @@
 
 #include <chrono>
 #include <map>
-#include <vector>
 
 namespace axrb::hle {
 
@@ -110,9 +109,7 @@ void surface_free(JNIEnv* env, jobject surface) {
 void surface_present(uint64_t surface, media::PicturePtr picture) {
     if (!surface || !picture || !picture->valid()) return;
     if (const auto queue = surface_queue(surface)) return queue->push(std::move(picture));
-    std::vector<uint32_t> argb(size_t{picture->crop_width} * picture->crop_height);
-    media::picture_to_rgba(*picture, reinterpret_cast<uint8_t*>(argb.data()), size_t{picture->crop_width} * 4, true);
-    surface_post(surface, argb.data(), static_cast<int>(picture->crop_width), static_cast<int>(picture->crop_height), static_cast<int>(picture->crop_width));
+    surface_show(surface, std::move(picture));
 }
 
 }  // namespace axrb::hle

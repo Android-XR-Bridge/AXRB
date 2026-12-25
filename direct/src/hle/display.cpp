@@ -45,8 +45,11 @@ struct Layer {
     Rect rect;
     bool visible = false, on_top = false;
     void* window = nullptr;          // for swapchains: the desktop's
-    std::vector<uint32_t> pixels;    // the last software frame
+    // The last software frame: pixels, or a codec's picture as it came.
+    std::vector<uint32_t> pixels;
+    media::PicturePtr picture;
     int width = 0, height = 0;
+    std::vector<uint32_t> spare;     // the pixels before those, for the next frame
 };
 
 struct Display {
@@ -56,10 +59,12 @@ struct Display {
     bool open = false;           // main thread
     bool transparent_ui = false; // main thread: the UI has holes for layers
     bool overlay = false;        // main thread: the UI was shown above native layers
+    std::vector<uint32_t> next;  // main thread: the UI shown before, for the next one
 
     std::mutex lock;  // everything below
     std::vector<uint32_t> shown;  // the last presented UI, premultiplied
     int shown_width = 0, shown_height = 0;
+    std::vector<uint32_t> composed;  // display_paint's, while there are layers
     std::map<uint64_t, Layer> layers;
     std::deque<DisplayEvent> events;
 
@@ -106,41 +111,79 @@ void push(const DisplayEvent& e) {
 
 // --- composition (d.lock held) -----------------------------------------------------
 
-void draw_layer(const Layer& layer, std::vector<uint32_t>& out, int width, int height) {
+// Row `y` of what a picture shows.
+void picture_row(const media::Picture& p, int y, uint32_t* out) {
+    const uint32_t row = static_cast<uint32_t>(y) + p.crop_y;
+    if (p.format == media::Picture::Format::kNv12) {
+        const uint32_t x = p.crop_x & ~1u;  // chroma is shared by pairs
+        const uint8_t* chroma = p.bytes.data() + size_t{p.width} * p.height + size_t{(p.width + 1) / 2} * 2 * (row / 2) + x;
+        media::nv12_row(p.bytes.data() + size_t{p.width} * row + x, chroma, reinterpret_cast<uint8_t*>(out), p.crop_width, media::yuv_matrix(p), true);
+        return;
+    }
+    std::memcpy(out, p.bytes.data() + (size_t{p.width} * row + p.crop_x) * 4, size_t{p.crop_width} * 4);
+    if (p.format == media::Picture::Format::kRgba)
+        for (uint32_t x = 0; x < p.crop_width; ++x) out[x] = (out[x] & 0xff00ff00u) | (out[x] >> 16 & 0xff) | (out[x] & 0xff) << 16;
+}
+
+// A layer's part of the display's row `y`; `line` is room for a row of its picture.
+void draw_layer(const Layer& layer, int y, uint32_t* target, const Rect& area, std::vector<uint32_t>& line) {
     const int w = layer.rect.width(), h = layer.rect.height();
-    if (!layer.visible || layer.pixels.empty() || w <= 0 || h <= 0) return;
-    const int top = std::max(0, layer.rect.top), bottom = std::min(height, layer.rect.bottom);
-    const int left = std::max(0, layer.rect.left), right = std::min(width, layer.rect.right);
-    for (int y = top; y < bottom; ++y) {
-        const uint32_t* source = layer.pixels.data() + static_cast<size_t>((y - layer.rect.top) * static_cast<int64_t>(layer.height) / h) * layer.width;
-        uint32_t* target = out.data() + static_cast<size_t>(y) * width;
-        if (w == layer.width) {
-            std::copy(source + (left - layer.rect.left), source + (right - layer.rect.left), target + left);
-        } else {
-            for (int x = left; x < right; ++x) target[x] = source[(x - layer.rect.left) * static_cast<int64_t>(layer.width) / w];
-        }
+    if (!layer.visible || (layer.pixels.empty() && !layer.picture) || w <= 0 || h <= 0) return;
+    const int left = std::max(area.left, layer.rect.left), right = std::min(area.right, layer.rect.right);
+    if (y < layer.rect.top || y >= layer.rect.bottom || left >= right) return;
+    const int row = static_cast<int>((y - layer.rect.top) * static_cast<int64_t>(layer.height) / h);
+    const uint32_t* source;
+    if (layer.picture) {
+        line.resize(static_cast<size_t>(layer.width));
+        picture_row(*layer.picture, row, line.data());
+        source = line.data();
+    } else {
+        source = layer.pixels.data() + static_cast<size_t>(row) * layer.width;
+    }
+    if (w == layer.width) {
+        source -= layer.rect.left;
+        for (int x = left; x < right; ++x) target[x] = source[x] | 0xff000000u;
+    } else {
+        for (int x = left; x < right; ++x) target[x] = source[(x - layer.rect.left) * static_cast<int64_t>(layer.width) / w] | 0xff000000u;
     }
 }
 
-void compose(const Display& d, bool with_ui, std::vector<uint32_t>& out) {
-    const int width = d.shown_width, height = d.shown_height;
-    out.assign(static_cast<size_t>(width) * height, kBackground);
-    for (const auto& [id, layer] : d.layers)
-        if (!layer.on_top) draw_layer(layer, out, width, height);
-    if (with_ui) {
-        for (size_t i = 0; i < out.size(); ++i) {
-            const uint32_t s = d.shown[i], a = s >> 24;
-            if (a == 255) out[i] = s;
-            else if (s) {
-                const uint32_t b = out[i], k = 255 - a;
-                const uint32_t rb = ((b & 0xff00ff) * k + 0x800080) >> 8 & 0xff00ff;
-                const uint32_t g = ((b >> 8 & 0xff) * k + 0x80) >> 8;
-                out[i] = 0xff000000u | ((s & 0xffffff) + rb + (g << 8));
+// The rows of `area` from `top` to `bottom`.
+void compose_rows(const Display& d, bool with_ui, uint32_t* out, const Rect& area, int top, int bottom) {
+    std::vector<uint32_t> line;
+    for (int y = top; y < bottom; ++y) {
+        uint32_t* const row = out + static_cast<size_t>(y) * d.shown_width;
+        std::fill(row + area.left, row + area.right, kBackground);
+        for (const auto& [id, layer] : d.layers)
+            if (!layer.on_top) draw_layer(layer, y, row, area, line);
+        if (with_ui) {
+            const uint32_t* const ui = d.shown.data() + static_cast<size_t>(y) * d.shown_width;
+            for (int x = area.left; x < area.right; ++x) {
+                const uint32_t s = ui[x], a = s >> 24;
+                if (a == 255) row[x] = s;
+                else if (s) {
+                    const uint32_t b = row[x], k = 255 - a;
+                    const uint32_t rb = ((b & 0xff00ff) * k + 0x800080) >> 8 & 0xff00ff;
+                    const uint32_t g = ((b >> 8 & 0xff) * k + 0x80) >> 8;
+                    row[x] = 0xff000000u | ((s & 0xffffff) + rb + (g << 8));
+                }
             }
         }
+        for (const auto& [id, layer] : d.layers)
+            if (layer.on_top) draw_layer(layer, y, row, area, line);
     }
-    for (const auto& [id, layer] : d.layers)
-        if (layer.on_top) draw_layer(layer, out, width, height);
+}
+
+// The part `area` of the display's picture; the rest of `out` is left as it is.
+void compose(const Display& d, bool with_ui, std::vector<uint32_t>& out, const Rect& area) {
+    out.resize(static_cast<size_t>(d.shown_width) * d.shown_height);
+    const bool converts = std::any_of(d.layers.begin(), d.layers.end(), [](const auto& entry) { return entry.second.visible && entry.second.picture; });
+    if (!converts || static_cast<int64_t>(area.width()) * area.height() < 640 * 480) return compose_rows(d, with_ui, out.data(), area, area.top, area.bottom);
+    constexpr int kRows = 64;
+    media::for_each_part(static_cast<uint32_t>((area.height() + kRows - 1) / kRows), [&](uint32_t i) {
+        const int top = area.top + static_cast<int>(i) * kRows;
+        compose_rows(d, with_ui, out.data(), area, top, std::min(area.bottom, top + kRows));
+    });
 }
 
 bool has_window_layer(const Display& d) {
@@ -292,7 +335,25 @@ bool display_picture(std::vector<uint32_t>& pixels, int& width, int& height, std
         if (layer.visible && layer.window) holes.push_back(layer.rect);
     if (d.shown.empty()) return false;
     if (d.layers.empty()) pixels = d.shown;
-    else compose(d, holes.empty(), pixels);
+    else compose(d, holes.empty(), pixels, {0, 0, width, height});
+    return true;
+}
+
+bool display_paint(Rect area, const std::function<void(const uint32_t* pixels, int width, const Rect& area, const std::vector<Rect>& holes)>& draw) {
+    Display& d = display();
+    std::lock_guard<std::mutex> held(d.lock);
+    if (d.shown.empty()) return false;
+    area = {std::max(area.left, 0), std::max(area.top, 0), std::min(area.right, d.shown_width), std::min(area.bottom, d.shown_height)};
+    if (area.left >= area.right || area.top >= area.bottom) return true;
+    std::vector<Rect> holes;
+    for (const auto& [id, layer] : d.layers)
+        if (layer.visible && layer.window) holes.push_back(layer.rect);
+    if (d.layers.empty()) {
+        draw(d.shown.data(), d.shown_width, area, holes);
+    } else {
+        compose(d, holes.empty(), d.composed, area);
+        draw(d.composed.data(), d.shown_width, area, holes);
+    }
     return true;
 }
 
@@ -303,6 +364,14 @@ bool display_overlay_picture(std::vector<uint32_t>& pixels, int& width, int& hei
     pixels = d.shown;
     width = d.shown_width;
     height = d.shown_height;
+    return true;
+}
+
+bool display_paint_overlay(const std::function<void(const uint32_t* pixels, int width, int height)>& draw) {
+    Display& d = display();
+    std::lock_guard<std::mutex> held(d.lock);
+    if (!has_window_layer(d) || d.shown.empty()) return false;
+    draw(d.shown.data(), d.shown_width, d.shown_height);
     return true;
 }
 
@@ -379,11 +448,11 @@ void display_present() {
         d.transparent_ui = !d.layers.empty();  // holes need alpha
         if (d.transparent_ui) d.graphics->SetHasAlpha(d.ui, true);
     }
-    std::vector<uint32_t> pixels;
-    d.graphics->CopyPixels(d.ui, &pixels);
+    // New memory for every picture would cost more than the copy.
+    d.graphics->CopyPixels(d.ui, &d.next);
     {
         std::lock_guard<std::mutex> held(d.lock);
-        d.shown.swap(pixels);
+        d.shown.swap(d.next);
         d.shown_width = d.graphics->Width(d.ui);
         d.shown_height = d.graphics->Height(d.ui);
         windows = has_window_layer(d);
@@ -405,7 +474,9 @@ void display_close() {
         if (d.options.kind == DisplayKind::kWindow)
             for (auto& [id, layer] : d.layers) layer.window = nullptr;
         d.shown.clear();
+        d.composed = {};
     }
+    d.next = {};
     d.graphics->Free(d.ui);
     d.ui = nullptr;
 }
@@ -537,6 +608,7 @@ void surface_release(uint64_t surface) {
         if (it == d.layers.end()) return;
         window = it->second.window;
         d.layers.erase(it);
+        if (d.layers.empty()) d.composed = {};
     }
     if (window) desktop_layer_close(window);
     desktop_repaint();
@@ -586,20 +658,29 @@ void display_frame_turn(uint64_t producer) {
     std::this_thread::sleep_until(turn);
 }
 
-void surface_post(uint64_t surface, const uint32_t* pixels, int width, int height, int stride) {
+void surface_post(uint64_t surface, int width, int height, const std::function<void(std::vector<uint32_t>& pixels)>& draw) {
     Display& d = display();
-    if (!surface || !pixels || width <= 0 || height <= 0) return;
+    if (!surface || width <= 0 || height <= 0) return;
+    const size_t count = static_cast<size_t>(width) * height;
+    std::vector<uint32_t> pixels;
     if (const auto queue = surface_queue(surface)) {
+        draw(pixels);
+        if (pixels.size() < count) return;
         auto picture = std::make_shared<media::Picture>();
         picture->format = media::Picture::Format::kBgra;
         picture->width = picture->crop_width = static_cast<uint32_t>(width);
         picture->height = picture->crop_height = static_cast<uint32_t>(height);
         picture->bytes.resize(picture->stored_size());
-        for (int y = 0; y < height; ++y)
-            std::memcpy(picture->bytes.data() + size_t{4} * y * width, pixels + static_cast<size_t>(y) * stride, size_t{4} * width);
+        std::memcpy(picture->bytes.data(), pixels.data(), count * 4);
         return queue->push(std::move(picture));
     }
     if (d.options.kind == DisplayKind::kNone) return;
+    {
+        std::lock_guard<std::mutex> held(d.lock);
+        pixels.swap(d.layers[surface].spare);
+    }
+    draw(pixels);
+    if (pixels.size() < count) return;
     display_frame_turn(surface);
     Rect rect;
     {
@@ -607,12 +688,28 @@ void surface_post(uint64_t surface, const uint32_t* pixels, int width, int heigh
         Layer& layer = d.layers[surface];
         layer.width = width;
         layer.height = height;
-        layer.pixels.resize(static_cast<size_t>(width) * height);
-        for (int y = 0; y < height; ++y) {
-            const uint32_t* from = pixels + static_cast<size_t>(y) * stride;
-            uint32_t* to = layer.pixels.data() + static_cast<size_t>(y) * width;
-            for (int x = 0; x < width; ++x) to[x] = from[x] | 0xff000000u;
-        }
+        layer.pixels.swap(pixels);
+        layer.spare.swap(pixels);
+        layer.picture = nullptr;
+        if (!layer.visible) return;
+        rect = layer.rect;
+    }
+    desktop_repaint(&rect);
+}
+
+void surface_show(uint64_t surface, media::PicturePtr picture) {
+    Display& d = display();
+    if (!surface || !picture || !picture->valid() || d.options.kind == DisplayKind::kNone) return;
+    display_frame_turn(surface);
+    Rect rect;
+    {
+        std::lock_guard<std::mutex> held(d.lock);
+        Layer& layer = d.layers[surface];
+        layer.width = static_cast<int>(picture->crop_width);
+        layer.height = static_cast<int>(picture->crop_height);
+        layer.picture.swap(picture);  // the last one goes without the lock
+        layer.pixels = {};
+        layer.spare = {};
         if (!layer.visible) return;
         rect = layer.rect;
     }
@@ -643,11 +740,12 @@ std::string display_screenshot(const std::wstring& path) {
             auto it = d.layers.find(id);
             if (it == d.layers.end()) continue;
             it->second.pixels = std::move(content);
+            it->second.picture = nullptr;
             it->second.width = w;
             it->second.height = h;
         }
         std::lock_guard<std::mutex> held(d.lock);
-        compose(d, true, pixels);
+        compose(d, true, pixels, {0, 0, d.shown_width, d.shown_height});
     }
     std::string error;
     NativeBitmap* image = d.graphics->CreateBitmap(width, height, false, &error);

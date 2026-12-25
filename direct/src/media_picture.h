@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace axrb::media {
@@ -38,6 +39,33 @@ struct Picture {
     }
 };
 using PicturePtr = std::shared_ptr<const Picture>;
+
+// Objects that are used again, with the memory they have, once nobody holds
+// them: new memory for each picture of a video costs more than filling it.
+template <class T>
+class Pool : public std::enable_shared_from_this<Pool<T>> {
+public:
+    // A new one, or one as it was left.
+    std::shared_ptr<T> take() {
+        std::unique_ptr<T> object;
+        {
+            std::lock_guard<std::mutex> held(lock_);
+            if (!free_.empty()) object = std::move(free_.back()), free_.pop_back();
+        }
+        if (!object) object = std::make_unique<T>();
+        return {object.release(), [pool = this->shared_from_this()](T* done) { pool->give_back(std::unique_ptr<T>(done)); }};
+    }
+
+private:
+    void give_back(std::unique_ptr<T> object) {
+        std::lock_guard<std::mutex> held(lock_);
+        if (free_.size() < kKept) free_.push_back(std::move(object));
+    }
+
+    static constexpr size_t kKept = 3;
+    std::mutex lock_;
+    std::vector<std::unique_ptr<T>> free_;
+};
 
 // Y'CbCr to R'G'B' in units of 1/8192.
 struct YuvMatrix {

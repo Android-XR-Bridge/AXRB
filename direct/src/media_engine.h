@@ -743,6 +743,8 @@ public:
     ~Codec() { shutdown(); }
 
     const char* mime() const { return mime_->mime; }
+    // Pictures come from a pool instead of new memory. Before the first one.
+    void reuse_pictures() { pool_ = std::make_shared<Pool<Picture>>(); }
 
     int64_t configure(const CodecConfig& config, int64_t surface) {
         shutdown();
@@ -1167,7 +1169,7 @@ private:
     // Tightly packed NV12 (stride = width, slice height = height).
     std::shared_ptr<Picture> picture(IMFSample* sample, int64_t time_us) {
         if (!width_ || !height_) return nullptr;
-        auto out = std::make_shared<Picture>();
+        auto out = pool_ ? pool_->take() : std::make_shared<Picture>();
         out->width = width_;
         out->height = height_;
         out->crop_x = static_cast<uint32_t>(crop_.left);
@@ -1177,6 +1179,7 @@ private:
         out->matrix = matrix_;
         out->full_range = full_range_;
         out->time_us = time_us;
+        out->show_at_ns = 0;
         out->bytes.resize(out->stored_size());
         Com<IMFMediaBuffer> buffer;
         if (FAILED(sample->GetBufferByIndex(0, buffer.put()))) return nullptr;
@@ -1244,6 +1247,7 @@ private:
     const Mime* mime_;
     CodecConfig config_{};
     Show show_;
+    std::shared_ptr<Pool<Picture>> pool_;  // null: new memory for each picture
     int64_t surface_ = 0;
     Com<IMFTransform> transform_;
     std::vector<std::vector<uint8_t>> csd_;
