@@ -394,6 +394,7 @@ class ContainerTest(unittest.TestCase):
         areas = ("json sqlite sqlite_helper sqlite_threads sqlite_errors os_files java_files expansion os_sockets text services broadcasts managers memory package web plugin").split()
         self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
         self.assertEqual((run.results["recreated"], run.results["retained"]), (["yes"], ["object"]))
+        self.assertEqual(run.results["sqlite_large"], ["ok"])
 
     def test_preferences(self):
         run = Run("prefs", "wait 30000", label="prefs-rules", options=["--env", "PREFS_TEST=rules"], limit=40)

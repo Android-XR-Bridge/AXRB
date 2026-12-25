@@ -95,7 +95,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static void same(Object got, Object want) {
+    static void same(Object got, Object want) {
         if (got == null ? want != null : !got.equals(want)) throw new AssertionError("got <" + got + ">, want <" + want + ">");
     }
 
@@ -124,6 +124,7 @@ public class MainActivity extends Activity {
         }
         new Thread(() -> {
             test("json", this::json);
+            test("sqlite_large", new LargeDatabaseTest(this)::run);
             test("sqlite", this::sqlite);
             test("sqlite_helper", this::helper);
             test("sqlite_threads", this::threads);
