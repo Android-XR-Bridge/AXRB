@@ -720,6 +720,7 @@ void test_guest_paths() {
 struct Watched {
     os::Socket socket = os::kNoSocket;
     std::atomic<int> changes{0}, connect_error{0};
+    std::atomic<uint32_t> events{0};  // reported so far: 1 data, 0x10 any other change
     std::optional<os::SocketWatch> watch;
 
     Watched() = default;
@@ -729,8 +730,9 @@ struct Watched {
     }
     ~Watched() { close(); }
     void start() {
-        watch.emplace(socket, [this](int error) {
+        watch.emplace(socket, [this](int error, uint32_t ready) {
             if (error) connect_error = error;
+            events |= ready;
             ++changes;
         });
     }
@@ -776,16 +778,19 @@ void test_sockets() {
         server.start();
         CHECK(os::socket_receive(server.socket, into, 2, 0, nullptr, nullptr, nullptr) == -11);
         server.changes = 0;
+        server.events = 0;
         char hello[] = "hel", low[] = "lo";
         const os::SocketBuffer parts[] = {{hello, 3}, {low, 2}};
         CHECK(os::socket_send(client.socket, parts, 2, 0, nullptr, 0) == 5);
         CHECK(server.wait([&](os::SocketState s) { return s.readable && os::socket_available(server.socket) == 5; }));
+        CHECK((server.events & 0x11) == 1);
         CHECK(os::socket_receive(server.socket, into, 2, 0, nullptr, nullptr, nullptr) == 5 && !std::memcmp(one, "he", 2) &&
               !std::memcmp(rest, "llo", 3));
         CHECK(os::socket_receive(server.socket, into, 2, 0, nullptr, nullptr, nullptr) == -11);
         server.changes = 0;
         CHECK(os::socket_shutdown(client.socket, false, true) == 0);
         CHECK(server.wait([](os::SocketState s) { return s.readable || s.hung_up; }));
+        CHECK(server.events & 0x10);
         CHECK(os::socket_receive(server.socket, into, 2, 0, nullptr, nullptr, nullptr) == 0);  // the end
     }
     {

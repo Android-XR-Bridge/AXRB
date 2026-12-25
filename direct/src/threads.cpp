@@ -65,20 +65,36 @@ int64_t block_until(GuestThread& thread, const std::function<bool()>& ready, int
     }
 }
 
+static bool g_linux_epoll = false;
+void use_linux_epoll() { g_linux_epoll = true; }
+bool linux_epoll() { return g_linux_epoll; }
+
 void WaitQueue::add(GuestThread* thread) {
-    std::lock_guard<std::mutex> held(lock_);
-    waiters_.push_back(thread);
+    std::lock_guard<std::mutex> held(state_->lock);
+    state_->waiters.push_back(thread);
 }
 
 void WaitQueue::remove(GuestThread* thread) {
-    std::lock_guard<std::mutex> held(lock_);
-    auto it = std::find(waiters_.begin(), waiters_.end(), thread);
-    if (it != waiters_.end()) waiters_.erase(it);
+    std::lock_guard<std::mutex> held(state_->lock);
+    auto it = std::find(state_->waiters.begin(), state_->waiters.end(), thread);
+    if (it != state_->waiters.end()) state_->waiters.erase(it);
 }
 
-void WaitQueue::wake_all() {
-    std::lock_guard<std::mutex> held(lock_);
-    for (GuestThread* thread : waiters_) os::event_set(thread->event);
+void WaitQueue::wake_all(uint32_t events) {
+    std::lock_guard<std::mutex> held(state_->lock);
+    if (g_linux_epoll) {
+        if (events & kReadEvents) state_->readable.fetch_add(1, std::memory_order_release);
+        if (events & kWriteEvents) state_->writable.fetch_add(1, std::memory_order_release);
+        if (events & (POLLERR_ | POLLHUP_)) state_->changed.fetch_add(1, std::memory_order_release);
+    }
+    for (GuestThread* thread : state_->waiters) os::event_set(thread->event);
+}
+
+uint64_t WaitQueue::edges(uint32_t events) const {
+    uint64_t count = state_->changed.load(std::memory_order_acquire);
+    if (events & kReadEvents) count += state_->readable.load(std::memory_order_acquire);
+    if (events & kWriteEvents) count += state_->writable.load(std::memory_order_acquire);
+    return count;
 }
 
 // ---------------------------------------------------------------------------

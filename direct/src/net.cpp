@@ -220,9 +220,10 @@ class SocketFile : public OpenFile {
 public:
     SocketFile(os::Socket socket, int family, int type, int protocol)
         : socket_(socket), family_(family), type_(type), protocol_(protocol) {
-        watch_.emplace(socket_, [this](int connect_error) {
+        watch_.emplace(socket_, [this](int connect_error, uint32_t events) {
             if (connect_error) connect_error_ = connect_error;
-            waiters_.wake_all();
+            if (events == POLLIN_ && edge_watched_ && !new_data()) events = 0;
+            waiters_.wake_all(events);
         });
         assign_inode("socket:" + std::to_string(static_cast<uint64_t>(socket_)));
     }
@@ -287,6 +288,18 @@ public:
         return mask;
     }
     WaitQueue* wait_queue() override { return &waiters_; }
+    uint64_t edges(uint32_t events) override {
+        if constexpr (os::kWatchFollowsReceive) {
+            if (type_ == SOCK_STREAM_ && (unread_ || !edge_watched_)) {
+                edge_watched_ = true;
+                if (new_data()) waiters_.wake_all(POLLIN_);
+            }
+        }
+        return waiters_.edges(events);
+    }
+    // The watch may keep quiet about more data on top of unread data (Windows
+    // 11 does not), so that is looked at now and then.
+    int64_t edge_in_ns(uint32_t events, uint64_t) override { return unread_ && (events & POLLIN_) ? 50'000'000 : -1; }
 
     int64_t receive(GuestThread& t, const kiovec* iov, size_t count, int flags, uint64_t from, uint64_t from_len,
                     int* out_flags = nullptr) {
@@ -296,8 +309,14 @@ public:
             sockaddr_storage address{};
             os::AddressLength address_len = 0;
             bool truncated = false;
+            std::unique_lock<std::mutex> held(receive_lock_, std::defer_lock);
+            if (os::kWatchFollowsReceive && linux_epoll()) held.lock();
             const int64_t got = os::socket_receive(socket_, buffers.data(), buffers.size(), host_msg_flags(flags), from ? &address : nullptr,
                                                    &address_len, &truncated);
+            if (held) {
+                if (got > 0 && !(flags & MSG_PEEK_)) received_ += static_cast<uint64_t>(got);
+                held.unlock();
+            }
             if (got < 0) return got;
             if (truncated && out_flags) *out_flags |= MSG_TRUNC_;
             if (from && !truncated)
@@ -379,6 +398,17 @@ private:
         }
     }
 
+    // Whether there is unread data that was not there at the last call: the
+    // watch alone does not say (kWatchFollowsReceive).
+    bool new_data() {
+        std::lock_guard<std::mutex> held(receive_lock_);
+        const int64_t available = os::socket_available(socket_);
+        unread_ = available > 0;
+        const uint64_t before = arrived_;
+        arrived_ = received_ + static_cast<uint64_t>(std::max<int64_t>(0, available));
+        return available < 0 || (available > 0 && arrived_ > before);
+    }
+
     static int64_t host_buffers(const kiovec* iov, size_t count, std::vector<os::SocketBuffer>& out) {
         for (size_t i = 0; i < count; ++i) {
             if (!iov[i].len) continue;
@@ -392,6 +422,10 @@ private:
     int family_, type_, protocol_;
     std::optional<os::SocketWatch> watch_;
     WaitQueue waiters_;
+    std::mutex receive_lock_;  // around a receive and its count
+    uint64_t received_ = 0;    // bytes, by the guest
+    uint64_t arrived_ = 0;     // received_ and what was unread, at the last new_data()
+    std::atomic<bool> unread_{false}, edge_watched_{false};
     std::atomic<int> connect_error_{0};
     std::atomic<State> state_{State::Fresh};
 };
@@ -507,6 +541,11 @@ public:
         peer_ = std::move(peer);
         peer_path_ = std::move(peer_path);
     }
+    // The connection's data and space wake who waited for this socket before.
+    void share_queues(PipeBuffer& in, PipeBuffer& out) {
+        in.waiters = waiters_;
+        out.waiters = space_waiters_;
+    }
     const std::string& bound() const { return bound_; }
     std::string peer_path() {
         std::lock_guard<std::mutex> held(lock_);
@@ -551,6 +590,15 @@ public:
     WaitQueue* wait_queue() override {
         if (auto p = peer()) return p->wait_queue();
         return &waiters_;
+    }
+    void wait_queues(uint32_t events, std::vector<WaitQueue>& out) override {
+        if (auto p = peer()) return p->wait_queues(events, out);
+        out.push_back(waiters_);
+        if (events & kWriteEvents) out.push_back(space_waiters_);
+    }
+    uint64_t edges(uint32_t events) override {
+        if (auto p = peer()) return p->edges(events);
+        return waiters_.edges(events);
     }
 
     int64_t bind(const std::string& path, const std::shared_ptr<UnixSocketFile>& self) {
@@ -603,7 +651,7 @@ private:
     std::string bound_;
     bool listening_ = false;
     std::deque<std::shared_ptr<UnixSocketFile>> backlog_;
-    WaitQueue waiters_;
+    WaitQueue waiters_, space_waiters_;
 };
 
 void register_unix_service(const std::string& path, std::function<ServiceSocket::Handler()> make) {
@@ -668,6 +716,7 @@ int64_t unix_connect(GuestThread&, const std::shared_ptr<UnixSocketFile>& self, 
     if (listener->type() != self->type()) return -EPROTOTYPE_;
     auto a = std::make_shared<PipeBuffer>();
     auto b = std::make_shared<PipeBuffer>();
+    if (linux_epoll()) self->share_queues(*b, *a);
     auto client_end = std::make_shared<PipeFile>(b, a, true);
     auto server_end = std::make_shared<PipeFile>(a, b, true);
     auto accepted = std::make_shared<UnixSocketFile>(self->type());
