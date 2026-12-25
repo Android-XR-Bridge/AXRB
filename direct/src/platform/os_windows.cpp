@@ -179,6 +179,14 @@ int processor_count() {
 uint32_t current_processor() { return GetCurrentProcessorNumber(); }
 void barrier_all_threads() { FlushProcessWriteBuffers(); }
 
+bool keep_timer_resolution_when_hidden() {
+    PROCESS_POWER_THROTTLING_STATE state{};
+    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    state.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;  // not left to the system,
+    state.StateMask = 0;                                                    // but off
+    return SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof state) != 0;
+}
+
 void exit_process(int code) {
     TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
     std::abort();  // not reached

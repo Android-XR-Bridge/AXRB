@@ -640,6 +640,16 @@ void test_text_and_process() {
 #if defined(_WIN32) || defined(__APPLE__)  // elsewhere the process may have no language
     CHECK(!os::locales().empty() && os::compare_text(u"B", 1, u"a", 1) > 0);
 #endif
+    // Taken and in effect, or refused by a Windows that does not know it; twice is no error.
+    const bool kept = os::keep_timer_resolution_when_hidden();
+    CHECK(os::keep_timer_resolution_when_hidden() == kept);
+#ifdef _WIN32
+    PROCESS_POWER_THROTTLING_STATE power{PROCESS_POWER_THROTTLING_CURRENT_VERSION};
+    if (kept && GetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &power, sizeof power))
+        CHECK((power.ControlMask & PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION) && !(power.StateMask & PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION));
+#else
+    CHECK(kept);
+#endif
     CHECK(os::path_exists(os::program_directory()));
     CHECK(!os::application_data_directory().empty());
 
