@@ -53,6 +53,12 @@ public class ActivityManager {
 
     public static native long nativeAvailableMemory();
 
+    /** The heap of an app, and of one with android:largeHeap, in MB. */
+    static final int MEMORY_CLASS = 512, LARGE_MEMORY_CLASS = 1024;
+
+    /** Makes Runtime.maxMemory() say `bytes` instead of HotSpot's limit. */
+    static native void nativeSetMaxMemory(long bytes);
+
     public void getMemoryInfo(MemoryInfo outInfo) {
         outInfo.totalMem = nativeTotalMemory();
         outInfo.availMem = nativeAvailableMemory();
@@ -83,11 +89,11 @@ public class ActivityManager {
     }
 
     public int getMemoryClass() {
-        return 512;
+        return MEMORY_CLASS;
     }
 
     public int getLargeMemoryClass() {
-        return 1024;
+        return LARGE_MEMORY_CLASS;
     }
 
     public boolean isLowRamDevice() {

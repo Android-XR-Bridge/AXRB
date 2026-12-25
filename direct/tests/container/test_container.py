@@ -199,6 +199,7 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual(r["orientation"], ["2"])
         self.assertEqual(r["sdk"], ["32/32"])
         self.assertGreater(int(r["memory"][0]), 1 << 30)
+        self.assertEqual(r["heap"], ["1024 of 512/1024"])  # android:largeHeap
         self.assertEqual(r["count"], ["1", "2"])
         self.assertEqual(r["long_click"], ["true"])
         self.assertEqual(r["typed"], ["Hello 1"])
@@ -369,7 +370,7 @@ class ContainerTest(unittest.TestCase):
     def test_platform(self):
         run = Run("platform", "wait 20000", limit=40)
         self.finished(run)
-        areas = ("json sqlite sqlite_helper sqlite_threads sqlite_errors os_files os_sockets text services broadcasts managers package web plugin").split()
+        areas = ("json sqlite sqlite_helper sqlite_threads sqlite_errors os_files os_sockets text services broadcasts managers memory package web plugin").split()
         self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
         self.assertEqual((run.results["recreated"], run.results["retained"]), (["yes"], ["object"]))
 

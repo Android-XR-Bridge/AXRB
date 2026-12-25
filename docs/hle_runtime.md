@@ -340,6 +340,11 @@ when a game misses something.**
 that ask for a process of their own run in the app's. Android's other apps and
 Google Play services do not exist.
 
+`Runtime.maxMemory()` says what it would on Android, the app's memory class:
+512 MB, or 1024 MB with `android:largeHeap`. Apps size their caches by it. It is
+not a limit here: the heap may grow to a quarter of the PC's memory, and once it
+is larger than the memory class, `maxMemory()` says how large it is.
+
 Tools: `direct/converter/tools/FrameworkGaps.java` lists what a converted app
 refers to and the framework lacks; `direct/framework/tools/VerifyClasses.java`
 loads every class of `framework.jar`.

@@ -1,6 +1,7 @@
 package axrb.test.platform;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.UiModeManager;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
@@ -104,6 +105,8 @@ public class MainActivity extends Activity {
     }
 
     private static boolean recreated;
+    /** As caches are sized: when the app's first class loads. */
+    private static final long MAX_MEMORY = Runtime.getRuntime().maxMemory();
 
     @Override
     protected void onCreate(Bundle state) {
@@ -126,6 +129,7 @@ public class MainActivity extends Activity {
             test("services", this::services);
             test("broadcasts", this::broadcasts);
             test("managers", this::managers);
+            test("memory", this::memory);
             test("package", this::packages);
             test("web", this::web);
             test("plugin", this::plugin);
@@ -520,6 +524,23 @@ public class MainActivity extends Activity {
         same(MediaDrm.isCryptoSchemeSupported(widevine), false);
         fails(UnsupportedSchemeException.class, () -> new MediaDrm(widevine));
         same(createDeviceProtectedStorageContext() != null && getApplicationContext().getMainExecutor() != null, true);
+    }
+
+    private void memory() throws Exception {
+        final ActivityManager manager = getSystemService(ActivityManager.class);
+        same(manager.getMemoryClass() + " " + manager.getLargeMemoryClass(), "512 1024");
+        final Runtime runtime = Runtime.getRuntime();
+        same(MAX_MEMORY, 512L << 20);
+        // An app that needs more than its memory class still gets it, and never sees less than nothing free.
+        final byte[][] held = new byte[700][];
+        for (int i = 0; i < held.length; i++) {
+            held[i] = new byte[1 << 20];
+            if (i % 50 != 0) continue;
+            final long total = runtime.totalMemory(), free = runtime.freeMemory(), max = runtime.maxMemory();
+            same(max >= total && max - total + free >= 0, true);
+        }
+        same(runtime.maxMemory() >= 700L << 20, true);
+        same(held[699].length, 1 << 20);
     }
 
     private void packages() throws Exception {

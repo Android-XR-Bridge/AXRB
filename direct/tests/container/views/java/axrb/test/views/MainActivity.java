@@ -51,8 +51,10 @@ public class MainActivity extends Activity {
         Report.result("orientation", getResources().getConfiguration().orientation);
         Report.result("sdk", getApplicationInfo().targetSdkVersion + "/" + Build.VERSION.SDK_INT);
         ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
-        ((ActivityManager) getSystemService(ACTIVITY_SERVICE)).getMemoryInfo(memory);
+        ActivityManager manager = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+        manager.getMemoryInfo(memory);
         Report.result("memory", memory.totalMem);
+        Report.result("heap", (TestApplication.MAX_MEMORY >> 20) + " of " + manager.getMemoryClass() + "/" + manager.getLargeMemoryClass());
 
         final Button count = findViewById(R.id.count);
         count.setOnClickListener(v -> {
