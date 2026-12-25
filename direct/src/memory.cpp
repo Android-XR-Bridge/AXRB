@@ -608,6 +608,14 @@ bool AddressSpace::check(uint64_t addr, uint64_t len, uint32_t prot) const {
     return true;
 }
 
+bool AddressSpace::find(uint64_t addr, Vma& out) const {
+    std::shared_lock<std::shared_mutex> held(lock_);
+    auto it = vmas_.upper_bound(addr);
+    if (it == vmas_.begin() || std::prev(it)->second.end <= addr) return false;
+    out = std::prev(it)->second;
+    return true;
+}
+
 bool AddressSpace::any_exec(uint64_t addr, uint64_t len) const {
     std::shared_lock<std::shared_mutex> held(lock_);
     uint64_t end = addr + len;
@@ -702,6 +710,13 @@ bool AddressSpace::patch(uint64_t addr, const void* data, size_t len) {
     return ok;
 }
 
+bool AddressSpace::keep_for_libraries(uint64_t start, uint64_t length) {
+    if (mmap(start, length, PROT_NONE_, MAP_PRIVATE_ | MAP_ANONYMOUS_ | MAP_NORESERVE_ | MAP_FIXED_NOREPLACE_, nullptr, 0, "[anon:libraries]") < 0) return false;
+    std::unique_lock<std::shared_mutex> held(lock_);
+    libraries_ = {start, start + length};
+    return true;
+}
+
 std::string AddressSpace::maps_text() const {
     std::shared_lock<std::shared_mutex> held(lock_);
     std::string text;
@@ -725,7 +740,8 @@ std::string AddressSpace::maps_text() const {
 uint64_t AddressSpace::mapped_bytes() const {
     std::shared_lock<std::shared_mutex> held(lock_);
     uint64_t total = 0;
-    for (const auto& [start, vma] : vmas_) total += vma.end - vma.start;
+    for (const auto& [start, vma] : vmas_)
+        if (vma.prot != PROT_NONE_ || start < libraries_.first || vma.end > libraries_.second) total += vma.end - vma.start;
     return total;
 }
 
