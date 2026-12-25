@@ -6328,18 +6328,65 @@ index da701fcd..075043c3 100644
      IR::U32 GetW(Reg source_reg);
      IR::U64 GetX(Reg source_reg);
 diff --git a/src/dynarmic/frontend/A64/decoder/a64.h b/src/dynarmic/frontend/A64/decoder/a64.h
-index d6f447e5..a2cd58af 100644
+index d6f447e5..812f8733 100644
 --- a/src/dynarmic/frontend/A64/decoder/a64.h
 +++ b/src/dynarmic/frontend/A64/decoder/a64.h
-@@ -58,7 +58,7 @@ DecodeTable<V> GetDecodeTable() {
+@@ -32,8 +32,10 @@ inline size_t ToFastLookupIndex(u32 instruction) {
+ }
+ }  // namespace detail
+ 
++// `by_reference`: without a copy of every matcher for every entry, about ten
++// times as fast (see PrepareDecoder). The table is the same.
+ template<typename V>
+-DecodeTable<V> GetDecodeTable() {
++DecodeTable<V> GetDecodeTable(bool by_reference = false) {
+     std::vector<Matcher<V>> list = {
+ #define INST(fn, name, bitstring) DYNARMIC_DECODER_GET_MATCHER(Matcher, fn, name, Decoder::detail::StringToArray<32>(bitstring)),
+ #include "./a64.inc"
+@@ -57,21 +59,37 @@ DecodeTable<V> GetDecodeTable() {
+     });
  
      DecodeTable<V> table{};
++    const auto add = [&table](size_t i, const Matcher<V>& matcher) {
++        const auto expect = detail::ToFastLookupIndex(matcher.GetExpected());
++        const auto mask = detail::ToFastLookupIndex(matcher.GetMask());
++        if ((i & mask) == expect) {
++            table[i].push_back(matcher);
++        }
++    };
      for (size_t i = 0; i < table.size(); ++i) {
 -        for (auto matcher : list) {
-+        for (const auto& matcher : list) {
-             const auto expect = detail::ToFastLookupIndex(matcher.GetExpected());
-             const auto mask = detail::ToFastLookupIndex(matcher.GetMask());
-             if ((i & mask) == expect) {
+-            const auto expect = detail::ToFastLookupIndex(matcher.GetExpected());
+-            const auto mask = detail::ToFastLookupIndex(matcher.GetMask());
+-            if ((i & mask) == expect) {
+-                table[i].push_back(matcher);
++        if (by_reference) {
++            for (const auto& matcher : list) {
++                add(i, matcher);
++            }
++        } else {
++            for (auto matcher : list) {
++                add(i, matcher);
+             }
+         }
+     }
+     return table;
+ }
+ 
++// Built by the first call, whose `by_reference` counts.
++template<typename V>
++const DecodeTable<V>& SharedDecodeTable(bool by_reference = false) {
++    static const auto table = GetDecodeTable<V>(by_reference);
++    return table;
++}
++
+ template<typename V>
+ std::optional<std::reference_wrapper<const Matcher<V>>> Decode(u32 instruction) {
+-    static const auto table = GetDecodeTable<V>();
++    const auto& table = SharedDecodeTable<V>();
+ 
+     const auto matches_instruction = [instruction](const auto& matcher) { return matcher.Matches(instruction); };
+ 
 diff --git a/src/dynarmic/frontend/A64/decoder/a64.inc b/src/dynarmic/frontend/A64/decoder/a64.inc
 index 23f8b719..d471c85a 100644
 --- a/src/dynarmic/frontend/A64/decoder/a64.inc
@@ -6534,10 +6581,10 @@ index 00000000..da83cdae
 +
 +}  // namespace Dynarmic::A64
 diff --git a/src/dynarmic/frontend/A64/translate/a64_translate.cpp b/src/dynarmic/frontend/A64/translate/a64_translate.cpp
-index 05996aeb..98c255b6 100644
+index 05996aeb..65f2a6e2 100644
 --- a/src/dynarmic/frontend/A64/translate/a64_translate.cpp
 +++ b/src/dynarmic/frontend/A64/translate/a64_translate.cpp
-@@ -5,6 +5,9 @@
+@@ -5,17 +5,40 @@
  
  #include "dynarmic/frontend/A64/translate/a64_translate.h"
  
@@ -6547,7 +6594,9 @@ index 05996aeb..98c255b6 100644
  #include "dynarmic/frontend/A64/a64_location_descriptor.h"
  #include "dynarmic/frontend/A64/decoder/a64.h"
  #include "dynarmic/frontend/A64/translate/impl/impl.h"
-@@ -13,9 +16,24 @@
++#include "dynarmic/interface/A64/a64.h"
+ #include "dynarmic/ir/basic_block.h"
+ #include "dynarmic/ir/terminal.h"
  
  namespace Dynarmic::A64 {
  
@@ -6562,6 +6611,10 @@ index 05996aeb..98c255b6 100644
 +    return value;
 +}
 +
++void PrepareDecoder() {
++    SharedDecodeTable<TranslatorVisitor>(true);
++}
++
  IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory_read_code, TranslationOptions options) {
      const bool single_step = descriptor.SingleStepping();
  
@@ -6572,7 +6625,7 @@ index 05996aeb..98c255b6 100644
      IR::Block block{descriptor};
      TranslatorVisitor visitor{block, descriptor, std::move(options)};
  
-@@ -23,7 +41,19 @@ IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory
+@@ -23,7 +46,19 @@ IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory
      do {
          const u64 pc = visitor.ir.current_location->PC();
  
@@ -6593,7 +6646,7 @@ index 05996aeb..98c255b6 100644
              if (auto decoder = Decode<TranslatorVisitor>(*instruction)) {
                  should_continue = decoder->get().call(visitor, *instruction);
              } else {
-@@ -33,7 +63,13 @@ IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory
+@@ -33,7 +68,13 @@ IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory
              should_continue = visitor.RaiseException(Exception::NoExecuteFault);
          }
  
@@ -7095,7 +7148,7 @@ index 9c35a8f3..8521fe34 100644
          // HACK: Ensure that this is the first instruction in the block it's emitted in, so the cycle count is most up-to-date.
          if (!ir.block.empty() && !options.wall_clock_cntpct) {
 diff --git a/src/dynarmic/interface/A64/a64.h b/src/dynarmic/interface/A64/a64.h
-index b455857b..b91b83d5 100644
+index b455857b..7cd7fa91 100644
 --- a/src/dynarmic/interface/A64/a64.h
 +++ b/src/dynarmic/interface/A64/a64.h
 @@ -105,6 +105,13 @@ public:
@@ -7112,6 +7165,17 @@ index b455857b..b91b83d5 100644
      /// Read all general-purpose registers.
      std::array<std::uint64_t, 31> GetRegisters() const;
      /// Modify all general-purpose registers.
+@@ -158,5 +165,10 @@ private:
+     std::unique_ptr<Impl> impl;
+ };
+ 
++/// Builds the decoder's lookup table, once per process, in the fast way. Without
++/// this call the first block that is translated builds the same table, about ten
++/// times as slowly. On any thread.
++void PrepareDecoder();
++
+ }  // namespace A64
+ }  // namespace Dynarmic
 diff --git a/src/dynarmic/interface/A64/config.h b/src/dynarmic/interface/A64/config.h
 index f1b813ca..e89f982d 100644
 --- a/src/dynarmic/interface/A64/config.h

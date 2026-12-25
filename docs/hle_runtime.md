@@ -483,11 +483,14 @@ sections below.
   cache was emptied. Without the option, which only the HLE runtime sets, all
   are made with the translator: 7 ms and 1.4 MB for every guest thread. With
   it, the cache (1 GiB) is emptied 4 MiB earlier, so that a block that needs
-  many new ones finds room for them. Test in the build: `jit-fallbacks`
+  many new ones finds room for them. The HLE runtime also has the decoder's
+  lookup table built without copies (`A64::PrepareDecoder`), about 60 ms less
+  once per process; the table is the same. `AXRB_DIRECT_FAST_THREAD_START=0`
+  turns off both. Tests in the build: `jit-fallbacks`
   (`direct/tests/jit_fallbacks.cpp`) runs random accesses once on memory and
   once on addresses without any, where every one of them goes through these
   routines, and compares the results (`axrb-jit-fallbacks-test PROGRAMS SEED`
-  for more of them).
+  for more of them); `jit-decoder` compares the two tables entry by entry.
 - Condition flags that every path behind a block sets again before reading them
   are not stored (`omit_dead_flags`, `frontend/A64/nzcv_liveness.cpp`): a
   compare and branch is a compare and a branch. The code behind the block is
