@@ -8,6 +8,8 @@
 
 #include "display.h"
 
+#include "../media_picture.h"
+
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -81,6 +83,17 @@ void desktop_layer_place(void* layer, const Rect& rect, bool visible, bool on_to
 void desktop_layer_close(void* layer);
 // The picture of a layer, or with null of the app's window and what is in it.
 bool desktop_capture(void* layer, std::vector<uint32_t>& pixels, int& width, int& height);
+// Draws a picture that is on the GPU (media::Picture::gpu) into a layer that no
+// swapchain of the app's uses, `width` x `height` pixels large, as display.cpp
+// would from its pixels. False: not possible; desktop_shows_pictures says
+// whether trying again makes sense.
+#ifdef _WIN32
+bool desktop_shows_pictures();
+bool desktop_layer_show(void* layer, const media::Picture& picture, int width, int height);
+#else
+inline bool desktop_shows_pictures() { return false; }
+inline bool desktop_layer_show(void*, const media::Picture&, int, int) { return false; }
+#endif
 
 // --- text entry ------------------------------------------------------------------------
 

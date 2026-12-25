@@ -1,6 +1,7 @@
 #include "display_desktop.h"
 
 #include "keys.h"
+#include "video_layer_windows.h"
 
 #include "../app.h"
 #include "../log.h"
@@ -10,6 +11,7 @@
 #include <windowsx.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -31,6 +33,7 @@ struct Desktop {
     HWND runner = nullptr;   // message-only: runs functions on the thread
     HWND window = nullptr;
     HWND overlay = nullptr;  // the UI above swapchain windows
+    std::atomic<bool> no_overlay{false};  // there is none on this Windows
     HDC overlay_dc = nullptr;  // with its bitmap, while the overlay shows
     HBITMAP overlay_bitmap = nullptr;
     uint32_t* overlay_pixels = nullptr;
@@ -143,25 +146,32 @@ void update_overlay(Desktop& d) {
         std::memcpy(d.overlay_pixels, pixels, static_cast<size_t>(width) * height * 4);
     });
     if (!wanted) {
-        if (d.overlay) ShowWindow(d.overlay, SW_HIDE);
+        if (d.overlay && IsWindowVisible(d.overlay)) {
+            // The views are back in the window before the overlay takes its away.
+            RedrawWindow(d.window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOCHILDREN);
+            ShowWindow(d.overlay, SW_HIDE);
+        }
         drop_overlay_bitmap(d);
         return;
     }
     if (!d.overlay_dc) return;
     SIZE size = d.overlay_size;
-    if (!d.overlay) {
+    const bool created = !d.overlay;
+    if (created) {
         d.overlay = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, kLayerClass, L"", WS_CHILD | WS_DISABLED, 0, 0,
                                     size.cx, size.cy, d.window, nullptr, GetModuleHandleW(nullptr), nullptr);
         if (!d.overlay) {
             static std::once_flag once;
             std::call_once(once, [] { LOGW("display", "no overlay window (%lu): views over native surfaces are hidden", GetLastError()); });
+            d.no_overlay = true;
             return;
         }
     }
     HDC screen = GetDC(nullptr);
     POINT source{0, 0}, target{0, 0};
     BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-    SetWindowPos(d.overlay, HWND_TOP, 0, 0, size.cx, size.cy, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    // Above the layers so far; place_layer puts the others beneath it, or above.
+    SetWindowPos(d.overlay, HWND_TOP, 0, 0, size.cx, size.cy, SWP_NOACTIVATE | SWP_SHOWWINDOW | (created ? 0 : SWP_NOZORDER));
     UpdateLayeredWindow(d.overlay, screen, &target, &size, d.overlay_dc, &source, 0, &blend, ULW_ALPHA);
     ReleaseDC(nullptr, screen);
 }
@@ -520,6 +530,7 @@ void desktop_update_overlay() {
 
 void desktop_close() {
     Desktop& d = desktop();
+    video_layer_close(nullptr);
     on_window_thread([&] {
         if (d.window) DestroyWindow(d.window);  // the layers' windows with it
         d.window = d.overlay = nullptr;
@@ -548,16 +559,24 @@ void* desktop_layer_open(const Rect& rect) {
 void desktop_layer_place(void* layer, const Rect& rect, bool visible, bool on_top) {
     Desktop& d = desktop();
     on_window_thread([&] {
+        if (!d.overlay) update_overlay(d);
         place_layer(d, static_cast<HWND>(layer), rect, visible, on_top);
         update_overlay(d);
     });
 }
 
 void desktop_layer_close(void* layer) {
+    video_layer_close(static_cast<HWND>(layer));
     on_window_thread([&] {
-        DestroyWindow(static_cast<HWND>(layer));
         update_overlay(desktop());
+        DestroyWindow(static_cast<HWND>(layer));
     });
+}
+
+bool desktop_shows_pictures() { return video_layers_work() && !desktop().no_overlay; }
+
+bool desktop_layer_show(void* layer, const media::Picture& picture, int width, int height) {
+    return video_layer_show(static_cast<HWND>(layer), picture, width, height);
 }
 
 bool desktop_capture(void* layer, std::vector<uint32_t>& pixels, int& width, int& height) {

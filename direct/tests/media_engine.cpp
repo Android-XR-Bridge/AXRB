@@ -2,13 +2,17 @@
 // codecs: a clip made here with the H.264 and AAC encoders is demuxed and
 // decoded again. With files as arguments: decodes those and prints what came
 // out (pictures, colours of four points of the middle one, time per picture).
+// What the HLE runtime does with pictures that stay on the GPU
+// (src/hle/video_layer_windows.h) is compared with the CPU's pixels.
 
+#include "../src/hle/video_layer_windows.h"
 #include "../src/media_engine.h"
 
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <random>
 
 namespace axrb {  // log.h
 void log_write(LogLevel, const char* tag, const char* format, ...) {
@@ -152,13 +156,14 @@ struct Decoded {
     OutputFormat format{};
     double seconds = 0;
 };
-static Decoded decode(Extractor& x, uint64_t index, size_t keep = ~size_t{0}) {
+static Decoded decode(Extractor& x, uint64_t index, size_t keep = ~size_t{0}, bool on_gpu = false) {
     Decoded result;
     const auto& track = *x.track(index);
     const Mime* mime = mime_named(track.info.mime);
     CHECK(mime);
     if (!mime) return result;
     Codec codec(mime);
+    if (on_gpu) codec.reuse_pictures(), codec.keep_on_gpu(true);
     CodecConfig config{track.info.width, track.info.height, track.info.sample_rate, track.info.channels, track.info.is_adts};
     for (size_t i = 0; i < track.csd.size() && i < 2; ++i) config.csd[i] = reinterpret_cast<uint64_t>(track.csd[i].data()), config.csd_size[i] = static_cast<int32_t>(track.csd[i].size());
     if (codec.configure(config, 0) || codec.start()) {
@@ -191,6 +196,110 @@ static Decoded decode(Extractor& x, uint64_t index, size_t keep = ~size_t{0}) {
     return result;
 }
 
+// `width` x `height` pixels of a picture as the display's CPU way makes them.
+static std::vector<uint32_t> scaled(const Picture& p, int width, int height) {
+    std::vector<uint32_t> argb(size_t{p.crop_width} * p.crop_height), out(size_t(width) * height);
+    picture_to_rgba(p, reinterpret_cast<uint8_t*>(argb.data()), size_t{p.crop_width} * 4, true);
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x) out[size_t(y) * width + x] = argb[size_t(y * int64_t{p.crop_height} / height) * p.crop_width + x * int64_t{p.crop_width} / width];
+    return out;
+}
+
+static void test_reuse() {
+    const auto pool = std::make_shared<Pool<Picture>>();
+    auto first = pool->take(), second = pool->take();
+    CHECK(first && second && first != second);
+    first->bytes.assign(1000, 7);
+    const uint8_t* const memory = first->bytes.data();
+    first.reset();
+    auto third = pool->take();
+    CHECK(third->bytes.data() == memory && third->bytes.size() == 1000);
+    std::vector<std::shared_ptr<Picture>> many;
+    for (int i = 0; i < 20; ++i) many.push_back(pool->take());
+    many.clear();  // most of them are not kept
+}
+
+// The shaders against the CPU's conversion: noise in every matrix and range,
+// with 8 and 10 bits, a crop at an odd place, larger and smaller.
+static void test_shaders() {
+    if (!decoder_gpu().manager || !hle::video_layers_work()) {
+        std::printf("SKIPPED: no GPU that decodes\n");
+        return;
+    }
+    std::mt19937 random(1);
+    for (const bool ten_bit : {false, true}) {
+        constexpr uint32_t width = 128, height = 96;
+        std::vector<uint8_t> noise(width * height * 3 / 2 * (ten_bit ? 2 : 1));
+        for (uint8_t& b : noise) b = static_cast<uint8_t>(random());
+        D3D11_TEXTURE2D_DESC desc{width, height, 1, 1, ten_bit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        const D3D11_SUBRESOURCE_DATA data{noise.data(), width * (ten_bit ? 2 : 1), 0};
+        Com<ID3D11Texture2D> texture;
+        if (FAILED(decoder_gpu().device->CreateTexture2D(&desc, &data, texture.put()))) {
+            std::printf("SKIPPED: no textures with %d bits\n", ten_bit ? 10 : 8);
+            continue;
+        }
+        const auto gpu = std::make_shared<GpuPicture>();
+        CHECK(gpu->store(texture.p, 0) && gpu->ten_bit == ten_bit);
+        for (const int matrix : {601, 709, 2020})
+            for (const bool full : {false, true}) {
+                auto p = std::make_shared<Picture>();
+                p->width = width, p->height = height;
+                p->crop_x = 3, p->crop_y = 5, p->crop_width = 101, p->crop_height = 77;
+                p->matrix = matrix, p->full_range = full;
+                p->gpu = gpu;
+                CHECK(!p->valid());
+                const PicturePtr whole = picture_in_memory(p);
+                CHECK(whole && whole->valid() && whole->gpu && picture_in_memory(whole) == whole);
+                if (!whole) continue;
+                for (size_t i = 0; i < whole->bytes.size(); ++i)
+                    if (whole->bytes[i] != noise[ten_bit ? 2 * i + 1 : i]) {
+                        CHECK(!"the texture's bytes");
+                        break;
+                    }
+                for (const auto [w, h] : {std::pair{101, 77}, {250, 200}, {33, 20}, {1, 1}}) {
+                    std::vector<uint32_t> pixels;
+                    CHECK(hle::video_layer_render(*p, w, h, pixels) && pixels == scaled(*whole, w, h));
+                }
+            }
+    }
+}
+
+// What Windows has of a window, `width` x `height` pixels.
+static std::vector<uint32_t> captured(HWND window, int width, int height) {
+    const BITMAPINFO info{{sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB}};
+    void* bits = nullptr;
+    const HDC dc = CreateCompatibleDC(nullptr);
+    const HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    const HGDIOBJ old = SelectObject(dc, bitmap);
+    std::vector<uint32_t> pixels(size_t(width) * height);
+    if (PrintWindow(window, dc, PW_CLIENTONLY | 2 /* PW_RENDERFULLCONTENT */) && GdiFlush()) std::memcpy(pixels.data(), bits, pixels.size() * 4);
+    SelectObject(dc, old);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+    for (uint32_t& p : pixels) p |= 0xff000000u;
+    return pixels;
+}
+
+// Pictures in a window, also after it changed its size and closed.
+static void test_window(const std::vector<PicturePtr>& pictures) {
+    for (int round = 0; round < 2; ++round) {
+        const HWND window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"", WS_POPUP | WS_DISABLED, -30000, -30000, 320, 180, nullptr, nullptr, nullptr, nullptr);
+        CHECK(window);
+        ShowWindow(window, SW_SHOWNOACTIVATE);
+        for (const auto [w, h] : {std::pair{320, 180}, {500, 400}, {64, 48}}) {
+            SetWindowPos(window, nullptr, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            for (const PicturePtr& p : pictures) CHECK(hle::video_layer_show(window, *p, w, h));
+            const auto wanted = scaled(*picture_in_memory(pictures.back()), w, h);
+            bool same = false;
+            for (int tries = 0; tries < 100 && !(same = captured(window, w, h) == wanted); ++tries) Sleep(20);
+            CHECK(same);
+        }
+        hle::video_layer_close(window);
+        DestroyWindow(window);
+        CHECK(!hle::video_layer_show(window, *pictures[0], 320, 180) && hle::video_layers_work());
+    }
+}
+
 static void test_clip() {
     wchar_t folder[MAX_PATH], path[MAX_PATH];
     GetTempPathW(MAX_PATH, folder);
@@ -220,6 +329,21 @@ static void test_clip() {
             CHECK(near_to(at(rgba, 320, 80, 180), {0, 0, 255}, 30));
             CHECK(near_to(at(rgba, 320, 240, 180), {255, 255, 255}, 30));
         }
+        // The same pictures when they stay on the GPU.
+        if (decoder_gpu().manager) {
+            x.seek(0);
+            const Decoded g = decode(x, video, ~size_t{0}, true);
+            CHECK(g.pictures.size() == v.pictures.size());
+            for (size_t i = 0; i < std::min(g.pictures.size(), v.pictures.size()); ++i) {
+                const Picture& p = *g.pictures[i];
+                CHECK(p.gpu && p.bytes.empty() && p.time_us == v.pictures[i]->time_us);
+                const PicturePtr whole = picture_in_memory(g.pictures[i]);
+                CHECK(whole && whole->bytes == v.pictures[i]->bytes);
+                std::vector<uint32_t> pixels;
+                CHECK(hle::video_layer_render(p, 200, 300, pixels) && pixels == scaled(*v.pictures[i], 200, 300));
+            }
+            test_window({g.pictures[0], g.pictures[1], g.pictures.back()});
+        }
         x.seek(0);
         const Decoded a = decode(x, audio);
         CHECK(a.format.sample_rate == 48000 && a.format.channels == 2);
@@ -240,6 +364,8 @@ int main(int argc, char** argv) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (argc < 2) {
         test_conversion();
+        test_reuse();
+        test_shaders();
         test_clip();
     }
     for (int i = 1; i < argc; ++i) {

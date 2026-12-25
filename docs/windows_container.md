@@ -128,6 +128,13 @@ A picture has layers: the views of all windows, and the surfaces beneath them
 Every producer of frames is held to the display's refresh rate with two frames
 ahead (`display_frame_turn`), as Android's queue of buffers does.
 
+On Windows, a layer whose video the GPU decoded has a window of its own, as a
+swapchain's has, and the pixels stay on the GPU (`video_layer_windows.h`). The
+CPU gets them for screenshots, `SurfaceTexture` and `ImageReader`, where a
+drawn surface covers a part of the video, and always when the GPU cannot do
+it: without a decoder for the format, or after an error, which the log names
+("video goes through the CPU").
+
 Java's message loop also serves the descriptors native code gives its thread's
 `ALooper`, and `AChoreographer` (`looper_watch`).
 

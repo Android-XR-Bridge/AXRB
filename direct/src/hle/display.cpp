@@ -25,6 +25,7 @@
 #include <map>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 namespace axrb::hle {
 
@@ -45,6 +46,7 @@ struct Layer {
     Rect rect;
     bool visible = false, on_top = false;
     void* window = nullptr;          // for swapchains: the desktop's
+    bool video = false;              // `window` shows `picture` (show_on_gpu), no swapchain of the app's
     // The last software frame: pixels, or a codec's picture as it came.
     std::vector<uint32_t> pixels;
     media::PicturePtr picture;
@@ -59,6 +61,9 @@ struct Display {
     bool open = false;           // main thread
     bool transparent_ui = false; // main thread: the UI has holes for layers
     bool overlay = false;        // main thread: the UI was shown above native layers
+    // Held while a layer gets, fills or loses its `video` window. Taken before
+    // `lock`, and never on the desktop's thread, which the holder waits for.
+    std::mutex showing;
     std::vector<uint32_t> next;  // main thread: the UI shown before, for the next one
 
     std::mutex lock;  // everything below
@@ -128,7 +133,7 @@ void picture_row(const media::Picture& p, int y, uint32_t* out) {
 // A layer's part of the display's row `y`; `line` is room for a row of its picture.
 void draw_layer(const Layer& layer, int y, uint32_t* target, const Rect& area, std::vector<uint32_t>& line) {
     const int w = layer.rect.width(), h = layer.rect.height();
-    if (!layer.visible || (layer.pixels.empty() && !layer.picture) || w <= 0 || h <= 0) return;
+    if (!layer.visible || (layer.picture ? !layer.picture->valid() : layer.pixels.empty()) || w <= 0 || h <= 0) return;
     const int left = std::max(area.left, layer.rect.left), right = std::min(area.right, layer.rect.right);
     if (y < layer.rect.top || y >= layer.rect.bottom || left >= right) return;
     const int row = static_cast<int>((y - layer.rect.top) * static_cast<int64_t>(layer.height) / h);
@@ -141,21 +146,21 @@ void draw_layer(const Layer& layer, int y, uint32_t* target, const Rect& area, s
         source = layer.pixels.data() + static_cast<size_t>(row) * layer.width;
     }
     if (w == layer.width) {
-        source -= layer.rect.left;
-        for (int x = left; x < right; ++x) target[x] = source[x] | 0xff000000u;
+        for (int x = left; x < right; ++x) target[x] = source[x - layer.rect.left] | 0xff000000u;
     } else {
         for (int x = left; x < right; ++x) target[x] = source[(x - layer.rect.left) * static_cast<int64_t>(layer.width) / w] | 0xff000000u;
     }
 }
 
-// The rows of `area` from `top` to `bottom`.
+// The rows of `area` from `top` to `bottom`. Without the UI, layers that have
+// a window are left out: they and the UI above them show themselves.
 void compose_rows(const Display& d, bool with_ui, uint32_t* out, const Rect& area, int top, int bottom) {
     std::vector<uint32_t> line;
     for (int y = top; y < bottom; ++y) {
         uint32_t* const row = out + static_cast<size_t>(y) * d.shown_width;
         std::fill(row + area.left, row + area.right, kBackground);
         for (const auto& [id, layer] : d.layers)
-            if (!layer.on_top) draw_layer(layer, y, row, area, line);
+            if (!layer.on_top && (with_ui || !layer.window)) draw_layer(layer, y, row, area, line);
         if (with_ui) {
             const uint32_t* const ui = d.shown.data() + static_cast<size_t>(y) * d.shown_width;
             for (int x = area.left; x < area.right; ++x) {
@@ -170,7 +175,7 @@ void compose_rows(const Display& d, bool with_ui, uint32_t* out, const Rect& are
             }
         }
         for (const auto& [id, layer] : d.layers)
-            if (layer.on_top) draw_layer(layer, y, row, area, line);
+            if (layer.on_top && (with_ui || !layer.window)) draw_layer(layer, y, row, area, line);
     }
 }
 
@@ -190,6 +195,107 @@ bool has_window_layer(const Display& d) {
     for (const auto& [id, layer] : d.layers)
         if (layer.visible && layer.window) return true;
     return false;
+}
+
+// Whether something the display draws itself is above a part of the layer: a
+// window of the layer's own would hide it.
+bool is_covered(const Display& d, uint64_t surface, const Layer& layer) {
+    return std::any_of(d.layers.begin(), d.layers.end(), [&](const auto& entry) {
+        const Layer& other = entry.second;
+        const Rect &a = layer.rect, &b = other.rect;
+        return entry.first != surface && other.visible && !other.window && (other.picture || !other.pixels.empty()) &&
+               std::pair(other.on_top, entry.first) > std::pair(layer.on_top, surface) && a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+    });
+}
+
+// --- decoded video on the GPU (d.lock not held) ---------------------------------------
+
+constexpr int kLargestPicture = 16384;  // of Direct3D 11
+
+// The layer shows `picture` from now on, which becomes the one before it: that
+// goes without the lock. d.lock held.
+void set_picture(Layer& layer, media::PicturePtr& picture) {
+    if (picture) {
+        layer.width = static_cast<int>(picture->crop_width);
+        layer.height = static_cast<int>(picture->crop_height);
+    }
+    layer.picture.swap(picture);
+    layer.pixels = {};
+    layer.spare = {};
+}
+
+// Gives a layer a picture the GPU has, or with null the one it has already in
+// its present place, and shows it in a window of its own. False: the display's
+// own picture is what shows the layer.
+bool show_on_gpu(Display& d, uint64_t surface, media::PicturePtr picture = nullptr) {
+    std::lock_guard<std::mutex> showing(d.showing);
+    const bool same = !picture;
+    Rect rect;
+    bool on_top, possible;
+    void* window;
+    {
+        std::lock_guard<std::mutex> held(d.lock);
+        const auto it = d.layers.find(surface);
+        if (it == d.layers.end()) return false;
+        Layer& layer = it->second;
+        if (same) picture = layer.picture;
+        if (!picture || !picture->gpu) return false;
+        const bool hidden = !layer.visible || layer.rect.width() <= 0 || layer.rect.height() <= 0;
+        if (hidden || (layer.window && !layer.video)) {
+            set_picture(layer, picture);
+            return false;
+        }
+        rect = layer.rect;
+        on_top = layer.on_top;
+        window = layer.window;
+        possible = desktop_shows_pictures() && rect.width() <= kLargestPicture && rect.height() <= kLargestPicture && !is_covered(d, surface, layer);
+    }
+    const bool opened = !window && possible && desktop_is_open();
+    if (opened) window = desktop_layer_open(rect);
+    const bool shown = window && possible && desktop_layer_show(window, *picture, rect.width(), rect.height());
+    const auto take = [&](media::PicturePtr picture, void* its_window) {
+        std::lock_guard<std::mutex> held(d.lock);
+        Layer& layer = d.layers[surface];
+        if (!same || layer.picture) set_picture(layer, picture);
+        layer.window = its_window;
+        layer.video = its_window != nullptr;
+    };
+    if (shown) {
+        take(picture, window);
+        if (!opened) return true;
+        desktop_update_overlay();  // the views, before the video covers them
+        desktop_layer_place(window, rect, true, on_top);
+        desktop_repaint();
+        if (desktop_shows_pictures()) return true;
+    }
+    // Not possible there: the pixels are needed after all.
+    take(media::picture_in_memory(std::move(picture)), nullptr);
+    if (window) desktop_layer_close(window);
+    return false;
+}
+
+// Takes the window away: the surface shows something else now. d.showing held.
+void end_video(Display& d, uint64_t surface) {
+    void* window = nullptr;
+    {
+        std::lock_guard<std::mutex> held(d.lock);
+        const auto it = d.layers.find(surface);
+        if (it == d.layers.end() || !it->second.video) return;
+        window = std::exchange(it->second.window, nullptr);
+        it->second.video = false;
+    }
+    if (window) desktop_layer_close(window);
+}
+
+// Shows videos again that a layer drawn by the display now covers.
+void check_videos(Display& d, uint64_t surface) {
+    std::vector<uint64_t> covered;
+    {
+        std::lock_guard<std::mutex> held(d.lock);
+        for (const auto& [id, layer] : d.layers)
+            if (id != surface && layer.video && is_covered(d, id, layer)) covered.push_back(id);
+    }
+    for (const uint64_t id : covered) show_on_gpu(d, id);
 }
 
 // --- the script (main thread) --------------------------------------------------------
@@ -468,11 +574,12 @@ void display_close() {
     Display& d = display();
     if (!d.open) return;
     d.open = false;
+    std::lock_guard<std::mutex> showing(d.showing);
     if (desktop_is_open()) desktop_close();  // the layers' windows with it
     {
         std::lock_guard<std::mutex> held(d.lock);
         if (d.options.kind == DisplayKind::kWindow)
-            for (auto& [id, layer] : d.layers) layer.window = nullptr;
+            for (auto& [id, layer] : d.layers) layer.window = nullptr, layer.video = false;
         d.shown.clear();
         d.composed = {};
     }
@@ -586,21 +693,26 @@ void surface_set_geometry(uint64_t surface, int x, int y, int width, int height,
     if (!surface || d.options.kind == DisplayKind::kNone) return;
     const Rect rect{x, y, x + width, y + height};
     void* window;
+    bool redraw;
     {
         std::lock_guard<std::mutex> held(d.lock);
         Layer& layer = d.layers[surface];
         if (layer.rect == rect && layer.visible == visible && layer.on_top == on_top) return;
+        redraw = layer.picture && (layer.rect.width() != width || layer.rect.height() != height || !layer.visible);
         layer.rect = rect;
         layer.visible = visible;
         layer.on_top = on_top;
         window = layer.window;
     }
     if (window) desktop_layer_place(window, rect, visible, on_top);
+    if (redraw) show_on_gpu(d, surface);
+    check_videos(d, surface);
     desktop_repaint();
 }
 
 void surface_release(uint64_t surface) {
     Display& d = display();
+    std::lock_guard<std::mutex> showing(d.showing);
     void* window = nullptr;
     {
         std::lock_guard<std::mutex> held(d.lock);
@@ -617,6 +729,8 @@ void surface_release(uint64_t surface) {
 void* surface_window(uint64_t surface, int width, int height) {
     Display& d = display();
     if (d.options.kind == DisplayKind::kNone) return host_window_for(surface, width, height);
+    std::lock_guard<std::mutex> showing(d.showing);
+    end_video(d, surface);
     Rect rect;
     bool visible, on_top;
     {
@@ -683,6 +797,7 @@ void surface_post(uint64_t surface, int width, int height, const std::function<v
     if (pixels.size() < count) return;
     display_frame_turn(surface);
     Rect rect;
+    bool visible, video;
     {
         std::lock_guard<std::mutex> held(d.lock);
         Layer& layer = d.layers[surface];
@@ -690,29 +805,48 @@ void surface_post(uint64_t surface, int width, int height, const std::function<v
         layer.height = height;
         layer.pixels.swap(pixels);
         layer.spare.swap(pixels);
+        video = layer.video || layer.picture;  // whose window may be opening
         layer.picture = nullptr;
-        if (!layer.visible) return;
+        visible = layer.visible;
         rect = layer.rect;
     }
+    if (video) {
+        std::lock_guard<std::mutex> showing(d.showing);
+        end_video(d, surface);
+    }
+    if (!visible) return;
+    check_videos(d, surface);
     desktop_repaint(&rect);
+}
+
+bool surface_shows_gpu_pictures(uint64_t surface) {
+    return display().options.kind == DisplayKind::kWindow && desktop_shows_pictures() && !surface_queue(surface);
 }
 
 void surface_show(uint64_t surface, media::PicturePtr picture) {
     Display& d = display();
-    if (!surface || !picture || !picture->valid() || d.options.kind == DisplayKind::kNone) return;
+    if (!surface || !picture || d.options.kind == DisplayKind::kNone) return;
+    if (!surface_shows_gpu_pictures(surface)) picture = media::picture_in_memory(std::move(picture));
+    if (!picture || !(picture->gpu || picture->valid())) return;
     display_frame_turn(surface);
+    const bool on_gpu = picture->gpu != nullptr;
     Rect rect;
+    bool visible, video;
     {
         std::lock_guard<std::mutex> held(d.lock);
         Layer& layer = d.layers[surface];
-        layer.width = static_cast<int>(picture->crop_width);
-        layer.height = static_cast<int>(picture->crop_height);
-        layer.picture.swap(picture);  // the last one goes without the lock
-        layer.pixels = {};
-        layer.spare = {};
-        if (!layer.visible) return;
+        if (!on_gpu) set_picture(layer, picture);
         rect = layer.rect;
+        visible = layer.visible;
+        video = !on_gpu && (layer.video || (picture && picture->gpu));  // the last one's window may be opening
     }
+    if (on_gpu && show_on_gpu(d, surface, std::move(picture))) return;
+    if (video) {
+        std::lock_guard<std::mutex> showing(d.showing);
+        end_video(d, surface);
+    }
+    if (!visible) return;
+    check_videos(d, surface);
     desktop_repaint(&rect);
 }
 
@@ -722,12 +856,16 @@ std::string display_screenshot(const std::wstring& path) {
     std::vector<uint32_t> pixels;
     int width, height;
     std::vector<std::pair<uint64_t, void*>> windows;
+    std::lock_guard<std::mutex> showing(d.showing);
     {
         std::lock_guard<std::mutex> held(d.lock);
         width = d.shown_width;
         height = d.shown_height;
-        for (const auto& [id, layer] : d.layers)
-            if (layer.visible && layer.window) windows.emplace_back(id, layer.window);
+        for (auto& [id, layer] : d.layers) {
+            if (!layer.visible) continue;
+            if (layer.window && !layer.video) windows.emplace_back(id, layer.window);
+            else if (layer.picture) layer.picture = media::picture_in_memory(layer.picture);
+        }
     }
     if (!windows.empty() && desktop_is_open()) {
         desktop_capture(nullptr, pixels, width, height);

@@ -69,6 +69,7 @@ public:
     explicit Codec(const Mime* mime) : mime_(mime) {}
     const char* mime() const { return mime_->mime; }
     void reuse_pictures() {}
+    void keep_on_gpu(bool) {}
     int64_t configure(const CodecConfig&, int64_t) { return kErrorUnsupported; }
     int64_t start() { return kErrorInvalidOperation; }
     void stop() {}

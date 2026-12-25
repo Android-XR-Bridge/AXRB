@@ -18,6 +18,15 @@
 
 namespace axrb::media {
 
+struct Picture;
+// Where a picture's pixels are when Picture::bytes does not have them.
+class PictureMemory {
+public:
+    virtual ~PictureMemory() = default;
+    // Fills `out.bytes`, which has its size.
+    virtual bool read(Picture& out) const = 0;
+};
+
 struct Picture {
     enum class Format { kNv12, kRgba, kBgra };
     Format format = Format::kNv12;
@@ -26,6 +35,7 @@ struct Picture {
     uint32_t crop_x = 0, crop_y = 0, crop_width = 0, crop_height = 0;
     // Tightly packed: NV12 rows are `width` bytes, RGBA rows 4 * width.
     std::vector<uint8_t> bytes;
+    std::shared_ptr<const PictureMemory> gpu;  // the pixels are there, and in `bytes` once somebody needed them
     int matrix = 0;            // 601, 709 or 2020; 0: by the size
     bool full_range = false;
     int64_t time_us = 0;       // the stream's
@@ -39,6 +49,14 @@ struct Picture {
     }
 };
 using PicturePtr = std::shared_ptr<const Picture>;
+
+// The picture with its pixels in `bytes`; null when they are lost.
+inline PicturePtr picture_in_memory(PicturePtr p) {
+    if (!p || !p->gpu || !p->bytes.empty()) return p;
+    auto copy = std::make_shared<Picture>(*p);
+    copy->bytes.resize(copy->stored_size());
+    return copy->gpu->read(*copy) ? copy : nullptr;
+}
 
 // Objects that are used again, with the memory they have, once nobody holds
 // them: new memory for each picture of a video costs more than filling it.

@@ -107,9 +107,11 @@ void surface_free(JNIEnv* env, jobject surface) {
 }
 
 void surface_present(uint64_t surface, media::PicturePtr picture) {
-    if (!surface || !picture || !picture->valid()) return;
-    if (const auto queue = surface_queue(surface)) return queue->push(std::move(picture));
-    surface_show(surface, std::move(picture));
+    if (!surface || !picture) return;
+    const auto queue = surface_queue(surface);
+    if (!queue) return surface_show(surface, std::move(picture));
+    picture = media::picture_in_memory(std::move(picture));
+    if (picture && picture->valid()) queue->push(std::move(picture));
 }
 
 }  // namespace axrb::hle

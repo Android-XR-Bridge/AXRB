@@ -91,7 +91,7 @@ target_compile_definitions(axrb-meta-extensions-test PRIVATE NOMINMAX)
 target_compile_options(axrb-meta-extensions-test PRIVATE /W3 /utf-8 /EHsc)
 add_test(NAME meta-extensions COMMAND axrb-meta-extensions-test)
 # The demuxer, the decoders and the picture conversion (src/media_engine.h, media_picture.h).
-add_executable(axrb-media-engine-test tests/media_engine.cpp)
+add_executable(axrb-media-engine-test tests/media_engine.cpp src/hle/video_layer_windows.cpp)
 target_compile_definitions(axrb-media-engine-test PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
 target_compile_options(axrb-media-engine-test PRIVATE /W3 /utf-8 /EHsc)
 target_link_libraries(axrb-media-engine-test PRIVATE ole32)
@@ -233,6 +233,7 @@ add_executable(axrb-direct
   src/profiler.cpp
   src/hle/angle_vulkan.cpp
   src/hle/display_windows.cpp
+  src/hle/video_layer_windows.cpp
   src/hle/question.cpp
   src/hle/native_entry.asm
   # The ART mode's.
