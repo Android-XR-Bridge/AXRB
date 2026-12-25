@@ -14,6 +14,8 @@
 #include <windows.h>
 #endif
 
+#include "arun/zip_reader.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -401,6 +403,7 @@ int tool(const std::vector<std::wstring>& given) {
     Arguments a;
     if (!parse(given, a)) return kUsage;
     if (a.words.empty()) return usage();
+    arun::pkg::UseFastZipReading(true);  // as the runtime it starts
     fs::path root = a.root;
     if (root.empty()) root = host::environment(L"AXRB_CONTAINERS");
     if (root.empty()) root = host::default_root();

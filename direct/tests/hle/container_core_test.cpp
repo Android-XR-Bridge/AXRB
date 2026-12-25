@@ -1,6 +1,7 @@
 // The declarative half of the container: which device, modules and display an
 // app gets (container_plan.h), the profiles and their properties, the store
-// of installed apps (container_store.h), and input scripts (input_script.h).
+// of installed apps (container_store.h), input scripts (input_script.h), and
+// what the APK reader (arun/zip_reader.h) makes of damaged archives.
 #include "hle/container_plan.h"
 #include "hle/container_store.h"
 #include "hle/input_script.h"
@@ -245,29 +246,49 @@ void scripts() {
     CHECK(key_code_for_virtual_key('A') == 29 && key_code_for_virtual_key(0x70) == 131 && key_code_for_virtual_key(0xff) == 0);
 }
 
+using Bytes = std::vector<std::uint8_t>;
+
+struct Entry {
+    std::string name;
+    int method;  // 0 stored, 8 deflated
+    Bytes data;
+    std::uint32_t crc32;
+    std::uint32_t declared_size;
+    std::string local_extra;  // in the local header only
+};
+
+Bytes archive(const std::vector<Entry>& entries) {
+    Bytes zip, directory;
+    const auto put = [](Bytes& out, std::uint64_t value, int bytes) {
+        for (int i = 0; i < bytes; ++i) out.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
+    };
+    const auto common = [&](Bytes& out, const Entry& e, std::size_t extra) {  // version, flags, method, time, CRC, sizes, name and extra lengths
+        put(out, 20, 2), put(out, 0, 2), put(out, e.method, 2), put(out, 0, 4), put(out, e.crc32, 4);
+        put(out, e.data.size(), 4), put(out, e.declared_size, 4), put(out, e.name.size(), 2), put(out, extra, 2);
+    };
+    for (const Entry& e : entries) {
+        const std::size_t offset = zip.size();
+        put(zip, 0x04034b50, 4), common(zip, e, e.local_extra.size());
+        zip.insert(zip.end(), e.name.begin(), e.name.end());
+        zip.insert(zip.end(), e.local_extra.begin(), e.local_extra.end());
+        zip.insert(zip.end(), e.data.begin(), e.data.end());
+        put(directory, 0x02014b50, 4), put(directory, 20, 2), common(directory, e, 0);
+        put(directory, 0, 2), put(directory, 0, 2), put(directory, 0, 2), put(directory, 0, 4), put(directory, offset, 4);
+        directory.insert(directory.end(), e.name.begin(), e.name.end());
+    }
+    const std::size_t at = zip.size();
+    zip.insert(zip.end(), directory.begin(), directory.end());
+    put(zip, 0x06054b50, 4), put(zip, 0, 4), put(zip, entries.size(), 2), put(zip, entries.size(), 2);
+    put(zip, directory.size(), 4), put(zip, at, 4), put(zip, 0, 2);
+    return zip;
+}
+
 // An archive of one deflated entry, "a": 1 MiB of zeros in 1033 bytes (1015:1).
-std::vector<std::uint8_t> zeros_archive(std::uint32_t declared_size) {
-    std::vector<std::uint8_t> data = {0xed, 0xc1, 0x31, 0x01, 0, 0, 0, 0xc2, 0xa0, 0xf5, 0x4f, 0x6d, 0x08, 0x5f, 0xa0};
+Bytes zeros_archive(std::uint32_t declared_size) {
+    Bytes data = {0xed, 0xc1, 0x31, 0x01, 0, 0, 0, 0xc2, 0xa0, 0xf5, 0x4f, 0x6d, 0x08, 0x5f, 0xa0};
     data.resize(data.size() + 1016);
     data.insert(data.end(), {0x3e, 0x03});
-
-    std::vector<std::uint8_t> zip;
-    const auto put = [&](std::uint64_t value, int bytes) {
-        for (int i = 0; i < bytes; ++i) zip.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
-    };
-    const auto common = [&] {  // version, flags, method, time, CRC, sizes, name and extra lengths
-        put(20, 2), put(0, 2), put(8, 2), put(0, 4), put(0xa738ea1c, 4);
-        put(data.size(), 4), put(declared_size, 4), put(1, 2), put(0, 2);
-    };
-    put(0x04034b50, 4), common(), put('a', 1);
-    zip.insert(zip.end(), data.begin(), data.end());
-    const std::size_t directory = zip.size();
-    put(0x02014b50, 4), put(20, 2), common();
-    put(0, 2), put(0, 2), put(0, 2), put(0, 4), put(0, 4), put('a', 1);
-    const std::size_t directory_size = zip.size() - directory;
-    put(0x06054b50, 4), put(0, 4), put(1, 2), put(1, 2);
-    put(directory_size, 4), put(directory, 4), put(0, 2);
-    return zip;
+    return archive({{"a", 8, data, 0xa738ea1c, declared_size, {}}});
 }
 
 // Games ship entries that are nearly all zeros. Only a ratio that DEFLATE cannot reach is refused.
@@ -286,6 +307,130 @@ void compression_ratios() {
     CHECK(!arun::pkg::ZipReader::FromBytes(zeros_archive(1 << 21), "false size").ok());
 }
 
+const std::string kPlain = "hello hello hello hello, reader";
+const Bytes kDeflated = {0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0xc8, 0x40, 0x27, 0x75, 0x14, 0x8a, 0x52, 0x13, 0x53, 0x52, 0x8b, 0x00};
+constexpr std::uint32_t kPlainCrc = 0x00d419a2;
+
+// What the only entry of an archive holds, or "refused".
+std::string content(const Entry& entry) {
+    const Bytes bytes = archive({entry});
+    const auto zip = arun::pkg::ZipReader::FromBytes(bytes, "one entry");
+    if (!zip.ok()) return "not opened";
+    const auto out = zip->Extract(zip->entries()[0]);
+    return out.ok() ? std::string(out->begin(), out->end()) : "refused";
+}
+
+void compressed_entries() {
+    const auto size = static_cast<std::uint32_t>(kPlain.size());
+    const Entry good{"a", 8, kDeflated, kPlainCrc, size, {}};
+    CHECK(content(good) == kPlain);
+    // The stream decides where it ends, the directory how much comes out of it.
+    Entry e = good;
+    e.data.insert(e.data.end(), {1, 2, 3});
+    CHECK(content(e) == kPlain);
+    for (std::size_t length = 0; length < kDeflated.size(); ++length) {
+        e.data.assign(kDeflated.begin(), kDeflated.begin() + length);
+        CHECK(content(e) == "refused");
+    }
+    e = good;
+    for (const std::uint32_t wrong : {0u, 1u, size - 1, size + 1, size * 20}) {
+        e.declared_size = wrong;
+        CHECK(content(e) == "refused");
+    }
+    e = good;
+    e.crc32 ^= 1;
+    CHECK(content(e) == "refused");
+    e = good;
+    e.data[0] = 0x07;  // a block of the reserved type
+    CHECK(content(e) == "refused");
+    CHECK(content({"far match", 8, {0x4b, 0x04, 0x42, 0x00}, 0, 4, {}}) == "refused");  // "a", then what is 2 bytes back
+
+    CHECK(content({"nothing", 8, {0x03, 0x00}, 0, 0, {}}).empty());
+    CHECK(content({"no stream", 8, {}, 0, 0, {}}) == "refused");
+    CHECK(content({"nothing", 0, {}, 0, 0, {}}).empty());
+    CHECK(content({"stored", 0, {'h', 'i'}, 0xd8932aac, 2, {}}) == "hi");
+    CHECK(content({"stored", 0, {'h', 'i'}, 0xd8932aac, 3, {}}) == "refused");
+}
+
+// With fast reading, opening an archive does not read the entries' local headers:
+// a damaged one is an error for whoever uses that entry, and for nobody else.
+// Without, it makes the whole archive unreadable.
+void damaged_local_headers(bool fast) {
+    const Entry hi{"hi", 0, {'h', 'i'}, 0xd8932aac, 2, "extra"};
+    const Entry text{"text", 8, kDeflated, kPlainCrc, static_cast<std::uint32_t>(kPlain.size()), {}};
+    const Bytes good = archive({text, hi});
+    const std::size_t second = 30 + 4 + kDeflated.size();  // hi's local header
+
+    const auto check = [&](const Bytes& bytes, bool readable) {
+        const auto zip = arun::pkg::ZipReader::FromBytes(bytes, "two entries");
+        if (!fast && !readable) {
+            CHECK(!zip.ok() && zip.status().code() == arun::ReasonCode::kPackageMalformed);
+            return;
+        }
+        CHECK(zip.ok() && zip->entries().size() == 2);
+        if (!zip.ok()) return;
+        const auto* first = zip->Find("text");
+        CHECK(first == &zip->entries()[0] && first->data_offset == 34 && zip->Extract(*first).ok());
+        const auto& entry = zip->entries()[1];
+        CHECK(zip->Find("hi") == (readable ? &entry : nullptr));
+        CHECK(entry.data_offset == (readable ? second + 30 + 2 + 5 : 0));
+        CHECK(zip->RawData(entry).ok() == readable && zip->Extract(entry).ok() == readable);
+    };
+    check(good, true);
+    Bytes bytes = good;
+    bytes[second] = 'X';  // the signature
+    check(bytes, false);
+    bytes = good;
+    bytes[second + 27] = 0xff;  // a name that leaves no room for the data
+    check(bytes, false);
+
+    // What the directory says of the data is checked when the archive is opened.
+    bytes = good;
+    bytes[bytes.size() - 22 - 48 + 23] = 0x7f;  // hi's compressed size
+    CHECK(!arun::pkg::ZipReader::FromBytes(bytes, "false size").ok());
+
+    // A reader stays as it was opened.
+    bytes = good;
+    bytes[second] = 'X';
+    const auto zip = arun::pkg::ZipReader::FromBytes(fast ? bytes : good, "either");
+    arun::pkg::UseFastZipReading(!fast);
+    CHECK(zip.ok() && (zip->Find("hi") == nullptr) == fast && zip->Extract(zip->entries()[1]).ok() == !fast);
+    arun::pkg::UseFastZipReading(fast);
+}
+
+void entry_names() {
+    std::vector<Entry> entries;
+    for (int i = 0; i < 1000; ++i) entries.push_back({"assets/" + std::to_string(i), 0, {}, 0, 0, {}});
+    for (int i = 0; i < 1000; i += 3) entries.push_back({"assets/" + std::to_string(i), 0, {'h', 'i'}, 0xd8932aac, 2, {}});
+    entries.push_back({"", 0, {}, 0, 0, {}});
+    const Bytes bytes = archive(entries);
+    const auto zip = arun::pkg::ZipReader::FromBytes(bytes, "names");
+    CHECK(zip.ok());
+    if (!zip.ok()) return;
+    // Of entries with one name, the first.
+    int wrong = 0;
+    for (int i = 0; i < 1000; ++i) wrong += zip->Find("assets/" + std::to_string(i)) != &zip->entries()[i];
+    CHECK(wrong == 0);
+    CHECK(zip->Find("") == &zip->entries().back());
+    CHECK(!zip->Find("assets/1000") && !zip->Find("assets") && !zip->Find("ASSETS/1"));
+    const auto none = archive({});
+    const auto empty = arun::pkg::ZipReader::FromBytes(none, "empty");
+    CHECK(empty.ok() && empty->entries().empty() && !empty->Find("a"));
+}
+
+// Both ways of reading: the one the HLE runtime chooses, and the default.
+void apk_reader() {
+    for (const bool fast : {false, true}) {
+        const int before = failures;
+        arun::pkg::UseFastZipReading(fast);
+        compression_ratios();
+        compressed_entries();
+        damaged_local_headers(fast);
+        entry_names();
+        if (failures != before) std::printf("... with fast reading %s\n", fast ? "on" : "off");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -298,7 +443,7 @@ int main() {
     records();
     store();
     scripts();
-    compression_ratios();
+    apk_reader();
     std::printf("container core: %d failure(s)\n", failures);
     return failures != 0;
 }
