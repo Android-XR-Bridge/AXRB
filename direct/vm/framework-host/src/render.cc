@@ -435,6 +435,13 @@ Graphics* Graphics::Get(std::string* error) {
     *error = init_error;
     return nullptr;
   }
+  if (parallel_images) {
+    // When the last thread that started COM ends, Windows unloads the image
+    // library, and the collector still frees bitmaps after that. So COM stays
+    // until the process exits, like the instance below.
+    CO_MTA_USAGE_COOKIE cookie;
+    (void)CoIncrementMTAUsage(&cookie);
+  }
   auto impl = std::make_unique<Impl>();
   D2D1_FACTORY_OPTIONS options{};
   HRESULT hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, __uuidof(ID2D1Factory), &options,

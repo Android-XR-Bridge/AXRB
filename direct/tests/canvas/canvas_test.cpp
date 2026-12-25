@@ -4,15 +4,18 @@
 // and rounding of others.
 //
 //   canvas_test [--basic] [--one-lock] [--out <directory>] [test name...]
+//   canvas_test --late-free
 //
 // --basic skips, and names, what the Linux renderer (render_linux.cc) leaves
 // out. --one-lock leaves Graphics::parallel_images off (render.cc). --out
-// writes a PNG of every canvas the tests drew into the directory.
+// writes a PNG of every canvas the tests drew into the directory. --late-free
+// is a test of its own, for a process without other users of the graphics.
 
 #include "render.h"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -1247,6 +1250,21 @@ static void test_busy_threads() {
     for (const std::atomic<int>& found : wrong) CHECK(found == 0);
 }
 
+// The collector frees bitmaps when every thread that drew is gone. On Windows
+// the system's image library must still be there then.
+static int late_free() {
+    std::vector<NativeBitmap*> bitmaps;
+    std::thread([&] {
+        std::string error;
+        g = Graphics::Get(&error);
+        for (int i = 0; g && i < 100; ++i) bitmaps.push_back(g->CreateBitmap(1024, 512, true, &error));
+    }).join();
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    for (NativeBitmap* b : bitmaps) g->Free(b);
+    std::printf("late free: %zu bitmaps\n", bitmaps.size());
+    return bitmaps.size() == 100 ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     static const struct {
         const char* name;
@@ -1292,6 +1310,7 @@ int main(int argc, char** argv) {
         const std::string argument = argv[i];
         if (argument == "--basic") basic = true;
         else if (argument == "--one-lock") Graphics::parallel_images = false;
+        else if (argument == "--late-free") return late_free();
         else if (argument == "--out" && i + 1 < argc) out_folder = argv[++i];
         else if (!argument.empty()) names.push_back(argument);
     }
