@@ -9,6 +9,8 @@
 #include "../sysroot.h"
 #include "../vfs.h"
 
+#include "render.h"
+
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -151,6 +153,7 @@ void warm_start_profile(const LaunchOptions& options, const std::wstring& data) 
 }  // namespace
 
 int launch(LaunchOptions& options) {
+    arun::fw::Graphics::parallel_images = true;
     std::wstring data = options.data.empty() ? data_root() : options.data;
     os::make_directories(data + L"\\hle-root");
     os::make_directories(data + L"\\data\\local\\tmp");

@@ -7,6 +7,7 @@
 #include <wincodec.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstring>
@@ -20,9 +21,10 @@ template <typename T>
 class Com {
  public:
   Com() = default;
-  Com(const Com& o) : p_(o.p_) {
+  explicit Com(T* p) : p_(p) {
     if (p_ != nullptr) p_->AddRef();
   }
+  Com(const Com& o) : Com(o.p_) {}
   Com(Com&& o) noexcept : p_(o.p_) { o.p_ = nullptr; }
   ~Com() { reset(); }
   Com& operator=(Com o) noexcept {
@@ -102,6 +104,7 @@ struct NativeBitmap {
 
 struct Graphics::Impl {
   std::mutex lock;
+  DecodeTurn::Slots decoders{DecodeTurn::Count()};
   Com<ID2D1Factory> d2d;
   Com<IDWriteFactory> dw;
   Com<IWICImagingFactory> wic;
@@ -113,6 +116,37 @@ struct Graphics::Impl {
 
   static const wchar_t* FamilyName(int family) {
     return family == 1 ? L"Georgia" : family == 2 ? L"Consolas" : L"Segoe UI";
+  }
+
+  // --- images without the lock (Graphics::parallel_images) -----------------------
+
+  // Held for as long as an image is made; not locked with parallel images.
+  std::unique_lock<std::mutex> HoldForImage() {
+    std::unique_lock<std::mutex> hold(lock, std::defer_lock);
+    if (!parallel_images) hold.lock();
+    return hold;
+  }
+
+  // Takes a finished bitmap into the live ones.
+  NativeBitmap* Keep(std::unique_ptr<NativeBitmap> b, const std::unique_lock<std::mutex>& hold) {
+    std::unique_lock<std::mutex> briefly(lock, std::defer_lock);
+    if (!hold.owns_lock()) briefly.lock();
+    live.insert(b.get());
+    return b.release();
+  }
+
+  // Whether `b` was freed before its turn came.
+  bool Gone(NativeBitmap* b) const { return parallel_images && live.count(b) == 0; }
+
+  // The pixels of `b` for an encoder or a scaler. Parallel images give the lock back.
+  Com<IWICBitmapSource> Read(NativeBitmap* b, std::unique_lock<std::mutex>* hold) {
+    if (!parallel_images) {
+      Flush(b);
+      return Com<IWICBitmapSource>(b->wic.get());
+    }
+    Com<IWICBitmapSource> pixels(new Source(*this, b));
+    hold->unlock();
+    return pixels;
   }
 
   // --- targets -----------------------------------------------------------------
@@ -148,6 +182,61 @@ struct Graphics::Impl {
       b->brush.reset();
     }
   }
+
+  // The pixels of a live bitmap as a source for WIC's encoders and scalers,
+  // which then work without `lock`: whatever they ask for is copied under it.
+  // They cannot have the IWICBitmap itself: it refuses to be read while
+  // Direct2D draws into it, and fails the drawing while it is read. If the
+  // bitmap is freed or resized meanwhile, the pixels it had stay readable.
+  class Source final : public IWICBitmapSource {
+   public:
+    // `impl.lock` is held.
+    Source(Impl& impl, NativeBitmap* b) : impl_(impl), bitmap_(b), wic_(b->wic) {}
+
+    HRESULT STDMETHODCALLTYPE CopyPixels(const WICRect* rect, UINT stride, UINT size, BYTE* out) override {
+      UINT width = 0, height = 0;
+      HRESULT hr = wic_->GetSize(&width, &height);
+      const WICRect all{0, 0, static_cast<INT>(width), static_cast<INT>(height)};
+      const WICRect& r = rect != nullptr ? *rect : all;
+      // An unscaled copy asks for everything at once: other threads may draw in between.
+      for (INT done = 0; SUCCEEDED(hr) && done < r.Height; done += kRows) {
+        const UINT offset = static_cast<UINT>(done) * stride;
+        if (offset >= size) return E_INVALIDARG;
+        const WICRect band{r.X, r.Y + done, r.Width, std::min(kRows, r.Height - done)};
+        std::lock_guard<std::mutex> hold(impl_.lock);
+        // Another bitmap may have got the address of a freed one, but not its pixels.
+        if (impl_.live.count(bitmap_) != 0 && bitmap_->wic.get() == wic_.get()) impl_.Flush(bitmap_);
+        hr = wic_->CopyPixels(&band, stride, size - offset, out + offset);
+      }
+      return hr;
+    }
+    HRESULT STDMETHODCALLTYPE GetSize(UINT* width, UINT* height) override { return wic_->GetSize(width, height); }
+    HRESULT STDMETHODCALLTYPE GetPixelFormat(WICPixelFormatGUID* format) override { return wic_->GetPixelFormat(format); }
+    HRESULT STDMETHODCALLTYPE GetResolution(double* x, double* y) override { return wic_->GetResolution(x, y); }
+    HRESULT STDMETHODCALLTYPE CopyPalette(IWICPalette* palette) override { return wic_->CopyPalette(palette); }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
+      if (out == nullptr) return E_POINTER;
+      *out = id == __uuidof(IUnknown) || id == __uuidof(IWICBitmapSource) ? this : nullptr;
+      if (*out == nullptr) return E_NOINTERFACE;
+      AddRef();
+      return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++references_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+      const ULONG left = --references_;
+      if (left == 0) delete this;
+      return left;
+    }
+
+   private:
+    static constexpr INT kRows = 64;
+
+    Impl& impl_;
+    NativeBitmap* const bitmap_;
+    const Com<IWICBitmap> wic_;
+    std::atomic<ULONG> references_{0};
+  };
 
   void DropUploadsFor(ID2D1RenderTarget* target) {
     for (NativeBitmap* other : live) {
@@ -378,7 +467,7 @@ NativeBitmap* Graphics::CreateBitmap(int width, int height, bool has_alpha, std:
     *error = std::format("bitmap size {}x{} out of range", width, height);
     return nullptr;
   }
-  std::lock_guard<std::mutex> hold(impl_->lock);
+  const std::unique_lock<std::mutex> hold = impl_->HoldForImage();
   auto b = std::make_unique<NativeBitmap>();
   HRESULT hr = impl_->wic->CreateBitmap(static_cast<UINT>(width), static_cast<UINT>(height),
                                         GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, b->wic.put());
@@ -389,9 +478,7 @@ NativeBitmap* Graphics::CreateBitmap(int width, int height, bool has_alpha, std:
   b->width = width;
   b->height = height;
   b->has_alpha = has_alpha;
-  NativeBitmap* raw = b.release();
-  impl_->live.insert(raw);
-  return raw;
+  return impl_->Keep(std::move(b), hold);
 }
 
 NativeBitmap* Graphics::Decode(std::span<const std::uint8_t> bytes, int scale_w, int scale_h, std::string* error) {
@@ -400,7 +487,7 @@ NativeBitmap* Graphics::Decode(std::span<const std::uint8_t> bytes, int scale_w,
     *error = "no image data";
     return nullptr;
   }
-  std::lock_guard<std::mutex> hold(impl_->lock);
+  const std::unique_lock<std::mutex> hold = impl_->HoldForImage();
   IWICImagingFactory* wic = impl_->wic.get();
   Com<IWICStream> stream;
   Com<IWICBitmapDecoder> decoder;
@@ -417,6 +504,7 @@ NativeBitmap* Graphics::Decode(std::span<const std::uint8_t> bytes, int scale_w,
     *error = FAILED(hr) ? Hr("image decoding", hr) : std::format("image size {}x{} out of range", w, h);
     return nullptr;
   }
+  const std::size_t pixels = static_cast<std::size_t>(w) * h;
   bool has_alpha = true;
   WICPixelFormatGUID format{};
   if (SUCCEEDED(frame->GetPixelFormat(&format))) {
@@ -452,7 +540,10 @@ NativeBitmap* Graphics::Decode(std::span<const std::uint8_t> bytes, int scale_w,
     h = static_cast<UINT>(scale_h);
   }
   auto b = std::make_unique<NativeBitmap>();
-  if (SUCCEEDED(hr)) hr = wic->CreateBitmapFromSource(source, WICBitmapCacheOnLoad, b->wic.put());
+  if (SUCCEEDED(hr)) {
+    const DecodeTurn turn(hold.owns_lock() ? nullptr : &impl_->decoders, pixels);
+    hr = wic->CreateBitmapFromSource(source, WICBitmapCacheOnLoad, b->wic.put());
+  }
   if (FAILED(hr)) {
     *error = Hr("image conversion", hr);
     return nullptr;
@@ -460,15 +551,13 @@ NativeBitmap* Graphics::Decode(std::span<const std::uint8_t> bytes, int scale_w,
   b->width = static_cast<int>(w);
   b->height = static_cast<int>(h);
   b->has_alpha = has_alpha;
-  NativeBitmap* raw = b.release();
-  impl_->live.insert(raw);
-  return raw;
+  return impl_->Keep(std::move(b), hold);
 }
 
 bool Graphics::DecodeBounds(std::span<const std::uint8_t> bytes, int* width, int* height) {
   EnsureCom();
   if (bytes.empty()) return false;
-  std::lock_guard<std::mutex> hold(impl_->lock);
+  const std::unique_lock<std::mutex> hold = impl_->HoldForImage();
   Com<IWICStream> stream;
   Com<IWICBitmapDecoder> decoder;
   Com<IWICBitmapFrameDecode> frame;
@@ -488,18 +577,26 @@ bool Graphics::DecodeBounds(std::span<const std::uint8_t> bytes, int* width, int
 NativeBitmap* Graphics::Copy(NativeBitmap* src, int x, int y, int w, int h, int dst_w, int dst_h, bool filter,
                              std::string* error) {
   EnsureCom();
+  std::unique_lock<std::mutex> hold(impl_->lock, std::defer_lock);
+  if (parallel_images) hold.lock();
+  if (impl_->Gone(src)) {
+    *error = "not a live bitmap";
+    return nullptr;
+  }
   if (x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > src->width || y + h > src->height || dst_w <= 0 || dst_h <= 0 ||
       dst_w > 16384 || dst_h > 16384) {
     *error = "bitmap region out of range";
     return nullptr;
   }
-  std::lock_guard<std::mutex> hold(impl_->lock);
-  impl_->Flush(src);
+  if (!hold.owns_lock()) hold.lock();
+  auto b = std::make_unique<NativeBitmap>();
+  b->has_alpha = src->has_alpha;
+  const Com<IWICBitmapSource> pixels = impl_->Read(src, &hold);
   IWICImagingFactory* wic = impl_->wic.get();
   Com<IWICBitmapClipper> clipper;
   HRESULT hr = wic->CreateBitmapClipper(clipper.put());
   const WICRect rect{x, y, w, h};
-  if (SUCCEEDED(hr)) hr = clipper->Initialize(src->wic.get(), &rect);
+  if (SUCCEEDED(hr)) hr = clipper->Initialize(pixels.get(), &rect);
   IWICBitmapSource* source = clipper.get();
   Com<IWICBitmapScaler> scaler;
   if (SUCCEEDED(hr) && (dst_w != w || dst_h != h)) {
@@ -510,7 +607,6 @@ NativeBitmap* Graphics::Copy(NativeBitmap* src, int x, int y, int w, int h, int 
     }
     source = scaler.get();
   }
-  auto b = std::make_unique<NativeBitmap>();
   if (SUCCEEDED(hr)) hr = wic->CreateBitmapFromSource(source, WICBitmapCacheOnLoad, b->wic.put());
   if (FAILED(hr)) {
     *error = Hr("bitmap copy", hr);
@@ -518,17 +614,15 @@ NativeBitmap* Graphics::Copy(NativeBitmap* src, int x, int y, int w, int h, int 
   }
   b->width = dst_w;
   b->height = dst_h;
-  b->has_alpha = src->has_alpha;
-  NativeBitmap* raw = b.release();
-  impl_->live.insert(raw);
-  return raw;
+  return impl_->Keep(std::move(b), hold);
 }
 
 void Graphics::Free(NativeBitmap* b) {
-  std::lock_guard<std::mutex> hold(impl_->lock);
+  std::unique_lock<std::mutex> hold(impl_->lock);
   if (impl_->live.erase(b) == 0) return;
   if (b->drawing) impl_->Flush(b);
   if (b->target) impl_->DropUploadsFor(b->target.get());
+  if (parallel_images) hold.unlock();  // the memory of a large one takes a while
   delete b;
 }
 
@@ -723,8 +817,13 @@ bool Graphics::StorePixels(NativeBitmap* b, const std::uint32_t* in, int stride)
 
 std::vector<std::uint8_t> Graphics::Encode(NativeBitmap* b, int format, int quality, std::string* error) {
   EnsureCom();
-  std::lock_guard<std::mutex> hold(impl_->lock);
-  impl_->Flush(b);
+  std::unique_lock<std::mutex> hold(impl_->lock);
+  if (impl_->Gone(b)) {
+    *error = "not a live bitmap";
+    return {};
+  }
+  const UINT width = static_cast<UINT>(b->width), height = static_cast<UINT>(b->height);
+  const Com<IWICBitmapSource> pixels = impl_->Read(b, &hold);
   IWICImagingFactory* wic = impl_->wic.get();
   Com<IStream> stream;
   Com<IWICBitmapEncoder> encoder;
@@ -746,12 +845,12 @@ std::vector<std::uint8_t> Graphics::Encode(NativeBitmap* b, int format, int qual
     props->Write(1, &option, &v);
   }
   if (SUCCEEDED(hr)) hr = frame->Initialize(props.get());
-  if (SUCCEEDED(hr)) hr = frame->SetSize(static_cast<UINT>(b->width), static_cast<UINT>(b->height));
+  if (SUCCEEDED(hr)) hr = frame->SetSize(width, height);
   WICPixelFormatGUID pf = jpeg ? GUID_WICPixelFormat24bppBGR : GUID_WICPixelFormat32bppBGRA;
   if (SUCCEEDED(hr)) hr = frame->SetPixelFormat(&pf);
   if (SUCCEEDED(hr)) hr = wic->CreateFormatConverter(converter.put());
   if (SUCCEEDED(hr)) {
-    hr = converter->Initialize(b->wic.get(), pf, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom);
+    hr = converter->Initialize(pixels.get(), pf, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom);
   }
   if (SUCCEEDED(hr)) hr = frame->WriteSource(converter.get(), nullptr);
   if (SUCCEEDED(hr)) hr = frame->Commit();

@@ -349,7 +349,9 @@ struct NativeBitmap {
   bool has_alpha = true;
   bool pinned = false;
   std::uint64_t generation = 1;
-  std::unique_ptr<std::uint32_t[]> pixels;  // premultiplied, rows top-down without gaps
+  // Premultiplied, rows top-down without gaps. Copy and Encode hold them while
+  // they read them without the lock.
+  std::shared_ptr<std::uint32_t[]> pixels;
   Ref<CGContextRef> context;                // draws into `pixels`; made by the first draw
 
   std::uint32_t* Row(int y) const { return pixels.get() + static_cast<std::size_t>(y) * static_cast<std::size_t>(width); }
@@ -358,6 +360,7 @@ struct NativeBitmap {
 
 struct Graphics::Impl {
   std::mutex lock;
+  DecodeTurn::Slots decoders{DecodeTurn::Count()};
   Ref<CGColorSpaceRef> space;
   std::unordered_set<NativeBitmap*> live;
   std::map<std::tuple<int, int, int, int>, Ref<CTFontRef>> fonts;
@@ -373,6 +376,7 @@ struct Graphics::Impl {
   }
 
   NativeBitmap* Keep(std::unique_ptr<NativeBitmap> b) {
+    std::lock_guard<std::mutex> hold(lock);
     live.insert(b.get());
     return b.release();
   }
@@ -747,7 +751,6 @@ NativeBitmap* Graphics::CreateBitmap(int width, int height, bool has_alpha, std:
     *error = "bitmap size " + std::to_string(width) + "x" + std::to_string(height) + " out of range";
     return nullptr;
   }
-  std::lock_guard<std::mutex> hold(impl_->lock);
   std::unique_ptr<NativeBitmap> b = Impl::New(width, height);
   if (!b) {
     *error = "no memory for the bitmap";
@@ -762,7 +765,6 @@ NativeBitmap* Graphics::Decode(std::span<const std::uint8_t> bytes, int scale_w,
     *error = "no image data";
     return nullptr;
   }
-  std::lock_guard<std::mutex> hold(impl_->lock);
   @autoreleasepool {
     const Ref<CGImageSourceRef> source = Impl::Open(bytes);
     const Ref<CGImageRef> image(source ? CGImageSourceCreateImageAtIndex(source.get(), 0, nullptr) : nullptr);
@@ -779,6 +781,7 @@ NativeBitmap* Graphics::Decode(std::span<const std::uint8_t> bytes, int scale_w,
       *error = "scaled image too large";
       return nullptr;
     }
+    const DecodeTurn turn(&impl_->decoders, w * h);
     std::unique_ptr<NativeBitmap> b = Impl::New(static_cast<int>(w), static_cast<int>(h));
     if (!b || !impl_->Unpack(image.get(), b.get())) {
       *error = "image conversion failed";
@@ -800,7 +803,6 @@ NativeBitmap* Graphics::Decode(std::span<const std::uint8_t> bytes, int scale_w,
 
 bool Graphics::DecodeBounds(std::span<const std::uint8_t> bytes, int* width, int* height) {
   if (bytes.empty()) return false;
-  std::lock_guard<std::mutex> hold(impl_->lock);
   @autoreleasepool {
     const Ref<CGImageSourceRef> source = Impl::Open(bytes);
     if (!source) return false;
@@ -822,29 +824,45 @@ bool Graphics::DecodeBounds(std::span<const std::uint8_t> bytes, int* width, int
 
 NativeBitmap* Graphics::Copy(NativeBitmap* src, int x, int y, int w, int h, int dst_w, int dst_h, bool filter,
                              std::string* error) {
-  std::lock_guard<std::mutex> hold(impl_->lock);
-  if (x < 0 || y < 0 || w <= 0 || h <= 0 || x > src->width - w || y > src->height - h || dst_w <= 0 || dst_h <= 0 ||
-      dst_w > kMaxSize || dst_h > kMaxSize) {
-    *error = "bitmap region out of range";
-    return nullptr;
+  std::shared_ptr<std::uint32_t[]> pixels;
+  std::size_t stride;
+  bool has_alpha;
+  {
+    std::lock_guard<std::mutex> hold(impl_->lock);
+    if (impl_->live.count(src) == 0) {
+      *error = "not a live bitmap";
+      return nullptr;
+    }
+    if (x < 0 || y < 0 || w <= 0 || h <= 0 || x > src->width - w || y > src->height - h || dst_w <= 0 || dst_h <= 0 ||
+        dst_w > kMaxSize || dst_h > kMaxSize) {
+      *error = "bitmap region out of range";
+      return nullptr;
+    }
+    pixels = src->pixels;
+    stride = static_cast<std::size_t>(src->width);
+    has_alpha = src->has_alpha;
   }
+  const std::uint32_t* first = pixels.get() + static_cast<std::size_t>(y) * stride + x;
   std::unique_ptr<NativeBitmap> b = Impl::New(dst_w, dst_h);
   if (!b) {
     *error = "no memory for the bitmap";
     return nullptr;
   }
   if (dst_w == w && dst_h == h) {
-    for (int row = 0; row < h; ++row) std::copy_n(src->Row(y + row) + x, w, b->Row(row));
+    for (int row = 0; row < h; ++row) std::copy_n(first + static_cast<std::size_t>(row) * stride, w, b->Row(row));
   } else {
-    ScalePixels(src->Row(y) + x, static_cast<std::size_t>(src->width), w, h, b->pixels.get(), dst_w, dst_h, filter);
+    ScalePixels(first, stride, w, h, b->pixels.get(), dst_w, dst_h, filter);
   }
-  b->has_alpha = src->has_alpha;
+  b->has_alpha = has_alpha;
   return impl_->Keep(std::move(b));
 }
 
 void Graphics::Free(NativeBitmap* b) {
-  std::lock_guard<std::mutex> hold(impl_->lock);
-  if (impl_->live.erase(b) != 0) delete b;
+  {
+    std::lock_guard<std::mutex> hold(impl_->lock);
+    if (impl_->live.erase(b) == 0) return;
+  }
+  delete b;
 }
 
 NativeBitmap* Graphics::Validate(std::int64_t handle) {
@@ -968,15 +986,25 @@ bool Graphics::StorePixels(NativeBitmap* b, const std::uint32_t* in, int stride)
 }
 
 std::vector<std::uint8_t> Graphics::Encode(NativeBitmap* b, int format, int quality, std::string* error) {
-  std::lock_guard<std::mutex> hold(impl_->lock);
+  std::shared_ptr<std::uint32_t[]> stored;
+  std::size_t width, height;
+  {
+    std::lock_guard<std::mutex> hold(impl_->lock);
+    if (impl_->live.count(b) == 0) {
+      *error = "not a live bitmap";
+      return {};
+    }
+    stored = b->pixels;
+    width = static_cast<std::size_t>(b->width);
+    height = static_cast<std::size_t>(b->height);
+  }
   const bool jpeg = format == 0;
   // Not premultiplied: a JPEG keeps the colours and loses the alpha.
-  std::vector<std::uint32_t> pixels(b->Count());
-  std::transform(b->pixels.get(), b->pixels.get() + b->Count(), pixels.begin(), Unpremultiply);
+  std::vector<std::uint32_t> pixels(width * height);
+  std::transform(stored.get(), stored.get() + pixels.size(), pixels.begin(), Unpremultiply);
   @autoreleasepool {
     const Ref<CGDataProviderRef> provider(CGDataProviderCreateWithData(nullptr, pixels.data(), pixels.size() * 4, nullptr));
-    const Ref<CGImageRef> image(CGImageCreate(static_cast<std::size_t>(b->width), static_cast<std::size_t>(b->height), 8, 32,
-                                              static_cast<std::size_t>(b->width) * 4, impl_->space.get(),
+    const Ref<CGImageRef> image(CGImageCreate(width, height, 8, 32, width * 4, impl_->space.get(),
                                               jpeg ? kNoAlpha : kStraight, provider.get(), nullptr, false,
                                               kCGRenderingIntentDefault));
     const double share = std::clamp(quality, 0, 100) / 100.0;

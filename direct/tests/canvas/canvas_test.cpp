@@ -3,18 +3,21 @@
 // implementation (render.cc); the tolerances leave room for the antialiasing
 // and rounding of others.
 //
-//   canvas_test [--basic] [--out <directory>] [test name...]
+//   canvas_test [--basic] [--one-lock] [--out <directory>] [test name...]
 //
 // --basic skips, and names, what the Linux renderer (render_linux.cc) leaves
-// out. --out writes a PNG of every canvas the tests drew into the directory.
+// out. --one-lock leaves Graphics::parallel_images off (render.cc). --out
+// writes a PNG of every canvas the tests drew into the directory.
 
 #include "render.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <numbers>
 #include <string>
@@ -1139,6 +1142,111 @@ static void test_threads() {
     for (int count : wrong) CHECK(count == 0);
 }
 
+// Pictures are loaded, saved and copied while others are drawn into, resized
+// and freed: no draw call is lost, no picture shows what was never there.
+static void test_busy_threads() {
+    std::string error;
+    Canvas photo(1200, 900, 0, false);  // large enough to wait for its turn
+    std::vector<uint32_t> pixels(1200 * 900);
+    for (uint32_t i = 0; i < pixels.size(); ++i) pixels[i] = kBlack | i * 2654435761u >> 28 | i / 1200 / 4 << 8 | i % 1200 / 5 << 16;
+    photo.set(pixels);
+    std::vector<Bytes> files = {g->Encode(photo.b, 1, 100, &error), g->Encode(photo.b, 0, 90, &error)};
+    if (files[1].empty()) files.pop_back();  // JPEG, where it is known
+    CHECK(decoded(files[0]) == pixels);
+    files.emplace_back(files[0].begin(), files[0].begin() + static_cast<std::ptrdiff_t>(files[0].size() / 2));  // cut off
+    std::vector<std::vector<uint32_t>> whole, quarter;
+    for (const Bytes& file : files) whole.push_back(decoded(file)), quarter.push_back(decoded(file, nullptr, 300, 225));
+
+    constexpr int kWidth = 240, kHeight = 160, kHalf = kHeight / 2;
+    Canvas shared(kWidth, kHeight, kRed);
+    std::atomic<NativeBitmap*> doomed{nullptr};
+    std::atomic<bool> stop{false};
+    std::atomic<int> wrong[8] = {};
+    auto only = [](const std::vector<uint32_t>& all, uint32_t a, uint32_t b) {
+        return std::all_of(all.begin(), all.end(), [&](uint32_t p) { return p == a || p == b; });
+    };
+    auto taken = [](NativeBitmap* b) {
+        std::vector<uint32_t> all;
+        g->CopyPixels(b, &all);
+        g->Free(b);
+        return all;
+    };
+    const std::function<void(int)> loops[8] = {
+        [&](int i) {  // loads
+            const size_t file = static_cast<size_t>(i) % files.size();
+            if (decoded(files[file]) != whole[file]) ++wrong[0];
+        },
+        [&](int i) {  // loads thumbnails
+            const size_t file = static_cast<size_t>(i) % files.size();
+            if (decoded(files[file], nullptr, 300, 225) != quarter[file]) ++wrong[1];
+        },
+        [&](int i) {  // saves what is drawn into
+            std::string e;
+            const Bytes png = g->Encode(shared.b, 1, 100, &e);
+            const std::vector<uint32_t> saved = decoded(png);
+            if (saved.size() != kWidth * kHeight || !only(saved, kRed, kGreen)) ++wrong[2];
+            if (i % 8 == 0 && decoded(g->Encode(photo.b, 1, 100, &e)) != pixels) ++wrong[2];
+        },
+        [&](int i) {  // copies it, sometimes scaled
+            std::string e;
+            const int part = i % 3 == 0 ? 2 : 1;
+            NativeBitmap* b = g->Copy(shared.b, 0, 0, kWidth, kHeight, kWidth / part, kHeight / part, false, &e);
+            if (!b || !only(taken(b), kRed, kGreen)) ++wrong[3];
+        },
+        [&](int i) {  // draws into the upper half
+            DrawState s;
+            s.clip[2] = kWidth;
+            s.clip[3] = kHalf;
+            const uint32_t color = i % 2 ? kRed : kGreen;
+            g->DrawRect(shared.b, s, 0, 0, kWidth, kHalf, 0, 0, paint(color));
+            Canvas other(kWidth, kHalf);
+            other.bitmap(shared, {0, 0, kWidth, kHalf}, {0, 0, kWidth, kHalf});
+            if (shared.at(i % kWidth, i % kHalf) != color || other.at(i % kWidth, i % kHalf) != color) ++wrong[4];
+        },
+        [&](int i) {  // writes the lower half
+            const std::vector<uint32_t> half(kWidth * kHalf, i % 2 ? kRed : kGreen);
+            std::vector<uint32_t> back(half.size());
+            if (!g->SetPixels(shared.b, 0, kHalf, kWidth, kHalf, half.data(), kWidth) ||
+                !g->GetPixels(shared.b, 0, kHalf, kWidth, kHalf, back.data(), kWidth) || back != half)
+                ++wrong[5];
+        },
+        [&](int i) {  // resizes and frees what the last one reads
+            std::string e;
+            NativeBitmap* b = g->CreateBitmap(331, 97, true, &e);
+            g->EraseColor(b, kBlue);
+            doomed = b;
+            std::this_thread::yield();
+            if (i % 2 && !g->Resize(b, 97, 331, kBlue, &e)) ++wrong[6];
+            g->Free(b);
+        },
+        [&](int i) {
+            NativeBitmap* b = doomed;
+            if (!b) return;
+            std::string e;
+            // What got its address since is of another size, or not filled yet.
+            const std::vector<uint32_t> read = i % 2 ? decoded(g->Encode(b, 1, 100, &e)) : std::vector<uint32_t>();
+            NativeBitmap* copy = g->Copy(b, 0, 0, 97, 97, 97, 97, false, &e);
+            if (read.size() == 331 * 97 && !only(read, kBlue, 0)) ++wrong[7];
+            if (copy && g->Width(copy) != 97) ++wrong[7];
+            if (copy) g->Free(copy);
+        },
+    };
+    std::vector<std::thread> threads;
+    // With one lock, nobody may free a bitmap that another thread is about to use.
+    const int count = g->parallel_images ? 8 : 6;
+    for (int t = 0; t < count; ++t) {
+        threads.emplace_back([&, t] {
+            // 0 to 3 count, the others go on until those are done.
+            for (int i = 0; t < 4 ? i < 40 : !stop; ++i) loops[t](i);
+        });
+    }
+    for (size_t t = 0; t < threads.size(); ++t) {
+        if (t == 4) stop = true;
+        threads[t].join();
+    }
+    for (const std::atomic<int>& found : wrong) CHECK(found == 0);
+}
+
 int main(int argc, char** argv) {
     static const struct {
         const char* name;
@@ -1175,12 +1283,15 @@ int main(int argc, char** argv) {
         {"text-ink", test_text_ink, true},
         {"text-shapes", test_text_shapes, false},
         {"threads", test_threads, true},
+        {"busy-threads", test_busy_threads, true},
     };
     bool basic = false;
+    Graphics::parallel_images = true;
     std::vector<std::string> names;
     for (int i = 1; i < argc; ++i) {
         const std::string argument = argv[i];
         if (argument == "--basic") basic = true;
+        else if (argument == "--one-lock") Graphics::parallel_images = false;
         else if (argument == "--out" && i + 1 < argc) out_folder = argv[++i];
         else if (!argument.empty()) names.push_back(argument);
     }

@@ -11,18 +11,24 @@
 //
 // Ownership: Graphics owns every NativeBitmap until Free. Bitmaps owned by a
 //   Java object are freed by the collector (Heap::RegisterNativeAllocation).
-// Thread affinity: thread-safe; one lock serialises all drawing.
+// Thread affinity: thread-safe; one lock serialises all drawing, and all work
+//   on images too unless Graphics::parallel_images is set.
 // Error propagation: false/nullptr plus an error string.
 #pragma once
 
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <semaphore>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <unordered_set>
 #include <vector>
@@ -71,8 +77,37 @@ struct FontMetrics {
   float top, ascent, descent, bottom, leading;
 };
 
+// Held while an image is decoded. Large ones take turns, half as many at once
+// as there are processors: the others are left to the user interface, and
+// many threads together do not need the memory of all their images at once.
+// Small ones, such as icons, never wait.
+class DecodeTurn {
+ public:
+  using Slots = std::counting_semaphore<>;
+  static std::ptrdiff_t Count() { return std::max(1u, std::thread::hardware_concurrency() / 2); }
+
+  DecodeTurn(Slots* slots, std::size_t pixels) : slots_(pixels > (1u << 20) ? slots : nullptr) {
+    if (slots_ != nullptr) slots_->acquire();
+  }
+  DecodeTurn(const DecodeTurn&) = delete;
+  ~DecodeTurn() {
+    if (slots_ != nullptr) slots_->release();
+  }
+
+ private:
+  Slots* const slots_;
+};
+
 class Graphics {
  public:
+  // Images are decoded, encoded and copied without the lock, so that a thread
+  // that loads or saves pictures does not stop the user interface. What a copy
+  // or an image file shows of a bitmap that is drawn into meanwhile may be a
+  // mix; one that was freed meanwhile is an error. The HLE runtime sets this
+  // before it draws anything. render_macos.mm and render_linux.cc, which no
+  // other runtime uses, always work that way.
+  static inline std::atomic<bool> parallel_images{false};
+
   // The process's graphics; nullptr (with `error`) if the system's are unavailable.
   static Graphics* Get(std::string* error);
 
