@@ -510,6 +510,86 @@ void glEGLImageTargetTexStorageEXT_(unsigned target, Handle image, const int* at
     gles_buffer_image_used(image);
     if (glEGLImageTargetTexStorageEXT) glEGLImageTargetTexStorageEXT(target, image, attributes);
 }
+
+// ETC2 and EAC blocks in a pixel buffer object, while the GPU transcodes them
+// (angle_etc2_on_gpu): ANGLE would leave them there for its command buffer to
+// copy, which may also have what writes them. So they are read here, as ANGLE
+// does to decode them.
+template <typename Upload>
+void with_blocks(unsigned format, int size, const void* data, const Upload& upload) {
+    EGL(glGetString, const char*, unsigned);
+    EGL(glGetError, unsigned, void);
+    EGL(glGetIntegerv, void, unsigned, int*);
+    EGL(glGetBufferParameteriv, void, unsigned, unsigned, int*);
+    EGL(glGetBufferParameteri64v, void, unsigned, unsigned, int64_t*);
+    EGL(glGenBuffers, void, int, int*);
+    EGL(glDeleteBuffers, void, int, const int*);
+    EGL(glBindBuffer, void, unsigned, int);
+    EGL(glBufferData, void, unsigned, int64_t, const void*, unsigned);
+    EGL(glCopyBufferSubData, void, unsigned, unsigned, int64_t, int64_t, int64_t);
+    EGL(glMapBufferRange, void*, unsigned, int64_t, int64_t, unsigned);
+    EGL(glUnmapBuffer, uint8_t, unsigned);
+    constexpr unsigned kUnpack = 0x88EC, kUnpackBinding = 0x88EF, kSize = 0x8764, kMapped = 0x88BC, kRead = 1;
+    const bool etc = format == 0x8D64 || (format >= 0x9270 && format <= 0x9279);
+    int buffer = 0;
+    if (etc && size > 0 && angle_etc2_on_gpu()) {
+        const char* version = glGetString(0x1F02);  // "OpenGL ES 3.1.0 (...", or "OpenGL ES-CM 1.1..."
+        if (version && std::strncmp(version, "OpenGL ES ", 10) == 0 && version[10] >= '3') glGetIntegerv(kUnpackBinding, &buffer);
+    }
+    if (!buffer) return upload(data);
+    int64_t bytes = 0;
+    int mapped = 0;
+    glGetBufferParameteri64v(kUnpack, kSize, &bytes);
+    glGetBufferParameteriv(kUnpack, kMapped, &mapped);
+    const auto offset = reinterpret_cast<int64_t>(data);
+    if (mapped || offset < 0 || offset > bytes - size) return upload(data);  // for its errors
+    if (const void* blocks = glMapBufferRange(kUnpack, offset, size, kRead)) {
+        glBindBuffer(kUnpack, 0);
+        upload(blocks);
+        glBindBuffer(kUnpack, buffer);
+        glUnmapBuffer(kUnpack);
+        return;
+    }
+    // One of glBufferStorageEXT that may not be read (GL_INVALID_OPERATION): by way of one that may.
+    while (glGetError()) {}
+    int copy = 0;
+    glGenBuffers(1, &copy);
+    glBindBuffer(kUnpack, copy);
+    glBufferData(kUnpack, size, nullptr, 0x88E1);  // GL_STREAM_READ
+    constexpr unsigned kSource = 0x8F36;           // GL_COPY_READ_BUFFER, and its binding
+    int source = 0;
+    glGetIntegerv(kSource, &source);
+    glBindBuffer(kSource, buffer);
+    glCopyBufferSubData(kSource, kUnpack, offset, 0, size);
+    glBindBuffer(kSource, source);
+    if (const void* blocks = glMapBufferRange(kUnpack, 0, size, kRead)) {
+        glBindBuffer(kUnpack, 0);
+        upload(blocks);
+    }
+    glBindBuffer(kUnpack, buffer);
+    glDeleteBuffers(1, &copy);
+}
+void glCompressedTexImage2D_(unsigned target, int level, unsigned format, int width, int height, int border, int size, const void* data) {
+    EGL(glCompressedTexImage2D, void, unsigned, int, unsigned, int, int, int, int, const void*);
+    if (!glCompressedTexImage2D) return;
+    with_blocks(format, size, data, [&](const void* p) { glCompressedTexImage2D(target, level, format, width, height, border, size, p); });
+}
+void glCompressedTexSubImage2D_(unsigned target, int level, int x, int y, int width, int height, unsigned format, int size, const void* data) {
+    EGL(glCompressedTexSubImage2D, void, unsigned, int, int, int, int, int, unsigned, int, const void*);
+    if (!glCompressedTexSubImage2D) return;
+    with_blocks(format, size, data, [&](const void* p) { glCompressedTexSubImage2D(target, level, x, y, width, height, format, size, p); });
+}
+void glCompressedTexImage3D_(unsigned target, int level, unsigned format, int width, int height, int depth, int border, int size, const void* data) {
+    EGL(glCompressedTexImage3D, void, unsigned, int, unsigned, int, int, int, int, int, const void*);
+    if (!glCompressedTexImage3D) return;
+    with_blocks(format, size, data, [&](const void* p) { glCompressedTexImage3D(target, level, format, width, height, depth, border, size, p); });
+}
+void glCompressedTexSubImage3D_(unsigned target, int level, int x, int y, int z, int width, int height, int depth, unsigned format, int size, const void* data) {
+    EGL(glCompressedTexSubImage3D, void, unsigned, int, int, int, int, int, int, int, unsigned, int, const void*);
+    if (!glCompressedTexSubImage3D) return;
+    with_blocks(format, size, data, [&](const void* p) { glCompressedTexSubImage3D(target, level, x, y, z, width, height, depth, format, size, p); });
+}
+
 void eglSetBlobCacheFuncsANDROID_(Handle, uint64_t, uint64_t) {}
 // The host cannot call guest code from its own threads.
 void glDebugMessageCallback_(uint64_t, uint64_t) {}
@@ -580,6 +660,10 @@ const Own kOwn[] = {
     own<&glDebugMessageCallback_>("glDebugMessageCallbackKHR"),
     own<&glEGLImageTargetTexture2DOES_>("glEGLImageTargetTexture2DOES"),
     own<&glEGLImageTargetTexStorageEXT_>("glEGLImageTargetTexStorageEXT"),
+    own<&glCompressedTexImage2D_>("glCompressedTexImage2D"),
+    own<&glCompressedTexSubImage2D_>("glCompressedTexSubImage2D"),
+    own<&glCompressedTexImage3D_>("glCompressedTexImage3D"),
+    own<&glCompressedTexSubImage3D_>("glCompressedTexSubImage3D"),
 #if AXRB_GLES_EXTERNAL_AS_2D
     own<&glBindTexture_>("glBindTexture"),
     own<&glTexParameteri_>("glTexParameteri"),
@@ -613,7 +697,7 @@ const Own kOwn[] = {
     own<&eglDebugMessageControlKHR_>("eglDebugMessageControlKHR"),
     own<&eglGetProcAddress_>("eglGetProcAddress"),
 };
-constexpr size_t kGlesOwn = AXRB_GLES_EXTERNAL_AS_2D ? 8 : 4;
+constexpr size_t kGlesOwn = AXRB_GLES_EXTERNAL_AS_2D ? 12 : 8;
 
 void* own_function(size_t index) {
     static const std::vector<void*> own = [] {

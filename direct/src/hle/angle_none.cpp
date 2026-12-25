@@ -7,6 +7,7 @@ namespace axrb::hle {
 
 bool angle_hook_vulkan(void*) { return true; }
 bool angle_vulkan(AngleVulkan*) { return false; }
+bool angle_etc2_on_gpu() { return false; }
 std::recursive_mutex& angle_queue_lock() {
     static std::recursive_mutex lock;
     return lock;

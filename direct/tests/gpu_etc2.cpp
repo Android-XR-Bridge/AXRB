@@ -1,7 +1,7 @@
 // Host test of ETC2 and EAC uploads (runtime/vulkan/texture/gpu_etc2.h and copy_on_gpu in astc_substitution.h) on this PC's
 // GPUs: textures go through the substitution as a game's do, and the BC blocks that end up in the image have to be the ones
 // etc2_to_bc.h makes on the CPU, bit for bit. For every format, kind of block and shape of upload, for what only the CPU
-// path takes, for errors, and with the HLE runtime's switch off.
+// path takes, for errors, with the HLE runtime's switch off, and for a device that wants the GPU or nothing (ANGLE's).
 //
 //   axrb-gpu-etc2-test [seconds]     more random blocks for that long
 // Exits with 77 (skipped) without a GPU that has what is needed.
@@ -92,7 +92,9 @@ struct Gpu {
     DEVICE_CALLS(X)
 #undef X
 
-    Gpu(VkPhysicalDevice pd, bool hle) : physical(pd) {
+    bool cache_control = false;  // the driver tells whether it has a shader
+
+    Gpu(VkPhysicalDevice pd, bool hle, bool astc = true) : physical(pd) {
         uint32_t n = 0;
         VK(vkGetPhysicalDeviceQueueFamilyProperties)(physical, &n, nullptr);
         std::vector<VkQueueFamilyProperties> properties(n);
@@ -111,6 +113,17 @@ struct Gpu {
         info.queueCreateInfoCount = uint32_t(queues.size());
         info.pQueueCreateInfos = queues.data();
         info.pEnabledFeatures = &features;
+        VkPhysicalDevicePipelineCreationCacheControlFeatures feature{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES, nullptr, VK_TRUE};
+        const char* const extension = VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME;
+        VK(vkEnumerateDeviceExtensionProperties)(physical, nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> offered(n);
+        VK(vkEnumerateDeviceExtensionProperties)(physical, nullptr, &n, offered.data());
+        for (const auto& e : offered) cache_control |= std::strcmp(e.extensionName, extension) == 0;
+        if (cache_control) {
+            info.pNext = &feature;
+            info.enabledExtensionCount = 1;
+            info.ppEnabledExtensionNames = &extension;
+        }
         OK(VK(vkCreateDevice)(physical, &info, nullptr, &device));
         g_gdpa = VK(vkGetDeviceProcAddr);
 #define X(name) name = reinterpret_cast<PFN_##name>(g_gdpa(device, #name));
@@ -119,6 +132,7 @@ struct Gpu {
         calls.device = device;
         calls.gdpa = get_proc;
         calls.loader = loader_data;
+        calls.astc = astc;
         VkPhysicalDeviceProperties limits;
         VK(vkGetPhysicalDeviceProperties)(physical, &limits);
         calls.maxStorageRange = limits.limits.maxStorageBufferRange;
@@ -571,6 +585,39 @@ void test_errors(VkPhysicalDevice physical) {
     gpu.destroy(t);
 }
 
+// A device that offers the formats only if the shader is there at once, as ANGLE's does (hle/angle_vulkan.cpp). The driver
+// has it from the tests before, unless it keeps no cache.
+void test_cached(VkPhysicalDevice physical) {
+    const auto now = [] { return std::chrono::steady_clock::now(); };
+    {
+        Gpu gpu(physical, false, false);  // not the HLE runtime
+        CHECK(!gpu.layer.etc2_cached(gpu.device));
+    }
+    bool cached = false;
+    {
+        Gpu gpu(physical, true, false);
+        if (!gpu.cache_control) return;
+        cached = gpu.layer.etc2_cached(gpu.device);
+        CHECK(gpu.layer.etc2_cached(gpu.device) == cached);
+        std::printf("  the driver has the shader: %s\n", cached ? "yes" : "no");
+        const Texture t = gpu.texture(image_info(kRgba, {16, 16, 1}));
+        CHECK(gpu.layer.substituted(t.image));
+        gpu.destroy(t);
+        CHECK(!gpu.layer.substituted(t.image));
+        // From the first upload on, without waiting for anything.
+        if (cached) for (const Format& f : kFormats) test_shapes(gpu, f, Way::Gpu);
+    }
+    // One that the driver does not have is built later. The device can go before that, without waiting for it.
+    g_broken = "vkCreateComputePipelines";
+    Gpu gpu(physical, true, false);
+    CHECK(!gpu.layer.etc2_cached(gpu.device));
+    upload(gpu, kRgba, image_info(kRgba, {64, 64, 1}), {region(0, {64, 64, 1})}, Way::Cpu, "not cached");
+    const auto begin = now();
+    gpu.stop();
+    CHECK(now() - begin < std::chrono::seconds(3));
+    g_broken.clear();
+}
+
 bool suitable(VkPhysicalDevice physical) {
     VkPhysicalDeviceFeatures features;
     VK(vkGetPhysicalDeviceFeatures)(physical, &features);
@@ -618,6 +665,7 @@ int main(int argc, char** argv) {
             if (million) std::printf("%llu million more blocks\n", (unsigned long long)million);
         }
         test_errors(physical);
+        test_cached(physical);
     }
     if (g_instance) VK(vkDestroyInstance)(g_instance, nullptr);
     if (!tested && !g_failures) std::printf("skipped: no Vulkan GPU with BC textures\n");

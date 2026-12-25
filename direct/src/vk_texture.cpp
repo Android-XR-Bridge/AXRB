@@ -746,6 +746,7 @@ void finish_device(VkInstance instance, VkPhysicalDevice physical, const VkDevic
     calls.device = device;
     calls.gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(gipa("vkGetDeviceProcAddr"));
     calls.loader = set_loader_data;
+    calls.astc = !state.etc2_only;
     if (property_get("debug.axrb.astc_gpu") != "0") {
         auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
             gipa("vkGetPhysicalDeviceQueueFamilyProperties"));
@@ -800,6 +801,15 @@ void finish_device(VkInstance instance, VkPhysicalDevice physical, const VkDevic
     }
     images().add_device(calls);
 }
+
+bool add_etc2_device(VkInstance instance, VkPhysicalDevice physical, VkDevice device) {
+    if (!enabled()) return false;
+    DeviceFeatures state;
+    state.active = state.etc2_only = true;
+    finish_device(instance, physical, {}, state, VK_SUCCESS, device);
+    return images().etc2_cached(device);
+}
+bool substituted(VkImage image) { return images().substituted(image); }
 
 }  // namespace axrb::vktex
 

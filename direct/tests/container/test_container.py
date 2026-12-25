@@ -402,6 +402,45 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual(r["reader"], [" ".join((red, green, blue, yellow)) + " 1234000"])
         self.assertGreater(int(r["edge"][0]), 20, "multisampled edges have colours between the two sides'")
 
+    def etc2_textures(self, label, wait, env=None):
+        run = Run("gletc2", f"wait {wait}\nclose", label=label, env=env, limit=30)
+        self.finished(run)
+        r = run.results
+        self.assertNotIn("failed", r, r.get("failed"))
+        self.assertEqual(r["done"], ["true"])
+        rgba = ((255, 0, 0, 255), (0, 255, 0, 200), (0, 0, 255, 100), (255, 255, 0, 0))
+        rgb = [(*c[:3], 255) for c in rgba]
+        a1 = [(*c[:3], 255) if c[3] >= 128 else (0, 0, 0, 0) for c in rgba]
+        red, both = [(c[0], 0, 0, 255) for c in rgba], [(*c[:2], 0, 255) for c in rgba]
+        want = {f"{name}_{level}": (colours, level) for level in range(3) for name, colours in (
+            ("rgb", rgb), ("srgb", rgb), ("rgba", rgba), ("srgba", rgba), ("a1", a1), ("sa1", a1),
+            ("r11", red), ("signed_r11", red), ("rg11", both), ("signed_rg11", both))}
+        want |= {"image": (rgba, 0), "image_again": (rgba, 1), "copied": (rgba, 1), "whole": (rgb, 0), "layer_2": (rgba, 2), "face_3": (rgb, 3),
+                 "buffer": (rgba, 0), "buffer_rewritten": (rgba, 1), "buffer_computed": (rgba, 1), "buffer_unreadable": (rgba, 1),
+                 "last_of_many": (rgba, 299), "other_thread_0": (rgb, 0), "other_thread_77": (rgb, 77), "other_thread_199": (rgb, 199),
+                 "part": ([rgb[0], rgb[1], rgb[2], rgb[0]], 0)}
+        for name, (colours, turn) in want.items():
+            got = [tuple(map(int, c.split(","))) for c in r[name][0].split()]
+            for i in range(4):
+                expected = colours[(i + turn) % 4]
+                self.assertLess(max(abs(a - b) for a, b in zip(got[i], expected, strict=True)), 6, f"{name}: {got}, quarter {i} should be {expected}")
+        self.assertEqual(r["buffer_errors"], ["502 501 bound 0"])
+        return run.log
+
+    @needs_surfaces
+    def test_etc2_in_opengl_es(self):
+        self.assertNotIn("ETC2 and EAC textures", self.etc2_textures("gletc2-off", 3000, {"AXRB_DIRECT_GLES_ETC2": "0"}))
+        log = self.etc2_textures("gletc2", 3000)
+        if "ETC2 and EAC textures" not in log:
+            return  # a GPU that reads them, or another backend of ANGLE than Vulkan
+        # The driver may not have the shader yet: a start that lasts builds it for the next. (NVIDIA's keeps a cache
+        # for each of several programs that run at once, so the next may be without it.)
+        for turn in range(3):
+            if "textures are stored as BC" in log:
+                return
+            log = self.etc2_textures(f"gletc2-{turn}", 9000)
+        self.fail("the shader for ETC2 textures never arrives")
+
     def test_wrong_abi_is_refused(self):
         run = Run("x86", "close")
         self.assertEqual(run.code, 8)

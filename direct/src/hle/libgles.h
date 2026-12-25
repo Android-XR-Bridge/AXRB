@@ -25,6 +25,9 @@ struct AngleVulkan {
 // device for what OpenXR runtimes need of it. Before its first display.
 bool angle_hook_vulkan(void* gles_module);
 bool angle_vulkan(AngleVulkan* out);
+// Whether ANGLE's ETC2 and EAC textures are transcoded by the GPU, in front of
+// the command buffer that has the upload.
+bool angle_etc2_on_gpu();
 // Held during everything done with ANGLE's queue, by it and by others.
 std::recursive_mutex& angle_queue_lock();
 

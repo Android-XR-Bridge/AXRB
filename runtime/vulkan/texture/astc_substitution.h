@@ -90,6 +90,7 @@ struct DeviceCalls {
     PFN_vkSetDeviceLoaderData loader = nullptr;
     uint32_t computeFamilies = 0;
     VkDeviceSize maxStorageRange = 0;
+    bool astc = true;  // false: no ASTC image of this device comes here, only ETC2 and EAC ones
     PFN_vkCreateImage createImage = nullptr;
     PFN_vkDestroyImage destroyImage = nullptr;
     PFN_vkCreateImageView createImageView = nullptr;
@@ -127,6 +128,7 @@ public:
     void add_device(const DeviceCalls& calls) {
         std::lock_guard lock(mutex_);
         devices_[calls.device] = std::make_shared<DeviceState>(calls);
+        if (!calls.astc) return;
         bc7_settings(false);
         const auto& state = devices_[calls.device];
         __android_log_print(ANDROID_LOG_INFO, tag, "ASTC mode: %s",
@@ -153,6 +155,13 @@ public:
     bool active(VkDevice device) {
         std::lock_guard lock(mutex_);
         return devices_.count(device) != 0;
+    }
+
+    // Whether the GPU transcodes the device's ETC2 and EAC uploads from the
+    // first one on (GpuEtc2::prepare_if_cached).
+    bool etc2_cached(VkDevice device) {
+        const auto state = device_state(device);
+        return state && state->etc2 && state->etc2->prepare_if_cached();
     }
 
     // --- Images -----------------------------------------------------------
@@ -208,6 +217,10 @@ public:
             images_.erase(image);
         }
         if (state) state->calls.destroyImage(device, image, allocator);
+    }
+    bool substituted(VkImage image) {
+        std::lock_guard lock(mutex_);
+        return images_.count(image) != 0;
     }
     VkResult create_image_view(VkDevice device, const VkImageViewCreateInfo* info, const VkAllocationCallbacks* allocator,
                                VkImageView* out) {
@@ -577,9 +590,9 @@ private:
         explicit DeviceState(const DeviceCalls& c) : calls(c) {
             char value[PROP_VALUE_MAX]{};
             __system_property_get("debug.axrb.astc_gpu", value);
-            if (std::strcmp(value,"0") && c.gdpa && c.loader && c.computeFamilies && c.maxStorageRange >= (16u << 20))
-                gpu = std::make_unique<GpuAstc>(c.device, c.gdpa, c.loader);
-            if (gpu && hle_textures()) etc2 = std::make_unique<GpuEtc2>(c.device, c.gdpa, c.loader);
+            const bool compute = std::strcmp(value,"0") && c.gdpa && c.loader && c.computeFamilies && c.maxStorageRange >= (16u << 20);
+            if (compute && c.astc) gpu = std::make_unique<GpuAstc>(c.device, c.gdpa, c.loader);
+            if (compute && hle_textures()) etc2 = std::make_unique<GpuEtc2>(c.device, c.gdpa, c.loader);
         }
         std::unique_ptr<GpuAstc> gpu;
         std::unique_ptr<GpuEtc2> etc2;  // the HLE runtime's
@@ -592,7 +605,9 @@ private:
         Staging take(VkDeviceSize size, CommandState& command) {
             size = (size + 15) & ~VkDeviceSize(15);
             if (command.chunks.empty() || command.chunks.back().size - command.chunks.back().used < size) {
-                Chunk chunk = obtain(size);
+                // ANGLE has a command buffer for each few uploads, and often only a small one.
+                const VkDeviceSize least = calls.astc ? 16u << 20 : (1u << 20) << std::min<size_t>(command.chunks.size(), 4);
+                Chunk chunk = obtain(size, least);
                 if (!chunk.buffer) return {};
                 command.chunks.push_back(chunk);
             }
@@ -601,7 +616,7 @@ private:
             chunk.used += size;
             return staging;
         }
-        Chunk obtain(VkDeviceSize size) {
+        Chunk obtain(VkDeviceSize size, VkDeviceSize least) {
             {
                 std::lock_guard lock(chunks);
                 for (size_t i = 0; i < free.size(); ++i)
@@ -614,7 +629,7 @@ private:
                     }
             }
             Chunk chunk;
-            chunk.size = std::max<VkDeviceSize>(size, 16u << 20);
+            chunk.size = std::max(size, least);
             VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
             info.size = chunk.size;
             info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | (gpu && gpu->ready() ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0);

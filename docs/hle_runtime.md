@@ -280,6 +280,22 @@ swapchain's images are imported into it (`hle/angle_vulkan.cpp`,
 "OpenGL ES"): **without its two DLLs, games on OpenGL ES do not start.** Depth
 layers are not passed on, and multiview rendering is not multisampled.
 
+PC GPUs do not read ETC2 and EAC. In every app on OpenGL ES, headset or not,
+such textures (ETC1 too) become BC ones, as with Vulkan: ANGLE is told that the
+GPU reads them, and its images and uploads go through `vk_texture.cpp`, whose
+compute shader transcodes the blocks. The app is not kept waiting, and a
+texture takes a quarter to an eighth of the memory. The colours differ a little,
+as BC formats store them less exactly.
+
+- The log says "ETC2 and EAC textures are stored as BC". "Stored uncompressed
+  until the next start" means that the driver has not built the shader yet, as
+  after an update: ANGLE decodes them this time, and the shader is built five
+  seconds after the start for the next one.
+- `AXRB_DIRECT_GLES_ETC2=0` leaves them to ANGLE, which decodes them exactly, on
+  the app's thread.
+- A GPU that reads the formats itself does so. ASTC textures are always decoded
+  by ANGLE.
+
 ### VrApi
 
 Vulkan and OpenGL ES, swapchains, all layer types, controllers, hands,

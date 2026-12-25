@@ -39,6 +39,9 @@ int32_t vulkan_create_device_with(uint64_t physical_device, const void* guest_in
                                   const std::function<int32_t(const void* host_info)>& create, uint64_t* out);
 // The host loader's vkGetInstanceProcAddr (for XrVulkan*CreateInfoKHR).
 void* vulkan_host_get_instance_proc_addr();
+// An instance made with that, by ANGLE: host commands are also resolved through
+// it while the app has none of its own. 0 when it is gone.
+void vulkan_use_other_instance(uint64_t instance);
 // The physical device of a device the app made, 0 for others.
 uint64_t vulkan_physical_device(uint64_t device);
 // The family and index of one of its queues; false: not one it was created with.
