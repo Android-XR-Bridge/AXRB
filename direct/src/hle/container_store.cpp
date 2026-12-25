@@ -187,9 +187,12 @@ bool ContainerStore::save(const Container& c, std::string& error) const {
     return !failed(ec, path, error);
 }
 
-bool ContainerStore::commit(const Container& c, std::string& error) const {
+bool ContainerStore::commit(const Container& c, std::string& error, const fs::path& obb) const {
     const fs::path app = directory(c.name) / "app", old = directory(c.name) / "app.old";
     std::error_code ec;
+    // Back from a commit that was cut short: the version, or its expansion files.
+    if (!fs::exists(app, ec)) fs::rename(old, app, ec);
+    else if (!fs::exists(app / "obb", ec)) fs::rename(old / "obb", app / "obb", ec);
     fs::remove_all(old, ec);
     if (failed(ec, old, error)) return false;
     const bool update = fs::exists(app, ec);
@@ -198,12 +201,18 @@ bool ContainerStore::commit(const Container& c, std::string& error) const {
         if (failed(ec, app, error)) return false;
     }
     fs::rename(staging(c.name), app, ec);
-    if (failed(ec, app, error) || !save(c, error)) {
+    bool ok = !failed(ec, app, error), moved = false;
+    const fs::path from = obb.empty() ? old / "obb" : obb;
+    if (ok && !fs::exists(app / "obb", ec) && (!obb.empty() || fs::exists(from, ec))) {
+        fs::rename(from, app / "obb", ec);
+        ok = moved = !failed(ec, from, error);
+    }
+    if (!ok || !save(c, error)) {
         std::error_code ignored;
-        if (update) {  // back to the version that was there
-            fs::remove_all(app, ignored);
-            fs::rename(old, app, ignored);
-        }
+        if (moved) fs::rename(app / "obb", from, ec);
+        if (moved && ec) return false;  // not without the expansion files
+        fs::remove_all(app, ignored);
+        if (update) fs::rename(old, app, ignored);  // back to the version that was there
         return false;
     }
     fs::remove_all(old, ec);  // left for the next time if something still reads it

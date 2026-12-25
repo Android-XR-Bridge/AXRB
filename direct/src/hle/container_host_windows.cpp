@@ -183,6 +183,15 @@ int run_program(const std::vector<std::wstring>& command, const fs::path& output
     return process ? wait(process) : -1;
 }
 
+bool same_volume(const fs::path& a, const fs::path& b) {
+    const auto volume = [](const fs::path& path) {
+        std::wstring root(path.native().size() + 2, L'\0');
+        return GetVolumePathNameW(path.c_str(), root.data(), static_cast<DWORD>(root.size())) ? root : std::wstring();
+    };
+    const std::wstring one = volume(a);
+    return !one.empty() && _wcsicmp(one.c_str(), volume(b).c_str()) == 0;
+}
+
 std::unique_ptr<Lock> lock_container(const fs::path& directory) {
     SECURITY_ATTRIBUTES inherit{sizeof inherit, nullptr, TRUE};
     Handle file(CreateFileW((directory / "in-use").c_str(), GENERIC_WRITE, 0, &inherit, CREATE_ALWAYS,
