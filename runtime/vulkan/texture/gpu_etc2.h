@@ -10,6 +10,8 @@
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -124,23 +126,44 @@ public:
     GpuEtc2(VkDevice device, PFN_vkGetDeviceProcAddr gdpa, PFN_vkSetDeviceLoaderData loader)
         : device_(device), gdpa_(gdpa), loader_(loader) {}
     ~GpuEtc2() {
+        {
+            std::lock_guard lock(mutex_);
+            gone_ = true;
+        }
+        going_.notify_all();
         if (compiler_.joinable()) compiler_.join();
-        if (pipeline_) destroyPipeline_(device_, pipeline_, nullptr);
-        if (pipelineLayout_) destroyPipelineLayout_(device_, pipelineLayout_, nullptr);
-        if (setLayout_) destroySetLayout_(device_, setLayout_, nullptr);
+        destroy();
     }
 
     // Called for every ETC2 image, so that other games do not pay for this: the
     // first call compiles the shader, on a thread of its own. The driver takes
     // the better part of a second once and has it in its cache from then on.
     // Until ready() the CPU transcodes; forever, if the device cannot do this.
-    void prepare() {
+    void prepare(std::chrono::seconds delay = {}) {
         std::lock_guard lock(mutex_);
-        if (compiler_.joinable()) return;
-        compiler_ = std::thread([this] {
+        if (ready() || compiler_.joinable()) return;
+        compiler_ = std::thread([this, delay] {
             Workers::background_thread();
+            {
+                std::unique_lock lock(mutex_);
+                if (going_.wait_for(lock, delay, [this] { return gone_; })) return;
+            }
             if (create()) ready_.store(true, std::memory_order_release);
         });
+    }
+    // For who has to know at once: true if the driver has the shader in its
+    // cache from an earlier run, which it tells without delay. If not, the
+    // shader is compiled as in prepare(), for later runs, and not at once: the
+    // driver would build the shaders the app starts with more slowly. The
+    // device needs the feature pipelineCreationCacheControl.
+    bool prepare_if_cached(std::chrono::seconds delay = std::chrono::seconds(5)) {
+        {
+            std::lock_guard lock(mutex_);
+            if (!ready() && !compiler_.joinable() && create(VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT))
+                ready_.store(true, std::memory_order_release);
+        }
+        prepare(delay);
+        return ready();
     }
     bool ready() const { return ready_.load(std::memory_order_acquire); }
 
@@ -170,7 +193,15 @@ public:
     }
 
 private:
-    bool create() {
+    void destroy() {
+        if (pipeline_) destroyPipeline_(device_, pipeline_, nullptr);
+        if (pipelineLayout_) destroyPipelineLayout_(device_, pipelineLayout_, nullptr);
+        if (setLayout_) destroySetLayout_(device_, setLayout_, nullptr);
+        pipeline_ = VK_NULL_HANDLE;
+        pipelineLayout_ = VK_NULL_HANDLE;
+        setLayout_ = VK_NULL_HANDLE;
+    }
+    bool create(VkPipelineCreateFlags flags = 0) {
         auto load = [&](auto& fn, const char* name) {
             fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(gdpa_(device_, name));
             return fn != nullptr;
@@ -206,19 +237,24 @@ private:
         VkShaderModule shader = VK_NULL_HANDLE;
         if (createShader(device_, &shaderInfo, nullptr, &shader) != VK_SUCCESS) return false;
         VkComputePipelineCreateInfo pipelineInfo{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pipelineInfo.flags = flags;
         pipelineInfo.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, shader, "main", nullptr};
         pipelineInfo.layout = pipelineLayout_;
         const VkResult result = createPipelines(device_, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline_);
         destroyShader(device_, shader, nullptr);
-        if (result != VK_SUCCESS) pipeline_ = VK_NULL_HANDLE;
-        return result == VK_SUCCESS;
+        if (result == VK_SUCCESS) return true;
+        pipeline_ = VK_NULL_HANDLE;
+        destroy();  // it may be tried again
+        return false;
     }
 
     VkDevice device_;
     PFN_vkGetDeviceProcAddr gdpa_;
     PFN_vkSetDeviceLoaderData loader_;
-    std::mutex mutex_;  // of compiler_
+    std::mutex mutex_;  // of compiler_ and gone_
+    std::condition_variable going_;
     std::thread compiler_;
+    bool gone_ = false;
     std::atomic<bool> ready_{false};
     VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;

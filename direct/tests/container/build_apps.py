@@ -16,6 +16,7 @@
   buffers  native only: AHardwareBuffers, of video as well, in Vulkan
   glbuffers  native only: AHardwareBuffers and an ImageReader with OpenGL ES
   httpbody  Java only: the bodies HttpURLConnection gives, with servers of its own
+  gletc2   native only: ETC2 and EAC textures with OpenGL ES
   x86      a copy of views with x86_64 code only, which must be refused
 
 usage: build_apps.py --out DIR [--only NAME]...
@@ -56,6 +57,7 @@ APPS = {
     "glbuffers": {"dir": "buffers", "native": {"arm64-v8a": ["buffers/gles.cpp"]}, "define": "GLBUFFERS",
                   "flags": ["-lEGL", "-lGLESv3", "-lmediandk", "-lnativewindow"]},
     "httpbody": {"dir": "httpbody", "native": {}, "flags": []},
+    "gletc2": {"dir": "buffers", "native": {"arm64-v8a": ["buffers/etc2.cpp"]}, "define": "GLETC2", "flags": ["-lEGL", "-lGLESv3"]},
     "x86": {"dir": "views", "native": {"x86_64": ["views/native.cpp"]}, "lib": "viewstest", "flags": ["-ljnigraphics", "-landroid", "-llog"]},
 }
 
