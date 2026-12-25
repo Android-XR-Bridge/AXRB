@@ -16,7 +16,11 @@
 #define VK_NO_PROTOTYPES 1
 #include <vulkan/vulkan.h>
 
+#include "pipeline_data.h"
+
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -112,6 +116,7 @@ struct Next {
     PFN_vkQueueBindSparse bind_sparse;
     PFN_vkDeviceWaitIdle device_idle;
     PFN_vkDestroyDevice destroy_device;
+    PFN_vkGetPipelineCacheData cache_data;
 } g_next;
 
 void found_queue(uint32_t family, VkQueue queue) {
@@ -141,6 +146,16 @@ void VKAPI_CALL destroy_device(VkDevice device, const VkAllocationCallbacks* all
     g_next.destroy_device(device, allocator);
 }
 
+// Without the 2 MB of its own a driver may add for every program: pipeline_data.h.
+VkResult VKAPI_CALL cache_data(VkDevice device, VkPipelineCache cache, size_t* size, void* data) {
+    static const size_t most = kept_pipeline_data(std::getenv("AXRB_DIRECT_GLES_TRIM_BINARIES"));
+    size_t left_out = 0;
+    const VkResult r = pipeline_data(g_next.cache_data, most, device, cache, size, data, &left_out);
+    static std::atomic<bool> told{false};
+    if (left_out && !told.exchange(true)) LOGI("gles", "program binaries without the driver's %zu KB per pipeline cache", left_out >> 10);
+    return r;
+}
+
 PFN_vkVoidFunction wrap(const char* name, PFN_vkVoidFunction found) {
     if (!found) return found;
     const auto with = [&](auto& next, auto* wrapper) {
@@ -157,6 +172,7 @@ PFN_vkVoidFunction wrap(const char* name, PFN_vkVoidFunction found) {
     if (n == "vkQueueBindSparse") return with(g_next.bind_sparse, &locked<&Next::bind_sparse, VkQueue, uint32_t, const VkBindSparseInfo*, VkFence>);
     if (n == "vkDeviceWaitIdle") return with(g_next.device_idle, &locked<&Next::device_idle, VkDevice>);
     if (n == "vkDestroyDevice") return with(g_next.destroy_device, &destroy_device);
+    if (n == "vkGetPipelineCacheData") return with(g_next.cache_data, &cache_data);
     return found;
 }
 
