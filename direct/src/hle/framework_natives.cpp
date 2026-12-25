@@ -505,6 +505,28 @@ jint JNICALL log_println(JNIEnv* env, jclass, jint, jint priority, jstring tag, 
 }
 jlong JNICALL total_memory(JNIEnv*, jclass) { return static_cast<jlong>(guest_total_memory()); }
 jlong JNICALL available_memory(JNIEnv*, jclass) { return static_cast<jlong>(guest_free_memory()); }
+
+// Runtime.maxMemory() as on Android: the heap of the app's memory class.
+// HotSpot's answer is a quarter of the PC's memory, of which apps would take
+// their usual share for caches. The heap itself may still grow to that. Where
+// it has outgrown the memory class, the answer is its size, so that what an app
+// works out as free (maxMemory - totalMemory + freeMemory) is not negative.
+jlong g_max_memory = 0;   // the memory class, in bytes
+jlong g_heap_limit = 0;   // HotSpot's answer
+jmethodID g_heap_size = nullptr;
+jlong JNICALL max_memory(JNIEnv* env, jobject runtime) {
+    return std::min(g_heap_limit, std::max(g_max_memory, env->CallLongMethod(runtime, g_heap_size)));
+}
+// The JDK reads the limit only while it starts, for direct buffers; those keep it.
+void JNICALL set_max_memory(JNIEnv* env, jclass, jlong bytes) {
+    jclass cls = env->FindClass("java/lang/Runtime");
+    jobject runtime = env->CallStaticObjectMethod(cls, env->GetStaticMethodID(cls, "getRuntime", "()Ljava/lang/Runtime;"));
+    g_max_memory = bytes;
+    g_heap_limit = env->CallLongMethod(runtime, env->GetMethodID(cls, "maxMemory", "()J"));
+    g_heap_size = env->GetMethodID(cls, "totalMemory", "()J");
+    const JNINativeMethod method{const_cast<char*>("maxMemory"), const_cast<char*>("()J"), (void*)&max_memory};
+    if (env->RegisterNatives(cls, &method, 1) != JNI_OK) env->ExceptionDescribe();
+}
 jobject JNICALL app_class_loader(JNIEnv* env, jclass) {
     jclass loader = env->FindClass("java/lang/ClassLoader");
     jmethodID system = env->GetStaticMethodID(loader, "getSystemClassLoader", "()Ljava/lang/ClassLoader;");
@@ -642,6 +664,7 @@ bool register_framework_natives(JNIEnv* env) {
         {"android/util/Log", "println_native", "(IILjava/lang/String;Ljava/lang/String;)I", (void*)&log_println},
         {"android/app/ActivityManager", "nativeTotalMemory", "()J", (void*)&total_memory},
         {"android/app/ActivityManager", "nativeAvailableMemory", "()J", (void*)&available_memory},
+        {"android/app/ActivityManager", "nativeSetMaxMemory", "(J)V", (void*)&set_max_memory},
         {"android/app/ActivityThread", "nativeWaitForStopRequest", "()V", (void*)&wait_for_stop},
         {"android/content/res/ResourcesHost", "nativeDisplayInfo", "([I)V", (void*)&rh_displayInfo},
         {"android/os/ParcelFileDescriptor", "nativeOpen", "(Ljava/lang/String;I)I", (void*)&pfd_open},

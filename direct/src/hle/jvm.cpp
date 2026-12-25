@@ -309,6 +309,10 @@ bool start_jvm(const JvmOptions& o) {
         "-Xrs",                         // leave signals and console events to the host
         "-XX:-UsePerfData",
         "-XX:+UseG1GC",
+        // As on a PC with 4 GB. Otherwise it is a 64th of the PC's memory, which
+        // an app fills with garbage before the first collection; above 32 GB
+        // that is more than an app's memory class (framework_natives.cpp).
+        "-Xms64m",
         "-Xss2m",
         // Converted DEX code is verified on Android at install; HotSpot's
         // verifier rejects some valid dex2jar output.
