@@ -193,9 +193,11 @@ the pixels of their screenshots: views, dialogs and a second activity; a
 `SurfaceView`; native code with files, sockets and threads; `NativeActivity`
 with software, Vulkan and OpenGL ES; Java-only OpenGL ES; video and audio;
 hardware buffers; databases, services, broadcasts, system calls and DEX loaded
-at run time; both profiles; saved data; an app for another processor; and `axrb-container` from install to
-uninstall. The tests of Vulkan and OpenGL ES measure frame rates and fail while
-the monitor sleeps: Windows then composes about 4 frames a second.
+at run time; both profiles; saved data; an app for another processor; the
+conversion of code in several DEX files (whole, broken, compared with dex2jar's
+own, failing and interrupted); and `axrb-container` from install to uninstall.
+The tests of Vulkan and OpenGL ES measure frame rates and fail while the monitor
+sleeps: Windows then composes about 4 frames a second.
 
 The XR side is checked with `direct/tests/xr/test_xr.py` and, for whole games,
 `direct/tools/hle/run_game.py` (`hle_runtime.md`).

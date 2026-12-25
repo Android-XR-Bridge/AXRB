@@ -153,7 +153,9 @@ jstring JNICALL native_converted_jar(JNIEnv* env, jclass, jstring path) {
     if (!os::path_exists(jar)) {
         LOGI("jvm", "converting %s, which the app loads code from", name.c_str());
         os::make_directory(g_converted);
-        const std::vector<std::wstring> arguments = {L"-Xmx2g", L"-cp", host_path(g_framework + L"\\axrb-converter.jar") + kPathSeparator + host_path(g_framework + L"\\lib\\*"),
+        // It ends before code from the slower compiler (C2) would pay off.
+        const std::vector<std::wstring> arguments = {L"-Xmx2g", L"-XX:TieredStopAtLevel=1", L"-cp",
+                                                     host_path(g_framework + L"\\axrb-converter.jar") + kPathSeparator + host_path(g_framework + L"\\lib\\*"),
                                                      L"com.axrb.converter.Main", host_path(found.host), host_path(jar)};
         std::string error;
         const int code = os::run_program(g_java, arguments, &error);

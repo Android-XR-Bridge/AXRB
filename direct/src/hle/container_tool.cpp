@@ -173,8 +173,10 @@ bool convert(const Runtime& runtime, const fs::path& jdk, const fs::path& apk, c
     const std::wstring classpath = (runtime.framework / "axrb-converter.jar").wstring() + host::kPathSeparator + (runtime.framework / "lib" / "*").wstring();
     std::printf("converting its code ...\n");
     std::fflush(stdout);
+    // It ends before code from the slower compiler (C2) would pay off.
     const int code = host::run_program(
-        {host::java_program(jdk).wstring(), L"-Xmx4g", L"-cp", classpath, L"com.axrb.converter.Main", apk.wstring(), jar.wstring()}, log);
+        {host::java_program(jdk).wstring(), L"-Xmx4g", L"-XX:TieredStopAtLevel=1", L"-cp", classpath, L"com.axrb.converter.Main",
+         apk.wstring(), jar.wstring()}, log);
     std::error_code ec;
     if (code == 0 && fs::exists(jar, ec)) return true;
     fail("cannot convert the app's code, see " + show(log));

@@ -5,6 +5,7 @@ Output (in --out):
   framework-res.apk    the framework resource package (@android:... resources)
   java-base-patch.jar  java.io with Android path semantics (--patch-module java.base)
   axrb-converter.jar   the DEX-to-JVM converter (direct/converter) and its libraries in lib/
+                       (two of dex2jar's are changed, see Main.patchDex2jar)
 
 java-base-patch.jar is made for one system (Windows, or macOS and Linux) and from
 the stream classes of one JDK: the JDK of the build, or the one named by
@@ -30,6 +31,13 @@ import framework_res
 
 HERE = pathlib.Path(__file__).resolve().parent
 TOOLCHAIN = json.loads((HERE / "toolchain.json").read_text(encoding="utf-8"))
+# DexConverter.java repeats what Dex2jar and ExDex2Asm do with a class, so another version must not come in unnoticed.
+DEX_CONVERTER_IS_FOR = {
+    "dex-ir": "ecac2eb44ad9393ac579d5d4e48520b485e90ab6536becdb061466fef92d9bb8",
+    "dex-reader": "177a7ddc7a9b7cc1e9a86603f93599461bc64ed8d5574b80f42391390ea9ec7d",
+    "dex-reader-api": "490cac37ca090db759295eae2c279536bca7c77e8cfa3be4372210a6a4ca9d2a",
+    "dex-translator": "9bb5a7852cfc9698d130cc780513bb202a8b0c59bf8dd43c3f25cf32c587741d",
+}
 WINDOWS, MACOS = os.name == "nt", sys.platform == "darwin"
 EXE = ".exe" if WINDOWS else ""
 
@@ -125,6 +133,12 @@ def dex2jar_libraries():
     jars = sorted(libs.glob("*.jar"))
     if not jars:
         sys.exit(f"dex2jar libraries missing in {libs}")
+    for name, expected in DEX_CONVERTER_IS_FOR.items():
+        jar = libs / f"{name}-{pin['version']}.jar"
+        digest = hashlib.sha256(jar.read_bytes()).hexdigest() if jar.is_file() else "missing"
+        if digest != expected:
+            sys.exit(f"{jar}: SHA-256 {digest}, expected {expected}\nBring DexConverter.java in line with this version's Dex2jar and ExDex2Asm, "
+                     "compare both ways with the converter's --check over some apps, then change DEX_CONVERTER_IS_FOR.")
     return jars
 
 
@@ -164,10 +178,6 @@ def main():
     shutil.copyfile(resources, out / "framework-res.apk")
 
     # The converter (also patches the JDK's java.io streams).
-    lib_out = out / "lib"
-    lib_out.mkdir(exist_ok=True)
-    for lib in libs:
-        shutil.copyfile(lib, lib_out / lib.name)
     conv_classes = work / "converter-classes"
     if conv_classes.exists():
         shutil.rmtree(conv_classes)
@@ -175,6 +185,13 @@ def main():
     tool("javac", "--release", "21", "-cp", classpath, "-d", conv_classes, *(HERE.parent / "converter" / "src").rglob("*.java"))
     converter = out / "axrb-converter.jar"
     tool("jar", "cf", converter, "-C", conv_classes, ".")
+    lib_out = out / "lib"
+    lib_out.mkdir(exist_ok=True)
+    for lib in libs:
+        if lib.name.startswith(("dex-ir-", "dex-translator-")):  # so that the same code is always converted to the same classes
+            tool("java", "-cp", f"{converter}{os.pathsep}{classpath}", "com.axrb.converter.Main", "--patch-dex2jar", lib, lib_out / lib.name)
+        else:
+            shutil.copyfile(lib, lib_out / lib.name)
 
     # java.base patch: our java.io file system and the rewritten streams.
     target = jdk_home(args.target_jdk).resolve() if args.target_jdk else jdk
