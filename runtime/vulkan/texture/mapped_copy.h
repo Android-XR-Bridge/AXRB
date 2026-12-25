@@ -7,10 +7,13 @@
 // 60 MB/s from device-local memory over PCIe). A streaming load fetches a
 // whole cache line, several of them at a time, which is about 27 times as
 // fast. On cached memory it is an ordinary load.
+//
+// For the HLE runtime (hle_textures.h); elsewhere these are memcpy and memcmp.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include "hle_textures.h"
 #if defined(_M_X64) || defined(__x86_64__)
 #include <smmintrin.h>
 #if defined(_MSC_VER)
@@ -58,7 +61,7 @@ inline void copy_mapped(void* to, const void* from, size_t size) {
     auto* out = static_cast<uint8_t*>(to);
     auto* in = static_cast<const uint8_t*>(from);
 #if defined(_M_X64) || defined(__x86_64__)
-    if (size >= 128 && streaming_loads()) {
+    if (size >= 128 && hle_textures() && streaming_loads()) {
         const size_t head = (0 - reinterpret_cast<uintptr_t>(in)) & 63;
         std::memcpy(out, in, head);
         const size_t lines = (size - head) & ~size_t(63);
@@ -73,6 +76,7 @@ inline void copy_mapped(void* to, const void* from, size_t size) {
 
 // Whether mapped memory still holds the bytes of `copy`.
 inline bool mapped_equals(const void* mapped, const void* copy, size_t size) {
+    if (!hle_textures()) return std::memcmp(mapped, copy, size) == 0;
     auto* in = static_cast<const uint8_t*>(mapped);
     auto* expected = static_cast<const uint8_t*>(copy);
     alignas(64) uint8_t part[4096];

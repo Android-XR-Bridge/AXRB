@@ -1,7 +1,7 @@
 // Host test of reading mapped Vulkan memory (runtime/vulkan/texture/mapped_copy.h):
 // every alignment and size against memcpy and memcmp, up to the last byte before
 // memory that must not be touched, and from write-combined memory where the
-// system can give some.
+// system can give some; as the HLE runtime does it and as the others do.
 
 #include "texture/mapped_copy.h"
 
@@ -96,14 +96,18 @@ void test_fresh(uint8_t* mapped) {
 }  // namespace
 
 int main() {
+    CHECK(!axrb::texture::hle_textures());  // off unless a runtime asks for it
     int kinds = 0;
     for (const bool write_combined : {false, true}) {
         uint8_t* mapped = guarded(write_combined);
         if (!mapped) continue;
         ++kinds;
-        test_copy(mapped);
-        test_equals(mapped);
-        test_fresh(mapped);
+        for (const bool hle : {false, true}) {
+            axrb::texture::configure_hle_textures(hle);
+            test_copy(mapped);
+            test_equals(mapped);
+            test_fresh(mapped);
+        }
     }
     CHECK(kinds > 0);
     std::printf(g_failures ? "%d failures\n" : "ok, %d kinds of memory\n", g_failures ? g_failures : kinds);

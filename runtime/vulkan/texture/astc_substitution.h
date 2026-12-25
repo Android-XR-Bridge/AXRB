@@ -764,6 +764,7 @@ private:
 
     // The game's bytes as they are now.
     static std::shared_ptr<std::vector<uint8_t>> read(const uint8_t* mapped, VkDeviceSize size) {
+        if (!hle_textures()) return std::make_shared<std::vector<uint8_t>>(mapped, mapped + size);
         auto copy = std::make_shared<std::vector<uint8_t>>(size_t(size));
         copy_mapped(copy->data(), mapped, size_t(size));
         return copy;
