@@ -113,9 +113,10 @@ export class HleCli {
   }
   list(options) { return this.json(['list'], options); }
   info(what, options) { return this.json(['info', what], options); }
+  // The tool takes obbDir away (container_tool.cpp, --move-obb).
   install({ apk, obbDir }, options = {}) {
     const args = ['install', checkedPath(apk, 'APK path')];
-    if (obbDir) args.push('--obb', checkedPath(obbDir, 'OBB folder'));
+    if (obbDir) args.push('--move-obb', checkedPath(obbDir, 'OBB folder'));
     return this.call(args, { timeout: INSTALL_TIMEOUT, ...options });
   }
   uninstall(name, options) { return this.call(['uninstall', validPackage(name)], options); }
@@ -127,7 +128,7 @@ export class HleCli {
   }
 }
 
-// Expansion files of the game, for `install --obb DIR`: the folder becomes the
+// Expansion files of the game, for `install --move-obb DIR`: the folder becomes the
 // app's Android/obb/<package>. Files for Android/data are the game's to change,
 // so they are seeded into its storage instead (seedExternalStorage).
 export function hleGameFiles(game) {
@@ -187,7 +188,7 @@ export class HleRuntime extends Runtime {
     update('Preparing content files');
     const { obb, external } = hleGameFiles(game);
     for (const file of [...obb, ...external]) if (!await isFile(file.host)) throw new Error(`Content file is missing: ${file.host}. Download the game again.`);
-    // axrb-container copies the folder. APFS clones make the staged copy free.
+    // axrb-container takes the folder as it is. APFS clones make the staged copy free.
     const staging = obb.length ? path.join(this.resources.containers, '.axrb-launcher-staging', game.package) : null;
     try {
       if (staging) {

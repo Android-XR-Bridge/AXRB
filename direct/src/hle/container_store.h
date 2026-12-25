@@ -65,9 +65,12 @@ public:
     std::vector<Container> list() const;  // by name
 
     // A new version of an app is put together in staging(), then takes the
-    // place of app/ in one step; the app's data stays.
+    // place of app/ in one step; the app's data stays. Its expansion files are
+    // the staged ones, else those in the directory `obb`, which becomes the
+    // app's, else the ones it has. The last two may be all there are of them, so
+    // they are never in staging(): until the commit they stay where they are.
     std::filesystem::path staging(const std::string& name) const { return directory(name) / "app.new"; }
-    bool commit(const Container& container, std::string& error) const;
+    bool commit(const Container& container, std::string& error, const std::filesystem::path& obb = {}) const;
     bool save(const Container& container, std::string& error) const;
 
     // Removes a container, or only what its app wrote. Refuses a directory

@@ -142,7 +142,7 @@ the headset first: games ask for one when they start.
 
 ```sh
 build/mac-arm64/rincast-streamer                          # in RinCast's repository
-build/macos/bin/axrb-container install game.apk --obb path/to/obb-folder
+build/macos/bin/axrb-container install game.apk --obb path/to/obb-folder    # or --move-obb: no copy
 build/macos/bin/axrb-container run com.example.game
 ```
 
