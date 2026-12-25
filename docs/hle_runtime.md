@@ -174,6 +174,19 @@ Arguments follow AAPCS64: `hle/abi.h` turns a C++ signature into reads of
 x0-x7, v0-v7 and stack slots, including variadic calls (`printf`) and `va_list`.
 `long double` is IEEE binary128 on AArch64 and is converted at the boundary.
 
+## shutdown(2)
+
+Winsock's `shutdown` wakes nobody, so the socket files remember which direction
+was shut (`SocketFile::shutdown`, `net.cpp`; `PipeFile` for local sockets) and
+wake the threads that wait on them. `poll`, `recv`, `send` and `accept` then give
+what Linux gives. The host's receiving side is shut only when nothing is left to
+read, because Winsock would throw the unread data away and reset the connection.
+One difference remains: after the shutdown of a listener Linux refuses new
+clients, here they enter its queue until it is closed. The ART-based mode keeps
+the host's behaviour; `AXRB_DIRECT_LINUX_SHUTDOWN=0` gives the same in the HLE
+runtime. Test: `socket-shutdown` (`direct/tests/hle/socket_shutdown_test.cpp`,
+which passes on Linux, too).
+
 ## Threads and TLS
 
 A guest thread is a host thread with its own Dynarmic Jit (unchanged).

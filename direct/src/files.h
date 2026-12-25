@@ -165,12 +165,22 @@ private:
     int which_;
 };
 
+// Linux's shutdown(2), for the HLE runtime, which calls this before it makes a
+// socket: the threads that wait on the socket wake, and what they and later
+// calls get is what Linux gives; the timeouts of local sockets count, too.
+// Without it (the ART-based mode) shutdown is the host's and wakes nobody.
+void use_linux_shutdown();
+bool linux_shutdown();
+
 // Byte pipe shared by a read end and a write end (also socketpair halves).
 struct PipeBuffer {
     std::mutex lock;
     std::deque<uint8_t> bytes;
     bool writer_closed = false;
     bool reader_closed = false;
+    // The end itself is still open, but was shut down (use_linux_shutdown).
+    bool writer_shut = false;
+    bool reader_shut = false;
     size_t capacity = 65536;
     WaitQueue waiters;
 };
@@ -187,8 +197,14 @@ public:
     WaitQueue* wait_queue() override;
     void shutdown(int how);
     bool is_socket() const { return socket_; }
+    // sendmsg() on a socket, with MSG_NOSIGNAL and MSG_DONTWAIT.
+    int64_t send(GuestThread& t, const std::vector<linux_abi::kiovec>& vecs, int flags);
+    int64_t rcvtimeo_ns_ = 0;
+    int64_t sndtimeo_ns_ = 0;
 
 private:
+    int64_t put(GuestThread& t, uint64_t buf, uint64_t len, int flags);
+    uint32_t socket_mask();
     std::shared_ptr<PipeBuffer> in_;   // what we read
     std::shared_ptr<PipeBuffer> out_;  // what we write
     bool socket_;
