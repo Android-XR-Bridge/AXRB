@@ -59,6 +59,14 @@ int64_t file_temporary(File& out, std::wstring& path);
 
 int64_t path_info(const std::wstring& path, FileInfo& out);
 bool path_exists(const std::wstring& path, bool* directory = nullptr);
+// The same answers for less (Vfs::set_quick). `certain`: whether the answer is
+// everybody's, so that java.io need not ask itself. It is not for a link (this
+// describes the link, Java the file behind it), for what is neither a file nor
+// a directory, for a time outside FileInfo's range, for a path too long for
+// this and for errors other than a missing file. The size of a directory is
+// not the same: Windows has several opinions on it.
+int64_t quick_path_info(const std::wstring& path, FileInfo& out, bool* certain = nullptr);
+bool quick_path_exists(const std::wstring& path, bool* directory = nullptr);
 int64_t remove_file(const std::wstring& path);  // open handles keep working
 int64_t remove_empty_directory(const std::wstring& path);
 // `replace`: over a file that is there, at once.

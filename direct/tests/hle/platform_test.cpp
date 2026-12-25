@@ -8,10 +8,12 @@
 #include "platform/pages.h"
 #include "platform/sockets.h"
 #include "platform/text.h"
+#include "vfs.h"
 
 #ifndef _WIN32
 #include <arpa/inet.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -505,6 +507,116 @@ void test_files() {
     CHECK(!os::path_exists(root));
 }
 
+// The quick calls say what the others do, and who can rely on it.
+void test_quick_queries() {
+    const std::wstring root = os::temporary_directory() + L"axrb quick t\u00e4st " + std::to_wstring(os::process_id());
+    std::error_code ec;
+    std::filesystem::remove_all(os::fs_path(root), ec);
+    os::make_directories(root / L"dir" / L"in");
+    const auto certain = [](const std::wstring& path) {
+        os::FileInfo a, b;
+        bool certain = false, a_directory = false, b_directory = false;
+        const int64_t error = os::path_info(path, a);
+        CHECK(os::quick_path_info(path, b, &certain) == error && os::quick_path_info(path, b) == error);
+        CHECK(a.directory == b.directory && (a.directory || a.size == b.size) && a.links == b.links && a.modified_ns == b.modified_ns &&
+              a.accessed_ns == b.accessed_ns && a.created_ns == b.created_ns);
+        CHECK(os::path_exists(path, &a_directory) == os::quick_path_exists(path, &b_directory) && a_directory == b_directory);
+        return certain;
+    };
+    const std::wstring file = root / L"File \u4e2d.bin";
+    CHECK(os::write_file_atomically(root / L"temp", file, "12345", 5));
+    CHECK(certain(file) && certain(root) && certain(root / L"dir"));
+    CHECK(certain(root / L"none") && certain(root / L"none" / L"below"));
+    certain(file / L"below a file");
+    certain(root + L"/dir/in");
+    certain(root / L"FILE \u4e2d.BIN");
+    certain(root / L"a:b");
+    certain(root / L"a*b");
+    certain(root / L"nul");
+    certain(L"");
+    // A size that grows through a handle, a name that goes while one is open.
+    os::File open = os::kNoFile;
+    CHECK(os::file_open(file, {.read = true, .write = true}, open) == 0);
+    os::FileInfo info;
+    for (uint64_t size : {5000, 100000, 3}) {
+        if (size == 3) os::file_resize(open, size);
+        else CHECK(os::file_write(open, "x", 1, size - 1) == 1);
+        CHECK(certain(file) && os::quick_path_info(file, info) == 0 && info.size == size);
+    }
+    CHECK(os::remove_file(file) == 0 && certain(file) && !os::quick_path_exists(file));
+    os::file_close(open);
+    CHECK(os::write_file_atomically(root / L"temp", file, "again", 5) && certain(file) && os::quick_path_exists(file));
+    // Links: Java follows them, path_info does not on Windows.
+#ifdef _WIN32
+    CHECK(_wsystem((L"mklink /J \"" + root + L"\\link\" \"" + root + L"\\dir\" >nul").c_str()) == 0);
+    CHECK(!certain(root / L"link") && certain(root / L"link" / L"in"));
+    CHECK(os::remove_empty_directory(root / L"dir" / L"in") == 0 && os::remove_empty_directory(root / L"dir") == 0);
+    CHECK(!certain(root / L"link"));
+    // Times that nanoseconds since 1970 do not hold.
+    std::filesystem::last_write_time(file, std::filesystem::file_time_type(std::chrono::hours(24)), ec);
+    CHECK(!ec && !certain(file));
+    // Too long for these calls, not for Java.
+    std::wstring deep = L"\\\\?\\" + root;
+    while (deep.size() < 300) os::make_directory(deep = deep / L"a directory with a long name, one of several");
+    CHECK(os::quick_path_exists(deep) && !certain(deep.substr(4)));
+    std::filesystem::remove_all(L"\\\\?\\" + root, ec);
+#else
+    CHECK(symlink("dir", os::native_path(root / L"link").c_str()) == 0 && certain(root / L"link"));
+    CHECK(symlink("gone", os::native_path(root / L"broken").c_str()) == 0 && certain(root / L"broken"));
+    CHECK(mkfifo(os::native_path(root / L"pipe").c_str(), 0600) == 0 && !certain(root / L"pipe"));
+    std::filesystem::remove_all(os::fs_path(root), ec);
+#endif
+    CHECK(!os::quick_path_exists(root));
+}
+
+// Guest paths resolve to the same with either way to ask the host.
+void test_guest_paths() {
+    const std::wstring root = os::temporary_directory() + L"axrb guest paths " + std::to_wstring(os::process_id());
+    std::error_code ec;
+    std::filesystem::remove_all(os::fs_path(root), ec);
+    for (const wchar_t* dir : {L"system", L"data", L"sdcard"}) os::make_directories(root / dir);
+    os::make_directories(root / L"system" / L"apex");
+    CHECK(os::write_file_atomically(root / L"temp", root / L"data" / L"file", "1", 1));
+    const auto all = [&](bool quick) {
+        Vfs files;
+        files.set_quick(quick);
+        files.add_mount("/", root / L"system", true);
+        files.add_mount("/data", root / L"data", false);
+        files.add_mount("/storage/emulated/0", root / L"sdcard", false);
+        files.add_mount("/apex/one", root / L"data", true);
+        files.add_mount("/vendor/app.apk", root / L"data" / L"file", true, true);
+        files.add_symlink("/sdcard", "/storage/emulated/0");
+        files.add_symlink("/links/one", "/data/file");
+        files.add_synthetic("/etc/made", [] { return std::string("made"); });
+        files.add_synthetic_dir("/sys/some/dir", {"child"});
+        files.add_device("/dev/null", "null");
+        files.set_dynamic_dir("/proc/self", [&](const std::string& rest, Resolved& out) {
+            out.kind = rest == "/fd/3" ? Resolved::None : Resolved::Synthetic;
+            if (rest == "/fd/3") out.guest = "/data/file";
+            return true;
+        });
+        std::string text;
+        for (const char* path : {"/", "/data", "/data/file", "/data/file/below", "/data/none", "/data/none/below", "/storage", "/storage/emulated",
+                                 "/storage/emulated/0", "/storage/none", "/sdcard", "/sdcard/none", "/apex", "/apex/one/file", "/vendor", "/vendor/app.apk",
+                                 "/vendor/app.apk/below", "/vendor/none", "/links", "/links/one", "/etc", "/etc/made", "/etc/none", "/sys", "/sys/some",
+                                 "/sys/some/dir", "/dev", "/dev/null", "/dev/none", "/proc", "/proc/self/fd/3", "/proc/self/status", "/stor", "/none"})
+            for (const bool follow : {true, false}) {
+                Resolved r;
+                const int error = files.resolve(path, follow, r);
+                text += std::string(path) + " " + std::to_string(error) + " " + std::to_string(r.kind) + (r.read_only ? " ro " : " ") + r.guest + " " + narrow(r.host) + "\n";
+            }
+        Resolved r;
+        CHECK(files.resolve("/storage", true, r) == 0 && r.kind == Resolved::SyntheticDir);
+        CHECK(files.resolve("/apex", true, r) == 0 && r.kind == Resolved::Host);
+        CHECK(files.resolve("/data/none", true, r) == 0 && r.kind == Resolved::Host && !files.host_exists(r.host));
+        os::FileInfo info;
+        CHECK(files.resolve("/links/one", true, r) == 0 && files.host_info(r.host, info) == 0 && info.size == 1);
+        return text;
+    };
+    CHECK(all(true) == all(false));
+    std::filesystem::remove_all(os::fs_path(root), ec);
+}
+
 // A socket and its watch, as net.cpp has them.
 struct Watched {
     os::Socket socket = os::kNoSocket;
@@ -673,7 +785,8 @@ int main() {
     } tests[] = {
         {"time", test_time},       {"events", test_events}, {"locks", test_locks}, {"threads", test_threads},
         {"faults", test_faults},   {"atomics", test_atomics}, {"pages", test_pages}, {"code", test_code},
-        {"files", test_files},     {"sockets", test_sockets}, {"text and process", test_text_and_process},
+        {"files", test_files},     {"quick queries", test_quick_queries}, {"guest paths", test_guest_paths},
+        {"sockets", test_sockets}, {"text and process", test_text_and_process},
     };
     for (const auto& t : tests) {
         const int before = failures.load();

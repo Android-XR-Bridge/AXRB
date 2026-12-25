@@ -169,6 +169,18 @@ bool path_exists(const std::wstring& path, bool* directory) {
     return true;
 }
 
+// stat() is the quick way.
+int64_t quick_path_info(const std::wstring& path, FileInfo& out, bool* certain) {
+    struct stat st{};
+    const bool found = stat(native_path(path).c_str(), &st) == 0;
+    const int64_t error = found ? 0 : last_errno();
+    if (certain) *certain = found ? S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) : error == -ENOENT_;
+    if (found) out = info_of(st);
+    return error;
+}
+
+bool quick_path_exists(const std::wstring& path, bool* directory) { return path_exists(path, directory); }
+
 int64_t remove_file(const std::wstring& path) { return unlink(native_path(path).c_str()) == 0 ? 0 : last_errno(); }
 int64_t remove_empty_directory(const std::wstring& path) { return rmdir(native_path(path).c_str()) == 0 ? 0 : last_errno(); }
 

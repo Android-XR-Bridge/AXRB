@@ -240,7 +240,7 @@ if(APPLE)
 else()
   axrb_test(canvas SOURCES tests/canvas/canvas_test.cpp LIBRARIES axrb-canvas ARGUMENTS --basic)
 endif()
-axrb_test(platform SOURCES tests/hle/platform_test.cpp src/log.cpp ${AXRB_PLATFORM_SOURCES})
+axrb_test(platform SOURCES tests/hle/platform_test.cpp src/log.cpp src/vfs.cpp ${AXRB_PLATFORM_SOURCES})
 
 # arm64 programs in the runtime, as on Windows.
 set(_tests "${CMAKE_BINARY_DIR}/tests")
