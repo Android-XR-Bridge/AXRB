@@ -6,6 +6,7 @@
 
 #include "log.h"
 #include "vk_cache.h"
+#include "vk_host.h"
 #include "props.h"
 
 #include "texture/astc_substitution.h"
@@ -801,3 +802,5 @@ void finish_device(VkInstance instance, VkPhysicalDevice physical, const VkDevic
 }
 
 }  // namespace axrb::vktex
+
+void axrb::configure_hle_textures() { texture::configure_hle_textures(); }
