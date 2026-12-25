@@ -12,6 +12,7 @@ them with the Android SDK and NDK.
 """
 
 import argparse
+import functools
 import json
 import os
 import pathlib
@@ -86,6 +87,7 @@ def built(directory, name):
     return max(found, key=lambda path: path.stat().st_mtime if path.exists() else 0)
 
 
+@functools.cache  # A copy made again would take the APK from under a running session.
 def build_app(name, jdk):
     if OPTIONS.apps is None:
         return build_apps.build(name, OPTIONS.work / "apps", jdk)
