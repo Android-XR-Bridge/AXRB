@@ -204,6 +204,14 @@ std::wstring Vfs::host_path_for(const Mount& mount, const std::string& guest) co
     return host;
 }
 
+int64_t Vfs::host_info(const std::wstring& host, os::FileInfo& out) const {
+    return quick() ? os::quick_path_info(host, out) : os::path_info(host, out);
+}
+
+bool Vfs::host_exists(const std::wstring& host, bool* directory) const {
+    return quick() ? os::quick_path_exists(host, directory) : os::path_exists(host, directory);
+}
+
 int Vfs::resolve_once(const std::string& path, Resolved& out) const {
     out = Resolved{};
     out.guest = path;
@@ -244,7 +252,9 @@ int Vfs::resolve_once(const std::string& path, Resolved& out) const {
         out.mount = &mount;
         out.read_only = mount.read_only;
         out.host = host_path_for(mount, path);
-        if (!os::path_exists(out.host)) {
+        // Quick: the host is asked last, about the few paths it matters for.
+        const bool ask_last = quick();
+        if (ask_last || !os::path_exists(out.host)) {
             // A directory that exists only because something is mounted or
             // synthesized beneath it (/data, /proc, /sys/devices...).
             std::string below = path == "/" ? "/" : path + "/";
@@ -261,7 +271,7 @@ int Vfs::resolve_once(const std::string& path, Resolved& out) const {
                 if (name.compare(0, below.size(), below) == 0) parent_of_something = true;
             for (const auto& [name, resolver] : dynamic_)
                 if (name.compare(0, below.size(), below) == 0) parent_of_something = true;
-            if (parent_of_something) {
+            if (parent_of_something && !(ask_last && host_exists(out.host))) {
                 out.kind = Resolved::SyntheticDir;
                 out.read_only = true;
             }

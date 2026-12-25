@@ -184,8 +184,9 @@ target_compile_definitions(axrb-asset-stream-test PRIVATE WIN32_LEAN_AND_MEAN NO
 target_compile_options(axrb-asset-stream-test PRIVATE /W3 /utf-8 /EHsc)
 target_link_libraries(axrb-asset-stream-test PRIVATE arun_package axrb_zlib)
 add_test(NAME asset-stream COMMAND axrb-asset-stream-test)
-# What src/platform promises of the host's operating system, the same everywhere.
-add_executable(axrb-platform-test tests/hle/platform_test.cpp src/log.cpp ${AXRB_PLATFORM_SOURCES})
+# What src/platform promises of the host's operating system, the same everywhere,
+# and the guest paths on top of it.
+add_executable(axrb-platform-test tests/hle/platform_test.cpp src/log.cpp src/vfs.cpp ${AXRB_PLATFORM_SOURCES})
 target_include_directories(axrb-platform-test PRIVATE src)
 target_compile_definitions(axrb-platform-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
 target_compile_options(axrb-platform-test PRIVATE /W3 /utf-8 /EHa)

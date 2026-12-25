@@ -2,6 +2,7 @@
 
 #include "platform/text.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -12,6 +13,10 @@
 #include <vector>
 
 namespace axrb {
+
+namespace os {
+struct FileInfo;
+}
 
 // The guest file system: a Linux path namespace assembled from mounts.
 //
@@ -46,6 +51,17 @@ struct Resolved {
 
 class Vfs {
 public:
+    // For the HLE runtime, before the first path is used: resolve() asks the
+    // host about a path only where the answer matters to it, and host_info and
+    // host_exists use the host's quickest call (os::quick_path_info). Off, as
+    // in the ART-based mode, resolve() asks about every path. The results are
+    // the same.
+    void set_quick(bool on) { quick_ = on; }
+    bool quick() const { return quick_; }
+    // os::path_info and os::path_exists of a path that resolve() returned.
+    int64_t host_info(const std::wstring& host, os::FileInfo& out) const;
+    bool host_exists(const std::wstring& host, bool* directory = nullptr) const;
+
     void add_mount(const std::string& guest, const std::wstring& host, bool read_only, bool is_file = false);
     void add_symlink(const std::string& guest, const std::string& target);
     void add_synthetic(const std::string& guest, SyntheticReader reader);
@@ -79,6 +95,7 @@ private:
     int resolve_once(const std::string& path, Resolved& out) const;
     bool dynamic_link(const std::string& path, std::string& target) const;
 
+    std::atomic<bool> quick_{false};
     mutable std::shared_mutex lock_;
     std::vector<Mount> mounts_;  // sorted longest guest prefix first
     std::map<std::string, std::string> symlinks_;
