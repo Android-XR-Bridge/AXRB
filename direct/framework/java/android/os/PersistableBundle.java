@@ -35,6 +35,12 @@ public final class PersistableBundle extends BaseBundle implements Cloneable, Pa
         return new PersistableBundle(this);
     }
 
+    public PersistableBundle deepCopy() {
+        final PersistableBundle b = new PersistableBundle();
+        for (HashMap.Entry<String, Object> e : map.entrySet()) b.map.put(e.getKey(), deepCopyValue(e.getValue()));
+        return b;
+    }
+
     public int size() {
         return map.size();
     }
