@@ -255,6 +255,13 @@ if(EXISTS "${_tests}/libaxrb_syscall_gate_test.so" OR NOT AXRB_GUEST_PREBUILT)
     --hle "${_tests}/libaxrb_syscall_gate_test.so" --hle-entry axrb_crash_handler_test)
   set_tests_properties(crash-handler PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION "fatal signal 11"
     FAIL_REGULAR_EXPRESSION "FAIL;addr 12ee0,")
+  foreach(_way returns again)
+    add_test(NAME abort-handler-${_way} COMMAND axrb-hle --data "${_tests}/abort-handler-${_way}-data"
+      --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+      --hle "${_tests}/libaxrb_syscall_gate_test.so" --hle-entry axrb_abort_test ${_way})
+    set_tests_properties(abort-handler-${_way} PROPERTIES TIMEOUT 60
+      PASS_REGULAR_EXPRESSION "abort handler ran, 1 time.s., 0 failure" FAIL_REGULAR_EXPRESSION "FAIL")
+  endforeach()
 endif()
 function(axrb_guest_test name library api)  # further arguments: flags
   set(_so "${_tests}/libaxrb_${library}_test.so")

@@ -73,6 +73,10 @@ u64 environ_address();
 
 // Process exit: atexit handlers, stdio flush, then the process ends.
 [[noreturn]] void process_exit(int code);
+// abort(), called by a host function that then returns at once: a report of the
+// thread, and either the process ends here or the app's own handler for SIGABRT
+// runs next. `why` heads the report.
+void abort_app(GuestThread& t, const char* why);
 void flush_all_streams();
 
 // Per-thread pthread state (libc_pthread.cpp).

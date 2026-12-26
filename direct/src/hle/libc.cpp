@@ -172,13 +172,10 @@ int log_vprint_(int priority, const char* tag, const char* fmt, va_list_arg list
     write_log(priority, tag, format(fmt, args));
     return 1;
 }
-[[noreturn]] void log_assert_(CallArg call, const char* condition, const char* tag, const char* fmt, VarArgs& args) {
+void log_assert_(CallArg call, const char* condition, const char* tag, const char* fmt, VarArgs& args) {
     const std::string text = fmt ? format(fmt, args) : std::string("assertion failed: ") + (condition ? condition : "");
     write_log(7, tag, text);
-    dump_thread_state(call->thread(), "__android_log_assert");
-    flush_all_streams();
-    log_flush();
-    os::exit_process(134);
+    abort_app(call->thread(), "__android_log_assert");
 }
 int log_is_loggable_(int priority, const char*, int default_priority) { return priority >= (default_priority > 0 ? default_priority : 3); }
 int log_is_loggable_len_(int priority, const char*, size_t, int default_priority) {

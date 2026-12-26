@@ -315,6 +315,15 @@ foreach(_translator dynarmic digitalis)
     --hle "${_syscall_gate_so}" --hle-entry axrb_crash_handler_test)
   set_tests_properties(${_name} PROPERTIES TIMEOUT 60 ENVIRONMENT "AXRB_DIRECT_TRANSLATOR=${_translator}"
     PASS_REGULAR_EXPRESSION "fatal signal 11" FAIL_REGULAR_EXPRESSION "FAIL;addr 12ee0,")
+  # abort() with a SIGABRT handler of the app's own, which returns or calls abort() again.
+  foreach(_way returns again)
+    string(REPLACE crash-handler abort-handler-${_way} _abort ${_name})
+    add_test(NAME ${_abort} COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/${_abort}-data"
+      --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+      --hle "${_syscall_gate_so}" --hle-entry axrb_abort_test ${_way})
+    set_tests_properties(${_abort} PROPERTIES TIMEOUT 60 ENVIRONMENT "AXRB_DIRECT_TRANSLATOR=${_translator}"
+      PASS_REGULAR_EXPRESSION "abort handler ran, 1 time.s., 0 failure" FAIL_REGULAR_EXPRESSION "FAIL")
+  endforeach()
 endforeach()
 
 # The rarely used functions of libc, libm, libz and libandroid, called from
