@@ -1034,7 +1034,9 @@ class ContainerTest(unittest.TestCase):
     def test_app_shrunk_with_r8(self):
         run = Run("shrunk", "wait 80000", limit=90, env={"AXRB_DIRECT_THREAD_LIMIT": "60"})
         self.finished(run)
-        self.assertEqual({name: result for name, result in run.results.items() if result != ["ok"]}, {"recreated": ["yes"], "retained": ["object"]})
+        # R8 makes methods public that were not, so public_members has nothing to be refused.
+        self.assertEqual({name: result for name, result in run.results.items() if result != ["ok"] and name != "public_members"},
+                         {"recreated": ["yes"], "retained": ["object"]})
         self.assertIn("objects", run.results)
 
     def test_hardware_buffers_in_vulkan(self):
@@ -1290,18 +1292,13 @@ class ContainerTest(unittest.TestCase):
     def test_converter_falls_back(self):
         """When the threads fail in the middle, dex2jar's own way makes the jar; and it alone when that is asked for."""
         jdk, work = self.converter_work("converter-fallback")
-        (work / "DexConverter.java").write_text("""package com.axrb.converter;
-            final class DexConverter {
-                DexConverter(byte[] dex) {}
-                java.util.List<String> names() {
-                    return java.util.stream.IntStream.range(0, 2000).mapToObj(i -> "axrb/test/views/Wrong" + i + ".class").toList();
-                }
-                byte[] convert(int index) throws java.io.IOException {
-                    if (index == 1500) throw new OutOfMemoryError("as the test wants");
-                    return Object.class.getResourceAsStream("Object.class").readAllBytes();
-                }
-            }""")
-        subprocess.run([str(jdk / "bin" / f"javac{build_apps.EXE}"), "-d", str(work / "failing"), str(work / "DexConverter.java")], check=True)
+        source = (ROOT / "direct/converter/src/com/axrb/converter/DexConverter.java").read_text(encoding="utf-8")
+        start = "byte[] convert(int index) throws IOException {"
+        self.assertEqual(source.count(start), 1)
+        (work / "DexConverter.java").write_text(source.replace(start, start + ' if (index == 50) throw new OutOfMemoryError("as the test wants");'), encoding="utf-8")
+        framework = OPTIONS.build / "framework"
+        subprocess.run([str(jdk / "bin" / f"javac{build_apps.EXE}"), "-nowarn", "-encoding", "UTF-8", "-cp", os.pathsep.join([str(framework / "axrb-converter.jar"), str(framework / "lib" / "*")]),
+                        "-d", str(work / "failing"), str(work / "DexConverter.java")], check=True)
         app, line = self.apk(work / "app.apk", self.dex("views", jdk), self.dex("platform", jdk)), "Several threads could not convert this"
         jars = {}
         for name, options in (("threads", {}), ("dex2jar", {"parallel": False}), ("fallback", {"first": [work / "failing"]}),

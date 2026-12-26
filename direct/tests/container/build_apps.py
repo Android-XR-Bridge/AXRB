@@ -83,7 +83,15 @@ APPS = {
     "glthreads": {"dir": "buffers", "native": {"arm64-v8a": ["buffers/threads.cpp"]}, "define": "GLTHREADS", "flags": ["-lEGL", "-lGLESv3"]},
     "x86": {"dir": "views", "native": {"x86_64": ["views/native.cpp"]}, "lib": "viewstest", "flags": ["-ljnigraphics", "-landroid", "-llog"]},
 }
-APPS["shrunk"] = {**APPS["platform"], "r8": "-keep interface axrb.test.** { *; }"}  # what the plugin may use
+# What the plugin may use; what Android's own build keeps in every app; what the tests look up by name.
+APPS["shrunk"] = {**APPS["platform"], "r8": """
+-keep interface axrb.test.** { *; }
+-keepclasseswithmembernames,includedescriptorclasses class * { native <methods>; }
+-keepclassmembers class * implements android.os.Parcelable { public static final ** CREATOR; }
+-keepclassmembers public class * extends android.view.View { void set*(***); *** get*(); }
+-keepclassmembers class axrb.test.** { *** set*(***); *** get*(); }
+-keepnames class axrb.test.platform.FileWays
+"""}
 
 
 def newest(root, pattern):
