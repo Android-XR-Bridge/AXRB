@@ -134,6 +134,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: docs/releases
       - uses: actions/download-artifact@v4
         with:
           name: AXRB-${{ needs.version.outputs.version }}-${{ github.run_id }}
@@ -149,10 +153,13 @@ jobs:
           set -euo pipefail
           flags=()
           if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
+          # Written by hand if there is a file for this version, else GitHub's list of pull requests.
+          notes=(--generate-notes)
+          if [ -f "docs/releases/$VERSION.md" ]; then notes=(--notes-file "docs/releases/$VERSION.md"); fi
           if gh release view "v$VERSION" --json isDraft,targetCommitish > existing.json 2>/dev/null; then
             node -e 'const r=require("./existing.json"); if(!r.isDraft || r.targetCommitish!==process.env.TARGET) throw Error("Refusing to overwrite an existing release or another commit");'
             gh release upload "v$VERSION" release/* --clobber
           else
-            gh release create "v$VERSION" release/* --draft --target "$TARGET" --title "AXRB $VERSION" --generate-notes "${flags[@]}"
+            gh release create "v$VERSION" release/* --draft --target "$TARGET" --title "AXRB $VERSION" "${notes[@]}" "${flags[@]}"
           fi
           gh release edit "v$VERSION" --draft=false "${flags[@]}"
