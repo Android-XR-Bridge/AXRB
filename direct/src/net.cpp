@@ -321,6 +321,9 @@ public:
         if (found) waiters_.wake_all(found);
     }
 
+    // Before connect(): the watch owes a signal for everything.
+    void expect_signals() { untold_ = ~0u; }
+
     int64_t receive(GuestThread& t, const kiovec* iov, size_t count, int flags, uint64_t from, uint64_t from_len,
                     int* out_flags = nullptr) {
         std::vector<os::SocketBuffer> buffers;
@@ -347,20 +350,18 @@ public:
     }
 
     int64_t send(GuestThread& t, const kiovec* iov, size_t count, int flags, const sockaddr* to, os::AddressLength to_len) {
+        const bool told = edge_watched_ && !(untold_.fetch_or(POLLOUT_) & POLLOUT_);  // before the signal can come
         std::vector<os::SocketBuffer> buffers;
         if (int64_t e = host_buffers(iov, count, buffers)) return e;
         const int64_t r = block(t, (flags & MSG_DONTWAIT_) != 0, sndtimeo_ns_, POLLOUT_, [&] {
-            const bool told = edge_watched_ && !(untold_.fetch_or(POLLOUT_) & POLLOUT_);
-            const int64_t sent = os::socket_send(socket_, buffers.data(), buffers.size(), host_msg_flags(flags), to, to_len);
-            if (told && sent != -EAGAIN_) untold_ &= ~POLLOUT_;
-            return sent;
+            return os::socket_send(socket_, buffers.data(), buffers.size(), host_msg_flags(flags), to, to_len);
         });
+        if (told && r != -EAGAIN_) untold_ &= ~POLLOUT_;
         if (r == -EPIPE_ && type_ == SOCK_STREAM_ && !(flags & MSG_NOSIGNAL_)) raise_sigpipe(t);
         return r;
     }
 
     int64_t connect(GuestThread& t, const sockaddr* address, os::AddressLength len) {
-        if (edge_watched_) untold_ = ~0u;
         connect_error_ = 0;
         const int64_t r = os::socket_connect(socket_, address, len);
         if (r == 0) {
@@ -624,6 +625,15 @@ public:
         st.st_blksize = 4096;
         return 0;
     }
+    void wait_queues(uint32_t events, std::vector<WaitQueue>& out) override {
+        if (auto p = peer()) return p->wait_queues(events, out);
+        out.push_back(waiters_);
+        if (events & kWriteEvents) out.push_back(space_waiters_);
+    }
+    uint64_t edges(uint32_t events) override {
+        if (auto p = peer()) return p->edges(events);
+        return waiters_.edges(events);
+    }
     int64_t ioctl(GuestThread& t, uint64_t request, uint64_t arg) override {
         if (auto p = peer()) return p->ioctl(t, request, arg);
         return OpenFile::ioctl(t, request, arg);
@@ -637,15 +647,6 @@ public:
     WaitQueue* wait_queue() override {
         if (auto p = peer()) return p->wait_queue();
         return &waiters_;
-    }
-    void wait_queues(uint32_t events, std::vector<WaitQueue>& out) override {
-        if (auto p = peer()) return p->wait_queues(events, out);
-        out.push_back(waiters_);
-        if (events & kWriteEvents) out.push_back(space_waiters_);
-    }
-    uint64_t edges(uint32_t events) override {
-        if (auto p = peer()) return p->edges(events);
-        return waiters_.edges(events);
     }
 
     int64_t bind(const std::string& path, const std::shared_ptr<UnixSocketFile>& self) {
@@ -763,10 +764,10 @@ int64_t unix_connect(GuestThread&, const std::shared_ptr<UnixSocketFile>& self, 
     if (listener->type() != self->type()) return -EPROTOTYPE_;
     auto a = std::make_shared<PipeBuffer>();
     auto b = std::make_shared<PipeBuffer>();
-    if (linux_epoll()) self->share_queues(*b, *a);
     auto client_end = std::make_shared<PipeFile>(b, a, true);
     auto server_end = std::make_shared<PipeFile>(a, b, true);
     auto accepted = std::make_shared<UnixSocketFile>(self->type());
+    if (linux_epoll()) self->share_queues(*b, *a);
     accepted->set_peer(server_end, self->bound());
     self->set_peer(client_end, path);
     listener->enqueue(accepted);
@@ -1164,6 +1165,7 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
                     s->mark_bound();
                     return 0;
                 }
+                s->expect_signals();
                 int64_t r = s->connect(t, reinterpret_cast<sockaddr*>(&address), address_len);
                 TRACE("net", "connect(%d) = %lld", fd, (long long)r);
                 return r;
