@@ -153,6 +153,8 @@ public class MainActivity extends Activity {
             test("layout_tags", () -> onUi(() -> LayoutTags.asked(this)));
             test("fragments", () -> Fragments.run(this));
             test("themed_contexts", () -> onUi(() -> Themed.contexts(this)));
+            test("intents", () -> Intents.copies(this));
+            test("intent_uris", () -> Intents.uris(this));
             test("rects", Rects::values);
             test("date_patterns", () -> Dates.patterns(this));
             test("date_format", () -> Dates.format(this));

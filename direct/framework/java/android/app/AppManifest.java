@@ -76,6 +76,7 @@ final class AppManifest {
 
     /** The app's service for an intent, null if there is none. */
     android.content.pm.ServiceInfo resolveService(Intent intent) {
+        if (intent.getComponent() == null && intent.getSelector() != null) intent = intent.getSelector();
         final ComponentName component = intent.getComponent();
         if (component != null ? !component.getPackageName().equals(packageName)
                 : intent.getPackage() != null && !intent.getPackage().equals(packageName)) return null;
@@ -122,6 +123,7 @@ final class AppManifest {
     /** Activities of this package whose filters match an implicit intent, best match first. */
     List<ResolveInfo> query(Intent intent, int flags) {
         ArrayList<ResolveInfo> out = new ArrayList<ResolveInfo>();
+        if (intent.getComponent() == null && intent.getSelector() != null) intent = intent.getSelector();
         if (intent.getComponent() != null) {
             ActivityInfo info = resolveComponent(intent.getComponent());
             if (info != null && info.enabled) {
