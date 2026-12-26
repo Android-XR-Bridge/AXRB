@@ -453,8 +453,9 @@ class ContainerTest(unittest.TestCase):
                     self.assertEqual(len(pictures), 200)
                     wanted = wanted or pictures
                     wrong = [(a, b) for a, b in zip(pictures, wanted) if a != b]
-                    # With the GPU go the few pictures it still had; the ones before them stay.
-                    self.assertLessEqual(len(wrong), 10 if value.endswith("+") else 0, f"of 200 pictures: {wrong[:3]}, see {run.dir}")
+                    # With the GPU go the pictures it still had: the decoder is up to 12 ahead (kVideoOutputs), and
+                    # each texture has its last ones. Those before them stay.
+                    self.assertLessEqual(len(wrong), 16 if value.endswith("+") else 0, f"of 200 pictures: {wrong[:3]}, see {run.dir}")
                     self.assertGreater(len({p.split()[2] for p in pictures}), 30)
                     if value == "0":
                         self.assertNotIn("video stays on the GPU", run.log)
