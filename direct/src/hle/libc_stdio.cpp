@@ -23,7 +23,8 @@ constexpr uint32_t kMagic = 0x41585246;  // "AXRF"
 struct Stream {
     std::recursive_mutex lock;
     int fd = -1;
-    bool readable = false, writable = false, append = false;
+    bool readable = false, writable = false;
+    bool append = false;  // writes go to the end of the file, wherever the position is
     bool eof = false, error = false;
     int buffering = 0;  // 0 full, 1 line, 2 none
     // Read buffer: [read_pos, read_end) of `buffer` is unread input.
@@ -211,11 +212,15 @@ uint64_t fdopen_(int fd, const char* mode) {
         set_errno(EINVAL_);
         return 0;
     }
+    const i64 has = sys(25, static_cast<u64>(static_cast<i64>(fd)), F_GETFL_);
+    if (has < 0) return 0;
+    // "a" makes the descriptor append. Its position stays, so "a+" reads from there.
+    if (a && !(has & O_APPEND_) && sys(25, static_cast<u64>(static_cast<i64>(fd)), F_SETFL_, static_cast<u64>(has | O_APPEND_)) < 0) return 0;
     auto* s = new Stream();
     s->fd = fd;
     s->readable = r;
     s->writable = w;
-    s->append = a;
+    s->append = a || (has & O_APPEND_);
     return reinterpret_cast<uint64_t>(new_file(s));
 }
 
@@ -228,6 +233,7 @@ uint64_t fopen_(const char* path, const char* mode) {
     }
     const i64 fd = sys(56, static_cast<u64>(static_cast<i64>(AT_FDCWD_)), reinterpret_cast<u64>(path), static_cast<u64>(flags | O_LARGEFILE_), 0666);
     if (fd < 0) return 0;
+    if (a) sys(62, static_cast<u64>(fd), 0, 2);  // "a+" reads from the end, too, and ftell says where that is
     return fdopen_(static_cast<int>(fd), mode);
 }
 
@@ -275,9 +281,12 @@ uint64_t freopen_(const char* path, const char* mode, uint64_t file) {
     }
     std::lock_guard<std::recursive_mutex> held(s->lock);
     flush_locked(*s);
-    if (!path) return file;  // mode change only
-    const i64 fd = sys(56, static_cast<u64>(static_cast<i64>(AT_FDCWD_)), reinterpret_cast<u64>(path), static_cast<u64>(flags | O_LARGEFILE_), 0666);
-    if (fd < 0) return 0;
+    // No path: the same file in another mode. What cannot be opened again (the console, a pipe) stays as it is.
+    const std::string same = "/proc/self/fd/" + std::to_string(s->fd);
+    if (!path) flags &= ~O_CREAT_;
+    const i64 fd = sys(56, static_cast<u64>(static_cast<i64>(AT_FDCWD_)), reinterpret_cast<u64>(path ? path : same.c_str()), static_cast<u64>(flags | O_LARGEFILE_), 0666);
+    if (fd < 0) return path ? 0 : file;
+    if (a) sys(62, static_cast<u64>(fd), 0, 2);
     if (s->fd >= 0) {
         sys(24, static_cast<u64>(fd), static_cast<u64>(static_cast<i64>(s->fd)), 0);
         sys(57, static_cast<u64>(fd));
@@ -409,6 +418,7 @@ int64_t ftello_(uint64_t file) {
         const int64_t at = static_cast<int64_t>(call_guest(self(), s->seek_fn, {s->cookie, 0, 1}));
         return at - static_cast<int64_t>(s->read_end - s->read_pos + s->unread.size());
     }
+    if (s->append) flush_locked(*s);
     const i64 at = sys(62, static_cast<u64>(static_cast<i64>(s->fd)), 0, 1);
     if (at < 0) return -1;
     return at + static_cast<int64_t>(s->pending.size()) - static_cast<int64_t>(s->read_end - s->read_pos + s->unread.size());
