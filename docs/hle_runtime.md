@@ -712,6 +712,18 @@ sections below.
 - `FRECPE` of single precision (scalar and vector) is computed in place: the
   exact ARM estimate, not the host's. Zeroes, subnormals, infinities, NaNs and
   results that would be subnormal go to the old routine.
+- Instructions that were a C++ call per value or vector are computed in place
+  (`inline_slow_forms`): `FRINTA`, `FCVTAS` and `FCVTAU` (needs AVX2), the
+  estimates `FRECPE` and `FRSQRTE` of vectors in which a lane is zero, infinite
+  or negative (a normalized `(x, y, z, 0)`), `UQXTN`, `UQSHRN` and `UQRSHRN` to
+  8 and 16 bits, and `UMAXV`, `UMINV`, `SMAXV` and `SMINV`. Image, audio and
+  video code uses them. The half of rounding to nearest with ties away from zero
+  is added to the number's bits as an integer, which is exact and sets no status
+  bits; the result is then truncated. Results are the same bits as before.
+  `AXRB_DIRECT_INLINE_FORMS=0` turns it off; the ART-based mode does not use it.
+  Test: `jit-forms` (`direct/tests/jit_forms.cpp`), against a model written from
+  Arm's manual, with every mode of FPCR; `axrb-jit-forms-test.exe all` takes all
+  2^32 inputs of the 32-bit forms, `time` measures.
 - Fused multiply-adds take the fast path with host NaNs too
   (`AXRB_DIRECT_FAST_FP`, above): the sign and payload of a NaN result can
   differ from ARM's, as for the other operations.
@@ -1692,11 +1704,13 @@ result too, and a single round is reported as not confirmed.
   it after every change to the translator, in each mode
   (`--new-env FUZZ_TBI=0 --new-env FUZZ_CALLS=1 --new-env FUZZ_EXITS=4`).
   `--new-env FUZZ_FLAGS=1` omits dead flags and `--new-env FUZZ_LOOPS=1` turns
-  exclusive loops into atomics, as the HLE runtime does, and
-  `--new-env FUZZ_FALLBACKS=1` makes the memory fallbacks on demand;
-  `--env FUZZ_ONLY=` takes a list of classes, of which `flags` and `lanes`
-  (values that go through parts of vector registers) are for those paths.
-  `--orig-build DIR` and `--new-build DIR` name the two build folders.
+  exclusive loops into atomics, as the HLE runtime does, and `--new-env
+  FUZZ_FALLBACKS=1` makes the memory fallbacks on demand; `--env FUZZ_ONLY=`
+  takes a list of classes, of which `flags` and `lanes` (values that go through
+  parts of vector registers) are for those paths, and `forms`, with `--new-env
+  FUZZ_FORMS=1`, is for the instructions of `inline_slow_forms` (every mode of
+  FPCR; it compares FPSR, too). `--orig-build DIR` and `--new-build DIR` name
+  the two build folders.
   Upstream does not translate class `lse`: there, and wherever AXRB's tree
   leaves one to the interpreter, a model in `jitfuzz.cpp` executes them, so
   that class compares the translation with the model. A side that exits with 4

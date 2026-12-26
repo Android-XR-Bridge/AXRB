@@ -216,6 +216,14 @@ target_compile_options(axrb-jit-recycle-test PRIVATE /W3 /utf-8 /EHa)
 target_link_libraries(axrb-jit-recycle-test PRIVATE dynarmic)
 add_test(NAME jit-recycle COMMAND axrb-jit-recycle-test recycle 3000 1)
 set_tests_properties(jit-recycle PROPERTIES TIMEOUT 600 PASS_REGULAR_EXPRESSION "RECYCLE_PASS")
+# Rounding, narrowing and estimate instructions (inline_slow_forms,
+# AXRB_DIRECT_INLINE_FORMS) against a model of them (tests/jit_forms.cpp).
+add_executable(axrb-jit-forms-test tests/jit_forms.cpp)
+target_compile_definitions(axrb-jit-forms-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_options(axrb-jit-forms-test PRIVATE /W3 /utf-8 /EHa)
+target_link_libraries(axrb-jit-forms-test PRIVATE dynarmic)
+add_test(NAME jit-forms COMMAND axrb-jit-forms-test)
+set_tests_properties(jit-forms PROPERTIES TIMEOUT 600 PASS_REGULAR_EXPRESSION "JIT_FORMS_PASS")
 # The sampling profiler's units, cadence, block cache and guest address mapping.
 add_executable(axrb-profiler-support-test tests/profiler_support.cpp)
 target_include_directories(axrb-profiler-support-test PRIVATE src)

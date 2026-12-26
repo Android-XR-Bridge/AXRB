@@ -1,8 +1,8 @@
 diff --git a/src/dynarmic/CMakeLists.txt b/src/dynarmic/CMakeLists.txt
-index a828ed15..09e0f28a 100644
+index 8594219a..e2da8872 100644
 --- a/src/dynarmic/CMakeLists.txt
 +++ b/src/dynarmic/CMakeLists.txt
-@@ -354,6 +354,7 @@ if ("arm64" IN_LIST ARCHITECTURE)
+@@ -355,6 +355,7 @@ if ("arm64" IN_LIST ARCHITECTURE)
          backend/arm64/abi.h
          backend/arm64/address_space.cpp
          backend/arm64/address_space.h
@@ -10,7 +10,7 @@ index a828ed15..09e0f28a 100644
          backend/arm64/devirtualize.h
          backend/arm64/emit_arm64.cpp
          backend/arm64/emit_arm64.h
-@@ -448,8 +449,16 @@ if ("riscv" IN_LIST ARCHITECTURE)
+@@ -449,8 +450,16 @@ if ("riscv" IN_LIST ARCHITECTURE)
      endif()
  endif()
  

@@ -355,6 +355,14 @@ public:
         }();
         config.memory_fallbacks_on_demand = g_hle_cpu.load() && fast_thread_start;
         if (config.memory_fallbacks_on_demand) Dynarmic::A64::PrepareDecoder();
+        // Rounding, narrowing and estimate instructions that were a C++ call
+        // per value (see UserConfig::inline_slow_forms). Native image, audio
+        // and video code uses them. AXRB_DIRECT_INLINE_FORMS=0: off.
+        static const bool inline_forms = [] {
+            const char* v = std::getenv("AXRB_DIRECT_INLINE_FORMS");
+            return !(v && v[0] == '0');
+        }();
+        config.inline_slow_forms = g_hle_cpu.load() && inline_forms;
         config.block_side_exits = side_exits;
         config.block_instruction_limit = block_size;
         config.recompile_on_exclusive_fastmem_failure = true;

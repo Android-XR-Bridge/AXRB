@@ -12,6 +12,10 @@ The class flags (only when named: FUZZ_ONLY=flags) sets, reads and overwrites
 the condition flags in the ways compilers do; run it with --new-env FUZZ_FLAGS=1.
 The class lanes (also only when named) is scalar and vector code on a few
 registers: copies, lanes, loads and stores of S, D and Q registers.
+The class forms (also only when named) is rounding, conversions, estimates,
+saturating narrowing and minima across vectors, of numbers that are special to
+them, in every mode of FPCR, and compares FPSR as well; run it with
+--new-env FUZZ_FORMS=1.
 The class lse (LSE atomics, RCPC accesses, counter reads) compares AXRB's
 translation with the model in jitfuzz.cpp, which runs them on the upstream side.
 A side that exits with 4 ran a program it could not interrupt (upstream never
