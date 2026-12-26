@@ -13,6 +13,7 @@ import android.graphics.PixelFormat;
 import android.graphics.RadialGradient;
 import android.graphics.Rect;
 import android.graphics.Shader;
+import android.graphics.SweepGradient;
 import android.util.AttributeSet;
 import android.util.PathParser;
 import android.util.TypedValue;
@@ -401,6 +402,7 @@ public class VectorDrawable extends Drawable {
             Shader.TileMode mode = tile == 1 ? Shader.TileMode.REPEAT : tile == 2 ? Shader.TileMode.MIRROR
                     : Shader.TileMode.CLAMP;
             if (type == 1 && radius > 0) return new RadialGradient(centerX, centerY, radius, c, o, mode);
+            if (type == 2 && Canvas.canSweep()) return new SweepGradient(centerX, centerY, c, o);
             return new LinearGradient(startX, startY, endX, endY, c, o, mode);
         }
     }

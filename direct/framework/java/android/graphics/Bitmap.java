@@ -638,6 +638,9 @@ public final class Bitmap implements Parcelable {
 
     static native void nativeErase(long ptr, int color);
 
+    /** Fills all of it with a SweepGradient, whose centre is where the first six of `matrix` lead to 0, 0. */
+    static native void nativeSweep(long ptr, float[] matrix, int[] colors, float[] positions);
+
     static native boolean nativeHasAlpha(long ptr);
 
     static native void nativeSetHasAlpha(long ptr, boolean hasAlpha);

@@ -34,6 +34,21 @@ public class Shader {
         return spec;
     }
 
+    /** Hidden: whether the renderer cannot paint this one, so that Canvas draws a picture of what it paints. */
+    boolean needsPicture() {
+        return false;
+    }
+
+    /** Hidden: that picture, for these pixels of a canvas with this matrix, or null if there is nothing to paint. */
+    Bitmap picture(Matrix matrix, int left, int top, int width, int height) {
+        return null;
+    }
+
+    /** Hidden: the picture has been drawn. */
+    void drawn(Bitmap picture) {
+        picture.recycle();
+    }
+
     /** DECAL is up to the shader: nothing at its edges, which goes on as with CLAMP. */
     static int tile(TileMode mode) {
         return mode == TileMode.REPEAT ? 1 : mode == TileMode.MIRROR ? 2 : 0;

@@ -29,7 +29,10 @@ public class Canvas {
 
     /** Whether there are transfer modes and layers. Read at the first use, when the natives are there. */
     private static final class Blends {
-        static final boolean ON = nativeBlends();
+        private static final int WAY = nativeBlends();
+        static final boolean ON = WAY != 0;
+        /** Whether a picture can stand for a shader that the renderer does not know: it has to paint a BitmapShader. */
+        static final boolean PICTURES = WAY == 2;
     }
 
     /** Whether paths clip as they are, and not to their bounds. */
@@ -593,12 +596,12 @@ public class Canvas {
     }
 
     private static boolean composes(Paint paint) {
-        return paint.getShader() instanceof ComposeShader && Blends.ON;
+        return paint.getShader() != null && paint.getShader().needsPicture() && Blends.PICTURES;
     }
 
     /**
-     * Calls `draw` with a picture of what the paint's ComposeShader paints in its place. The picture lies on the pixels of the canvas,
-     * and has room for a shape with these bounds and its stroke.
+     * Calls `draw` with a picture of what the paint's shader paints in its place (Shader.needsPicture()). The picture lies on the
+     * pixels of the canvas, and has room for a shape with these bounds and its stroke.
      */
     private void composed(Paint paint, float left, float top, float right, float bottom, Consumer<Paint> draw) {
         final Matrix matrix = new Matrix();
@@ -609,24 +612,29 @@ public class Canvas {
         final int l = (int) Math.max(mClipL, Math.floor(r.left) - 1), t = (int) Math.max(mClipT, Math.floor(r.top) - 1);
         final int width = (int) Math.min(mClipR, Math.ceil(r.right) + 1) - l, height = (int) Math.min(mClipB, Math.ceil(r.bottom) + 1) - t;
         if (width <= 0 || height <= 0) return;
-        final Bitmap picture = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-        final Canvas canvas = new Canvas(picture);
-        canvas.translate(-l, -t);
-        canvas.concat(mMatrix);
-        ((ComposeShader) paint.getShader()).drawOn(canvas);
         matrix.preTranslate(l, t);
-        final BitmapShader shader = new BitmapShader(picture, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
-        shader.setLocalMatrix(matrix);
-        shader.setFilterMode(BitmapShader.FILTER_MODE_NEAREST);
-        final Paint with = new Paint(paint);
-        with.setShader(shader);
-        draw.accept(with);
-        picture.recycle();
+        final Shader shader = paint.getShader();
+        synchronized (shader) {  // which may use its picture again
+            final Bitmap picture = shader.picture(mMatrix, l, t, width, height);
+            if (picture == null) return;
+            final BitmapShader pixels = new BitmapShader(picture, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+            pixels.setLocalMatrix(matrix);
+            pixels.setFilterMode(BitmapShader.FILTER_MODE_NEAREST);
+            final Paint with = new Paint(paint);
+            with.setShader(pixels);
+            draw.accept(with);
+            shader.drawn(picture);
+        }
     }
 
     /** Runtime-internal: AXRB_DIRECT_BLEND. */
     public static boolean canBlend() {
         return Blends.ON;
+    }
+
+    /** Runtime-internal: whether a SweepGradient is painted as one. */
+    public static boolean canSweep() {
+        return Blends.PICTURES;
     }
 
     /** Runtime-internal: how often what was there in this layer has been more than drawn over. */
@@ -953,7 +961,7 @@ public class Canvas {
     // --- natives ---------------------------------------------------------------------------------
     // state = {m11 m12 m21 m22 dx dy, clipL clipT clipR clipB, alpha, mode, dx dy of the clip paths, those: addClip()}
 
-    private static native boolean nativeBlends();
+    private static native int nativeBlends();
 
     private static native int nativeClipsPaths();
 
