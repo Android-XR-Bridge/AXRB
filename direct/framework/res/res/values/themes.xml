@@ -119,6 +119,7 @@
     <item name="windowActionBarOverlay">false</item>
     <item name="windowFullscreen">false</item>
     <item name="windowIsFloating">false</item>
+    <item name="windowClipToOutline">false</item>
     <item name="windowIsTranslucent">false</item>
     <item name="windowContentOverlay">@null</item>
     <item name="windowCloseOnTouchOutside">false</item>
@@ -231,10 +232,12 @@
 
   <!-- ===== Material ===== -->
   <style name="Theme.Material" parent="Theme">
+    <item name="windowClipToOutline">true</item>
     <item name="windowActionBar">true</item>
     <item name="windowNoTitle">false</item>
   </style>
   <style name="Theme.Material.Light" parent="Theme.Light">
+    <item name="windowClipToOutline">true</item>
     <item name="windowActionBar">true</item>
     <item name="windowNoTitle">false</item>
   </style>
