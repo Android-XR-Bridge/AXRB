@@ -749,7 +749,11 @@ void looper_watch(std::shared_ptr<LooperWatch>& watch, const SharedEvent& wake) 
         if (t_looper->requests.empty()) return;
     }
     auto made = std::make_shared<LooperWatch>(t_looper, wake);
-    std::thread([made] { made->run(); }).detach();
+    std::thread([made]() mutable {
+        made->run();
+        made.reset();  // may close the looper, which takes a guest thread
+        libc::release_adopted_thread();
+    }).detach();
     // The loop's reference ends the watch.
     watch = std::shared_ptr<LooperWatch>(made.get(), [made](LooperWatch* w) {
         w->ended = true;

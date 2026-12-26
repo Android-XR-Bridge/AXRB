@@ -99,7 +99,9 @@ void log_flush() {}
 
 void GuestCpuDeleter::operator()(GuestCpu*) const {}
 void attach_cpu(GuestThread&) {}
-void detach_cpu(GuestThread&) {}
+void detach_cpu(GuestThread& thread) {
+    if (t_current == &thread) t_current = nullptr;
+}
 void load_context(GuestThread&, const CpuContext& context) { t_context = context; }
 void save_context(GuestThread&, CpuContext& context) { context = t_context; }
 void dump_thread_state(GuestThread&, const char*) {}
@@ -1278,6 +1280,106 @@ void test_thread_lifetime() {
     }
 }
 
+// --- host threads that become guest threads (Java's) ---------------------------------
+
+std::atomic<int> g_ended{0};
+uint64_t count_ended(uint64_t value) {
+    g_ended += static_cast<int>(value);
+    if (value == 100) throw ThreadExit{0};  // pthread_exit in a destructor
+    return 0;
+}
+std::atomic<bool> g_gate_open{false};
+std::atomic<uint64_t> g_exit_self{0};
+std::atomic<int> g_exit_tid{0};
+uint64_t wait_for_gate(uint64_t) {
+    while (!g_gate_open) os::sleep_ms(1);
+    g_exit_self = pthread_self_();
+    g_exit_tid = self().tid;
+    return 0;
+}
+uint64_t routine_release(uint64_t arg) {
+    release_adopted_thread();  // of no concern to a thread of pthread_create
+    return current_thread() ? arg : 0;
+}
+
+void test_adopted_threads() {
+    const size_t baseline = live_records();
+    int32_t key = 0;
+    CHECK(pthread_key_create_(&key, reinterpret_cast<uint64_t>(&count_ended)) == 0);
+    for (int i = 0; i < 600; ++i) {
+        std::atomic<uint64_t> thread{0};
+        std::atomic<int> tid{0};
+        std::atomic<bool> go{false};
+        std::thread host([&] {
+            release_adopted_thread();  // nothing to release yet
+            GuestThread* t = adopt_current_thread();
+            CHECK(current_thread() == t);
+            CHECK(pthread_setspecific_(key, i == 7 ? 100 : 1) == 0);
+            cxa_thread_atexit_impl_(reinterpret_cast<uint64_t>(&count_ended), 2, 0);
+            tid = t->tid;
+            thread = pthread_self_();
+            while (!go) os::yield();
+            ++t->call_depth;
+            release_adopted_thread();  // guest code still runs on it
+            CHECK(current_thread() == t);
+            --t->call_depth;
+            release_adopted_thread();
+            CHECK(!current_thread());
+            release_adopted_thread();
+        });
+        while (!thread) os::yield();
+        // As Java's threads on Android: alive for signals, but not to be joined.
+        CHECK(pthread_kill_(thread, 0) == 0);
+        CHECK(pthread_join_(thread, nullptr) == EINVAL_);
+        CHECK(pthread_detach_(thread) == EINVAL_);
+        go = true;
+        host.join();
+        // On a busy machine the destructors may end later than the host thread.
+        CHECK(settles(baseline));
+        CHECK(do_syscall(self(), 131, static_cast<u64>(process().pid), static_cast<u64>(tid.load()), 0, 0, 0, 0) == -ESRCH_);
+        // Its pthread_t points to nothing now, and is not followed.
+        CHECK(pthread_kill_(thread, 0) == ESRCH_);
+        CHECK(pthread_gettid_np_(thread) == -1);
+    }
+    CHECK(g_ended.load() == 599 * 3 + 102);
+
+    // The host thread does not wait for a destructor that waits for others. The
+    // thread is there until then, for signals too, and is the same to the destructor.
+    {
+        int32_t waits = 0;
+        CHECK(pthread_key_create_(&waits, reinterpret_cast<uint64_t>(&wait_for_gate)) == 0);
+        g_gate_open = false;
+        g_exit_self = 0;
+        uint64_t thread = 0;
+        int tid = 0;
+        std::thread([&] {
+            GuestThread* t = adopt_current_thread();
+            CHECK(pthread_setspecific_(waits, 1) == 0);
+            thread = pthread_self_();
+            tid = t->tid;
+            release_adopted_thread();
+            CHECK(!current_thread());
+        }).join();
+        CHECK(pthread_kill_(thread, 0) == 0);
+        CHECK(pthread_gettid_np_(thread) == tid);
+        CHECK(live_records() > baseline);
+        g_gate_open = true;
+        CHECK(settles(baseline));
+        CHECK(g_exit_self == thread && g_exit_tid == tid);
+        CHECK(pthread_kill_(thread, 0) == ESRCH_);
+        CHECK(pthread_key_delete_(waits) == 0);
+    }
+    CHECK(pthread_key_delete_(key) == 0);
+    CHECK(g_double_frees == 0);
+
+    uint64_t made = 0, value = 0;
+    CHECK(pthread_create_(&made, nullptr, reinterpret_cast<uint64_t>(&routine_release), 9) == 0);
+    CHECK(pthread_join_(made, &value) == 0 && value == 9);
+    CHECK(live_records() == baseline);
+    std::lock_guard<std::mutex> held(process().threads_lock);
+    CHECK(process().threads.size() == 1);
+}
+
 // What the fast paths cost now (informational).
 void report_costs() {
     constexpr int kCalls = 2000000;
@@ -1331,7 +1433,7 @@ int run() {
         {"wake races", test_wake_races},     {"thread churn", test_thread_churn},   {"mutex", test_mutex},
         {"cond", test_cond},                 {"rwlock", test_rwlock},               {"semaphore", test_semaphore},
         {"barrier", test_barrier},           {"once", test_once},                   {"signals", test_signals},
-        {"thread lifetime", test_thread_lifetime},
+        {"thread lifetime", test_thread_lifetime}, {"adopted threads", test_adopted_threads},
     };
     for (const auto& t : tests) {
         const int failures = g_failures.load();

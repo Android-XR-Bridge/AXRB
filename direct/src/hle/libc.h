@@ -83,6 +83,13 @@ u64 create_thread_area(int tid);
 // Makes the calling host thread (a JVM thread calling a guest native) a
 // guest thread: TLS, a guest stack, a translator.
 GuestThread* adopt_current_thread();
+// Undoes that at the end of the host thread, as the end of a guest pthread
+// does: thread_local and pthread-key destructors run, then the translator, the
+// stack and the TLS go. Destructors run on another host thread, which it waits
+// for a moment only: they may need what the caller's waiter holds. Does nothing
+// on other threads, those pthread_create made among them, nor while guest code
+// is still running on this one.
+void release_adopted_thread();
 // The main thread's guest pthread_t etc.
 void init_main_thread(GuestThread& t, u64 stack_base, u64 stack_size);
 

@@ -181,7 +181,14 @@ A guest thread is a host thread with its own Dynarmic Jit (unchanged).
 futex words in the guest's own objects, so statically initialised objects work.
 TPIDR_EL0 points at a bionic-compatible TLS slot array (slot 1 = thread, slot 5 =
 stack guard) followed by static ELF TLS of the loaded libraries. JVM threads
-that call native code become guest threads on first use.
+that call native code become guest threads on first use, and stop being ones
+when they end (HotSpot's ThreadEnd event): the destructors of their pthread keys
+and `thread_local` objects run, then the Jit, the guest stack and the TLS are
+freed. If there are destructors, that happens on a host thread of the runtime,
+which the JVM does not know, as on Android. `Thread.join` returns when they are
+done, or 50 ms later when they are not: they may wait for whoever joins.
+`AXRB_DIRECT_RELEASE_THREADS=0` keeps all of it instead, for every thread that
+ends.
 
 ## OpenXR extensions the runtime answers itself
 

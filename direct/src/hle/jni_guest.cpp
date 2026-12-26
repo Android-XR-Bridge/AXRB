@@ -18,6 +18,7 @@
 #include "../platform/os.h"
 
 #include <jni.h>
+#include <jvmti.h>
 
 #include <mutex>
 #include <set>
@@ -429,6 +430,25 @@ jint vm_GetEnv(uint64_t, uint64_t* out, jint version) {
     return r;
 }
 
+// HotSpot's notice that the calling thread ends: a Java thread returned from
+// run() (its uncaught exception is handled, Thread.join still waits) or a
+// native thread detaches. No lock is held here. A thread that calls System.exit
+// is reported too, but it has not returned: it stays, as on Android.
+void JNICALL thread_ended(jvmtiEnv* tools, JNIEnv*, jthread thread) {
+    jint frames = 0;
+    if (tools->GetFrameCount(thread, &frames) == JVMTI_ERROR_NONE && frames > 0) return;
+    libc::release_adopted_thread();
+}
+void watch_thread_ends(JavaVM* vm) {
+    jvmtiEnv* tools = nullptr;
+    jvmtiEventCallbacks callbacks{};
+    callbacks.ThreadEnd = &thread_ended;
+    if (vm->GetEnv(reinterpret_cast<void**>(&tools), JVMTI_VERSION_1_2) != JNI_OK ||
+        tools->SetEventCallbacks(&callbacks, sizeof callbacks) != JVMTI_ERROR_NONE ||
+        tools->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_THREAD_END, nullptr) != JVMTI_ERROR_NONE)
+        LOGW("jni", "the JVM does not tell when threads end: those that called native code are never released");
+}
+
 // --- natives called by Java -------------------------------------------------------
 
 struct NativeStub {
@@ -628,6 +648,7 @@ void register_libnativehelper() { host_library("libnativehelper.so").fn<&get_cre
 
 void install(JavaVM* vm) {
     g_vm = vm;
+    watch_thread_ends(vm);
     const std::vector<JniSlot> slots = jni_slots();
     g_guest_table = guest_static(slots.size() * 8, 16);
     auto* table = reinterpret_cast<uint64_t*>(g_guest_table);
