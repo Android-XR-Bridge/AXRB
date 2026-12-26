@@ -73,6 +73,12 @@ protected:
     void assign_inode(const std::string& key);
 };
 
+// O_APPEND as on Linux, for the HLE runtime, which calls this before the app
+// runs: pwrite appends too, two that append at once do not overwrite each
+// other, and sendfile refuses such a target. Without it (the ART-based mode)
+// write asks for the size of the file and then writes there.
+void use_linux_append();
+
 // A host file (or directory) reached through a mount.
 class HostFile : public OpenFile {
 public:
@@ -104,6 +110,8 @@ private:
     bool read_only_;
     std::mutex lock_;
     int64_t position_ = 0;
+    // Whether this write appends as on Linux (use_linux_append).
+    bool linux_append() const;
     // Directory listing state.
     struct Entry {
         std::string name;

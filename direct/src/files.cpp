@@ -117,10 +117,16 @@ int64_t HostFile::read(GuestThread& t, uint64_t buf, uint64_t len) {
     return got;
 }
 
+static bool g_linux_append = false;
+void use_linux_append() { g_linux_append = true; }
+bool HostFile::linux_append() const { return g_linux_append && (status_flags & O_APPEND_); }
+
 int64_t HostFile::write(GuestThread& t, uint64_t buf, uint64_t len) {
     std::lock_guard<std::mutex> held(lock_);
+    const bool appends = linux_append();
+    if ((status_flags & O_APPEND_) && !appends) position_ = os::file_size(handle_);
     int64_t wrote = pwrite(t, buf, len, position_);
-    if (wrote > 0) position_ = status_flags & O_APPEND_ ? os::file_size(handle_) : position_ + wrote;
+    if (wrote > 0) position_ = appends ? os::file_size(handle_) : position_ + wrote;
     return wrote;
 }
 
@@ -136,7 +142,7 @@ int64_t HostFile::pwrite(GuestThread&, uint64_t buf, uint64_t len, int64_t offse
     if (directory_) return -EISDIR_;
     if ((status_flags & O_ACCMODE_) == O_RDONLY_) return -EBADF_;
     if (offset < 0) return -EINVAL_;
-    if (status_flags & O_APPEND_) offset = static_cast<int64_t>(os::kFileEnd);  // wherever the caller wants it, as on Linux
+    if (linux_append()) offset = static_cast<int64_t>(os::kFileEnd);  // wherever the caller wants it, as on Linux
     if (!guest_buffer_ready(buf, len, false)) return -EFAULT_;
     return pwrite_host(reinterpret_cast<const void*>(buf), len, static_cast<uint64_t>(offset));
 }
@@ -1406,7 +1412,7 @@ int64_t sys_files(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled)
             auto out = fds().get(fd_arg(0));
             auto in = fds().get(fd_arg(1));
             if (!out || !in) return -EBADF_;
-            if (out->status_flags & O_APPEND_) return -EINVAL_;
+            if (g_linux_append && (out->status_flags & O_APPEND_)) return -EINVAL_;
             int64_t offset = -1;
             if (a[2] && !guest_read(a[2], &offset, 8)) return -EFAULT_;
             uint64_t count = std::min<uint64_t>(a[3], 1 << 24);
