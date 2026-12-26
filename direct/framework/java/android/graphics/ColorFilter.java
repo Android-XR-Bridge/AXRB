@@ -3,7 +3,7 @@ package android.graphics;
 /** Base class for color filters (tints). The host applies them: src/hle/color_filter.h. */
 public class ColorFilter {
     /**
-     * Hidden: the ordinal of a PorterDuff.Mode and the colour to blend in, or the bits of a
+     * Hidden: the ordinal of a PorterDuff.Mode (18 is BlendMode.MULTIPLY) and the colour to blend in, or the bits of a
      * ColorMatrix's 20 floats. Null changes nothing.
      */
     int[] spec() {
