@@ -67,9 +67,7 @@ public class RedrawActivity extends Activity implements Choreographer.FrameCallb
                 BitmapFactory.decodeByteArray(mPng, 0, mPng.length, options);
                 break;
             }
-            case 10:
-                b.setPixels(new int[1600], 0, 40, 0, 0, 40, 20);
-                b.setHasAlpha(false);
+            case 10: b.setHasAlpha(false); break;
         }
     }
 
@@ -128,11 +126,12 @@ public class RedrawActivity extends Activity implements Choreographer.FrameCallb
         });
         // One that is drawn twice in a frame, and changes in between in every way there is.
         add(root, 530, 10, canvas -> {
-            if (mFrame % 30 < 30 - CHANGES) return;
+            if (mFrame % 30 < 30 - CHANGES && mFrame != FRAMES) return;
             final Bitmap b = Bitmap.createBitmap(40, 40, Bitmap.Config.ARGB_8888);
             b.eraseColor(0xffff0000 + mFrame);
+            b.setPixels(new int[400], 0, 40, 0, 25, 40, 10);  // see-through
             canvas.drawBitmap(b, 5, 5, null);
-            change(b, 30 - mFrame % 30);
+            change(b, mFrame == FRAMES ? CHANGES : 30 - mFrame % 30);
             canvas.drawBitmap(b, 50, 5, null);
             b.recycle();
             canvas.drawCircle(25, 70, 10, with(PorterDuff.Mode.DST_OUT, 0xff000000));
