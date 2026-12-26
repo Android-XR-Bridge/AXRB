@@ -99,6 +99,15 @@ HostFile::~HostFile() {
     if (handle_ != os::kNoFile) os::file_close(handle_);
 }
 
+const os::FileId& HostFile::id() {
+    std::call_once(id_known_, [&] { os::file_id(handle_, id_); });
+    return id_;
+}
+
+void HostFile::before_access(uint64_t offset, uint64_t length, bool write) {
+    if (address_space().has_shared_files()) address_space().before_file_access(id(), offset, length, write);
+}
+
 int64_t HostFile::pread_host(void* buf, uint64_t len, uint64_t offset) {
     if (directory_) return -EISDIR_;
     return os::file_read(handle_, buf, len, offset);
@@ -129,6 +138,7 @@ int64_t HostFile::pread(GuestThread&, uint64_t buf, uint64_t len, int64_t offset
     if (directory_) return -EISDIR_;
     if ((status_flags & O_ACCMODE_) == O_WRONLY_) return -EBADF_;
     if (offset < 0) return -EINVAL_;
+    before_access(static_cast<uint64_t>(offset), len, false);
     if (!guest_buffer_ready(buf, len, true)) return -EFAULT_;
     return pread_host(reinterpret_cast<void*>(buf), len, static_cast<uint64_t>(offset));
 }
@@ -137,6 +147,7 @@ int64_t HostFile::pwrite(GuestThread&, uint64_t buf, uint64_t len, int64_t offse
     if (directory_) return -EISDIR_;
     if ((status_flags & O_ACCMODE_) == O_RDONLY_) return -EBADF_;
     if (offset < 0) return -EINVAL_;
+    before_access(static_cast<uint64_t>(offset), len, true);
     if (!guest_buffer_ready(buf, len, false)) return -EFAULT_;
     return pwrite_host(reinterpret_cast<const void*>(buf), len, static_cast<uint64_t>(offset));
 }
@@ -242,6 +253,7 @@ int64_t HostFile::getdents64(uint64_t buf, uint64_t len) {
 int64_t HostFile::truncate(int64_t length) {
     if (directory_) return -EISDIR_;
     if (read_only_) return -EROFS_;
+    if (address_space().has_shared_files()) return address_space().resize_file(handle_, id(), static_cast<uint64_t>(length));
     return os::file_resize(handle_, static_cast<uint64_t>(length));
 }
 
@@ -959,10 +971,14 @@ int64_t open_path(GuestThread&, const std::string& path, uint32_t flags, uint32_
             how.create = (flags & O_CREAT_) != 0;
             how.exclusive = (flags & O_EXCL_) != 0;
             how.truncate = (flags & O_TRUNC_) != 0;
+            // Windows does not shorten a file while there are views of it: HostFile::truncate does.
+            const bool empty_it = how.truncate && how.write && address_space().has_file_views();
+            if (empty_it) how.truncate = false;
             how.directory = directory;
             os::File h;
             if (int64_t error = os::file_open(r.host, how, h)) return error;
             auto file = std::make_shared<HostFile>(h, r.host, directory, r.read_only);
+            if (empty_it) file->truncate(0);
             out = file;
             break;
         }
@@ -1410,17 +1426,20 @@ int64_t sys_files(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled)
             if (a[2] && !guest_read(a[2], &offset, 8)) return -EFAULT_;
             uint64_t count = std::min<uint64_t>(a[3], 1 << 24);
             std::vector<uint8_t> data(static_cast<size_t>(count));
+            if (offset >= 0) in->before_access(static_cast<uint64_t>(offset), count, false);
             int64_t got = offset >= 0 ? in->pread_host(data.data(), count, static_cast<uint64_t>(offset)) : -1;
             if (offset < 0) {
                 // Through a scratch guest buffer would be needed for stream reads; files are the common case.
                 kstat st;
                 in->stat(st);
                 int64_t position = in->lseek(0, 1);
+                in->before_access(static_cast<uint64_t>(position), count, false);
                 got = in->pread_host(data.data(), count, static_cast<uint64_t>(position));
                 if (got > 0) in->lseek(position + got, 0);
             }
             if (got <= 0) return got;
             // Write via a host-side path when possible.
+            out->before_access(static_cast<uint64_t>(out->lseek(0, 1)), static_cast<uint64_t>(got), true);
             int64_t written = out->pwrite_host(data.data(), static_cast<uint64_t>(got), static_cast<uint64_t>(out->lseek(0, 1)));
             if (written > 0) out->lseek(written, 1);
             if (offset >= 0 && a[2]) {

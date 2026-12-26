@@ -39,9 +39,12 @@ AddressSpace& address_space() {
     return space;
 }
 
-bool AddressSpace::init(bool low_memory) {
+bool AddressSpace::init(bool low_memory, bool share_files) {
+    if (share_files) pages::want_views();
     if (!pages::reserve(kPreferredBase, kPreferredEnd, base_, end_)) return false;
     mmap_top_ = end_;
+    share_files_ = share_files && pages::can_view();
+    if (share_files && !share_files_) LOGW("memory", "this system has no views of files: shared mappings are copies");
     // ART uses compressed 32-bit heap references.
     if (low_memory) pages::reserve_low(low_reservations_);
     LOGI("memory", "guest arena %llx-%llx (%llu GiB)", (unsigned long long)base_, (unsigned long long)end_,
@@ -131,7 +134,14 @@ void AddressSpace::unmap_locked(uint64_t start, uint64_t end) {
     auto it = vmas_.lower_bound(start);
     while (it != vmas_.end() && it->first < end) {
         Vma& vma = it->second;
-        if (vma.file && (vma.flags & MAP_SHARED_) && (vma.prot & PROT_WRITE_)) {
+        if (vma.shared) {
+            if (!vma.views() && vma.written) {
+                pages::for_each_run(vma.start, vma.end, [&](uint64_t a, uint64_t b, bool present) {
+                    if (present) pages::protect(a, b, pages::Access::Read);
+                });
+                write_back_locked(vma, vma.start, vma.end);
+            }
+        } else if (vma.file && (vma.flags & MAP_SHARED_) && (vma.prot & PROT_WRITE_)) {
             // Write back what was touched; the file is the shared object.
             pages::for_each_run(vma.start, vma.end, [&](uint64_t a, uint64_t b, bool present) {
                 if (present) vma.file->pwrite_host(reinterpret_cast<const void*>(a), b - a, vma.offset + (a - vma.start));
@@ -140,6 +150,125 @@ void AddressSpace::unmap_locked(uint64_t start, uint64_t end) {
         pages::release(vma.start, vma.end);
         it = vmas_.erase(it);
     }
+}
+
+std::shared_ptr<SharedFile> AddressSpace::shared_file_locked(const os::FileId& id) const {
+    const auto it = shared_files_.find(id);
+    return it == shared_files_.end() ? nullptr : it->second.lock();
+}
+
+void AddressSpace::meet_shared_locked(Vma& vma) {
+    const std::shared_ptr<SharedFile> file = vma.shared;
+    if (!file) return;
+    const uint64_t first = vma.offset, last = vma.offset + (vma.end - vma.start);
+    if (!file->views && first < file->last && last > file->first) {
+        const auto writable = [](const Vma& v) { return (v.file->status_flags & O_ACCMODE_) == O_RDWR_; };
+        for (const auto& [start, other] : vmas_) {
+            if (&other == &vma || other.shared != file || other.offset >= last || other.offset + (other.end - other.start) <= first)
+                continue;
+            if (!writable(vma) && !writable(other)) continue;
+            make_views_locked(file);
+            break;
+        }
+    }
+    file->first = std::min(file->first, first);
+    file->last = std::max(file->last, last);
+    if (vma.prot & PROT_WRITE_) vma.written = file->written = true;
+}
+
+void AddressSpace::write_back_locked(const Vma& vma, uint64_t start, uint64_t end) {
+    // The rest of the last page is not part of the file.
+    const uint64_t size = static_cast<uint64_t>(std::max<int64_t>(os::file_size(vma.file->host_file()), 0));
+    if (size <= vma.offset) return;
+    end = std::min(end, vma.start + (size - vma.offset));
+    pages::for_each_run(start, end, [&](uint64_t a, uint64_t b, bool present) {
+        if (present) vma.file->pwrite_host(reinterpret_cast<const void*>(a), b - a, vma.offset + (a - vma.start));
+    });
+}
+
+void AddressSpace::make_views_locked(const std::shared_ptr<SharedFile>& file) {
+    for (const auto& [start, vma] : vmas_) {
+        if (vma.shared != file) continue;
+        // What the copies hold goes to the file, and nobody writes to one after
+        // that: the next touch waits for the lock and finds the view.
+        if (vma.written) {
+            pages::for_each_run(vma.start, vma.end, [&](uint64_t a, uint64_t b, bool present) {
+                if (present) pages::protect(a, b, pages::Access::Read);
+            });
+            write_back_locked(vma, vma.start, vma.end);
+        }
+        pages::release(vma.start, vma.end);
+    }
+    file->views = true;
+    has_file_views_.store(true, std::memory_order_relaxed);
+}
+
+bool AddressSpace::view_locked(const Vma& vma, uint64_t page) {
+    const os::File host = vma.file->host_file();
+    const uint64_t size = static_cast<uint64_t>(std::max<int64_t>(os::file_size(host), 0));
+    if (vma.offset + (page - vma.start) >= size) return false;
+    const uint64_t end = std::min(vma.end, vma.start + page_up(size - vma.offset));
+    uint64_t from = 0, to = 0;
+    pages::for_each_run(vma.start, end, [&](uint64_t a, uint64_t b, bool present) {
+        if (!present && page >= a && page < b) from = a, to = b;
+    });
+    if (!to) return false;
+    const bool writable = (vma.file->status_flags & O_ACCMODE_) == O_RDWR_;
+    if (pages::view(from, to, host, vma.offset + (from - vma.start), size, writable, host_access(vma.prot))) return true;
+    static std::atomic<bool> told{false};
+    if (!told.exchange(true))
+        LOGW("memory", "no view of %s (%lld): its shared mappings are copies", vma.name.c_str(), (long long)os::last_errno());
+    return false;
+}
+
+void AddressSpace::before_file_access(const os::FileId& id, uint64_t offset, uint64_t length, bool write) {
+    const auto concerned = [&](const std::shared_ptr<SharedFile>& file) {
+        return file && !file->views && (write || file->written) && offset < file->last && length > 0 && offset + length > file->first;
+    };
+    {
+        std::shared_lock<std::shared_mutex> held(lock_);
+        if (!concerned(shared_file_locked(id))) return;
+    }
+    std::unique_lock<std::shared_mutex> held(lock_);
+    const std::shared_ptr<SharedFile> file = shared_file_locked(id);
+    if (!concerned(file)) return;
+    for (const auto& [start, vma] : vmas_) {
+        if (vma.shared != file || !(write || vma.written)) continue;
+        if (vma.offset >= offset + length || vma.offset + (vma.end - vma.start) <= offset) continue;
+        make_views_locked(file);
+        return;
+    }
+}
+
+int64_t AddressSpace::resize_file(os::File file, const os::FileId& id, uint64_t bytes) {
+    if (static_cast<int64_t>(bytes) >= os::file_size(file)) return os::file_resize(file, bytes);
+    // What a copy holds of the part that goes must not come back.
+    before_file_access(id, bytes, UINT64_MAX - bytes, true);
+    std::unique_lock<std::shared_mutex> held(lock_);
+    // Windows does not shorten a file while there are views of it. They come
+    // back with the next touch.
+    if (const std::shared_ptr<SharedFile> shared = shared_file_locked(id); shared && shared->views)
+        for (const auto& [start, vma] : vmas_)
+            if (vma.shared == shared) pages::release(vma.start, vma.end);
+    return os::file_resize(file, bytes);
+}
+
+void AddressSpace::executable_views(uint64_t addr, uint64_t len, const std::function<void(uint64_t, uint64_t)>& visit) const {
+    std::vector<std::pair<uint64_t, uint64_t>> found;
+    {
+        std::shared_lock<std::shared_mutex> held(lock_);
+        const auto it = vmas_.upper_bound(addr);
+        if (it == vmas_.begin()) return;
+        const Vma& vma = std::prev(it)->second;
+        if (addr >= vma.end || !vma.views() || (vma.prot & PROT_EXEC_)) return;
+        const uint64_t first = vma.offset + (addr - vma.start), last = first + len;
+        for (const auto& [start, other] : vmas_) {
+            if (other.shared != vma.shared || !(other.prot & PROT_EXEC_)) continue;
+            const uint64_t from = std::max(first, other.offset), to = std::min(last, other.offset + (other.end - other.start));
+            if (from < to) found.push_back({other.start + (from - other.offset), to - from});
+        }
+    }
+    for (const auto& [at, bytes] : found) visit(at, bytes);
 }
 
 #ifdef _WIN32
@@ -180,6 +309,7 @@ int AddressSpace::fill_file(std::unique_lock<std::shared_mutex>& held, uint64_t 
     auto it = std::prev(vmas_.upper_bound(start));
     const std::shared_ptr<OpenFile> file = it->second.file;
     const uint64_t offset = it->second.offset + (start - it->second.start);
+    const bool views = it->second.views();
     thread_local std::vector<uint8_t> content;
     content.resize(end - start);
     held.unlock();
@@ -192,7 +322,8 @@ int AddressSpace::fill_file(std::unique_lock<std::shared_mutex>& held, uint64_t 
     it = vmas_.upper_bound(start);
     if (it == vmas_.begin()) return 0;
     const Vma& vma = std::prev(it)->second;
-    if (vma.file != file || vma.end < end || vma.offset + (start - vma.start) != offset || vma.prot == PROT_NONE_)
+    if (vma.file != file || vma.end < end || vma.offset + (start - vma.start) != offset || vma.prot == PROT_NONE_ ||
+        vma.views() != views)
         return 0;
     bool ok = true;
     pages::for_each_run(start, end, [&](uint64_t a, uint64_t b, bool present) {
@@ -225,7 +356,7 @@ std::vector<AddressSpace::Part> AddressSpace::usable_parts_locked(uint64_t start
         const Vma& vma = it->second;
         if (vma.prot == PROT_NONE_) continue;
         const uint64_t a = std::max(vma.start, start), b = std::min(vma.end, end);
-        parts.push_back({a, b, vma.prot, vma.file, vma.offset + (a - vma.start)});
+        parts.push_back({a, b, vma.prot, vma.file, vma.offset + (a - vma.start), vma.views()});
     }
     return parts;
 }
@@ -311,7 +442,7 @@ bool AddressSpace::fill_locked(const Vma&, uint64_t start, uint64_t end, const u
 // PROT_NONE can have them `anywhere`.
 void AddressSpace::settle_locked(const Vma& vma, uint64_t start, uint64_t end, bool anywhere) {
     if (vma.prot == PROT_NONE_ || end <= start || pages::granule() == kPageSize) return;
-    const Part part{vma.start, vma.end, vma.prot, vma.file, vma.offset};
+    const Part part{vma.start, vma.end, vma.prot, vma.file, vma.offset, vma.views()};
     auto settle = [&](uint64_t home) {
         bool any = false;
         for (uint64_t page = home; page < home + pages::granule() && !any; page += kPageSize) any = pages::present(page);
@@ -375,8 +506,20 @@ int64_t AddressSpace::mmap(uint64_t addr, uint64_t length, uint32_t prot, uint32
     if (!length || length > (1ull << 46)) return -EINVAL_;
     const bool eager_file = file && prot != PROT_NONE_ &&
                             ((flags & MAP_POPULATE_) || (page_up(length) <= kEagerFileLimit && !(flags & MAP_SHARED_)));
+    os::FileId id;
+    const bool shared = share_files_ && file && (flags & MAP_SHARED_) && file->host_file() != os::kNoFile &&
+                        os::file_id(file->host_file(), id);
+    if (shared) has_shared_files_.store(true, std::memory_order_relaxed);
+    // A private mapping begins with what the shared ones hold.
+    else if (has_shared_files() && file && os::file_id(file->host_file(), id)) before_file_access(id, offset, page_up(length), false);
     std::unique_lock<std::shared_mutex> held(lock_);
     const int64_t result = map_locked(addr, length, prot, flags, std::move(file), offset, name ? name : "");
+    if (shared && result >= 0) {
+        Vma& vma = vmas_.at(static_cast<uint64_t>(result));
+        vma.shared = shared_file_locked(id);
+        if (!vma.shared) shared_files_[id] = vma.shared = std::make_shared<SharedFile>();
+        meet_shared_locked(vma);
+    }
     held.unlock();
     if (result >= 0 && eager_file) populate(static_cast<uint64_t>(result), length);
     return result;
@@ -406,6 +549,8 @@ int64_t AddressSpace::mprotect(uint64_t addr, uint64_t length, uint32_t prot) {
         if (it == vmas_.begin()) return -ENOMEM_;
         --it;
         if (it->second.end <= at) return -ENOMEM_;
+        const Vma& vma = it->second;
+        if ((prot & PROT_WRITE_) && vma.views() && (vma.file->status_flags & O_ACCMODE_) != O_RDWR_) return -EACCES_;
         at = it->second.end;
     }
     split_locked(addr);
@@ -414,6 +559,7 @@ int64_t AddressSpace::mprotect(uint64_t addr, uint64_t length, uint32_t prot) {
         Vma& vma = it->second;
         const bool was_none = vma.prot == PROT_NONE_;
         vma.prot = prot;
+        if ((prot & PROT_WRITE_) && vma.shared) vma.written = vma.shared->written = true;
         pages::for_each_run(vma.start, vma.end, [&](uint64_t a, uint64_t b, bool present) {
             if (present) pages::protect(a, b, host_access(prot));
         });
@@ -443,6 +589,7 @@ int64_t AddressSpace::mremap(uint64_t old_addr, uint64_t old_size, uint64_t new_
         range_free_locked(old_addr + old_size, old_addr + new_size)) {
         it->second.end = old_addr + new_size;
         settle_locked(it->second, old_addr + old_size, old_addr + new_size);
+        meet_shared_locked(it->second);
         return static_cast<int64_t>(old_addr);
     }
     if (!(flags & MREMAP_MAYMOVE_)) return -ENOMEM_;
@@ -454,6 +601,12 @@ int64_t AddressSpace::mremap(uint64_t old_addr, uint64_t old_size, uint64_t new_
     moved.end = target + new_size;
     if (moved.file) moved.offset = original.offset + (old_addr - original.start);
     Vma& placed = vmas_.emplace(target, moved).first->second;
+    if (placed.views()) {
+        // The content is in the file.
+        unmap_locked(old_addr, old_addr + old_size);
+        meet_shared_locked(placed);
+        return static_cast<int64_t>(target);
+    }
     // Carry over what the old pages hold. Writable until they have it.
     placed.prot = PROT_READ_ | PROT_WRITE_;
     settle_locked(placed, placed.start, placed.end);
@@ -474,6 +627,7 @@ int64_t AddressSpace::mremap(uint64_t old_addr, uint64_t old_size, uint64_t new_
         if (present) pages::protect(a, b, host_access(moved.prot));
     });
     unmap_locked(old_addr, old_addr + old_size);
+    meet_shared_locked(placed);
     return static_cast<int64_t>(target);
 }
 
@@ -519,6 +673,10 @@ int64_t AddressSpace::msync(uint64_t addr, uint64_t length, int) {
     for (auto it = vmas_.lower_bound(page_down(addr)); it != vmas_.end() && it->first < end; ++it) {
         Vma& vma = it->second;
         if (!vma.file || !(vma.flags & MAP_SHARED_) || !(vma.prot & PROT_WRITE_)) continue;
+        if (vma.shared) {
+            if (!vma.views()) write_back_locked(vma, std::max(vma.start, addr), std::min(vma.end, end));
+            continue;
+        }
         pages::for_each_run(std::max(vma.start, addr), std::min(vma.end, end), [&](uint64_t a, uint64_t b, bool present) {
             if (present) vma.file->pwrite_host(reinterpret_cast<const void*>(a), b - a, vma.offset + (a - vma.start));
         });
@@ -587,6 +745,10 @@ bool AddressSpace::handle_fault(uint64_t address, bool write, bool execute) {
         }
         uint64_t start = std::max(vma.start, address & ~(kChunk - 1));
         uint64_t end = std::min(vma.end, (address & ~(kChunk - 1)) + kChunk);
+        if (vma.views()) {
+            if (view_locked(vma, page)) return true;
+            start = page, end = page + kPageSize;
+        }
         if (const int filled = fill(held, start, end)) return filled > 0;
         // The mapping changed while its file was read.
     }
@@ -668,6 +830,11 @@ bool AddressSpace::populate(uint64_t addr, uint64_t len) {
             pages::for_each_run(at, b, [&](uint64_t x, uint64_t, bool present) {
                 if (!present && hole == b) hole = x;
             });
+            if (hole != b && vma.views()) {
+                if (!view_locked(vma, hole) && fill(held, hole, hole + kPageSize) < 0) return false;
+                at = hole;
+                continue;
+            }
             if (hole != b) {
                 if (fill(held, hole, vma.file ? std::min(b, hole + kFileChunk) : b) < 0) return false;
                 at = hole;  // look again: filled now, or the mapping changed

@@ -642,9 +642,13 @@ public:
     }
     void InstructionCacheOperationRaised(Dynarmic::A64::InstructionCacheOperation op,
                                          Dynarmic::A64::VAddr value) override {
-        if (op == Dynarmic::A64::InstructionCacheOperation::InvalidateByVAToPoU)
+        if (op == Dynarmic::A64::InstructionCacheOperation::InvalidateByVAToPoU) {
             invalidate_code(value & ~63ull, 64);
-        else {
+            // CTR_EL0 above says that the cache goes by physical addresses:
+            // code written through another view may be flushed there.
+            if (address_space().has_file_views())
+                address_space().executable_views(untag(value) & ~63ull, 64, [](uint64_t at, uint64_t bytes) { invalidate_code(at, bytes); });
+        } else {
             invalidate_code(address_space().arena_base(), address_space().arena_end() - address_space().arena_base());
             if (address_space().overlaps_guest(0, 0x100000000ull)) invalidate_code(0, 0x100000000ull);
         }

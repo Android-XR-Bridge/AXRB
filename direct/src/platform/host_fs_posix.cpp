@@ -144,6 +144,13 @@ int64_t file_info(File file, FileInfo& out) {
     return 0;
 }
 
+bool file_id(File file, FileId& out) {
+    struct stat st{};
+    if (fstat(descriptor(file), &st) != 0) return false;
+    out = {static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino)};
+    return true;
+}
+
 int64_t file_temporary(File& out, std::wstring& path) {
     std::string name = native_path(temporary_directory()) + "axrb-memfd-XXXXXX";
     const int fd = mkstemp(name.data());

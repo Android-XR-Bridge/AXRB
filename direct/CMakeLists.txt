@@ -166,6 +166,14 @@ target_compile_definitions(axrb-platform-test PRIVATE WIN32_LEAN_AND_MEAN NOMINM
 target_compile_options(axrb-platform-test PRIVATE /W3 /utf-8 /EHa)
 target_link_libraries(axrb-platform-test PRIVATE bcrypt psapi iphlpapi ws2_32 advapi32 synchronization onecore)
 add_test(NAME platform COMMAND axrb-platform-test)
+# Shared mappings of files (src/memory.cpp) against a model of Linux's.
+add_executable(axrb-shared-files-test tests/hle/shared_files_test.cpp src/memory.cpp src/log.cpp ${AXRB_PLATFORM_SOURCES})
+target_include_directories(axrb-shared-files-test PRIVATE src)
+target_compile_definitions(axrb-shared-files-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
+target_compile_options(axrb-shared-files-test PRIVATE /W3 /utf-8 /EHa)
+target_link_libraries(axrb-shared-files-test PRIVATE bcrypt psapi iphlpapi ws2_32 advapi32 synchronization onecore)
+add_test(NAME shared-files COMMAND axrb-shared-files-test)
+set_tests_properties(shared-files PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "SHARED_FILES_PASS")
 # What android.graphics draws (vm/framework-host/src/render.h), pixel by pixel.
 add_executable(axrb-canvas-test tests/canvas/canvas_test.cpp vm/framework-host/src/render.cc)
 target_include_directories(axrb-canvas-test PRIVATE vm/framework-host/src)
@@ -308,6 +316,21 @@ foreach(_translator dynarmic digitalis)
   set_tests_properties(${_name} PROPERTIES TIMEOUT 300 ENVIRONMENT "AXRB_DIRECT_TRANSLATOR=${_translator}"
     PASS_REGULAR_EXPRESSION "syscall gate test: 0 failure")
 endforeach()
+
+# Memory shared by several mappings of one file or memfd, and code written
+# through one of them and run through another (tests/hle/shared_memory_test.cpp).
+set(_shared_memory_so "${CMAKE_BINARY_DIR}/tests/libaxrb_shared_memory_test.so")
+add_custom_command(OUTPUT "${_shared_memory_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_shared_memory_test.so "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/shared_memory_test.cpp"
+    -landroid -o "${_shared_memory_so}"
+  DEPENDS tests/hle/shared_memory_test.cpp VERBATIM)
+add_custom_target(axrb-shared-memory-test ALL DEPENDS "${_shared_memory_so}")
+add_dependencies(axrb-shared-memory-test axrb-direct)
+add_test(NAME shared-memory COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/shared-memory-data"
+  --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --hle "${_shared_memory_so}" --hle-entry axrb_shared_memory_test)
+set_tests_properties(shared-memory PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "shared memory test: 0 failure")
 
 # The rarely used functions of libc, libm, libz and libandroid, called from
 # guest code (tests/hle/extra_libc_test.cpp).

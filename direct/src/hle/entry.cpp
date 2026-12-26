@@ -68,6 +68,11 @@ Parsed parse_option(const std::wstring& a, const std::function<std::wstring()>& 
     return Parsed::Taken;
 }
 
+bool share_files_wanted() {
+    const char* setting = std::getenv("AXRB_DIRECT_SHARED_FILES");
+    return !setting || setting[0] != '0';
+}
+
 std::vector<std::string> default_environment() {
     return {
         "PATH=/product/bin:/apex/com.android.runtime/bin:/system/bin:/system/xbin",

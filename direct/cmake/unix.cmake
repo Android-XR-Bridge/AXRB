@@ -241,6 +241,7 @@ else()
   axrb_test(canvas SOURCES tests/canvas/canvas_test.cpp LIBRARIES axrb-canvas ARGUMENTS --basic)
 endif()
 axrb_test(platform SOURCES tests/hle/platform_test.cpp src/log.cpp ${AXRB_PLATFORM_SOURCES})
+axrb_test(shared-files SOURCES tests/hle/shared_files_test.cpp src/memory.cpp src/log.cpp ${AXRB_PLATFORM_SOURCES})
 
 # arm64 programs in the runtime, as on Windows.
 set(_tests "${CMAKE_BINARY_DIR}/tests")
@@ -266,7 +267,11 @@ function(axrb_guest_test name library api)  # further arguments: flags
 endfunction()
 axrb_guest_test(syscall-gate syscall_gate 29)
 axrb_guest_test(extra-libc extra_libc 35 -Wl,--no-undefined -landroid -lz -lm)
-foreach(_pair "syscall-gate;syscall gate test: 0 failure" "extra-libc;extra libc test: 0 failure")
+if(NOT APPLE)  # host pages of 16 KiB: shared mappings are copies there (pages_posix.cpp)
+  axrb_guest_test(shared-memory shared_memory 29 -landroid)
+endif()
+foreach(_pair "syscall-gate;syscall gate test: 0 failure" "extra-libc;extra libc test: 0 failure"
+    "shared-memory;shared memory test: 0 failure")
   list(GET _pair 0 _name)
   list(GET _pair 1 _pass)
   if(TEST ${_name})
