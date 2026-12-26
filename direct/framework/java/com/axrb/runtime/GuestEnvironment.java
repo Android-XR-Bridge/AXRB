@@ -3,9 +3,14 @@ package com.axrb.runtime;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
+import java.util.WeakHashMap;
 
 /** System.getenv for apps: the environment that android.system.Os and native code have. Java's own is that of the PC. */
 public final class GuestEnvironment {
+    /** The builders whose environment an app has asked for. */
+    private static final Set<ProcessBuilder> asked = Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+
     private GuestEnvironment() {}
 
     public static String getenv(String name) {
@@ -21,5 +26,15 @@ public final class GuestEnvironment {
             if (end >= 0) out.putIfAbsent(entry.substring(0, end), entry.substring(end + 1));
         }
         return Collections.unmodifiableMap(out);
+    }
+
+    /** ProcessBuilder.environment: at first a copy of the app's, which the app may change for the program it starts. */
+    public static Map<String, String> environment(ProcessBuilder builder) {
+        final Map<String, String> out = builder.environment();
+        if (asked.add(builder)) {
+            out.clear();
+            out.putAll(getenv());
+        }
+        return out;
     }
 }

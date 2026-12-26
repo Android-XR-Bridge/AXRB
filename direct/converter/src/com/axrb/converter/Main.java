@@ -55,6 +55,7 @@ public final class Main {
         replace("java/lang/System", "getenv", "(Ljava/lang/String;)Ljava/lang/String;", ENVIRONMENT, "getenv", "(Ljava/lang/String;)Ljava/lang/String;");
         replace("java/lang/System", "getenv", "()Ljava/util/Map;", ENVIRONMENT, "getenv", "()Ljava/util/Map;");
         // Instance calls become static calls taking the receiver first.
+        replace("java/lang/ProcessBuilder", "environment", "()Ljava/util/Map;", ENVIRONMENT, "environment", "(Ljava/lang/ProcessBuilder;)Ljava/util/Map;");
         replace("java/lang/Runtime", "loadLibrary", "(Ljava/lang/String;)V", LOADER, "runtimeLoadLibrary",
                 "(Ljava/lang/Runtime;Ljava/lang/String;)V");
         replace("java/lang/Runtime", "load", "(Ljava/lang/String;)V", LOADER, "runtimeLoad", "(Ljava/lang/Runtime;Ljava/lang/String;)V");

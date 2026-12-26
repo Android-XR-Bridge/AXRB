@@ -371,6 +371,17 @@ public class MainActivity extends Activity {
         same(environment.get("ANDROID_ROOT") + " " + System.getenv("ANDROID_DATA") + " " + System.getenv("AXRB_NONE"), "/system /data null");
         fails(UnsupportedOperationException.class, () -> environment.put("AXRB_JAVA", ""));
         fails(NullPointerException.class, () -> System.getenv(null));
+        final ProcessBuilder program = new ProcessBuilder("cmd.exe", "/c", "echo %ANDROID_ROOT% %AXRB_PROGRAM% %ANDROID_DATA%");
+        same(program.environment(), environment);
+        program.environment().put("AXRB_PROGRAM", "yes");
+        program.environment().remove("ANDROID_DATA");
+        same(program.environment().size(), environment.size());  // It stays as the app left it.
+        same(new ProcessBuilder().environment(), environment);
+        try (java.io.InputStream output = program.start().getInputStream()) {
+            same(new String(output.readAllBytes()).trim(), "/system yes %ANDROID_DATA%");
+        } catch (java.io.IOException e) {
+            same(e.getMessage().contains("No such file"), true);  // Only a Windows host has it.
+        }
         Os.unsetenv("AXRB_JAVA");
         same(Os.getenv("AXRB_JAVA"), null);
         same(System.getenv("AXRB_JAVA") + " " + System.getenv().get("AXRB_JAVA"), "null null");
