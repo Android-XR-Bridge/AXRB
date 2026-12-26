@@ -488,6 +488,12 @@ int64_t PipeFile::write(GuestThread& t, uint64_t buf, uint64_t len) {
     return static_cast<int64_t>(done);
 }
 
+size_t PipeFile::room() {
+    if (!out_) return 0;
+    std::lock_guard<std::mutex> held(out_->lock);
+    return !out_->reader_closed && out_->bytes.size() < out_->capacity ? out_->capacity - out_->bytes.size() : 0;
+}
+
 void PipeFile::shutdown(int how) {
     if ((how == SHUT_WR_ || how == SHUT_RDWR_) && out_) {
         std::lock_guard<std::mutex> held(out_->lock);
@@ -1177,6 +1183,51 @@ static int64_t wait_deadline(uint64_t address, int64_t& deadline) {
     return relative_deadline(ts.tv_sec, ts.tv_nsec, ticks_now(), ticks_per_second(), deadline) ? 0 : -EINVAL_;
 }
 
+static bool g_linux_sendfile = false;
+void use_linux_sendfile() { g_linux_sendfile = true; }
+
+// sendfile through the target's own write, so that it waits, stops early and
+// finds a closed reader the way a write does.
+static int64_t send_file(GuestThread& t, int out_fd, int in_fd, uint64_t offset_at, uint64_t count) {
+    constexpr uint64_t kPiece = 256 << 10, kMost = 0x7ffff000;  // the most that Linux sends in one call
+    auto out = fds().get(out_fd);
+    auto in = fds().get(in_fd);
+    if (!out || !in) return -EBADF_;
+    int64_t from = 0;
+    if (!offset_at) from = in->lseek(0, 1);
+    else if (!guest_read(offset_at, &from, 8)) return -EFAULT_;
+    if (from < 0 || static_cast<int64_t>(count) < 0) return -EINVAL_;
+    auto* pipe = dynamic_cast<PipeFile*>(out.get());
+    if (pipe && pipe->is_socket()) pipe = nullptr;
+    if (!pipe && (out->status_flags & O_APPEND_)) return -EINVAL_;
+    if (dynamic_cast<EventFile*>(out.get())) return -EINVAL_;
+    count = std::min(count, kMost);
+    std::vector<uint8_t> piece(static_cast<size_t>(std::min(count, kPiece)));
+    const uint64_t buffer = reinterpret_cast<uint64_t>(piece.data());
+    uint64_t sent = 0;
+    int64_t result = 0;
+    while (sent < count) {
+        uint64_t n = std::min<uint64_t>(piece.size(), count - sent);
+        if (pipe) {
+            // Only what fits: whoever reads the pipe may be the caller, later.
+            const uint64_t room = pipe->room();
+            if (!room && sent) break;
+            n = std::min(n, std::max<uint64_t>(room, 1));
+        }
+        const int64_t got = result = in->pread(t, buffer, n, from + static_cast<int64_t>(sent));
+        if (got <= 0) break;
+        result = out->write(t, buffer, static_cast<uint64_t>(got));
+        if (result <= 0) break;
+        sent += static_cast<uint64_t>(result);
+        if (result < got && out->nonblocking()) break;
+    }
+    if (!sent) return result == -EISDIR_ ? -EINVAL_ : result;
+    from += static_cast<int64_t>(sent);  // what was read but not sent stays in the file
+    if (!offset_at) in->lseek(from, 0);
+    else if (!guest_write(offset_at, &from, 8)) return -EFAULT_;
+    return static_cast<int64_t>(sent);
+}
+
 int64_t sys_files(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
     handled = true;
     auto fd_arg = [&](int i) { return static_cast<int>(static_cast<int32_t>(a[i])); };
@@ -1403,6 +1454,7 @@ int64_t sys_files(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled)
             return do_readv(t, *file, a[1], static_cast<int64_t>(a[2]), static_cast<int64_t>(a[3]), nr == 70);
         }
         case 71: {  // sendfile
+            if (g_linux_sendfile) return send_file(t, fd_arg(0), fd_arg(1), a[2], a[3]);
             auto out = fds().get(fd_arg(0));
             auto in = fds().get(fd_arg(1));
             if (!out || !in) return -EBADF_;

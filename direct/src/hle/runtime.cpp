@@ -297,6 +297,9 @@ int run(const HleOptions& o, const ContainerPlan& plan) {
 
     audio_init(plan.audio ? AudioOutput::kDevice : AudioOutput::kSilent);
     register_host_libraries(plan.modules);
+    // AXRB_DIRECT_LINUX_SENDFILE=0: the ART-based mode's sendfile.
+    const char* sendfile_setting = std::getenv("AXRB_DIRECT_LINUX_SENDFILE");
+    if (!sendfile_setting || sendfile_setting[0] != '0') use_linux_sendfile();
     start_dump_thread();
     set_address_describer([](uint64_t address) { return describe_guest_address(address); });
     for (const auto& [name, value] : system_properties(plan.profile)) libc::set_property(name, value);

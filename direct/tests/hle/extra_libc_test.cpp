@@ -33,6 +33,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
+#include <sys/sendfile.h>
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
@@ -119,6 +120,126 @@ void test_options() {
         if (c == 'l') level = atoi(optarg);
     }
     CHECK(verbose == 1 && level == 7 && optind == 4 && !strcmp(args[optind], "map"));
+}
+
+// sendfile into what can only be written to, not just into a file.
+unsigned char sent_byte(long at) { return static_cast<unsigned char>(at * 7 + at / 251); }
+
+// The two ends of a pipe (0), a local socket (1) or a TCP connection (2).
+void open_ends(int kind, int* to, int* from) {
+    int ends[2] = {-1, -1};
+    if (kind == 2) {
+        sockaddr_in address = {};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t length = sizeof address;
+        const int listener = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(bind(listener, reinterpret_cast<sockaddr*>(&address), length) == 0 && listen(listener, 1) == 0);
+        CHECK(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+        ends[1] = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(connect(ends[1], reinterpret_cast<sockaddr*>(&address), length) == 0);
+        ends[0] = accept(listener, nullptr, nullptr);
+        close(listener);
+    } else {
+        CHECK((kind ? socketpair(AF_UNIX, SOCK_STREAM, 0, ends) : pipe(ends)) == 0);
+    }
+    *to = ends[1];
+    *from = ends[0];
+}
+
+// How many bytes arrive that are the file's from `at` on; waits 5 s at most.
+long arrives(int from, long at, long wanted) {
+    static unsigned char bytes[8192];
+    long count = 0;
+    pollfd ready = {from, POLLIN, 0};
+    while (count < wanted && poll(&ready, 1, 5000) == 1) {
+        const long got = read(from, bytes, wanted - count < 8192 ? static_cast<size_t>(wanted - count) : sizeof bytes);
+        if (got <= 0) break;
+        for (long i = 0; i < got; ++i)
+            if (bytes[i] != sent_byte(at + count + i)) return -1;
+        count += got;
+    }
+    return count;
+}
+
+void test_sendfile() {
+    constexpr long kSize = 300000;
+    const char* path = "/data/local/tmp/extra-sendfile.bin";
+    std::string content;
+    for (long i = 0; i < kSize; ++i) content += static_cast<char>(sent_byte(i));
+    const int file = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(write(file, content.data(), content.size()) == kSize);
+    auto before = signal(SIGPIPE, SIG_IGN);
+    for (int kind = 0; kind < 3; ++kind) {
+        int to, from;
+        open_ends(kind, &to, &from);
+        // From the position, from an offset, and at the end.
+        lseek(file, 0, SEEK_SET);
+        CHECK(sendfile(to, file, nullptr, 100) == 100 && lseek(file, 0, SEEK_CUR) == 100 && arrives(from, 0, 100) == 100);
+        off_t offset = kSize - 10;
+        CHECK(sendfile(to, file, &offset, 100) == 10 && offset == kSize && lseek(file, 0, SEEK_CUR) == 100);
+        CHECK(arrives(from, kSize - 10, 10) == 10);
+        CHECK(sendfile(to, file, &offset, 100) == 0 && offset == kSize);
+
+        // More than fits, while somebody reads.
+        lseek(file, 0, SEEK_SET);
+        std::atomic<long> arrived{0};
+        struct Reader { int from; std::atomic<long>* arrived; } reader = {from, &arrived};
+        pthread_t thread;
+        pthread_create(&thread, nullptr, [](void* p) -> void* {
+            *static_cast<Reader*>(p)->arrived = arrives(static_cast<Reader*>(p)->from, 0, kSize);
+            return nullptr;
+        }, &reader);
+        long sent = 0;
+        for (ssize_t n; (n = sendfile(to, file, nullptr, kSize)) > 0;) sent += n;
+        if (sent < kSize) close(to), to = -1;  // or the reader waits
+        pthread_join(thread, nullptr);
+        CHECK(sent == kSize && arrived == kSize);
+        close(to);
+        close(from);
+
+        // Nobody reads: what is not sent stays in the file.
+        open_ends(kind, &to, &from);
+        CHECK(fcntl(to, F_SETFL, O_NONBLOCK) == 0);
+        ssize_t last = 0;
+        off_t at = 0;
+        long total = 0;
+        for (int i = 0; i < 1000 && (last = sendfile(to, file, &at, kSize)) > 0; ++i) {
+            total += last;
+            CHECK(at == (total - 1) % kSize + 1);
+            if (at == kSize) at = 0;
+        }
+        const off_t stopped = at;
+        CHECK(last == -1 && errno == EAGAIN && total > 0);
+        CHECK(sendfile(to, file, &at, 10) == -1 && errno == EAGAIN && at == stopped);
+        close(to);
+        close(from);
+
+        // Nobody is left to read (TCP needs longer to know).
+        open_ends(kind, &to, &from);
+        close(from);
+        at = 0;
+        if (kind < 2) CHECK(sendfile(to, file, &at, 10) == -1 && errno == EPIPE && at == 0);
+        close(to);
+    }
+
+    // A pipe takes what fits and does not wait for the rest.
+    int to, from;
+    open_ends(0, &to, &from);
+    lseek(file, 0, SEEK_SET);
+    fcntl(to, F_SETFL, O_NONBLOCK);  // so that a failure cannot hang
+    const ssize_t fits = sendfile(to, file, nullptr, kSize);
+    CHECK(fits > 0 && fits < kSize && lseek(file, 0, SEEK_CUR) == fits && arrives(from, 0, fits) == fits);
+    // What cannot be read at a position, or written to at one.
+    CHECK(write(to, "abc", 3) == 3 && sendfile(file, from, nullptr, 3) == -1 && errno == EINVAL);
+    fcntl(file, F_SETFL, O_APPEND);
+    off_t start = 0;
+    CHECK(sendfile(file, file, &start, 3) == -1 && errno == EINVAL && start == 0);
+    close(to);
+    close(from);
+    signal(SIGPIPE, before);
+    close(file);
+    unlink(path);
 }
 
 void test_streams() {
@@ -406,6 +527,7 @@ extern "C" __attribute__((visibility("default"), noinline)) void warnx(const cha
 extern "C" __attribute__((visibility("default"))) int axrb_extra_libc_test() {
     test_text();
     test_options();
+    test_sendfile();
     test_streams();
     test_files();
     test_search();
