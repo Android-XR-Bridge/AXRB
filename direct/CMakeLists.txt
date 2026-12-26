@@ -280,6 +280,22 @@ target_compile_options(axrb-direct PRIVATE /W3 /utf-8 /EHa /Zi /MP)
 target_link_options(axrb-direct PRIVATE /DEBUG /OPT:REF /OPT:ICF /STACK:16777216)
 target_link_libraries(axrb-direct PRIVATE axrb-container-core arun_framework_host arun_managed arun_resources arun_manifest arun_package arun_vfs arun_diagnostics dynarmic axrb-digitalis mimalloc-static axrb_zlib iphlpapi ws2_32 bcrypt ntdll synchronization winmm dbghelp onecore psapi shell32 ole32 mfplat mfreadwrite mfuuid shlwapi)
 add_dependencies(axrb-direct axrb_guest)
+
+# Threads that start and end while a library is loaded, and constructors that wait
+# for them (tests/hle/loader_threads_test.cpp).
+set(_loader_threads_so "${CMAKE_BINARY_DIR}/tests/libaxrb_loader_threads_test.so")
+add_custom_command(OUTPUT "${_loader_threads_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_loader_threads_test.so "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/loader_threads_test.cpp"
+    -o "${_loader_threads_so}"
+  DEPENDS tests/hle/loader_threads_test.cpp VERBATIM)
+add_custom_target(axrb-loader-threads-test ALL DEPENDS "${_loader_threads_so}")
+add_dependencies(axrb-loader-threads-test axrb-direct)
+add_test(NAME loader-threads COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/loader-threads-data"
+  --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --hle "${_loader_threads_so}" --hle-entry axrb_loader_threads_test)
+set_tests_properties(loader-threads PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "loader threads test: 0 failure")
+
 if(AXRB_BUILD_LEGACY_BOOT)
   add_dependencies(axrb-direct arun_boot_dex)
 endif()

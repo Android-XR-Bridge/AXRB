@@ -179,6 +179,16 @@ x0-x7, v0-v7 and stack slots, including variadic calls (`printf`) and `va_list`.
 A guest thread is a host thread with its own Dynarmic Jit (unchanged).
 `pthread_*` is host code; mutexes, condition variables and `pthread_once` are
 futex words in the guest's own objects, so statically initialised objects work.
+
+A library's constructor may start a thread and wait for it. The loader's lock is
+held while constructors run, so the list of threads and TLS blocks, which every
+new and ending thread needs, has a lock of its own (`Loader::tls_lock` in
+`hle/loader.cpp`), as in bionic (`tls_modules.rwlock` beside `g_dl_mutex`). With
+one lock for both, such a library hung in `dlopen`. If the thread itself calls
+`dlopen`, `dlsym` or `dladdr` or throws a C++ exception while the constructor
+waits, it hangs on Android too. Test: `loader-threads`
+(`direct/tests/hle/loader_threads_test.cpp`; Android's own linker passes it too).
+
 TPIDR_EL0 points at a bionic-compatible TLS slot array (slot 1 = thread, slot 5 =
 stack guard) followed by static ELF TLS of the loaded libraries. JVM threads
 that call native code become guest threads on first use.
