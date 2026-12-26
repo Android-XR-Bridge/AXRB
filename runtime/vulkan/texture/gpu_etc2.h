@@ -1,7 +1,8 @@
 #pragma once
 // ETC2/EAC -> BC on the GPU (shaders/etc2_bc.comp), for the HLE runtime: what
 // gpu_astc.h is for ASTC. The blocks are the ones etc2_to_bc.h makes on the
-// CPU, bit for bit.
+// CPU, bit for bit. With `pixels` it makes the textures' pixels instead, those
+// of decode_block, for images that are stored uncompressed.
 //
 // The CPU does not touch the texture: the GPU also fetches the blocks from the
 // game's buffer, which a game may copy to an image from and so also to another
@@ -132,8 +133,8 @@ public:
         std::vector<Transcode> transcodes_;
     };
 
-    GpuEtc2(VkDevice device, PFN_vkGetDeviceProcAddr gdpa, PFN_vkSetDeviceLoaderData loader)
-        : device_(device), gdpa_(gdpa), loader_(loader) {}
+    GpuEtc2(VkDevice device, PFN_vkGetDeviceProcAddr gdpa, PFN_vkSetDeviceLoaderData loader, bool pixels = false)
+        : device_(device), gdpa_(gdpa), loader_(loader), pixels_(pixels) {}
     ~GpuEtc2() {
         {
             std::lock_guard lock(mutex_);
@@ -204,12 +205,12 @@ public:
 
     // Whether the GPU makes the CPU's blocks. Until that is known, and if not,
     // the CPU has to transcode. The first call begins the test, for which it has
-    // to come from inside the game's vkQueueSubmit: only there nobody else uses
-    // `queue`. Waits for the GPU for `limit` ns at most. The test has `memory`,
-    // kTestBytes in a buffer as for batch(), to itself from then on. Without a
-    // queue this only tells what is known.
+    // to come from inside the game's vkQueueSubmit, or before the game knows the
+    // device: only there nobody else uses `queue`. Waits for the GPU for `limit`
+    // ns at most. The test has `memory`, kTestBytes in a buffer as for batch(),
+    // to itself from then on. Without a queue this only tells what is known.
     struct Staging { VkBuffer buffer = VK_NULL_HANDLE; uint8_t* mapped = nullptr; };
-    static constexpr VkDeviceSize kTestBytes = 65536;
+    static constexpr VkDeviceSize kTestBytes = 73728;
     template <class Memory>
     bool trusted(VkQueue queue, uint32_t family, uint64_t limit, Memory&& memory) {
         const Verdict known = verdict_.load(std::memory_order_acquire);
@@ -223,7 +224,7 @@ public:
             if (begins) log(ANDROID_LOG_INFO, "ETC2/EAC mode: CPU until the GPU has done its test");
             return false;
         }
-        const bool right = result == VK_SUCCESS && Etc2TestPicture::right(testOutput_);
+        const bool right = result == VK_SUCCESS && Etc2TestPicture::right(testOutput_, pixels_);
         if (right) log(ANDROID_LOG_INFO, "ETC2/EAC mode: GPU (CPU fallback)");
         else log(ANDROID_LOG_WARN, result == VK_SUCCESS ? "ETC2/EAC mode: CPU (this GPU makes wrong blocks)" : "ETC2/EAC mode: CPU (the GPU's test failed)");
         verdict_.store(right ? Verdict::Right : Verdict::Wrong, std::memory_order_release);
@@ -274,7 +275,8 @@ private:
         layoutInfo.pushConstantRangeCount = 1; layoutInfo.pPushConstantRanges = &range;
         if (createPipelineLayout(device_, &layoutInfo, nullptr, &pipelineLayout_) != VK_SUCCESS) { pipelineLayout_ = VK_NULL_HANDLE; return false; }
         VkShaderModuleCreateInfo shaderInfo{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        shaderInfo.codeSize = sizeof(shaders::kEtc2Bc); shaderInfo.pCode = shaders::kEtc2Bc;
+        shaderInfo.codeSize = pixels_ ? sizeof(shaders::kEtc2Pixels) : sizeof(shaders::kEtc2Bc);
+        shaderInfo.pCode = pixels_ ? shaders::kEtc2Pixels : shaders::kEtc2Bc;
         VkShaderModule shader = VK_NULL_HANDLE;
         if (createShader(device_, &shaderInfo, nullptr, &shader) != VK_SUCCESS) return false;
         VkComputePipelineCreateInfo pipelineInfo{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
@@ -306,7 +308,7 @@ private:
             const uint32_t from = codec * Picture::kBytes, bytes = block_bytes(Codec(codec)), row = Picture::kRow * bytes / 4;
             test_->add(staging.buffer, {0, from, Picture::kBytes}, {from / 4, to / 4, row, Picture::kRows * row, Picture::kAcross, Picture::kDown, codec},
                        Picture::kSlices);
-            to += Picture::kAcross * Picture::kDown * Picture::kSlices * bytes;
+            to += Picture::made_bytes(Codec(codec), pixels_);
         }
         const VkCommandBuffer commands = test_->finish();
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -317,6 +319,7 @@ private:
     VkDevice device_;
     PFN_vkGetDeviceProcAddr gdpa_;
     PFN_vkSetDeviceLoaderData loader_;
+    const bool pixels_;
     std::mutex mutex_;  // of compiler_ and gone_
     std::condition_variable going_;
     std::thread compiler_;

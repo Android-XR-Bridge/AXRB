@@ -2,6 +2,7 @@
 // What the GPU has to transcode correctly before it gets a game's ETC2 and EAC
 // textures (gpu_etc2.h): in each of the seven formats two slices of 9 x 7
 // blocks out of a wider picture, whose bytes are the same for every format.
+// `pixels`: it makes no BC blocks, but pixels (decode_block).
 #include <cstdint>
 #include <cstring>
 #include <random>
@@ -38,17 +39,26 @@ struct Etc2TestPicture {
         }
         return out;
     }
-    // Whether these are the CPU's blocks of every format, one after the other.
-    static bool right(const uint8_t* made) {
+    // What becomes of the picture in one format.
+    static uint32_t made_bytes(Codec codec, bool pixels) {
+        return kAcross * kDown * kSlices * (pixels ? 16 * pixel_bytes(codec) : block_bytes(codec));
+    }
+    // Whether this is what the CPU makes of every format, one after the other.
+    static bool right(const uint8_t* made, bool pixels) {
         const std::vector<uint8_t> picture = make();
-        for (uint32_t codec = 1; codec <= kFormats; ++codec)
+        for (uint32_t c = 1; c <= kFormats; ++c) {
+            const Codec codec = Codec(c);
+            const uint32_t bytes = block_bytes(codec), row = kAcross * 4 * pixel_bytes(codec);
+            std::vector<uint8_t> want(made_bytes(codec, pixels));
             for (uint32_t i = 0; i < kAcross * kDown * kSlices; ++i) {
-                const uint32_t bytes = block_bytes(Codec(codec)), x = i % kAcross, y = i / kAcross % kDown, z = i / (kAcross * kDown);
-                uint8_t block[16];
-                transcode_block(Codec(codec), &picture[((z * kRows + y) * kRow + x) * bytes], block);
-                if (std::memcmp(made, block, bytes)) return false;
-                made += bytes;
+                const uint32_t x = i % kAcross, y = i / kAcross;
+                const uint8_t* block = &picture[((y / kDown * kRows + y % kDown) * kRow + x) * bytes];
+                if (pixels) decode_block(codec, block, &want[y * 4 * row + x * 4 * pixel_bytes(codec)], row);
+                else transcode_block(codec, block, &want[i * bytes]);
             }
+            if (std::memcmp(made, want.data(), want.size())) return false;
+            made += want.size();
+        }
         return true;
     }
 };

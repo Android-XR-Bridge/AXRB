@@ -21,7 +21,9 @@
 // the command buffer is reset or freed.
 //
 // ETC2 and EAC are the workers' too, except in the HLE runtime: there the GPU
-// reads the game's buffer and transcodes (gpu_etc2.h, copy_on_gpu).
+// reads the game's buffer and transcodes (gpu_etc2.h, copy_on_gpu). A device
+// with etc2Pixels stores them uncompressed: what is said about BC blocks then
+// means their pixels (pixel_format).
 //
 // Images that could be viewed or copied as another format, images with
 // extension structures this code does not know, and uploads whose source is
@@ -82,6 +84,18 @@ inline bool compressed_format(VkFormat format, int& bw, int& bh, bool& srgb,
     return true;
 }
 
+// The format of an ETC2 or EAC image that is stored with the pixels of
+// decode_block.
+inline VkFormat pixel_format(Codec codec, bool srgb) {
+    switch (codec) {
+    case Codec::EacR: return VK_FORMAT_R16_UNORM;
+    case Codec::EacRSigned: return VK_FORMAT_R16_SNORM;
+    case Codec::EacRg: return VK_FORMAT_R16G16_UNORM;
+    case Codec::EacRgSigned: return VK_FORMAT_R16G16_SNORM;
+    default: return srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+    }
+}
+
 // Next-layer entry points of one device.
 struct DeviceCalls {
     VkDevice device = VK_NULL_HANDLE;
@@ -91,6 +105,7 @@ struct DeviceCalls {
     uint32_t computeFamilies = 0;
     VkDeviceSize maxStorageRange = 0;
     bool astc = true;  // false: no ASTC image of this device comes here, only ETC2 and EAC ones
+    bool etc2Pixels = false;  // ETC2 and EAC images are stored uncompressed
     PFN_vkCreateImage createImage = nullptr;
     PFN_vkDestroyImage destroyImage = nullptr;
     PFN_vkCreateImageView createImageView = nullptr;
@@ -158,10 +173,12 @@ public:
     }
 
     // Whether the GPU transcodes the device's ETC2 and EAC uploads from the
-    // first one on (GpuEtc2::prepare_if_cached).
-    bool etc2_cached(VkDevice device) {
+    // first one on: the driver has the shader (GpuEtc2::prepare_if_cached), and
+    // the GPU has passed its test. For a device nobody uses yet, not even the
+    // `queue`.
+    bool etc2_at_once(VkDevice device, VkQueue queue, uint32_t family) {
         const auto state = device_state(device);
-        return state && state->etc2 && state->etc2->prepare_if_cached();
+        return state && state->etc2 && state->etc2->prepare_if_cached() && trusted(*state, queue, family, 100'000'000);
     }
 
     // --- Images -----------------------------------------------------------
@@ -176,6 +193,8 @@ public:
             return state ? state->calls.createImage(device, info, allocator, out) : VK_ERROR_INITIALIZATION_FAILED;
         if (codec == Codec::Astc && state->gpu && state->gpu->ready())
             target = srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
+        const bool pixels = codec != Codec::Astc && state->calls.etc2Pixels;
+        if (pixels) target = pixel_format(codec, srgb);
         VkImageCreateInfo bc7 = *info;
         bc7.format = target;
         VkImageFormatListCreateInfo formatList{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
@@ -190,6 +209,7 @@ public:
                     return VK_ERROR_FORMAT_NOT_SUPPORTED;
                 if (codec == Codec::Astc && state->gpu && state->gpu->ready())
                     vf = vsrgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
+                if (pixels) vf = pixel_format(vc, vsrgb);
                 viewFormats.push_back(vf);
             }
             formatList.viewFormatCount = static_cast<uint32_t>(viewFormats.size());
@@ -204,7 +224,8 @@ public:
         if (result != VK_SUCCESS) return result;
         if (codec != Codec::Astc && state->etc2) state->etc2->prepare();
         std::lock_guard lock(mutex_);
-        images_[*out] = {device, info->format, bw, bh, srgb, info->extent, info->mipLevels, codec, target};
+        images_[*out] = {device, info->format, bw, bh, srgb, info->extent, info->mipLevels, codec, target, pixels};
+        if (pixels) return result;
         ++stats_.images;
         stats_.emulatedBytes += emulated_bytes(*info, bw, bh, codec == Codec::Astc ? 16 : block_bytes(codec));
         stats_.bc7Bytes += bc7_bytes(*info, codec == Codec::Astc ? 16 : block_bytes(codec));
@@ -235,6 +256,7 @@ public:
                 if (!compressed_format(info->format,bw,bh,srgb,codec,target)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
                 if (it->second.target == VK_FORMAT_BC3_UNORM_BLOCK || it->second.target == VK_FORMAT_BC3_SRGB_BLOCK)
                     target = srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
+                if (it->second.pixels) target = pixel_format(codec, srgb);
                 view.format = target;
             }
         }
@@ -428,11 +450,7 @@ public:
         }
         upload->target = staging.mapped;
         for (auto& region : upload->regions) {
-            VkBufferImageCopy copy = region.copy;
-            copy.bufferOffset = staging.offset + region.bc7Offset;
-            copy.bufferRowLength = 0;
-            copy.bufferImageHeight = 0;
-            staged.push_back(copy);
+            staged.push_back(staged_copy(image, region, staging.offset));
         }
         if (gpu && staging.size <= state->calls.maxStorageRange) {
             std::vector<GpuAstc::Push> pushes;
@@ -519,10 +537,7 @@ public:
         uint64_t texels = 0;
         for (const auto& upload : owner->fetched) texels += upload->texels;
         // The test may take as long as the CPU would for these: some 25 ns per texel.
-        bool transcoded = state->etc2->trusted(queue, family, texels * 25, [&]() -> GpuEtc2::Staging {
-            state->test = state->allocate(GpuEtc2::kTestBytes);
-            return {state->test.buffer, state->test.mapped};
-        });
+        bool transcoded = trusted(*state, queue, family, texels * 25);
         const size_t before = result.size();
         for (const Chunk& chunk : owner->chunks) {
             if (!transcoded) break;
@@ -559,6 +574,7 @@ private:
         uint32_t mips = 1;
         Codec codec = Codec::Astc;
         VkFormat target = VK_FORMAT_BC7_UNORM_BLOCK;
+        bool pixels = false;  // the target is a pixel_format
     };
     struct Buffer {
         VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -618,7 +634,7 @@ private:
             if (compute && c.astc) gpu = std::make_unique<GpuAstc>(c.device, c.gdpa, c.loader);
             const char* setting = std::getenv("AXRB_DIRECT_GPU_ETC2");
             if (compute && hle_textures() && !(setting && !std::strcmp(setting, "0")))
-                etc2 = std::make_unique<GpuEtc2>(c.device, c.gdpa, c.loader);
+                etc2 = std::make_unique<GpuEtc2>(c.device, c.gdpa, c.loader, c.etc2Pixels);
         }
         std::unique_ptr<GpuAstc> gpu;
         std::unique_ptr<GpuEtc2> etc2;  // the HLE runtime's
@@ -794,8 +810,27 @@ private:
                       VkDeviceSize((e.width + image.bw - 1) / image.bw) * blockBytes;
         r.bc7RowBytes = size_t((e.width + 3) / 4) * blockBytes;
         r.bc7SliceBytes = r.bc7RowBytes * ((e.height + 3) / 4);
+        if (image.pixels) {  // rows of pixels, four per block
+            r.bc7RowBytes = size_t((e.width + 3) / 4) * 4 * pixel_bytes(image.codec);
+            r.bc7SliceBytes = r.bc7RowBytes * ((e.height + 3) / 4 * 4);
+        }
         r.bc7Bytes = VkDeviceSize(r.bc7SliceBytes) * r.slices;
         return true;
+    }
+    // The copy into the image, from where plan() has the transcoded region.
+    static VkBufferImageCopy staged_copy(const Image& image, const Region& region, VkDeviceSize staging) {
+        VkBufferImageCopy copy = region.copy;
+        copy.bufferOffset = staging + region.bc7Offset;
+        copy.bufferRowLength = image.pixels ? (copy.imageExtent.width + 3) / 4 * 4 : 0;
+        copy.bufferImageHeight = image.pixels ? (copy.imageExtent.height + 3) / 4 * 4 : 0;
+        return copy;
+    }
+    // GpuEtc2::trusted with memory of the device for the test.
+    static bool trusted(DeviceState& state, VkQueue queue, uint32_t family, uint64_t limit) {
+        return state.etc2->trusted(queue, family, limit, [&]() -> GpuEtc2::Staging {
+            state.test = state.allocate(GpuEtc2::kTestBytes);
+            return {state.test.buffer, state.test.mapped};
+        });
     }
 
     // ETC2 and EAC in the HLE runtime: the GPU fetches the game's blocks and
@@ -834,10 +869,7 @@ private:
                         uint32_t(region.astcRowBytes / 4), uint32_t(region.astcSliceBytes / 4), uint32_t((region.width + 3) / 4),
                         uint32_t((region.height + 3) / 4), uint32_t(image.codec)},
                        uint32_t(region.slices));
-            VkBufferImageCopy copy = region.copy;
-            copy.bufferOffset = staging.offset + region.bc7Offset;
-            copy.bufferRowLength = copy.bufferImageHeight = 0;
-            copies.push_back(copy);
+            copies.push_back(staged_copy(image, region, staging.offset));
             upload->texels += uint64_t(region.width) * region.height * region.slices;
         }
         upload->regions = std::move(regions);
@@ -893,14 +925,16 @@ private:
                 for (int y = 0; y < region.height; y += band) {
                     const int last = std::min(region.height, y + band);
                     const Codec codec = upload.image.codec;
-                    const bool bc3 = upload.image.target != bc7_format(upload.image.srgb);
-                    Workers::instance().submit(upload.batch, [in, out, y, last, source, codec, bc3] {
+                    const bool bc3 = upload.image.target != bc7_format(upload.image.srgb), pixels = upload.image.pixels;
+                    Workers::instance().submit(upload.batch, [in, out, y, last, source, codec, bc3, pixels] {
                         if (codec == Codec::Astc) { astc_to_bc7(in, out, y, last, bc3); return; }
                         const auto bytes = block_bytes(codec);
                         for (int row = y / 4; row < (last + 3) / 4; ++row)
-                            for (int col = 0; col < (in.width + 3) / 4; ++col)
-                                transcode_block(codec, in.blocks + row * in.rowBytes + col * bytes,
-                                                out.blocks + row * out.rowBytes + col * bytes);
+                            for (int col = 0; col < (in.width + 3) / 4; ++col) {
+                                const uint8_t* block = in.blocks + row * in.rowBytes + col * bytes;
+                                if (pixels) decode_block(codec, block, out.blocks + row * 4 * out.rowBytes + col * 4 * pixel_bytes(codec), out.rowBytes);
+                                else transcode_block(codec, block, out.blocks + row * out.rowBytes + col * bytes);
+                            }
                     });
                 }
             }

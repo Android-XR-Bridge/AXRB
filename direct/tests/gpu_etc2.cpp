@@ -1,8 +1,8 @@
 // Host test of ETC2 and EAC uploads (runtime/vulkan/texture/gpu_etc2.h and copy_on_gpu in astc_substitution.h) on this PC's
 // GPUs: textures go through the substitution as a game's do, and the BC blocks that end up in the image have to be the ones
-// etc2_to_bc.h makes on the CPU, bit for bit. For every format, kind of block and shape of upload, for what only the CPU
-// path takes, for errors at any time, for a GPU that calculates wrongly, with the switches off, and for a device that wants
-// the GPU or nothing (ANGLE's).
+// etc2_to_bc.h makes on the CPU, bit for bit; or its pixels, for a device that stores them uncompressed. For every format,
+// kind of block and shape of upload, for what only the CPU path takes, for errors at any time, for a GPU that calculates
+// wrongly, with the switches off, and for a device that wants the GPU or nothing (ANGLE's).
 //
 //   axrb-gpu-etc2-test [seconds]     more random blocks for that long
 // Exits with 77 (skipped) without a GPU that has what is needed.
@@ -46,6 +46,7 @@ void check(bool ok, const std::string& what, int line) {
     if (ok) return;
     if (++g_failures < 20) std::printf("FAIL line %d: %s\n", line, what.c_str());
 }
+bool g_pixels = false;  // the devices store these textures uncompressed
 #define CHECK(x) check((x), #x, __LINE__)
 #define OK(x) do { if (const VkResult r_ = (x); r_ != VK_SUCCESS) { std::printf("%s = %d\n", #x, r_); std::exit(1); } } while (0)
 
@@ -87,7 +88,7 @@ VkResult VKAPI_CALL sometimes(void* a, void* b, void* c, void* d, void* e, void*
 uint32_t g_wrong_constant = 0;
 PFN_vkCreateShaderModule g_create_shader = nullptr;
 VkResult VKAPI_CALL wrong_shader(VkDevice device, const VkShaderModuleCreateInfo* info, const VkAllocationCallbacks* allocator, VkShaderModule* out) {
-    if (info->codeSize != sizeof axrb::shaders::kEtc2Bc) return g_create_shader(device, info, allocator, out);  // the one for ASTC
+    if (info->codeSize != sizeof axrb::shaders::kEtc2Bc && info->codeSize != sizeof axrb::shaders::kEtc2Pixels) return g_create_shader(device, info, allocator, out);  // the one for ASTC
     std::vector<uint32_t> code(info->pCode, info->pCode + info->codeSize / 4);
     int changed = 0;
     for (size_t at = 5; at < code.size() && code[at] >> 16; at += code[at] >> 16)
@@ -174,6 +175,7 @@ struct Gpu {
         calls.gdpa = get_proc;
         calls.loader = loader_data;
         calls.astc = astc;
+        calls.etc2Pixels = g_pixels;
         VkPhysicalDeviceProperties limits;
         VK(vkGetPhysicalDeviceProperties)(physical, &limits);
         calls.maxStorageRange = limits.limits.maxStorageBufferRange;
@@ -304,6 +306,14 @@ struct Gpu {
         if (wait) OK(vkQueueWaitIdle(queue));
         return all.size() - game.size();
     }
+    // As ANGLE's device is asked before anybody uses it.
+    bool etc2_at_once() {
+        VkQueue queue;
+        vkGetDeviceQueue(device, families[0], 0, &queue);
+        const bool result = layer.etc2_at_once(device, queue, families[0]);
+        OK(vkQueueWaitIdle(queue));
+        return result;
+    }
 };
 
 // --- blocks ------------------------------------------------------------------------------------
@@ -379,12 +389,24 @@ VkImageCreateInfo image_info(const Format& f, VkExtent3D extent, uint32_t mips =
 }
 uint32_t up4(uint32_t v) { return (v + 3) / 4; }
 
-// What the CPU makes of a region's blocks: tightly packed, slice by slice.
+// What the CPU makes of a region's blocks: tightly packed, slice by slice. Of pixels only those inside the region.
 std::vector<uint8_t> expected(Codec codec, const uint8_t* game, const VkBufferImageCopy& r) {
     const uint32_t size = block_bytes(codec), across = up4(r.imageExtent.width), down = up4(r.imageExtent.height);
     const size_t row = size_t(up4(r.bufferRowLength ? r.bufferRowLength : r.imageExtent.width)) * size;
     const size_t slice = row * up4(r.bufferImageHeight ? r.bufferImageHeight : r.imageExtent.height);
     const uint32_t slices = r.imageSubresource.layerCount * r.imageExtent.depth;
+    if (g_pixels) {
+        const uint32_t pixel = pixel_bytes(codec), wide = r.imageExtent.width * pixel;
+        std::vector<uint8_t> whole(size_t(across) * 4 * pixel * down * 4), all;
+        const size_t line = whole.size() / (down * 4);
+        for (uint32_t z = 0; z < slices; ++z) {
+            for (uint32_t y = 0; y < down; ++y)
+                for (uint32_t x = 0; x < across; ++x)
+                    decode_block(codec, game + r.bufferOffset + z * slice + y * row + x * size, &whole[y * 4 * line + x * 4 * pixel], line);
+            for (uint32_t y = 0; y < r.imageExtent.height; ++y) all.insert(all.end(), &whole[y * line], &whole[y * line] + wide);
+        }
+        return all;
+    }
     std::vector<uint8_t> out(size_t(across) * down * slices * size);
     uint8_t* to = out.data();
     for (uint32_t z = 0; z < slices; ++z)
@@ -409,6 +431,11 @@ VkDeviceSize source_bytes(Codec codec, const VkBufferImageCopy& r) {
            up4(r.bufferImageHeight ? r.bufferImageHeight : r.imageExtent.height) * r.imageSubresource.layerCount * r.imageExtent.depth * block_bytes(codec);
 }
 
+VkDeviceSize made_bytes(Codec codec, const VkBufferImageCopy& r) {  // the size of expected()
+    const VkExtent3D& e = r.imageExtent;
+    return VkDeviceSize(r.imageSubresource.layerCount) * e.depth * (g_pixels ? e.width * e.height * pixel_bytes(codec) : up4(e.width) * up4(e.height) * block_bytes(codec));
+}
+
 enum class Way { Gpu, Cpu, Either };
 struct Options {
     VkCommandBufferUsageFlags flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -419,7 +446,7 @@ struct Options {
 // One texture, one copy command with these regions; checks who transcoded it and the blocks in the image. True: the GPU.
 bool upload(Gpu& gpu, const Format& f, const VkImageCreateInfo& info, std::vector<VkBufferImageCopy> regions, Way way, const std::string& what, const Options& o = {}) {
     VkDeviceSize size = 0, packed = 0;
-    for (auto& r : regions) { size = std::max(size, r.bufferOffset + source_bytes(f.codec, r)); packed += source_bytes(f.codec, r); }
+    for (auto& r : regions) { size = std::max(size, r.bufferOffset + source_bytes(f.codec, r)); packed += made_bytes(f.codec, r); }
     std::vector<uint8_t> game = blocks(f.codec, size_t(size));
     Buffer from = gpu.buffer(size);
     const Buffer to = gpu.buffer(packed);
@@ -452,10 +479,10 @@ bool upload(Gpu& gpu, const Format& f, const VkImageCreateInfo& info, std::vecto
     for (const auto& r : regions) {
         const std::vector<uint8_t> want = expected(f.codec, game.data(), r);
         size_t wrong = 0, first = 0;
-        const uint32_t block = block_bytes(f.codec);
+        const uint32_t block = g_pixels ? pixel_bytes(f.codec) : block_bytes(f.codec);
         for (size_t i = 0; i < want.size(); i += block)
             if (std::memcmp(&want[i], to.at + at + i, block) && !wrong++) first = i / block;
-        if (wrong) check(false, what + ": " + std::to_string(wrong) + " of " + std::to_string(want.size() / block) + " blocks differ, first " + std::to_string(first), __LINE__);
+        if (wrong) check(false, what + ": " + std::to_string(wrong) + " of " + std::to_string(want.size() / block) + (g_pixels ? " pixels" : " blocks") + " differ, first " + std::to_string(first), __LINE__);
         at += want.size();
     }
     gpu.destroy(pool);
@@ -536,8 +563,8 @@ void test_many(Gpu& gpu) {
     constexpr uint32_t kCount = 1000, kSide = 32;
     const Format& f = kRgba;
     const VkBufferImageCopy whole = region(0, {kSide, kSide, 1});
-    const VkDeviceSize each = source_bytes(f.codec, whole);
-    const Buffer sources[2] = {gpu.buffer(each * kCount), gpu.buffer(each * kCount)}, to = gpu.buffer(each * kCount);
+    const VkDeviceSize each = source_bytes(f.codec, whole), made = made_bytes(f.codec, whole);
+    const Buffer sources[2] = {gpu.buffer(each * kCount), gpu.buffer(each * kCount)}, to = gpu.buffer(made * kCount);
     const VkCommandPool pool = gpu.pool(gpu.families[0]);
     std::vector<Texture> textures;
     for (uint32_t i = 0; i < kCount; ++i) textures.push_back(gpu.texture(image_info(f, {kSide, kSide, 1})));
@@ -546,7 +573,7 @@ void test_many(Gpu& gpu) {
     std::vector<uint8_t> game[2];
     for (const uint32_t buffers : {1u, 300u, 7u}) {
         for (int k = 0; k < 2; ++k) { game[k] = blocks(f.codec, size_t(each) * kCount); std::memcpy(sources[k].at, game[k].data(), game[k].size()); }
-        std::memset(to.at, 0, size_t(each) * kCount);
+        std::memset(to.at, 0, size_t(made) * kCount);
         for (uint32_t i = 0; i < buffers; ++i) gpu.begin(commands[i]);
         for (uint32_t i = 0; i < kCount; ++i) {
             const VkCommandBuffer c = commands[i % buffers];
@@ -554,14 +581,14 @@ void test_many(Gpu& gpu) {
             const VkBufferImageCopy r = region(each * i, {kSide, kSide, 1});
             CHECK(gpu.layer.copy_buffer_to_image(c, gpu.device, sources[i / 10 % 2].handle, textures[i].image, VK_IMAGE_LAYOUT_GENERAL, 1, &r));
             gpu.layout(c, textures[i], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
-            read_back(gpu, c, textures[i], r, to, each * i);
+            read_back(gpu, c, textures[i], r, to, made * i);
         }
         for (uint32_t i = 0; i < buffers; ++i) OK(gpu.vkEndCommandBuffer(commands[i]));
         CHECK(gpu.submit(gpu.families[0], {commands.begin(), commands.begin() + buffers}) == buffers);  // one each, however many uploads
         uint32_t wrong = 0;
         for (uint32_t i = 0; i < kCount; ++i) {
             const auto want = expected(f.codec, game[i / 10 % 2].data(), region(each * i, {kSide, kSide, 1}));
-            wrong += std::memcmp(want.data(), to.at + each * i, want.size()) != 0;
+            wrong += std::memcmp(want.data(), to.at + made * i, want.size()) != 0;
         }
         CHECK(wrong == 0);
     }
@@ -591,13 +618,13 @@ void test_many(Gpu& gpu) {
                     const VkBufferImageCopy part = region(each * ((i + round) % kCount), {kSide, kSide, 1});
                     gpu.layer.copy_buffer_to_image(c, gpu.device, sources[0].handle, textures[i].image, VK_IMAGE_LAYOUT_GENERAL, 1, &part);
                     gpu.layout(c, textures[i], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
-                    read_back(gpu, c, textures[i], part, to, each * i);
+                    read_back(gpu, c, textures[i], part, to, made * i);
                 }
                 gpu.vkEndCommandBuffer(c);
                 { std::lock_guard lock(queues); wrong += gpu.submit(family, {c}) != 1; }
                 for (uint32_t i = n; i < 200; i += 4) {
                     const auto want = expected(f.codec, game[0].data(), region(each * ((i + round) % kCount), {kSide, kSide, 1}));
-                    wrong += std::memcmp(want.data(), to.at + each * i, want.size()) != 0;
+                    wrong += std::memcmp(want.data(), to.at + made * i, want.size()) != 0;
                 }
             }
             gpu.destroy(own);
@@ -692,8 +719,8 @@ void test_errors(VkPhysicalDevice physical) {
 // A GPU that makes other blocks than the CPU, by whatever fault: it is found out, and all textures are the CPU's.
 void test_wrong_gpu(VkPhysicalDevice physical) {
     // A colour table's largest step; T and H mode's; planar mode's rounding (and more); R11's scale, unsigned and signed;
-    // the indices of a one-coloured block; the lowest bits of a pair of indices.
-    for (const uint32_t constant : {183u, 64u, 2u, 2047u, 1023u, 0xAAAAAAAAu, 0x55555555u}) {
+    // the indices of a one-coloured block; the lowest bits of a pair of indices. For pixels, their alpha.
+    for (const uint32_t constant : {183u, 64u, 2u, 2047u, 1023u, g_pixels ? 0xFF000000u : 0xAAAAAAAAu, g_pixels ? 65535u : 0x55555555u}) {
         g_wrong_constant = constant;
         Gpu gpu(physical, true);
         upload_until(gpu, "with " + std::to_string(constant) + " wrong in the shader", [] { return warnings() > 0; });
@@ -716,7 +743,7 @@ void test_first(VkPhysicalDevice physical) {
         const auto want = expected(kRgba.codec, game.data(), region(0, kSmall));
         for (int n = 0; n < 4; ++n) {
             from.push_back(gpu.buffer(game.size()));
-            to.push_back(gpu.buffer(game.size()));
+            to.push_back(gpu.buffer(want.size()));
             std::memcpy(from[n].at, game.data(), game.size());
             textures.push_back(gpu.texture(image_info(kRgba, kSmall)));
         }
@@ -788,18 +815,18 @@ void test_end(VkPhysicalDevice physical) {
 
 // A device that offers the formats only if the shader is there at once, as ANGLE's does (hle/angle_vulkan.cpp). The driver
 // has it from the tests before, unless it keeps no cache.
-void test_cached(VkPhysicalDevice physical) {
+void test_at_once(VkPhysicalDevice physical) {
     const auto now = [] { return std::chrono::steady_clock::now(); };
     {
         Gpu gpu(physical, false, false);  // not the HLE runtime
-        CHECK(!gpu.layer.etc2_cached(gpu.device));
+        CHECK(!gpu.etc2_at_once());
     }
     bool cached = false;
     {
         Gpu gpu(physical, true, false);
         if (!gpu.cache_control) return;
-        cached = gpu.layer.etc2_cached(gpu.device);
-        CHECK(gpu.layer.etc2_cached(gpu.device) == cached);
+        cached = gpu.etc2_at_once();
+        CHECK(gpu.etc2_at_once() == cached);
         std::printf("  the driver has the shader: %s\n", cached ? "yes" : "no");
         const Texture t = gpu.texture(image_info(kRgba, {16, 16, 1}));
         CHECK(gpu.layer.substituted(t.image));
@@ -808,15 +835,34 @@ void test_cached(VkPhysicalDevice physical) {
         // From the first upload on, without waiting for anything.
         if (cached) for (const Format& f : kFormats) test_shapes(gpu, f, Way::Gpu);
     }
+    if (cached) {  // but not with a GPU that calculates wrongly or that does not answer
+        g_broken = "vkWaitForFences";
+        g_error = VK_TIMEOUT;
+        {
+            Gpu gpu(physical, true, false);
+            CHECK(!gpu.etc2_at_once());
+        }
+        g_broken.clear();
+        g_error = VK_SUCCESS;
+        g_wrong_constant = 183;
+        for (int again = 0; again < 2; ++again) {  // the driver has this shader, too, from the tests before
+            Gpu gpu(physical, true, false);
+            CHECK(!gpu.etc2_at_once());
+            CHECK(warnings() == 1);
+        }
+        g_wrong_constant = 0;
+    }
     // One that the driver does not have is built later. The device can go before that, without waiting for it.
     g_broken = "vkCreateComputePipelines";
+    g_error = VK_PIPELINE_COMPILE_REQUIRED;
     Gpu gpu(physical, true, false);
-    CHECK(!gpu.layer.etc2_cached(gpu.device));
+    CHECK(!gpu.etc2_at_once());
     upload(gpu, kRgba, image_info(kRgba, {64, 64, 1}), {region(0, {64, 64, 1})}, Way::Cpu, "not cached");
     const auto begin = now();
     gpu.stop();
     CHECK(now() - begin < std::chrono::seconds(3));
     g_broken.clear();
+    g_error = VK_SUCCESS;
 }
 
 bool suitable(VkPhysicalDevice physical) {
@@ -840,12 +886,14 @@ int main(int argc, char** argv) {
         OK(VK(vkEnumeratePhysicalDevices)(g_instance, &n, devices.data()));
     }
     int tested = 0;
-    for (VkPhysicalDevice physical : devices) {
+    for (size_t i = 0; i < 2 * devices.size(); ++i) {
+        const VkPhysicalDevice physical = devices[i / 2];
+        g_pixels = i % 2;
         if (!suitable(physical)) continue;
         ++tested;
         VkPhysicalDeviceProperties properties;
         VK(vkGetPhysicalDeviceProperties)(physical, &properties);
-        std::printf("%s\n", properties.deviceName);
+        std::printf("%s%s\n", properties.deviceName, g_pixels ? ", uncompressed" : "");
         {
             Gpu gpu(physical, false);  // the emulator's layer and the ART-based mode
             for (const Format& f : kFormats) test_shapes(gpu, f, Way::Cpu);
@@ -869,7 +917,7 @@ int main(int argc, char** argv) {
         test_wrong_gpu(physical);
         test_first(physical);
         test_switch(physical);
-        test_cached(physical);
+        test_at_once(physical);
         test_end(physical);
     }
     if (g_instance) VK(vkDestroyInstance)(g_instance, nullptr);

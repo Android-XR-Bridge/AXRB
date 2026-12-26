@@ -747,6 +747,7 @@ void finish_device(VkInstance instance, VkPhysicalDevice physical, const VkDevic
     calls.gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(gipa("vkGetDeviceProcAddr"));
     calls.loader = set_loader_data;
     calls.astc = !state.etc2_only;
+    calls.etc2Pixels = state.etc2_pixels;
     if (property_get("debug.axrb.astc_gpu") != "0") {
         auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
             gipa("vkGetPhysicalDeviceQueueFamilyProperties"));
@@ -802,12 +803,22 @@ void finish_device(VkInstance instance, VkPhysicalDevice physical, const VkDevic
     images().add_device(calls);
 }
 
-bool add_etc2_device(VkInstance instance, VkPhysicalDevice physical, VkDevice device) {
+bool add_etc2_device(VkInstance instance, VkPhysicalDevice physical, VkDevice device, uint32_t family, bool pixels) {
     if (!enabled()) return false;
     DeviceFeatures state;
     state.active = state.etc2_only = true;
+    state.etc2_pixels = pixels;
     finish_device(instance, physical, {}, state, VK_SUCCESS, device);
-    return images().etc2_cached(device);
+    VkQueue queue = VK_NULL_HANDLE;
+    host<PFN_vkGetDeviceQueue>("vkGetDeviceQueue")(device, family, 0, &queue);
+    return images().etc2_at_once(device, queue, family);
+}
+VkFormat pixel_format(VkFormat format) {
+    int bw = 0, bh = 0;
+    bool srgb = false;
+    texture::Codec codec = texture::Codec::None;
+    VkFormat target;
+    return texture::compressed_format(format, bw, bh, srgb, codec, target) && codec != texture::Codec::Astc ? texture::pixel_format(codec, srgb) : format;
 }
 bool substituted(VkImage image) { return images().substituted(image); }
 
