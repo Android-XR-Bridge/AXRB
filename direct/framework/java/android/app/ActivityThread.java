@@ -30,9 +30,12 @@ public final class ActivityThread {
     private Application mApplication;
     private CharSequence mLabel;
 
-    /** A started activity; the task's back stack, bottom first. */
+    /**
+     * A started activity; the task's back stack, bottom first. One that is made
+     * again keeps its record: activities above it owe their result to that.
+     */
     private static final class Record {
-        final Activity activity;
+        Activity activity;
         final Record resultTo;
         final int requestCode;
         android.view.View decor;
@@ -309,7 +312,6 @@ public final class ActivityThread {
                 final Record old = find(activity);
                 if (old == null || activity.mDestroyed || activity.mFinished) return;
                 final boolean front = old == top();
-                final int at = mStack.indexOf(old);
                 if (activity.mResumed) {
                     activity.onWindowFocusChanged(false);
                     activity.performPause();
@@ -327,8 +329,8 @@ public final class ActivityThread {
                     final Activity made = createActivity(activity.getIntent(), activity.getComponentName());
                     made.mCallingActivity = activity.mCallingActivity;
                     made.mRetained = kept;
-                    final Record r = new Record(made, old.resultTo, old.requestCode);
-                    mStack.set(at, r);
+                    final Record r = old;
+                    r.activity = made;
                     made.performCreate(state);
                     made.performStart();
                     made.performRestoreInstanceState(state);

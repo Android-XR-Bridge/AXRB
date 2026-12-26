@@ -391,6 +391,28 @@ class ContainerTest(unittest.TestCase):
             self.assertEqual(pictures, "60")
             self.assertLessEqual(int(images), 6, "the buffers come back")
 
+    def test_results_for_activities_made_again(self):
+        run = Run("results", "wait 15000")
+        self.finished(run)
+        opened, again = "{1}.onCreate for .MainActivity{0} {1}.onResume", "{0}.onDestroy {0}.onCreate{1} {0}.onRestoreInstanceState"
+        ab, bc = opened.format("", "B"), opened.format("$Second", "C")
+        a, b = again.format("A", ""), again.format("B", " for .MainActivity")
+        to_a, to_b = "A.onActivityResult 1/11 A.onResume B.onDestroy", "B.onActivityResult 2/12 B.onResume C.onDestroy"
+        for name, calls in {
+                "below": (ab, a, to_a),
+                "middle": (ab, bc, b, to_b, to_a),
+                "both": (ab, bc, a, b, to_b, to_a),
+                "both_twice": (ab, bc, b, a, b, a, to_b, to_a),
+                "front": (ab, b, "B.onResume", to_a),
+                "before_it_starts": (a, "A.onResume", ab, to_a),
+                "while_it_starts": (ab, a, to_a),
+                "while_it_ends": (ab, bc, b, to_b, to_a),
+                "after_it_ends": (ab, bc, to_b, b, "B.onResume", to_a)}.items():
+            with self.subTest(name):
+                # What shows below a closing one may be resumed and paused before its result comes.
+                got = [re.sub(r"(\w)\.onResume (?=\1\.onActivityResult)", "", line) for line in run.results[name]]
+                self.assertEqual(got, [" ".join(calls)])
+
     def test_buffers_in_opengl_es(self):
         run = Run("glbuffers", "wait 15000", limit=20)
         self.finished(run)
