@@ -173,6 +173,10 @@ target_compile_definitions(axrb-canvas-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
 target_compile_options(axrb-canvas-test PRIVATE /W3 /utf-8 /EHsc)
 target_link_libraries(axrb-canvas-test PRIVATE user32 gdi32 ole32 windowscodecs d2d1 dwrite)
 add_test(NAME canvas COMMAND axrb-canvas-test)
+add_test(NAME canvas-one-lock COMMAND axrb-canvas-test --one-lock)
+add_test(NAME canvas-late-free COMMAND axrb-canvas-test --late-free)
+add_test(NAME canvas-exit-busy COMMAND axrb-canvas-test --exit-busy)
+set_tests_properties(canvas canvas-one-lock PROPERTIES RESOURCE_LOCK canvas_files)
 # The arguments of an arm64 IFUNC resolver (src/hle/ifunc_arg.h).
 add_executable(axrb-ifunc-arg-test tests/hle/ifunc_arg_test.cpp)
 target_include_directories(axrb-ifunc-arg-test PRIVATE src)

@@ -11,10 +11,12 @@
 //
 // Ownership: Graphics owns every NativeBitmap until Free. Bitmaps owned by a
 //   Java object are freed by the collector (Heap::RegisterNativeAllocation).
-// Thread affinity: thread-safe; one lock serialises all drawing.
+// Thread affinity: thread-safe; one lock serialises all drawing, and with
+//   Graphics::parallel_images off all work on images too.
 // Error propagation: false/nullptr plus an error string.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -73,6 +75,18 @@ struct FontMetrics {
 
 class Graphics {
  public:
+  // Windows (render.cc) only: images are decoded, encoded and copied without
+  // the lock, so that a thread that loads or saves pictures does not stop the
+  // user interface. A picture that is drawn into while it is encoded or copied
+  // may show a mix, as on Android; one that is freed meanwhile stays readable.
+  // Set before the first use. The HLE runtime does.
+  static inline std::atomic<bool> parallel_images{false};
+  // Told once why an image failed that was made without the lock. It is made
+  // again under it, after all others.
+  static inline void (*on_retry)(const char* why) = nullptr;
+  // For tests: so many images fail without the lock as if memory were short.
+  static inline std::atomic<int> failures_to_test{0};
+
   // The process's graphics; nullptr (with `error`) if the system's are unavailable.
   static Graphics* Get(std::string* error);
 
@@ -140,6 +154,12 @@ class Graphics {
  private:
   Graphics() = default;
   struct Impl;
+  struct Attempt;  // of render.cc: with or without the lock
+  NativeBitmap* Decode(std::span<const std::uint8_t> bytes, int scale_w, int scale_h, Attempt* attempt,
+                       std::string* error);
+  NativeBitmap* Copy(NativeBitmap* src, int x, int y, int w, int h, int dst_w, int dst_h, bool filter,
+                     Attempt* attempt, std::string* error);
+  std::vector<std::uint8_t> Encode(NativeBitmap* b, int format, int quality, Attempt* attempt, std::string* error);
   std::unique_ptr<Impl> impl_;
 };
 
