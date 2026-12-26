@@ -931,14 +931,25 @@ private:
 
     // Waits until all that is due has come, and checks that nothing else does.
     // `slept`: what threads got that were waiting when it happened.
-    void look(const Slot& s, const std::vector<epoll_event>* slept = nullptr) {
+    // `before`: what was due when they began to wait. An event the network owed
+    // them may have come before what happened then.
+    void look(const Slot& s, const std::vector<epoll_event>* slept = nullptr, const Due& before = {}) {
         say("wait %d", s.fd);
         Due all = due(*s.file);
         const auto missing = [&](bool also_late) {
             return std::any_of(all.begin(), all.end(), [&](const auto& e) { return e.second.missing() && (also_late || !e.second.late); });
         };
         if (slept)
-            for (const epoll_event& event : *slept) reported(all, event, true);
+            for (const epoll_event& event : *slept) {
+                const uint32_t data = static_cast<uint32_t>(event.data.u64);
+                const auto now = all.find(data);
+                const auto was = before.find(data);
+                if ((now == all.end() || !now->second.may) && was != before.end() && was->second.late && was->second.may &&
+                    !(event.events & ~(was->second.bits | was->second.loose)))
+                    ++repeats;
+                else
+                    reported(all, event, true);
+            }
         const auto wait = [&](int most, int ms) {
             epoll_event got[32];
             const int n = epoll_wait(s.fd, got, most, ms);
@@ -984,6 +995,7 @@ private:
         // A plain one is not woken by room in a socket pair, nor without signals.
         if (ep.plain && (lost || std::any_of(ep.items.begin(), ep.items.end(), [](const auto& i) { return i->file->kind == Kind::Unix; }))) return;
         const int count = random_.one_in(3) ? 2 : 1;
+        const Due before = due(ep);
         std::vector<epoll_event> got[2];
         std::atomic<int> awake{0};
         std::vector<std::thread> threads;
@@ -1027,7 +1039,7 @@ private:
         for (const auto& events : got)
             for (const epoll_event& event : events)
                 if (event.data.u64) both.push_back(event);
-        look(s, &both);
+        look(s, &both, before);
         several_ = false;
     }
     static std::string hex(uint32_t v) {
