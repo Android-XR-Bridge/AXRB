@@ -261,6 +261,7 @@ public class MainActivity extends Activity {
             test("state_animators", () -> StateAnimators.run(this));
             test("hidden_setters", HiddenSetters::run);
             test("moving_vectors", () -> MovingVectors.run(this));
+            test("disk_space", () -> DiskSpace.run(this));
             test("web", this::web);
             test("bundles", () -> Bundles.run(this));
             test("plugin", this::plugin);
