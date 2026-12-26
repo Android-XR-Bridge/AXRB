@@ -171,6 +171,9 @@ public class MainActivity extends Activity {
             test("managers", this::managers);
             test("edit_keys", () -> EditKeys.run(this));
             test("parcel_values", () -> ParcelValues.run(this));
+            test("configurations", Configurations::values);
+            test("locale_lists", Configurations::locales);
+            test("configuration_update", () -> Configurations.update(this));
             test("package", this::packages);
             test("manifest_properties", () -> Properties.read(this));
             test("package_flags", () -> PackageFlags.getters(this));

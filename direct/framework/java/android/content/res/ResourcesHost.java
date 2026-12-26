@@ -1,7 +1,7 @@
 package android.content.res;
 
+import android.os.LocaleList;
 import android.util.DisplayMetrics;
-import java.util.Locale;
 
 /** The host display the session renders to (window client area or headless surface). */
 final class ResourcesHost {
@@ -24,7 +24,15 @@ final class ResourcesHost {
     static Configuration configuration() {
         DisplayMetrics m = displayMetrics();
         Configuration c = new Configuration();
-        c.locale = Locale.getDefault();
+        c.fontScale = 1;
+        c.setLocales(LocaleList.getDefault());
+        c.uiMode = Configuration.UI_MODE_TYPE_NORMAL | Configuration.UI_MODE_NIGHT_NO;
+        c.touchscreen = Configuration.TOUCHSCREEN_FINGER;
+        c.keyboard = Configuration.KEYBOARD_QWERTY;
+        c.keyboardHidden = Configuration.KEYBOARDHIDDEN_NO;
+        c.hardKeyboardHidden = Configuration.HARDKEYBOARDHIDDEN_NO;
+        c.navigation = Configuration.NAVIGATION_NONAV;
+        c.navigationHidden = Configuration.NAVIGATIONHIDDEN_NO;
         c.densityDpi = m.densityDpi;
         c.screenWidthDp = (int) (m.widthPixels / m.density);
         c.screenHeightDp = (int) (m.heightPixels / m.density);
@@ -46,7 +54,7 @@ final class ResourcesHost {
         }
         int aspect = (longDp * 3) / 5 >= (shortDp - 1) ? Configuration.SCREENLAYOUT_LONG_YES
                 : Configuration.SCREENLAYOUT_LONG_NO;
-        c.screenLayout = size | aspect | Configuration.SCREENLAYOUT_LAYOUTDIR_LTR;
+        c.screenLayout |= size | aspect;
         return c;
     }
 

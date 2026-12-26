@@ -2,6 +2,7 @@ package android.content.res;
 
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
+import android.os.LocaleList;
 import android.util.AndroidRuntimeException;
 import android.util.AttributeSet;
 import android.util.DisplayMetrics;
@@ -57,6 +58,7 @@ public class Resources {
 
     public Resources(AssetManager assets, DisplayMetrics metrics, Configuration config) {
         mAssets = assets != null ? assets : AssetManager.getSystem();
+        mMetrics.setToDefaults();
         updateConfiguration(config, metrics);
     }
 
@@ -84,7 +86,8 @@ public class Resources {
             c.screenHeightDp = config.screenHeightDp;
             c.smallestScreenWidthDp = config.smallestScreenWidthDp;
             c.orientation = config.orientation;
-            c.screenLayout = config.screenLayout;
+            c.screenLayout = config.screenLayout & ~Configuration.SCREENLAYOUT_LAYOUTDIR_MASK
+                    | c.screenLayout & Configuration.SCREENLAYOUT_LAYOUTDIR_MASK;
             r.updateConfiguration(c, metrics);
         }
     }
@@ -121,23 +124,45 @@ public class Resources {
         return mConfiguration;
     }
 
+    /** Takes over what config defines; no language in it means the default one. */
+    @Deprecated
     public void updateConfiguration(Configuration config, DisplayMetrics metrics) {
-        if (metrics != null) mMetrics.setTo(metrics); else mMetrics.setToDefaults();
-        if (config != null) mConfiguration.setTo(config);
-        if (mConfiguration.densityDpi == 0) mConfiguration.densityDpi = mMetrics.densityDpi;
-        Locale l = mConfiguration.locale != null ? mConfiguration.locale : Locale.getDefault();
-        String locale = l.getLanguage() + (l.getCountry().length() > 0 ? "-" + l.getCountry() : "");
+        if (metrics != null) mMetrics.setTo(metrics);
+        if (config != null) {
+            final Configuration delta = new Configuration(config);
+            if (delta.getLocales().isEmpty()) delta.setLocales(LocaleList.getDefault());
+            mConfiguration.updateFrom(delta);
+        }
+        if (mConfiguration.densityDpi == Configuration.DENSITY_DPI_UNDEFINED) mConfiguration.densityDpi = mMetrics.densityDpi;
+        mMetrics.densityDpi = mConfiguration.densityDpi;
+        mMetrics.density = mConfiguration.densityDpi / (float) DisplayMetrics.DENSITY_DEFAULT;
+        mMetrics.scaledDensity = mMetrics.density * (mConfiguration.fontScale != 0 ? mConfiguration.fontScale : 1);
+        final String locale = resourceLocale(locale());
+        // Views are laid out from left to right in every language, so pictures and values are the ones for that.
+        final int layout = mConfiguration.screenLayout & ~Configuration.SCREENLAYOUT_LAYOUTDIR_MASK
+                | Configuration.SCREENLAYOUT_LAYOUTDIR_LTR;
         int keysHidden = 1;  // KEYBOARDHIDDEN_NO: a hardware keyboard is present
-        AssetManager.setConfiguration(0, 0, locale, mConfiguration.orientation, mConfiguration.touchscreen,
+        AssetManager.setConfiguration(mConfiguration.mcc, mConfiguration.mnc, locale, mConfiguration.orientation, mConfiguration.touchscreen,
                 mMetrics.densityDpi, mConfiguration.keyboard, keysHidden, mConfiguration.navigation,
                 Math.max(mMetrics.widthPixels, mMetrics.heightPixels),
                 Math.min(mMetrics.widthPixels, mMetrics.heightPixels), mConfiguration.smallestScreenWidthDp,
-                mConfiguration.screenWidthDp, mConfiguration.screenHeightDp, mConfiguration.screenLayout,
+                mConfiguration.screenWidthDp, mConfiguration.screenHeightDp, layout,
                 mConfiguration.uiMode, 0, android.os.Build.VERSION.SDK_INT);
         synchronized (mDrawableCache) {
             mDrawableCache.clear();
             mColorStateListCache.clear();
         }
+    }
+
+    /** As the folders of an APK are named: language and country, where three languages keep the code they once had. */
+    private static String resourceLocale(Locale locale) {
+        String language = locale.getLanguage();
+        switch (language) {
+            case "he": language = "iw"; break;
+            case "id": language = "in"; break;
+            case "yi": language = "ji"; break;
+        }
+        return locale.getCountry().isEmpty() ? language : language + "-" + locale.getCountry();
     }
 
     public final Theme newTheme() {
