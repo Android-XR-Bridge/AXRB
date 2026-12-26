@@ -518,6 +518,15 @@ void process_exit(int code) {
 
 u64 getauxval_hwcap() { return g_hwcap; }
 u64 getauxval_hwcap2() { return g_hwcap2; }
+// What getauxval answers, as the kernel's list of (type, value) ended by AT_NULL.
+std::vector<uint64_t> auxiliary_vector() {
+    std::vector<uint64_t> out;
+    for (const uint64_t type : {AT_PAGESZ_, AT_UID_, AT_EUID_, AT_GID_, AT_EGID_, AT_SECURE_, AT_RANDOM_, AT_HWCAP_, AT_HWCAP2_,
+                                AT_CLKTCK_, AT_MINSIGSTKSZ_, AT_PLATFORM_})
+        out.insert(out.end(), {type, getauxval_(type)});
+    out.insert(out.end(), {AT_NULL_, 0});
+    return out;
+}
 
 void set_property(const std::string& name, const std::string& value) { system_property_set_(name.c_str(), value.c_str()); }
 std::string get_property(const std::string& name) {

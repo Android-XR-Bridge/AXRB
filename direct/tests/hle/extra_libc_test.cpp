@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/select.h>
@@ -397,13 +398,49 @@ void test_timer_wakes() {
     CHECK(frames == 1);
 }
 
+// The auxiliary vector as a program finds it without getauxval: behind envp,
+// which is behind argv, and in /proc/self/auxv. Go's runtime reads the page
+// size there and gives up without it.
+void test_auxiliary_vector(int argc, char** argv) {
+    CHECK(argc >= 0 && argv && !argv[argc]);
+    char** env = argv + argc + 1;
+    int same = 0;
+    for (; *env; ++env) {
+        char* const equals = strchr(*env, '=');
+        const char* value = equals ? getenv(std::string(*env, equals).c_str()) : nullptr;
+        if (value && !strcmp(value, equals + 1)) ++same;
+    }
+    CHECK(same >= 1);
+    const auto* vector = reinterpret_cast<const unsigned long*>(env + 1);
+    size_t pairs = 0;
+    bool page_size = false, random = false;
+    for (; vector[2 * pairs] != AT_NULL && pairs < 64; ++pairs) {
+        const unsigned long type = vector[2 * pairs], value = vector[2 * pairs + 1];
+        if (type == AT_PAGESZ) page_size = value == static_cast<unsigned long>(getpagesize());
+        if (type == AT_RANDOM) random = value != 0;
+        CHECK(getauxval(type) == value);
+    }
+    CHECK(page_size && random && pairs < 64);
+    unsigned long file[128];
+    const int fd = open("/proc/self/auxv", O_RDONLY | O_CLOEXEC);
+    const ssize_t size = read(fd, file, sizeof file);
+    CHECK(size == static_cast<ssize_t>((pairs + 1) * 16) && !memcmp(file, vector, pairs * 16));
+    close(fd);
+    // Its other way to find the size, where the file cannot be read.
+    unsigned char there = 0;
+    char* p = static_cast<char*>(mmap(nullptr, 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    CHECK(mincore(p + 4096, 1, &there) == 0);
+    munmap(p, 16384);
+}
+
 }  // namespace
 
 // A function of the app's own that bionic has too: the app's must be called.
 extern "C" __attribute__((visibility("default"))) int own_warnings = 0;
 extern "C" __attribute__((visibility("default"), noinline)) void warnx(const char*, ...) { ++own_warnings; }
 
-extern "C" __attribute__((visibility("default"))) int axrb_extra_libc_test() {
+extern "C" __attribute__((visibility("default"))) int axrb_extra_libc_test(int argc, char** argv) {
+    test_auxiliary_vector(argc, argv);
     test_text();
     test_options();
     test_streams();

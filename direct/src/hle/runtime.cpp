@@ -21,6 +21,7 @@
 #include "../platform/os.h"
 #include "../vfs.h"
 
+#include <cstring>
 #include <thread>
 
 namespace axrb::hle {
@@ -39,11 +40,21 @@ struct Start {
     int result = 0;
 };
 
-// argv/envp as guest arrays (constructors and getauxval see them).
-uint64_t guest_strings(const std::vector<std::string>& items) {
-    auto** array = static_cast<char**>(libc::gcalloc(items.size() + 1, sizeof(char*)));
-    for (size_t i = 0; i < items.size(); ++i) array[i] = libc::gstrdup(items[i].c_str());
-    return reinterpret_cast<uint64_t>(array);
+// argv for guest code (constructors, the entry point), with what the kernel
+// puts behind it on a program's first stack: envp and the auxiliary vector.
+// Go's runtime finds the last by walking over the others (sysargs in its
+// os_linux.go), or else in /proc/self/auxv.
+uint64_t startup_vectors(const std::vector<std::string>& args) {
+    std::vector<uint64_t> v;
+    for (const std::string& arg : args) v.push_back(reinterpret_cast<uint64_t>(libc::gstrdup(arg.c_str())));
+    v.push_back(0);
+    for (auto* env = reinterpret_cast<const uint64_t*>(libc::environ_address()); env && *env; ++env) v.push_back(*env);
+    v.push_back(0);
+    process().auxv = libc::auxiliary_vector();
+    v.insert(v.end(), process().auxv.begin(), process().auxv.end());
+    void* at = libc::gcalloc(v.size(), sizeof(uint64_t));
+    std::memcpy(at, v.data(), v.size() * sizeof(uint64_t));
+    return reinterpret_cast<uint64_t>(at);
 }
 
 void main_thread(void* param) {
@@ -61,7 +72,7 @@ void main_thread(void* param) {
     load_context(thread, context);
 
     libc::env_init(o.env);
-    const uint64_t argv = guest_strings(o.args);
+    const uint64_t argv = startup_vectors(o.args);
     loader_set_startup(o.args.size(), argv, libc::environ_address(),
                        libc::getauxval_hwcap(), libc::getauxval_hwcap2());
     for (const std::string& dir : o.library_paths) loader_add_search_path(dir);
