@@ -38,7 +38,7 @@ configure_and_build() {
         -DDYNARMIC_SOURCE="${DYNARMIC:-$root/third_party/dynarmic}" \
         -DBoost_INCLUDE_DIR="${BOOST:-$root/third_party/boost_1_84_0}" "$@" > "$directory.configure.log" 2>&1 ||
         { tail -n 40 "$directory.configure.log"; exit 1; }
-    cmake --build "$directory" -j "$JOBS" --target jitfuzz jit_block_jumps jit_arm64 > "$directory.build.log" 2>&1 ||
+    cmake --build "$directory" -j "$JOBS" --target jitfuzz jit_block_jumps jit_dead_links jit_arm64 > "$directory.build.log" 2>&1 ||
         { grep -E "error|FAILED" "$directory.build.log" | head -n 40; exit 1; }
 }
 

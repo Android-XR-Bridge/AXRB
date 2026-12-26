@@ -1,8 +1,8 @@
 diff --git a/src/dynarmic/CMakeLists.txt b/src/dynarmic/CMakeLists.txt
-index c9556f91..ff1810fb 100644
+index 284d994a..fb07a64f 100644
 --- a/src/dynarmic/CMakeLists.txt
 +++ b/src/dynarmic/CMakeLists.txt
-@@ -350,6 +350,7 @@ if ("arm64" IN_LIST ARCHITECTURE)
+@@ -351,6 +351,7 @@ if ("arm64" IN_LIST ARCHITECTURE)
          backend/arm64/abi.h
          backend/arm64/address_space.cpp
          backend/arm64/address_space.h
@@ -10,7 +10,7 @@ index c9556f91..ff1810fb 100644
          backend/arm64/devirtualize.h
          backend/arm64/emit_arm64.cpp
          backend/arm64/emit_arm64.h
-@@ -444,8 +445,16 @@ if ("riscv" IN_LIST ARCHITECTURE)
+@@ -445,8 +446,16 @@ if ("riscv" IN_LIST ARCHITECTURE)
      endif()
  endif()
  
@@ -173,7 +173,7 @@ index 6b38c410..04f1c224 100644
 +
  }  // namespace Dynarmic::A32
 diff --git a/src/dynarmic/backend/arm64/a64_address_space.cpp b/src/dynarmic/backend/arm64/a64_address_space.cpp
-index d4fe9a9c..887eaf9d 100644
+index d4fe9a9c..ee4cf7d1 100644
 --- a/src/dynarmic/backend/arm64/a64_address_space.cpp
 +++ b/src/dynarmic/backend/arm64/a64_address_space.cpp
 @@ -5,11 +5,14 @@
@@ -407,7 +407,7 @@ index d4fe9a9c..887eaf9d 100644
                   ? 0
                   : 1;
      };
-@@ -321,16 +381,103 @@ static void* EmitExclusiveWrite128CallTrampoline(oaknut::CodeGenerator& code, co
+@@ -321,16 +381,104 @@ static void* EmitExclusiveWrite128CallTrampoline(oaknut::CodeGenerator& code, co
      return target;
  }
  
@@ -496,6 +496,7 @@ index d4fe9a9c..887eaf9d 100644
 -    EmitPrelude();
 +        , conf(conf)
 +        , host_lse(HostHasLSE()) {
++    forget_dead_links = conf.forget_dead_links;
 +    if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
 +        // Zeroed memory, of which only the pages in use take any.
 +        fast_dispatch_table.reset(static_cast<FastDispatchEntry*>(std::calloc(size_t{1} << fast_dispatch_table_bits, sizeof(FastDispatchEntry))));
@@ -515,7 +516,7 @@ index d4fe9a9c..887eaf9d 100644
  
      Optimization::A64CallbackConfigPass(ir_block, conf);
      Optimization::NamingPass(ir_block);
-@@ -345,13 +492,23 @@ IR::Block A64AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
+@@ -345,13 +493,23 @@ IR::Block A64AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
      if (conf.HasOptimization(OptimizationFlag::MiscIROpt)) {
          Optimization::A64MergeInterpretBlocksPass(ir_block, conf.callbacks);
      }
@@ -541,7 +542,7 @@ index d4fe9a9c..887eaf9d 100644
  }
  
  void A64AddressSpace::EmitPrelude() {
-@@ -359,6 +516,8 @@ void A64AddressSpace::EmitPrelude() {
+@@ -359,6 +517,8 @@ void A64AddressSpace::EmitPrelude() {
  
      UnprotectCodeMemory();
  
@@ -550,7 +551,7 @@ index d4fe9a9c..887eaf9d 100644
      prelude_info.read_memory_8 = EmitCallTrampoline<&A64::UserCallbacks::MemoryRead8>(code, conf.callbacks);
      prelude_info.read_memory_16 = EmitCallTrampoline<&A64::UserCallbacks::MemoryRead16>(code, conf.callbacks);
      prelude_info.read_memory_32 = EmitCallTrampoline<&A64::UserCallbacks::MemoryRead32>(code, conf.callbacks);
-@@ -374,15 +533,15 @@ void A64AddressSpace::EmitPrelude() {
+@@ -374,15 +534,15 @@ void A64AddressSpace::EmitPrelude() {
      prelude_info.exclusive_read_memory_32 = EmitExclusiveReadCallTrampoline<&A64::UserCallbacks::MemoryRead32, u32>(code, conf);
      prelude_info.exclusive_read_memory_64 = EmitExclusiveReadCallTrampoline<&A64::UserCallbacks::MemoryRead64, u64>(code, conf);
      prelude_info.exclusive_read_memory_128 = EmitExclusiveRead128CallTrampoline(code, conf);
@@ -574,7 +575,7 @@ index d4fe9a9c..887eaf9d 100644
      prelude_info.wrapped_write_memory_128 = EmitWrappedWrite128CallTrampoline(code, conf.callbacks);
      prelude_info.exclusive_write_memory_8 = EmitExclusiveWriteCallTrampoline<&A64::UserCallbacks::MemoryWriteExclusive8, u8>(code, conf);
      prelude_info.exclusive_write_memory_16 = EmitExclusiveWriteCallTrampoline<&A64::UserCallbacks::MemoryWriteExclusive16, u16>(code, conf);
-@@ -397,6 +556,10 @@ void A64AddressSpace::EmitPrelude() {
+@@ -397,6 +557,10 @@ void A64AddressSpace::EmitPrelude() {
      prelude_info.get_cntpct = EmitCallTrampoline<&A64::UserCallbacks::GetCNTPCT>(code, conf.callbacks);
      prelude_info.add_ticks = EmitCallTrampoline<&A64::UserCallbacks::AddTicks>(code, conf.callbacks);
      prelude_info.get_ticks_remaining = EmitCallTrampoline<&A64::UserCallbacks::GetTicksRemaining>(code, conf.callbacks);
@@ -585,7 +586,7 @@ index d4fe9a9c..887eaf9d 100644
  
      oaknut::Label return_from_run_code, l_return_to_dispatcher;
  
-@@ -482,7 +645,7 @@ void A64AddressSpace::EmitPrelude() {
+@@ -482,7 +646,7 @@ void A64AddressSpace::EmitPrelude() {
  
      prelude_info.return_to_dispatcher = code.xptr<void*>();
      {
@@ -594,7 +595,7 @@ index d4fe9a9c..887eaf9d 100644
  
          code.LDAR(Wscratch0, Xhalt);
          code.CBNZ(Wscratch0, return_from_run_code);
-@@ -492,17 +655,48 @@ void A64AddressSpace::EmitPrelude() {
+@@ -492,17 +656,48 @@ void A64AddressSpace::EmitPrelude() {
              code.B(LE, return_from_run_code);
          }
  
@@ -645,7 +646,7 @@ index d4fe9a9c..887eaf9d 100644
          code.l(l_this);
          code.dx(mcl::bit_cast<u64>(this));
          code.l(l_addr);
-@@ -538,7 +732,7 @@ void A64AddressSpace::EmitPrelude() {
+@@ -538,7 +733,7 @@ void A64AddressSpace::EmitPrelude() {
  
      prelude_info.end_of_prelude = code.offset();
  
@@ -654,7 +655,7 @@ index d4fe9a9c..887eaf9d 100644
      ProtectCodeMemory();
  }
  
-@@ -586,15 +780,36 @@ EmitConfig A64AddressSpace::GetEmitConfig() {
+@@ -586,15 +781,36 @@ EmitConfig A64AddressSpace::GetEmitConfig() {
  
          .coprocessors{},
  
@@ -958,7 +959,7 @@ index 215e6987..df557b64 100644
      IR::LocationDescriptor GetLocationDescriptor() const {
          const u64 fpcr_u64 = static_cast<u64>(fpcr & A64::LocationDescriptor::fpcr_mask) << A64::LocationDescriptor::fpcr_shift;
 diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
-index 2c7ae777..2017937d 100644
+index 2c7ae777..3b0965f8 100644
 --- a/src/dynarmic/backend/arm64/address_space.cpp
 +++ b/src/dynarmic/backend/arm64/address_space.cpp
 @@ -3,7 +3,10 @@
@@ -1091,9 +1092,8 @@ index 2c7ae777..2017937d 100644
 +    const auto elapsed = std::chrono::steady_clock::now() - started;
 +    OnBlockCompiled(descriptor, static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()));
 +    return entry_point;
- }
- 
--void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& descriptors) {
++}
++
 +CodePtr AddressSpace::GetOrEmitWhileRunning(IR::LocationDescriptor descriptor, StackLayout& frame) {
 +    const size_t old_generation = generation;
 +    const CodePtr entry_point = GetOrEmit(descriptor);
@@ -1136,8 +1136,9 @@ index 2c7ae777..2017937d 100644
 +    has_deferred_blocks.store(true, std::memory_order_release);
 +    return PrecompileResult::Compiled;
 +#endif
-+}
-+
+ }
+ 
+-void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& descriptors) {
 +std::unique_lock<std::mutex> AddressSpace::LockForOwner() {
 +    owner_waiting.fetch_add(1, std::memory_order_relaxed);
 +    std::unique_lock lock{compile_mutex};
@@ -1149,7 +1150,7 @@ index 2c7ae777..2017937d 100644
      UnprotectCodeMemory();
  
      for (const auto& descriptor : descriptors) {
-@@ -79,59 +197,152 @@ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescri
+@@ -79,59 +197,155 @@ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescri
              continue;
          }
  
@@ -1159,6 +1160,9 @@ index 2c7ae777..2017937d 100644
 -        RelinkForDescriptor(descriptor, nullptr);
 +        if (!unused_blocks.erase(descriptor)) {
 +            RelinkForDescriptor(descriptor, nullptr);
++            if (forget_dead_links) {
++                ForgetLinksOf(iter->second);
++            }
 +            UnlinkFromFastDispatch(descriptor);
 +        }
  
@@ -1205,18 +1209,18 @@ index 2c7ae777..2017937d 100644
 -        std::printf("%s", Common::DisassembleAArch64(*ptr, mcl::bit_cast<u64>(ptr)).c_str());
 +    for (const std::string& line : Disassemble()) {
 +        std::printf("%s", line.c_str());
-     }
- }
- 
--size_t AddressSpace::GetRemainingSize() {
++    }
++}
++
 +std::vector<std::string> AddressSpace::Disassemble() const {
 +    std::vector<std::string> result;
 +    for (const u32* ptr = mem.ptr(); ptr < code.xptr<u32*>(); ptr++) {
 +        result.push_back(Common::DisassembleAArch64(*ptr, mcl::bit_cast<u64>(ptr)));
-+    }
+     }
 +    return result;
-+}
-+
+ }
+ 
+-size_t AddressSpace::GetRemainingSize() {
 +size_t AddressSpace::GetRemainingSize() const {
      return code_cache_size - static_cast<size_t>(code.offset());
  }
@@ -1268,12 +1272,10 @@ index 2c7ae777..2017937d 100644
 +    ASSERT(is_new);
 +    reverse_block_entries.insert({entry_point, block.location});
 +    block_infos.insert({entry_point, std::move(block.info)});
- 
--    return block_info;
++
 +    RegisterNewBasicBlock(block.location, block.end_location);
- }
- 
--void AddressSpace::Link(EmittedBlockInfo& block_info) {
++}
++
 +void AddressSpace::RegisterDeferredBlocks() {
 +    std::vector<CompiledBlock> blocks;
 +    {
@@ -1314,15 +1316,17 @@ index 2c7ae777..2017937d 100644
 +    }
 +    mem.invalidate(reinterpret_cast<u32*>(entry_point), block_info.size);
 +    RelinkForDescriptor(descriptor, entry_point);
-+
+ 
+-    return block_info;
 +    ProtectCodeMemory();
-+}
-+
+ }
+ 
+-void AddressSpace::Link(EmittedBlockInfo& block_info) {
 +void AddressSpace::LinkToPrelude(const EmittedBlockInfo& block_info) {
      using namespace oaknut;
      using namespace oaknut::util;
  
-@@ -260,15 +471,22 @@ void AddressSpace::Link(EmittedBlockInfo& block_info) {
+@@ -260,15 +474,22 @@ void AddressSpace::Link(EmittedBlockInfo& block_info) {
          case LinkTarget::GetTicksRemaining:
              c.BL(prelude_info.get_ticks_remaining);
              break;
@@ -1350,7 +1354,7 @@ index 2c7ae777..2017937d 100644
  }
  
  void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr target_ptr, const std::vector<BlockRelocation>& block_relocations_list) {
-@@ -276,12 +494,14 @@ void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr targe
+@@ -276,12 +497,14 @@ void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr targe
      using namespace oaknut::util;
  
      for (auto [ptr_offset, type] : block_relocations_list) {
@@ -1367,7 +1371,7 @@ index 2c7ae777..2017937d 100644
                  c.B((void*)target_ptr);
              } else {
                  c.NOP();
-@@ -291,7 +511,7 @@ void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr targe
+@@ -291,7 +514,7 @@ void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr targe
              if (target_ptr) {
                  c.ADRL(Xscratch1, (void*)target_ptr);
              } else {
@@ -1376,7 +1380,7 @@ index 2c7ae777..2017937d 100644
              }
              break;
          default:
-@@ -301,19 +521,34 @@ void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr targe
+@@ -301,16 +524,50 @@ void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr targe
  }
  
  void AddressSpace::RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr) {
@@ -1395,12 +1399,30 @@ index 2c7ae777..2017937d 100644
 +                    mem.invalidate(reinterpret_cast<u32*>(block_info.entry_point + relocation.code_offset), BlockRelocationSize(relocation.type));
 +                }
              }
--
--            mem.invalidate(reinterpret_cast<u32*>(block_info.entry_point), block_info.size);
-         }
-     }
- }
++        }
++    }
++}
  
+-            mem.invalidate(reinterpret_cast<u32*>(block_info.entry_point), block_info.size);
++// The block goes. It may still be running: it ends in the dispatcher from here
++// on, whatever becomes of the blocks it leads to, so that they need not know it.
++void AddressSpace::ForgetLinksOf(CodePtr entry_point) {
++    const EmittedBlockInfo& block_info = block_infos.find(entry_point)->second;
++    for (const auto& [target_descriptor, list] : block_info.block_relocations) {
++        const auto references = block_references.find(target_descriptor);
++        if (references == block_references.end() || !references.value().erase(entry_point)) {
++            continue;
++        }
++        if (references->second.empty()) {
++            block_references.erase(references);
+         }
++        LinkBlockLinks(entry_point, nullptr, list);
++        for (const auto& relocation : list) {
++            mem.invalidate(reinterpret_cast<u32*>(entry_point + relocation.code_offset), BlockRelocationSize(relocation.type));
++        }
++    }
++}
++
 +void AddressSpace::UnlinkFromFastDispatch(IR::LocationDescriptor descriptor) {
 +    if (!fast_dispatch_table) {
 +        return;
@@ -1408,13 +1430,10 @@ index 2c7ae777..2017937d 100644
 +    FastDispatchEntry& entry = fast_dispatch_table[FastDispatchIndex(descriptor.Value())];
 +    if (entry.inverted_location == ~descriptor.Value()) {
 +        entry = {};
-+    }
-+}
-+
- FakeCall AddressSpace::FastmemCallback(u64 host_pc) {
-     {
-         const auto host_ptr = mcl::bit_cast<CodePtr>(host_pc);
-@@ -337,8 +572,9 @@ FakeCall AddressSpace::FastmemCallback(u64 host_pc) {
+     }
+ }
+ 
+@@ -337,8 +594,9 @@ FakeCall AddressSpace::FastmemCallback(u64 host_pc) {
  
          if (patch_entry->second.recompile) {
              const auto marker = patch_entry->second.marker;
@@ -1426,7 +1445,7 @@ index 2c7ae777..2017937d 100644
  
          return fc;
 diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
-index 835566bd..fd8a9e01 100644
+index 835566bd..25b51898 100644
 --- a/src/dynarmic/backend/arm64/address_space.h
 +++ b/src/dynarmic/backend/arm64/address_space.h
 @@ -5,8 +5,14 @@
@@ -1529,7 +1548,7 @@ index 835566bd..fd8a9e01 100644
  
      void ProtectCodeMemory() {
  #if defined(DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT) || defined(__APPLE__) || defined(__OpenBSD__)
-@@ -61,11 +110,38 @@ protected:
+@@ -61,24 +110,85 @@ protected:
  #endif
      }
  
@@ -1564,6 +1583,7 @@ index 835566bd..fd8a9e01 100644
 +    void RegisterDeferredBlocks();
 +    void Link(IR::LocationDescriptor descriptor, CodePtr entry_point);
      void RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr);
++    void ForgetLinksOf(CodePtr entry_point);
 +    void UnlinkFromFastDispatch(IR::LocationDescriptor descriptor);
 +
 +    // Between UnprotectCodeMemory and ProtectCodeMemory.
@@ -1572,7 +1592,8 @@ index 835566bd..fd8a9e01 100644
  
      FakeCall FastmemCallback(u64 host_pc);
  
-@@ -73,12 +149,44 @@ protected:
+     const size_t code_cache_size;
++    bool forget_dead_links = false;  // A64::UserConfig::forget_dead_links
      oaknut::CodeBlock mem;
      oaknut::CodeGenerator code;
  
@@ -1619,7 +1640,7 @@ index 835566bd..fd8a9e01 100644
  
      ExceptionHandler exception_handler;
      FastmemManager fastmem_manager;
-@@ -132,7 +240,17 @@ protected:
+@@ -132,7 +242,17 @@ protected:
          void* get_cntpct;
          void* add_ticks;
          void* get_ticks_remaining;
@@ -1640,7 +1661,7 @@ index 835566bd..fd8a9e01 100644
  }  // namespace Dynarmic::Backend::Arm64
 diff --git a/src/dynarmic/backend/arm64/block_ranges.h b/src/dynarmic/backend/arm64/block_ranges.h
 new file mode 100644
-index 00000000..8343db1b
+index 00000000..84a8ed6d
 --- /dev/null
 +++ b/src/dynarmic/backend/arm64/block_ranges.h
 @@ -0,0 +1,116 @@

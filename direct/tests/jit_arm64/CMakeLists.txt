@@ -52,6 +52,10 @@ target_include_directories(jit_block_jumps PRIVATE compat "${DYNARMIC_SOURCE}/sr
 target_compile_options(jit_block_jumps PRIVATE "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/compat/msvc.h")
 target_link_libraries(jit_block_jumps PRIVATE dynarmic fmt::fmt merry::mcl Threads::Threads)
 
+# Code that is changed again and again.
+add_executable(jit_dead_links ../jit_dead_links.cpp)
+target_link_libraries(jit_dead_links PRIVATE dynarmic Threads::Threads)
+
 # Everything else AXRB relies on, and every instruction on its own.
 add_executable(jit_arm64 jit_arm64.cpp)
 target_include_directories(jit_arm64 PRIVATE "${DYNARMIC_SOURCE}/src" "${DYNARMIC_SOURCE}/externals/oaknut/include")
@@ -69,6 +73,7 @@ add_test(NAME jitfuzz.exclusive-stress-callbacks COMMAND jitfuzz exclusive-stres
 add_test(NAME jitfuzz.lse-stress COMMAND jitfuzz lse-stress 4 20000)
 add_test(NAME jitfuzz.indirect COMMAND jitfuzz indirect)
 add_test(NAME jit_block_jumps COMMAND jit_block_jumps)
+add_test(NAME jit_dead_links COMMAND jit_dead_links 1 300)
 add_test(NAME jit_block_jumps.cycles COMMAND jit_block_jumps)
 # It starts itself again for each configuration.
 string(REPLACE ";" " " _emulator "${CMAKE_CROSSCOMPILING_EMULATOR}")

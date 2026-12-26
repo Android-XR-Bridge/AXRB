@@ -303,6 +303,14 @@ public:
         }();
         config.compact_tables = g_hle_cpu.load() && compact_tables != '0';
         config.check_compact_tables = compact_tables == 'c';
+        // What code that was changed leaves in those tables is forgotten, or
+        // every further change takes longer (see UserConfig::forget_dead_links).
+        // AXRB_DIRECT_DEAD_LINKS=1: kept, as in the ART-based mode.
+        static const bool keep_dead_links = [] {
+            const char* v = std::getenv("AXRB_DIRECT_DEAD_LINKS");
+            return v && v[0] == '1';
+        }();
+        config.forget_dead_links = g_hle_cpu.load() && !keep_dead_links;
         // LDXR/STXR loops that are one atomic operation become one (see
         // UserConfig::exclusive_loops_as_atomics). IL2CPP's write barrier and
         // reference counts are such loops. AXRB_DIRECT_ATOMIC_LOOPS=0: off.

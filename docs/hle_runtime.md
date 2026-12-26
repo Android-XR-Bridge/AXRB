@@ -503,6 +503,21 @@ sections below.
   compact tables and hash maps: ...`) and ends the program at the first
   difference. Tests: `jit-tables` in the build (`direct/tests/jit_tables.cpp`),
   and `jitfuzz` with `--new-env FUZZ_TABLES=1` or `=check`.
+- Translated code that is thrown away because the program changed it is
+  forgotten in full (`forget_dead_links`). Its jumps to other blocks used to
+  stay in those tables until the code cache was emptied, and each was rewritten
+  whenever its target was thrown away or translated again. An engine that gets
+  the same memory for its code again and again (PCRE2: compile a pattern, match,
+  free) or patches the same call waited longer each time: after 3,000 patterns
+  5 to 10 times as long as at the start. Now a bit for each byte of thrown away
+  code tells which jumps can be dropped, when their target goes; only programs
+  that change code have these bits. On arm64 a block takes its jumps with it when
+  it goes. The option also corrects a fault: a block that starts in the place of
+  the jump of the block before it, and is a jump itself, had both in the same
+  place. After it was patched, a change of the code it used to jump to sent the
+  block before it there again. `AXRB_DIRECT_DEAD_LINKS=1` keeps the old way, as
+  the ART-based mode does. Test: `jit-dead-links` in the build
+  (`direct/tests/jit_dead_links.cpp`).
 - A 32-bit value is not zero-extended again when the host instruction that made
   it has done so (`IsZeroExtendedInGpr`).
 - Scalar and vector code keeps values in XMM registers: 32- and 64-bit

@@ -137,6 +137,13 @@ target_compile_options(axrb-jit-tables-test PRIVATE /W3 /utf-8 /EHa)
 target_link_libraries(axrb-jit-tables-test PRIVATE dynarmic fmt::fmt merry::mcl tsl::robin_map)
 add_test(NAME jit-tables COMMAND axrb-jit-tables-test)
 set_tests_properties(jit-tables PROPERTIES TIMEOUT 600 PASS_REGULAR_EXPRESSION "JIT_TABLES_PASS")
+# Code that is changed again and again (forget_dead_links, tests/jit_dead_links.cpp).
+add_executable(axrb-jit-dead-links-test tests/jit_dead_links.cpp)
+target_compile_definitions(axrb-jit-dead-links-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_options(axrb-jit-dead-links-test PRIVATE /W3 /utf-8 /EHa)
+target_link_libraries(axrb-jit-dead-links-test PRIVATE dynarmic)
+add_test(NAME jit-dead-links COMMAND axrb-jit-dead-links-test)
+set_tests_properties(jit-dead-links PROPERTIES TIMEOUT 600 PASS_REGULAR_EXPRESSION "JIT_DEAD_LINKS_PASS")
 # Blocks that continue behind an unconditional B (block_follow_jumps,
 # AXRB_DIRECT_BLOCK_JUMPS): the translator alone, then programs run with the
 # option off and on in child processes of the test (tests/jit_block_jumps.cpp).
