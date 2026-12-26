@@ -403,10 +403,10 @@ public final class WindowManagerGlobal {
 
     // --- input from the host -------------------------------------------------------------------------------
 
-    void dispatchPointer(int action, float x, float y, long eventTime) {
+    void dispatchPointer(int action, float x, float y, long eventTime, float[] history, long[] historyTimes) {
         if (action == MotionEvent.ACTION_DOWN) {
             if (mPointerTarget != null) {
-                mPointerTarget.deliverPointerEvent(MotionEvent.ACTION_CANCEL, x, y, eventTime);
+                mPointerTarget.deliverPointerEvent(MotionEvent.ACTION_CANCEL, x, y, eventTime, null, null);
                 mPointerTarget = null;
             }
             setTouchMode(true);
@@ -414,7 +414,7 @@ public final class WindowManagerGlobal {
         }
         ViewRootImpl target = mPointerTarget;
         if (target == null || !mRoots.contains(target)) return;
-        target.deliverPointerEvent(action, x, y, eventTime);
+        target.deliverPointerEvent(action, x, y, eventTime, history, historyTimes);
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) mPointerTarget = null;
     }
 

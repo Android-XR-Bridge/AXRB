@@ -81,11 +81,15 @@ Display& display() {
     return *d;
 }
 
+// Enough for seconds of a fast mouse.
+constexpr size_t kMaxHistory = 4096;
+
 void push(const DisplayEvent& e) {
     Display& d = display();
     {
         std::lock_guard<std::mutex> held(d.lock);
-        // Only the latest of consecutive moves and resizes matters.
+        // Of consecutive resizes only the latest matters. Consecutive moves become one that has the others in its
+        // history (MotionEvent.getHistorySize): a busy app gets no more events than it can take, and loses none.
         if (!d.events.empty()) {
             DisplayEvent& last = d.events.back();
             if (e.kind == DisplayEvent::kResize && last.kind == e.kind) {
@@ -94,7 +98,10 @@ void push(const DisplayEvent& e) {
                 return;
             }
             if (e.kind == DisplayEvent::kPointer && last.kind == e.kind && e.action == 2 && last.action == 2) {
-                last = e;
+                if (last.history.size() < kMaxHistory) last.history.push_back({last.x, last.y, last.time});
+                last.x = e.x;
+                last.y = e.y;
+                last.time = e.time;
                 os::event_set(d.input);
                 return;
             }
@@ -420,7 +427,7 @@ bool display_next_event(DisplayEvent& event) {
     {
         std::lock_guard<std::mutex> held(d.lock);
         if (d.events.empty()) return false;
-        event = d.events.front();
+        event = std::move(d.events.front());
         d.events.pop_front();
     }
     if (event.kind == DisplayEvent::kResize) {

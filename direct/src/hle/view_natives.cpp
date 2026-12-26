@@ -108,7 +108,7 @@ void dispatch_input(JNIEnv* env) {
     if (!cls) {
         jclass c = env->FindClass("android/view/ViewRootImpl");
         if (!c) return;
-        pointer = env->GetStaticMethodID(c, "dispatchPointer", "(IFFJ)V");
+        pointer = env->GetStaticMethodID(c, "dispatchPointer", "(IFFJ[F[J)V");
         key = env->GetStaticMethodID(c, "dispatchKey", "(IIIIIJ)V");
         scroll = env->GetStaticMethodID(c, "dispatchScroll", "(FFFJ)V");
         resize = env->GetStaticMethodID(c, "dispatchResize", "(II)V");
@@ -124,9 +124,25 @@ void dispatch_input(JNIEnv* env) {
     DisplayEvent e;
     while (!env->ExceptionCheck() && display_next_event(e)) {
         switch (e.kind) {
-            case DisplayEvent::kPointer:
-                env->CallStaticVoidMethod(cls, pointer, e.action, static_cast<jdouble>(e.x), static_cast<jdouble>(e.y), static_cast<jlong>(e.time));
+            case DisplayEvent::kPointer: {
+                jfloatArray moves = nullptr;
+                jlongArray times = nullptr;
+                if (const jsize n = static_cast<jsize>(e.history.size())) {
+                    moves = env->NewFloatArray(n * 2);
+                    times = env->NewLongArray(n);
+                    if (!moves || !times) break;
+                    for (jsize i = 0; i < n; ++i) {
+                        const jfloat xy[] = {e.history[i].x, e.history[i].y};
+                        const jlong time = e.history[i].time;
+                        env->SetFloatArrayRegion(moves, i * 2, 2, xy);
+                        env->SetLongArrayRegion(times, i, 1, &time);
+                    }
+                }
+                env->CallStaticVoidMethod(cls, pointer, e.action, static_cast<jdouble>(e.x), static_cast<jdouble>(e.y), static_cast<jlong>(e.time), moves, times);
+                env->DeleteLocalRef(moves);
+                env->DeleteLocalRef(times);
                 break;
+            }
             case DisplayEvent::kKey:
                 env->CallStaticVoidMethod(cls, key, e.action, e.key_code, e.unicode, e.meta, e.repeat, static_cast<jlong>(e.time));
                 break;

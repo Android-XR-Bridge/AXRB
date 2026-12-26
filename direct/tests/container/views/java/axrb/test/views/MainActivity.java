@@ -136,7 +136,28 @@ public class MainActivity extends Activity {
     @Override
     public boolean dispatchTouchEvent(MotionEvent event) {
         if (event.getAction() == MotionEvent.ACTION_DOWN) Report.result("touch", (int) event.getX() + "," + (int) event.getY());
+        countMoves(event);
         return super.dispatchTouchEvent(event);
+    }
+
+    private final java.util.ArrayList<float[]> moves = new java.util.ArrayList<>();
+    private int moveEvents;
+
+    /** Is too slow for the swipe's moves: those in between come as history, all of them and in order. */
+    private void countMoves(MotionEvent e) {
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            moves.clear();
+            moveEvents = 0;
+        } else if (e.getActionMasked() == MotionEvent.ACTION_MOVE) {
+            for (int i = 0; i < e.getHistorySize(); i++) moves.add(new float[] {e.getHistoricalY(i), e.getHistoricalEventTime(i) - e.getDownTime()});
+            moves.add(new float[] {e.getY(), e.getEventTime() - e.getDownTime()});
+            moveEvents++;
+            android.os.SystemClock.sleep(100);
+        } else if (!moves.isEmpty()) {
+            boolean ordered = true;
+            for (int i = 1; i < moves.size(); i++) ordered &= moves.get(i)[0] < moves.get(i - 1)[0] && moves.get(i)[1] >= moves.get(i - 1)[1];
+            Report.result("moves", moves.size() + " " + (moveEvents < moves.size()) + " " + ordered);
+        }
     }
 
     @Override
