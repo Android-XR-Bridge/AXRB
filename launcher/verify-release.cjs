@@ -30,7 +30,9 @@ module.exports = async (_context, packagedDirectory) => {
     const problems = releaseProblems(await files(resources));
     if (problems.length) throw new Error(`These are not the files of a release with the HLE runtime. Rebuild with scripts/build/installer.ps1.\n  ${problems.slice(0, 40).join('\n  ')}`);
     await verifyManifest(root, 'Launcher');
-    await verifyManifest(path.join(resources, 'hle'), 'HLE runtime');
+    const { java } = await verifyManifest(path.join(resources, 'hle'), 'HLE runtime');
+    const { TEMURIN_21, sameJava } = await import('./core/hle-deps.mjs');
+    if (!sameJava(java, TEMURIN_21)) throw new Error(`The HLE runtime was built with Java ${java?.version}, but the launcher installs ${TEMURIN_21.version}. Rebuild with scripts/build/installer.ps1.`);
     return;
   }
   const manifest = await verifyManifest(root, 'Runtime');

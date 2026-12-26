@@ -21,7 +21,7 @@ downloads what is not in the installer and not on the PC yet:
 
 | Download | Size | Needed for |
 |---|---|---|
-| Java 21 (Eclipse Temurin) | 205 MB | every game; skipped if a 64-bit JDK 21 is installed |
+| Java 21 (Eclipse Temurin) | 205 MB | every game; skipped if exactly this version is installed |
 | ANGLE, out of Google's Android Emulator package | 420 MB, of which 14 MB stay | games and apps on OpenGL ES; optional, also later in Settings |
 
 What the installed app does not do:
@@ -193,8 +193,12 @@ The build makes and packs what `core/build-profile.mjs` names: for a release the
 HLE runtime (`scripts/build/build_hle.ps1`, staged in `out/hle` and packed as
 `resources/hle`). `core/hle-release-files.cjs` lists the files of such a package;
 the build fails when one is missing or when a file of an older backend is in it.
-It needs a JDK 21; use Eclipse Temurin or another OpenJDK build for packages you
-publish, because `java-base-patch.jar` contains classes of that JDK.
+The runtime is built with the Java that the launcher installs (`TEMURIN_21` in
+`core/hle-deps.mjs`), because `java-base-patch.jar` replaces classes of Java with
+changed ones that may not fit another update. The build downloads that JDK once
+into `out/hle-deps`, unless `AXRB_JDK` or `JAVA_HOME` names the same version; the
+package records it, and packaging stops if it is another one. To move to a newer
+Java, change `TEMURIN_21`.
 Each build finalizes the shared source ZIP, then refreshes checksum manifests for
 both package modes present in `out/releases`. Build both packages from the same
 source checkout before publishing; refreshing a manifest does not rebuild its package.

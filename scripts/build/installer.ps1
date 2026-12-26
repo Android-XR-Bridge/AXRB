@@ -13,8 +13,11 @@ try {
     # What this build plays games with (launcher/core/build-profile.mjs).
     $usesHle = & node '--input-type=module' '-e' "import { windowsUsesHle } from './launcher/core/build-profile.mjs'; console.log(windowsUsesHle());"
     if ($LASTEXITCODE -ne 0 -or $usesHle -notin 'true', 'false') { throw 'Could not read launcher/core/build-profile.mjs.' }
+    Run npm.cmd @('ci', '--prefix', 'launcher')
     if (!$SkipBuild -and $usesHle -eq 'true') {
-        & "$AxrbRoot/scripts/build/build_hle.ps1"
+        $jdk = & node 'launcher/release-java.mjs'
+        if ($LASTEXITCODE -ne 0) { throw 'The JDK for this build could not be installed.' }
+        & "$AxrbRoot/scripts/build/build_hle.ps1" -Jdk $jdk
         if (!$?) { throw 'HLE runtime build failed' }
     } elseif (!$SkipBuild) {
         Run cmake @('-S', '.', '-B', 'out/distribution/build-host', '-G', 'Visual Studio 17 2022', '-A', 'x64', '-DAXRB_BUILD_ANDROID_RUNTIME=OFF', '-DAXRB_BUILD_TESTS=OFF', '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded', "-DAXRB_ENABLE_PERFORMANCE_OVERLAY=$(if ($PerformanceOverlay) { 'ON' } else { 'OFF' })")
@@ -31,7 +34,6 @@ try {
     }
     Push-Location launcher
     try {
-        Run npm.cmd @('ci')
         if (!$env:AXRB_SKIP_LAUNCHER_TESTS) { Run npm.cmd @('test') }
         Run npm.cmd @('run', 'build')
         Run node @('prepare-release.mjs')

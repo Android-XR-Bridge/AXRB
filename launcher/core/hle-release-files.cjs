@@ -15,7 +15,8 @@ const manifests = ['runtime/distribution.json', 'hle/distribution.json'];
 const licenses = ['AXRB-LICENSE.txt', 'AXRB-launcher-GPL-3.0.txt', 'THIRD_PARTY_NOTICES.md', 'Apache-2.0.txt', 'JsonCpp.txt', 'NDK-NOTICE.txt',
   'aapt2-NOTICE.txt', 'boost.txt', 'dynarmic.txt', 'fmt.txt', 'mcl.txt', 'robin-map.txt', 'xbyak.txt', 'zycore.txt', 'zydis.txt', 'mimalloc.txt', 'zlib.txt',
   'dex2jar.txt', 'dex2jar-NOTICE.txt', 'dex2jar-libraries.txt',
-  ...['README.txt', 'LICENSE', 'FileInputStream.java', 'FileOutputStream.java', 'RandomAccessFile.java'].map(name => `openjdk/${name}`)].map(name => `licenses/${name}`);
+  // Beside it the sources of whatever java-base-patch.jar replaces (scripts/build/openjdk_sources.py).
+  ...['README.txt', 'LICENSE', 'java.base/java/io/FileInputStream.java'].map(name => `openjdk/${name}`)].map(name => `licenses/${name}`);
 
 const listed = new Set([...hleFiles, ...launcherFiles, ...manifests]);
 const allowed = name => listed.has(name) || /^hle\/framework\/lib\/[^/]+\.jar$/.test(name) || /^runtime\/tools\/python\//.test(name) ||

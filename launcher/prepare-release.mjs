@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { extractZip } from './core/archive.mjs';
 import { downloadFile } from './core/download.mjs';
 import { verify } from './core/setup.mjs';
+import { TEMURIN_21, javaRelease, sameJava } from './core/hle-deps.mjs';
 
 const launcher = path.dirname(fileURLToPath(import.meta.url)), root = path.dirname(launcher);
 const staging = path.join(root, 'out/distribution/resources'), runtime = path.join(staging, 'runtime');
@@ -13,6 +14,10 @@ await fs.rm(staging, { recursive: true, force: true });
 await fs.mkdir(runtime, { recursive: true });
 // The HLE runtime alone, or the files of the older backends (core/build-profile.mjs).
 const usesHle = windowsUsesHle(buildProfile);
+// The runtime runs only on the Java it was built with, and that has to be the one
+// the launcher installs.
+const java = usesHle ? await javaRelease(path.join(root, 'out/hle')) : null;
+if (usesHle && !sameJava(java, TEMURIN_21)) throw new Error(`out/hle was built with Java ${java.version || '(unknown)'} of ${java.vendor || '(unknown)'}, but the launcher installs ${TEMURIN_21.version} of ${TEMURIN_21.vendor} (core/hle-deps.mjs). Build it with the JDK that launcher/release-java.mjs names.`);
 // Match the OpenXR headers pinned in host/src/CMakeLists.txt. The checksum
 // covers Khronos's complete NuGet artifact, not just the extracted desktop DLL.
 const openxr = {
@@ -111,7 +116,7 @@ if (usesHle) {
     await fs.writeFile(path.join(hle, to), bytes);
     hashes[to] = digest(bytes);
   }
-  await fs.writeFile(path.join(hle, 'distribution.json'), JSON.stringify({ version: 1, sha256: hashes }, null, 2));
+  await fs.writeFile(path.join(hle, 'distribution.json'), JSON.stringify({ version: 1, java: { version: java.version, vendor: java.vendor }, sha256: hashes }, null, 2));
 }
 const layer = { file_format_version: '1.2.0', layer: { name: 'VK_LAYER_AXRB_gpu_share', type: 'GLOBAL', library_path: '.\\axrb_gpu_layer.dll', api_version: '1.3.0', implementation_version: '1', description: 'AXRB Windows shared eye textures' } };
 if (!usesHle) await fs.writeFile(path.join(runtime, 'out/gpu/Release/axrb_gpu_layer.json'), JSON.stringify(layer));

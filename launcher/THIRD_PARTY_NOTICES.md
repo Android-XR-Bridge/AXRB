@@ -104,11 +104,11 @@ Android's dx (Apache-2.0), ASM 9 (3-clause BSD, copyright INRIA, France Telecom)
 and the ANTLR 3 and 4 runtimes (3-clause BSD, copyright Terence Parr and The
 ANTLR Project); the texts are in `licenses/dex2jar-libraries.txt`.
 
-`framework/java-base-patch.jar` contains three classes of OpenJDK 21,
-`java.io.FileInputStream`, `FileOutputStream` and `RandomAccessFile`, changed by
-`direct/converter` when AXRB was built. They are under the GNU General Public
-License version 2 with the Classpath Exception. The license, the exact version
-and the unchanged sources of the classes are in `licenses/openjdk`.
+`framework/java-base-patch.jar` contains classes of OpenJDK 21's `java.base`,
+such as `java.io.FileInputStream`, which AXRB changed when it was built. They are
+under the GNU General Public License version 2 with the Classpath Exception. The
+license, the list of the classes, their unchanged sources and the exact version of
+the JDK are in `licenses/openjdk`.
 
 `framework/framework.jar` and `framework-res.apk` are AXRB's own. They repeat
 the names and numbers of Android's public API, taken from the Android SDK's

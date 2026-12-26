@@ -7,9 +7,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import release from '../core/hle-release-files.cjs';
+import verifyRelease from '../verify-release.cjs';
 import directRuntimeFiles from '../core/direct-runtime-files.cjs';
 import { buildProfile, windowsUsesHle } from '../core/build-profile.mjs';
-import { findRuntimeFiles, hleResources } from '../core/hle.mjs';
+import { builtJava, findRuntimeFiles, hleResources } from '../core/hle.mjs';
+import { TEMURIN_21 } from '../core/hle-deps.mjs';
 
 const launcher = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const { hleFiles, launcherFiles, converterLibraries, releaseProblems } = release;
@@ -17,7 +19,7 @@ const complete = [...hleFiles, ...launcherFiles, 'runtime/tools/python/python.ex
   ...converterLibraries.map(name => `hle/framework/lib/${name}-2.4.38.jar`), 'hle/framework/lib/antlr-runtime-3.5.3.jar',
   ...['AXRB-LICENSE.txt', 'AXRB-launcher-GPL-3.0.txt', 'THIRD_PARTY_NOTICES.md', 'Apache-2.0.txt', 'JsonCpp.txt', 'NDK-NOTICE.txt', 'aapt2-NOTICE.txt', 'boost.txt', 'dynarmic.txt',
     'fmt.txt', 'mcl.txt', 'robin-map.txt', 'xbyak.txt', 'zycore.txt', 'zydis.txt', 'mimalloc.txt', 'zlib.txt', 'dex2jar.txt', 'dex2jar-NOTICE.txt', 'dex2jar-libraries.txt',
-    'openjdk/README.txt', 'openjdk/LICENSE', 'openjdk/FileInputStream.java', 'openjdk/FileOutputStream.java', 'openjdk/RandomAccessFile.java', 'npm/react/LICENSE'].map(name => `licenses/${name}`),
+    'openjdk/README.txt', 'openjdk/LICENSE', 'openjdk/java.base/java/io/FileInputStream.java', 'openjdk/java.base/java/util/zip/ZipFile.java', 'npm/react/LICENSE'].map(name => `licenses/${name}`),
   'app.asar'];
 
 test('releases play through the HLE runtime', () => {
@@ -53,11 +55,28 @@ test('the release has the files where the launcher looks for them', async t => {
   assert.ok(found.framework && found.guest);
 });
 
+test('a package made with another Java than the launcher installs is refused', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'axrb-package-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5 }));
+  for (const name of complete) { const file = path.join(dir, 'resources', name); await fs.mkdir(path.dirname(file), { recursive: true }); await fs.writeFile(file, 'x'); }
+  const manifest = (part, value) => fs.writeFile(path.join(dir, 'resources', part, 'distribution.json'), JSON.stringify({ version: 1, sha256: {}, ...value }));
+  const { version, vendor } = TEMURIN_21;
+  await manifest('runtime', {});
+  await manifest('hle', { java: { version, vendor } });
+  await verifyRelease({}, dir);
+  assert.deepEqual(await builtJava(path.join(dir, 'resources/hle/bin')), { version, vendor });
+  for (const java of [undefined, { version: '21.0.5+11', vendor }, { version, vendor: 'Oracle Corporation' }]) {
+    await manifest('hle', { java });
+    await assert.rejects(verifyRelease({}, dir), /was built with Java/);
+  }
+});
+
 test('the release scripts build the same flavour', async () => {
   const root = path.dirname(launcher), read = name => fs.readFile(path.join(root, name), 'utf8');
   const [installer, hle, prepare] = await Promise.all(['scripts/build/installer.ps1', 'scripts/build/build_hle.ps1', 'launcher/prepare-release.mjs'].map(read));
   assert.match(installer, /windowsUsesHle/);
   assert.match(prepare, /windowsUsesHle\(buildProfile\)/);
+  assert.match(installer, /release-java\.mjs/);
   // A release must not need Android's system image.
   assert.doesNotMatch(hle, /sys-img|make_sysroot|build_art_/);
   for (const name of hleFiles.filter(name => !name.endsWith('openxr_loader.dll'))) assert.ok(hle.includes(`'${path.posix.basename(name)}'`), name);
