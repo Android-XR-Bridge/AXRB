@@ -214,6 +214,10 @@ uint64_t fdopen_(int fd, const char* mode) {
     }
     const i64 has = sys(25, static_cast<u64>(static_cast<i64>(fd)), F_GETFL_);
     if (has < 0) return 0;
+    if ((has & O_ACCMODE_) != O_RDWR_ && (has & O_ACCMODE_) != (flags & O_ACCMODE_)) {
+        set_errno(EINVAL_);
+        return 0;
+    }
     // "a" makes the descriptor append. Its position stays, so "a+" reads from there.
     if (a && !(has & O_APPEND_) && sys(25, static_cast<u64>(static_cast<i64>(fd)), F_SETFL_, static_cast<u64>(has | O_APPEND_)) < 0) return 0;
     auto* s = new Stream();
