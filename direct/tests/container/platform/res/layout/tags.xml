@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent">
+    <!-- No class has this name: the activity makes the view, as AndroidX does for its FragmentContainerView. -->
+    <axrb.test.Container android:id="@+id/container" android:layout_width="10px" android:layout_height="20px" />
+    <TextView android:id="@+id/plain" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+</LinearLayout>
