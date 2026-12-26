@@ -232,6 +232,13 @@ class ContainerTest(unittest.TestCase):
         self.assertNotEqual(run.image("dialog.png")[2](20, 80), (255, 255, 255), "a dialog dims what is behind it")
         self.assertEqual(run.image("small.png")[:2], (640, 480))
 
+    @unittest.skipUnless(os.name == "nt", "only the canvas of Windows is checked this closely")
+    def test_drawing_without_modes(self):
+        run = Run("views", "wait 300\ntap 100 406\nwait 400\nscreenshot surface.png\nclose", label="views-no-modes", env={"AXRB_DIRECT_BLEND": "0"})
+        self.finished(run)
+        self.assertEqual(run.results["xfermodes"], ["ok"])
+        self.near(run.image("surface.png"), 400, 350, (255, 0, 0), "the surface through its hole")
+
     def test_pixels_in_one_pass(self):
         """Bitmaps copied the quick way and the old one: the same bytes in buffers, in native code and in textures."""
         def both(app, names):

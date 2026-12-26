@@ -209,6 +209,11 @@ void drawn(NativeBitmap* t, const State& s, const PaintSpec& p, Within area, Dra
 
 // --- Canvas ----------------------------------------------------------------------------
 
+// AXRB_DIRECT_BLEND=0 draws as before there were modes and layers: Canvas.java then asks for neither.
+jboolean JNICALL canvas_blends(JNIEnv*, jclass) {
+    const char* setting = std::getenv("AXRB_DIRECT_BLEND");
+    return setting && setting[0] == '0' ? JNI_FALSE : JNI_TRUE;
+}
 void JNICALL canvas_clear(JNIEnv* env, jclass, jlong target, jfloatArray state, jint color) {
     CANVAS(target, state);
     const auto c = static_cast<uint32_t>(color);
@@ -751,6 +756,7 @@ bool register_graphics_natives(JNIEnv* env) {
                       kFactory[] = "android/graphics/BitmapFactory", kGlUtils[] = "android/opengl/GLUtils",
                       kColorFilter[] = "android/graphics/ColorFilter";
     const Native natives[] = {
+        {kCanvas, "nativeBlends", "()Z", (void*)&canvas_blends},
         {kCanvas, "nativeClear", "(J[FI)V", (void*)&canvas_clear},
         {kCanvas, "nativeDrawRect", "(J[FFFFFFFIIFF[F)V", (void*)&canvas_rect},
         {kCanvas, "nativeDrawOval", "(J[FFFFFIIFF[F)V", (void*)&canvas_oval},

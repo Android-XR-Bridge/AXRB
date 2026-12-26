@@ -30,6 +30,11 @@ final class Xfermodes extends Checks {
 
     static void report(Context context) {
         final Xfermodes x = new Xfermodes();
+        if ("0".equals(System.getenv("AXRB_DIRECT_BLEND"))) {
+            x.off(context);
+            x.report("xfermodes");
+            return;
+        }
         x.shapes();
         x.colours();
         x.sources();
@@ -114,6 +119,50 @@ final class Xfermodes extends Checks {
                     }
                 }
             }
+        });
+    }
+
+    /** With AXRB_DIRECT_BLEND=0 modes are ignored, and the alpha of a layer is in each call. */
+    private void off(Context context) {
+        final int red = 0xffff0000, green = 0xff00ff00;
+        part("without modes", () -> {
+            for (PorterDuff.Mode mode : PorterDuff.Mode.values()) {
+                final Bitmap to = filled(5, 1, BACK);
+                final Canvas canvas = new Canvas(to);
+                canvas.drawRect(0, 0, 1, 1, paint(red, mode));
+                canvas.drawBitmap(filled(1, 1, green), 1, 0, paint(0xff000000, mode));
+                canvas.saveLayer(2, 0, 3, 1, paint(0xff000000, mode));
+                canvas.drawRect(2, 0, 4, 1, paint(red, null));
+                canvas.restore();
+                canvas.clipRect(4, 0, 5, 1);
+                canvas.drawColor(0x80ffffff, mode);
+                final int[] got = pixels(to), expected = {red, green, red, red};
+                for (int i = 0; i < 4; i++) colour(mode + " at " + i, expected[i], got[i]);
+                near(mode + " of drawColor", mode == PorterDuff.Mode.CLEAR ? 0 : mode == PorterDuff.Mode.SRC ? 0x80ffffff : 0xff90b0e0, got[4]);
+            }
+        });
+        part("without layers", () -> {
+            final Bitmap to = filled(3, 1, 0xff000000);
+            final Canvas canvas = new Canvas(to);
+            canvas.saveLayerAlpha(0, 0, 1, 1, 128);
+            canvas.drawRect(0, 0, 2, 1, paint(red, null));
+            canvas.drawRect(1, 0, 3, 1, paint(green, null));
+            canvas.restore();
+            near("alone", 0xff800000, to.getPixel(0, 0));
+            near("both", 0xff408000, to.getPixel(1, 0));
+            near("outside", 0xff008000, to.getPixel(2, 0));
+        });
+        part("the paint of a view's layer", () -> {
+            final View view = new View(context);
+            view.setBackgroundColor(red);
+            view.setLayerType(View.LAYER_TYPE_HARDWARE, paint(0, PorterDuff.Mode.CLEAR));
+            final FrameLayout window = new FrameLayout(context);
+            window.addView(view);
+            window.layout(0, 0, 1, 1);
+            view.layout(0, 0, 1, 1);
+            final Bitmap to = filled(1, 1, BACK);
+            window.draw(new Canvas(to));
+            colour("ignored", red, to.getPixel(0, 0));
         });
     }
 

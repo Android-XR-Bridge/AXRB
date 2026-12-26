@@ -25,6 +25,11 @@ public class Canvas {
 
     private static final int SRC_OVER = PorterDuff.Mode.SRC_OVER.ordinal();
 
+    /** Whether there are transfer modes and layers. Read at the first use, when the natives are there. */
+    private static final class Blends {
+        static final boolean ON = nativeBlends();
+    }
+
     private long mTarget;
     private Bitmap mBitmap;
     private int mWidth;
@@ -147,6 +152,7 @@ public class Canvas {
     }
 
     public int saveLayer(RectF bounds, Paint paint) {
+        if (!Blends.ON) return saveFaded(paint != null ? paint.getAlpha() : 255);
         if (bounds != null) return saveLayer(bounds.left, bounds.top, bounds.right, bounds.bottom, paint);
         final int count = save();
         startLayer(paint);
@@ -158,6 +164,7 @@ public class Canvas {
     }
 
     public int saveLayer(float left, float top, float right, float bottom, Paint paint) {
+        if (!Blends.ON) return saveLayer(null, paint);
         final int count = save();
         // Skia lets a paint that changes empty pixels fill the clip: SkCanvas::internalSaveLayer.
         if (paint == null || !paint.changesEmpty()) clipRect(left, top, right, bottom);
@@ -422,12 +429,17 @@ public class Canvas {
         mState[9] = mClipB - mTop;
         mState[10] = mAlpha;
         mState[11] = mode;
-        if (mode != SRC_OVER) mBlends++;
+        if (mode != SRC_OVER && Blends.ON) mBlends++;
         return mState;
     }
 
     private float[] state(Paint paint) {
-        return state(paint != null ? paint.hostMode() : SRC_OVER);
+        return state(paint != null && Blends.ON ? paint.hostMode() : SRC_OVER);
+    }
+
+    /** Runtime-internal: AXRB_DIRECT_BLEND. */
+    public static boolean canBlend() {
+        return Blends.ON;
     }
 
     /** Runtime-internal: how often what was there in this layer has been more than drawn over. */
@@ -443,6 +455,7 @@ public class Canvas {
 
     public void drawColor(int color, PorterDuff.Mode mode) {
         if (skip()) return;
+        if (!Blends.ON && mode != PorterDuff.Mode.CLEAR && mode != PorterDuff.Mode.SRC) mode = PorterDuff.Mode.SRC_OVER;
         nativeClear(mTarget, state(mode.ordinal()), color);
     }
 
@@ -571,7 +584,7 @@ public class Canvas {
     public void drawPath(Path path, Paint paint) {
         if (skip()) return;
         Path.FillType ft = path.getFillType();
-        if (path.isInverseFillType() && paint.getStyle() == Paint.Style.FILL) {
+        if (Blends.ON && path.isInverseFillType() && paint.getStyle() == Paint.Style.FILL) {
             // All but the path, as in libraries that clear the corners of a picture.
             path = new Path(path);
             final Rect b = getClipBounds();
@@ -716,6 +729,8 @@ public class Canvas {
 
     // --- natives ---------------------------------------------------------------------------------
     // state = {m11 m12 m21 m22 dx dy, clipL clipT clipR clipB, alpha, mode}
+
+    private static native boolean nativeBlends();
 
     private static native void nativeClear(long target, float[] state, int color);
 

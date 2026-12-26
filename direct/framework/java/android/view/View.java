@@ -2946,7 +2946,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
      */
     final void draw(Canvas canvas, float alpha, boolean over) {
         final boolean separate = over || mLayerType != LAYER_TYPE_NONE;
-        final boolean layer = mLayerPaint != null || (separate ? mBlends || !mHasDrawn : mBlends && alpha < 1f);
+        final boolean layer = Canvas.canBlend() && (mLayerPaint != null || (separate ? mBlends || !mHasDrawn : mBlends && alpha < 1f));
         if (layer) {
             final Paint paint = mLayerPaint != null ? new Paint(mLayerPaint) : new Paint();
             paint.setAlpha((int) (paint.getAlpha() * alpha));
