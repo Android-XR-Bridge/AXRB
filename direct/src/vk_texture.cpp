@@ -10,9 +10,11 @@
 #include "props.h"
 
 #include "texture/astc_substitution.h"
+#include "texture/hle_textures.h"
 
 #include <atomic>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <algorithm>
@@ -758,6 +760,12 @@ void finish_device(VkInstance instance, VkPhysicalDevice physical, const VkDevic
         VkPhysicalDeviceProperties props{};
         reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(gipa("vkGetPhysicalDeviceProperties"))(physical, &props);
         calls.maxStorageRange = props.limits.maxStorageBufferRange;
+        // With an integrated GPU the last of many textures is ready sooner if
+        // the CPU does its share.
+        if (texture::hle_textures() && props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+            const char* setting = std::getenv("AXRB_DIRECT_ASTC_BLOCKS");
+            calls.astcBlocks = !setting || std::strcmp(setting, "0");
+        }
     }
     reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(gipa("vkGetPhysicalDeviceMemoryProperties"))(physical,
                                                                                                           &calls.memory);

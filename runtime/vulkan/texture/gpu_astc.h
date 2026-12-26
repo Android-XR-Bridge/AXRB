@@ -2,20 +2,19 @@
 // Refract's ASTC -> BC3 compute kernel, with AXRB-owned staging and lifetimes.
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
+#include <android/log.h>
 #include <memory>
 #include <mutex>
 #include <vector>
 #include <type_traits>
 #include "astc_bc3_spirv.h"
-#include "hle_textures.h"
 namespace axrb::texture {
 class GpuAstc {
 public:
     struct Push {
         uint32_t sourceOffset, destinationOffset, rowBlocks, sliceBlocks, blocksX, blocksY, outBlocksX, outBlocksY, width, height, format;
     };
-    // Where up to kMaxSets jobs of one queue family have their set and command
-    // buffer from in the HLE runtime; see blockFor.
+    // kMaxSets more jobs of one queue family; see blockFor.
     struct Block {
         VkDescriptorPool sets = VK_NULL_HANDLE;
         VkCommandPool commands = VK_NULL_HANDLE;
@@ -23,8 +22,8 @@ public:
     };
     struct Job {
         GpuAstc* owner;
-        Block* block = nullptr;              // the HLE runtime's jobs
-        VkCommandPool pool = VK_NULL_HANDLE; // the others', with a set of descriptorPool_
+        Block* block = nullptr; // has the set and the command buffer, if not descriptorPool_ and pool
+        VkCommandPool pool = VK_NULL_HANDLE;
         VkCommandBuffer command = VK_NULL_HANDLE;
         VkDescriptorSet set = VK_NULL_HANDLE;
         ~Job() { owner->release(*this); }
@@ -33,27 +32,34 @@ public:
         : device_(device), loader_(loader) { ready_ = loader && createGpu(gdpa); }
     ~GpuAstc() {
         if (!ready_) return;
-        for (Block& block : blocks_) if (block.sets) destroyBlock(block);
         destroyDescriptorPool_(device_, descriptorPool_, nullptr);
         destroyPipeline_(device_, pipeline_, nullptr);
         destroyPipelineLayout_(device_, pipelineLayout_, nullptr);
         destroySetLayout_(device_, setLayout_, nullptr);
     }
     bool ready() const { return ready_; }
+    // For more than kMaxSets jobs at a time; without this the CPU has to
+    // transcode what is past them. Called before the first record().
+    void allow_blocks(PFN_vkGetDeviceProcAddr gdpa) {
+        createDescriptorPool_ = reinterpret_cast<PFN_vkCreateDescriptorPool>(gdpa(device_, "vkCreateDescriptorPool"));
+        freeCommands_ = reinterpret_cast<PFN_vkFreeCommandBuffers>(gdpa(device_, "vkFreeCommandBuffers"));
+        blocksAllowed_ = ready_ && createDescriptorPool_ && freeCommands_;
+    }
     std::shared_ptr<Job> record(uint32_t family, VkBuffer buffer, VkDeviceSize bytes,
                                const std::vector<Push>& regions, const std::vector<uint32_t>& slices) {
         auto job = std::make_shared<Job>(); job->owner = this;
         // Descriptor pools are externally synchronized. Each job owns a separate
         // command pool, so reset/free of different application buffers is safe.
-        // The HLE runtime's jobs share both, which only this lock's holder uses.
+        // Those of a block share one, which only the holder of this lock uses.
         std::unique_lock lock(mutex_);
-        if (hle_textures()) {
-            if (!(job->block = blockFor(family))) return {};
-            ++job->block->used;
-        }
         VkDescriptorSetAllocateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        setInfo.descriptorPool = job->block ? job->block->sets : descriptorPool_; setInfo.descriptorSetCount = 1; setInfo.pSetLayouts = &setLayout_;
-        if (allocateSets_(device_, &setInfo, &job->set) != VK_SUCCESS) return {};
+        setInfo.descriptorPool = descriptorPool_; setInfo.descriptorSetCount = 1; setInfo.pSetLayouts = &setLayout_;
+        if (allocateSets_(device_, &setInfo, &job->set) != VK_SUCCESS) {
+            if (!blocksAllowed_ || !(job->block = blockFor(family))) return {};
+            ++job->block->used;
+            setInfo.descriptorPool = job->block->sets;
+            if (allocateSets_(device_, &setInfo, &job->set) != VK_SUCCESS) return {};
+        }
         VkDescriptorBufferInfo binding{buffer, 0, bytes};
         VkWriteDescriptorSet writes[2]{};
         for (uint32_t i=0;i<2;++i) {
@@ -88,51 +94,52 @@ private:
         if (Block* block = job.block) {
             if (job.command) freeCommands_(device_,block->commands,1,&job.command);
             if (job.set) freeSets_(device_,block->sets,1,&job.set);
-            // One block of each family stays; more are for loading screens.
-            if (!--block->used && block != firstBlock(block->family)) destroyBlock(*block);
+            if (!--block->used) destroyBlock(*block);
             return;
         }
         if (job.pool) destroyCommandPool_(device_,job.pool,nullptr);
         if (job.set) freeSets_(device_,descriptorPool_,1,&job.set);
     }
-    // A loading screen can record hundreds of uploads before the first of them
-    // is done with. With one descriptor pool, the CPU transcodes what is past
-    // kMaxSets while the game waits in vkQueueSubmit, and a command pool for
-    // each upload takes the driver up to 2 MB. So the HLE runtime adds a block
-    // when all are full. Past kMaxBlocks (a game that never resets or frees
-    // its command buffers) the CPU takes over. Called with mutex_ held.
+    // A place for a job when descriptorPool_ is full: a loading screen can have
+    // hundreds of uploads recorded before the first of them is done. A block's
+    // jobs share a command pool, since one for each job takes the driver up to
+    // 2 MB. The block goes with its last job. Null, for the CPU to do it: out
+    // of memory, or a game that never resets or frees its command buffers has
+    // filled kMaxBlocks. Called with mutex_ held.
     Block* blockFor(uint32_t family) {
         Block* unused = nullptr;
         for (Block& block : blocks_) {
-            if (!block.sets) { if (!unused) unused = &block; }
+            if (!block.used) { if (!unused) unused = &block; }
             else if (block.family == family && block.used < kMaxSets) return &block;
         }
-        if (!unused) return nullptr;
         Block block; block.family = family;
-        if (createSetPool(&block.sets) != VK_SUCCESS) return nullptr;
-        VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; pool.queueFamilyIndex = family;
-        if (createCommandPool_(device_, &pool, nullptr, &block.commands) != VK_SUCCESS) {
-            destroyDescriptorPool_(device_, block.sets, nullptr);
+        if (!unused || !createPools(block)) {
+            note(ANDROID_LOG_WARN, failed_, "ASTC: no GPU resources for more uploads at a time; the CPU transcodes the rest");
             return nullptr;
         }
+        note(ANDROID_LOG_INFO, used_, "ASTC: more than 128 uploads at a time on the GPU (AXRB_DIRECT_ASTC_BLOCKS=0 leaves those to the CPU)");
         *unused = block;
         return unused;
     }
-    const Block* firstBlock(uint32_t family) const {
-        for (const Block& block : blocks_) if (block.sets && block.family == family) return &block;
-        return nullptr;
+    bool createPools(Block& block) {
+        VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * kMaxSets};
+        VkDescriptorPoolCreateInfo sets{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        sets.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT; sets.maxSets = kMaxSets;
+        sets.poolSizeCount = 1; sets.pPoolSizes = &poolSize;
+        if (createDescriptorPool_(device_, &sets, nullptr, &block.sets) != VK_SUCCESS) return false;
+        VkCommandPoolCreateInfo commands{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; commands.queueFamilyIndex = block.family;
+        if (createCommandPool_(device_, &commands, nullptr, &block.commands) == VK_SUCCESS) return true;
+        destroyDescriptorPool_(device_, block.sets, nullptr);
+        return false;
     }
     void destroyBlock(Block& block) {
         destroyCommandPool_(device_, block.commands, nullptr);
         destroyDescriptorPool_(device_, block.sets, nullptr);
         block = {};
     }
-    VkResult createSetPool(VkDescriptorPool* pool) {
-        VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * kMaxSets};
-        VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT; poolInfo.maxSets = kMaxSets;
-        poolInfo.poolSizeCount = 1; poolInfo.pPoolSizes = &poolSize;
-        return createDescriptorPool_(device_, &poolInfo, nullptr, pool);
+    static void note(int priority, bool& noted, const char* what) {
+        if (!noted) __android_log_print(priority, "AXRB.Textures", "%s", what);
+        noted = true;
     }
     VkDevice device_;
     PFN_vkSetDeviceLoaderData loader_;
@@ -143,16 +150,15 @@ private:
             fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(gdpa(device_, name)); return fn != nullptr; };
         PFN_vkCreateShaderModule createShader = nullptr; PFN_vkDestroyShaderModule destroyShader = nullptr;
         PFN_vkCreateDescriptorSetLayout createSetLayout = nullptr; PFN_vkCreatePipelineLayout createPipelineLayout = nullptr;
-        PFN_vkCreateComputePipelines createPipelines = nullptr;
+        PFN_vkCreateComputePipelines createPipelines = nullptr; PFN_vkCreateDescriptorPool createDescriptorPool = nullptr;
         bool ok = load(createShader, "vkCreateShaderModule") && load(destroyShader, "vkDestroyShaderModule") &&
             load(createSetLayout, "vkCreateDescriptorSetLayout") && load(destroySetLayout_, "vkDestroyDescriptorSetLayout") &&
             load(createPipelineLayout, "vkCreatePipelineLayout") && load(destroyPipelineLayout_, "vkDestroyPipelineLayout") &&
             load(createPipelines, "vkCreateComputePipelines") && load(destroyPipeline_, "vkDestroyPipeline") &&
-            load(createDescriptorPool_, "vkCreateDescriptorPool") && load(destroyDescriptorPool_, "vkDestroyDescriptorPool") &&
+            load(createDescriptorPool, "vkCreateDescriptorPool") && load(destroyDescriptorPool_, "vkDestroyDescriptorPool") &&
             load(allocateSets_, "vkAllocateDescriptorSets") && load(freeSets_, "vkFreeDescriptorSets") &&
             load(updateSets_, "vkUpdateDescriptorSets") && load(createCommandPool_, "vkCreateCommandPool") &&
             load(destroyCommandPool_, "vkDestroyCommandPool") && load(allocateCommands_, "vkAllocateCommandBuffers") &&
-            (!hle_textures() || load(freeCommands_, "vkFreeCommandBuffers")) &&
             load(beginCommands_, "vkBeginCommandBuffer") && load(endCommands_, "vkEndCommandBuffer") &&
             load(bindPipeline_, "vkCmdBindPipeline") && load(bindSets_, "vkCmdBindDescriptorSets") &&
             load(pushConstants_, "vkCmdPushConstants") && load(dispatch_, "vkCmdDispatch") && load(barrier_, "vkCmdPipelineBarrier");
@@ -170,10 +176,14 @@ private:
         layoutInfo.setLayoutCount = 1; layoutInfo.pSetLayouts = &setLayout_; layoutInfo.pushConstantRangeCount = 1; layoutInfo.pPushConstantRanges = &range;
         VkComputePipelineCreateInfo pipelineInfo{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         pipelineInfo.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, shader, "main", nullptr};
+        VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * kMaxSets};
+        VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT; poolInfo.maxSets = kMaxSets;
+        poolInfo.poolSizeCount = 1; poolInfo.pPoolSizes = &poolSize;
         ok = createSetLayout(device_, &setInfo, nullptr, &setLayout_) == VK_SUCCESS &&
              createPipelineLayout(device_, &layoutInfo, nullptr, &pipelineLayout_) == VK_SUCCESS &&
              (pipelineInfo.layout = pipelineLayout_, createPipelines(device_, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline_) == VK_SUCCESS) &&
-             createSetPool(&descriptorPool_) == VK_SUCCESS;
+             createDescriptorPool(device_, &poolInfo, nullptr, &descriptorPool_) == VK_SUCCESS;
         destroyShader(device_, shader, nullptr);
         if (!ok) {
             if (descriptorPool_) destroyDescriptorPool_(device_, descriptorPool_, nullptr);
@@ -189,11 +199,13 @@ private:
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
     VkDescriptorPool descriptorPool_ = VK_NULL_HANDLE;
-    Block blocks_[kMaxBlocks]; // unused ones have no pools
+    bool blocksAllowed_ = false, used_ = false, failed_ = false;
+    Block blocks_[kMaxBlocks]; // those with used = 0 have no pools
+    PFN_vkCreateDescriptorPool createDescriptorPool_ = nullptr;
+    PFN_vkFreeCommandBuffers freeCommands_ = nullptr;
     PFN_vkDestroyDescriptorSetLayout destroySetLayout_ = nullptr;
     PFN_vkDestroyPipelineLayout destroyPipelineLayout_ = nullptr;
     PFN_vkDestroyPipeline destroyPipeline_ = nullptr;
-    PFN_vkCreateDescriptorPool createDescriptorPool_ = nullptr;
     PFN_vkDestroyDescriptorPool destroyDescriptorPool_ = nullptr;
     PFN_vkAllocateDescriptorSets allocateSets_ = nullptr;
     PFN_vkFreeDescriptorSets freeSets_ = nullptr;
@@ -201,7 +213,6 @@ private:
     PFN_vkCreateCommandPool createCommandPool_ = nullptr;
     PFN_vkDestroyCommandPool destroyCommandPool_ = nullptr;
     PFN_vkAllocateCommandBuffers allocateCommands_ = nullptr;
-    PFN_vkFreeCommandBuffers freeCommands_ = nullptr;
     PFN_vkBeginCommandBuffer beginCommands_ = nullptr;
     PFN_vkEndCommandBuffer endCommands_ = nullptr;
     PFN_vkCmdBindPipeline bindPipeline_ = nullptr;
