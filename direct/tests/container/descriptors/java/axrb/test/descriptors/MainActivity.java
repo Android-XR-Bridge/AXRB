@@ -231,6 +231,381 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static AssetFileDescriptor middle(File d) throws IOException {
+        return new AssetFileDescriptor(parcel(d), 2, 5);
+    }
+
+    /** The stream of a part of a file has only that part: "23456". */
+    private void assetPart(File d) throws Exception {
+        final byte[] b = new byte[20];
+        try (InputStream in = middle(d).createInputStream()) {
+            same(in.available(), 5);
+            same(in.read(), (int) '2');
+            same(in.skip(2), 2L);
+            same(in.available(), 2);
+            same(in.read(b, 3, 0), 0);
+            same(in.read(b), 2);
+            same(new String(b, 0, 2), "56");
+            same(in.available(), 0);
+            same(in.read(), -1);
+            same(in.read(b), -1);
+            same(in.read(b, 0, 3), -1);
+            same(in.skip(1), -1L);  // Android's answer at the end
+        }
+        try (InputStream in = middle(d).createInputStream()) {
+            same(in.skip(100), 5L);
+            same(in.read(), -1);
+        }
+        try (InputStream in = middle(d).createInputStream()) {
+            same(new String(in.readNBytes(3)), "234");
+            same(new String(in.readAllBytes()), "56");
+            same(in.readAllBytes().length, 0);
+        }
+        try (InputStream in = middle(d).createInputStream(); OutputStream out = new FileOutputStream(new File(d, "copy"))) {
+            same(in.transferTo(out), 5L);
+        }
+        same(new File(d, "copy").length(), 5L);
+        try (InputStream in = middle(d).createInputStream()) {
+            same(in.markSupported(), false);
+        }
+        // Longer than the file.
+        try (InputStream in = new AssetFileDescriptor(parcel(d), 8, 100).createInputStream()) {
+            same(in.available(), 100);
+            same(new String(in.readAllBytes()), "89");
+            same(in.read(), -1);
+        }
+        try (InputStream in = new AssetFileDescriptor(parcel(d), 4, 0).createInputStream()) {
+            same(in.read(), -1);
+        }
+        final InputStream gone = middle(d).createInputStream();
+        gone.close();
+        gone.close();
+        fails(IOException.class, gone::read);
+        // Many times what is copied at once.
+        final byte[] big = new byte[3000000];
+        new java.util.Random(1).nextBytes(big);
+        try (FileOutputStream out = new FileOutputStream(new File(d, "file"))) {
+            out.write(big);
+        }
+        final byte[] part = java.util.Arrays.copyOfRange(big, 1001, 2501001);
+        try (InputStream in = new AssetFileDescriptor(parcel(d), 1001, 2500000).createInputStream()) {
+            final byte[] all = new byte[3000000];
+            same(in.read(all), 2500000);
+            same(java.util.Arrays.equals(java.util.Arrays.copyOf(all, 2500000), part), true);
+        }
+        try (InputStream in = new AssetFileDescriptor(parcel(d), 1001, 2500000).createInputStream()) {
+            same(java.util.Arrays.equals(in.readAllBytes(), part), true);
+        }
+        // Any calls, against a stream of only these bytes.
+        final java.util.Random random = new java.util.Random(62);
+        for (int round = 0; round < 200; round++) {
+            final int start = random.nextInt(500), size = random.nextInt(300);
+            final InputStream want = new java.io.ByteArrayInputStream(big, start, size);
+            final FileInputStream in = new AssetFileDescriptor(parcel(d), start, size).createInputStream();
+            for (int i = 0; i < 30; i++) {
+                final int left = want.available(), count = random.nextInt(60), at = random.nextInt(5);
+                final byte[] got = new byte[70], expected = new byte[70];
+                switch (random.nextInt(6)) {
+                    case 0:
+                        same(in.read(), want.read());
+                        break;
+                    case 1:
+                        same(in.read(got, at, count), left == 0 ? -1 : want.read(expected, at, count));
+                        break;
+                    case 2:
+                        same(in.skip(count), left == 0 ? -1L : want.skip(count));
+                        break;
+                    case 3:
+                        same(java.util.Arrays.equals(in.readNBytes(count), want.readNBytes(count)), true);
+                        break;
+                    case 4: {
+                        final int read = in.getChannel().read(ByteBuffer.wrap(got, at, count + 1));
+                        same(read, want.read(expected, at, count + 1));
+                        break;
+                    }
+                    default:
+                        same(in.getChannel().position(), (long) start + size - left);
+                }
+                same(java.util.Arrays.equals(got, expected), true);
+                same(in.available(), want.available());
+            }
+            in.close();
+        }
+        final AssetFileDescriptor none = new AssetFileDescriptor(parcel(d), 0, 1);
+        fails(IllegalArgumentException.class, () -> new AssetFileDescriptor(none.getParcelFileDescriptor(), 1, AssetFileDescriptor.UNKNOWN_LENGTH));
+        fails(IllegalArgumentException.class, () -> new AssetFileDescriptor(null, 0, 1));
+        none.close();
+    }
+
+    /** Two streams of one descriptor do not disturb each other, nor whoever else uses it. */
+    private void assetTwice(File d) throws Exception {
+        final AssetFileDescriptor a = middle(d);
+        final InputStream first = a.createInputStream(), second = new AssetFileDescriptor.AutoCloseInputStream(a);
+        same(first.read(), (int) '2');
+        same(first.read(), (int) '3');
+        same(second.read(), (int) '2');
+        same(first.read(), (int) '4');
+        same(second.skip(1), 1L);
+        same(new FileInputStream(a.getFileDescriptor()).read(), (int) '0');
+        same(first.read(), (int) '5');
+        same(new String(second.readAllBytes()), "456");
+        second.close();
+        fails(IOException.class, first::read);
+        first.close();
+        a.close();
+    }
+
+    /** Its positions are the file's, its size is the part's. */
+    private void assetChannel(File d) throws Exception {
+        final FileInputStream in = middle(d).createInputStream();
+        same(in.read(), (int) '2');
+        final FileChannel channel = in.getChannel();
+        same(channel == in.getChannel(), true);
+        same(channel.position(), 3L);
+        same(channel.size(), 5L);
+        final ByteBuffer two = ByteBuffer.allocate(2);
+        same(channel.read(two), 2);
+        same(new String(two.array()), "34");
+        same(in.read(), (int) '5');
+        same(channel.position(), 6L);
+        same(channel.read(ByteBuffer.allocate(10)), 1);
+        same(channel.read(ByteBuffer.allocate(10)), -1);
+        same(channel.position(2).position(), 2L);
+        same(in.available(), 5);
+        same(channel.read(new ByteBuffer[] {ByteBuffer.allocate(2), ByteBuffer.allocate(9)}), 5L);
+        same(channel.read(ByteBuffer.allocate(9), 4), 3);
+        same(channel.read(ByteBuffer.allocate(9), 7), -1);
+        try (FileOutputStream out = new FileOutputStream(new File(d, "copy"))) {
+            same(channel.transferTo(3, 100, out.getChannel()), 4L);
+        }
+        same((char) channel.map(FileChannel.MapMode.READ_ONLY, 3, 4).get(3), '6');
+        same(channel.map(FileChannel.MapMode.READ_ONLY, 3, 100).remaining(), 4);
+        fails(IOException.class, () -> channel.map(FileChannel.MapMode.READ_ONLY, 100, 1));
+        fails(UnsupportedOperationException.class, () -> channel.write(two));
+        System.gc();  // ends the mappings
+        channel.position(2);
+        channel.close();
+        fails(IOException.class, in::read);
+    }
+
+    private void assetPipe(File d) throws Exception {
+        final ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
+        try (OutputStream out = new ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])) {
+            out.write(TEXT.getBytes());
+        }
+        final InputStream in = new AssetFileDescriptor(pipe[0], 2, 5).createInputStream();
+        same(in.available(), 5);
+        same(in.read(), (int) '2');
+        same(in.skip(1), 1L);
+        same(new String(in.readAllBytes()), "456");
+        same(in.read(), -1);
+        in.close();
+        final ParcelFileDescriptor[] other = ParcelFileDescriptor.createPipe();
+        final AssetFileDescriptor all = new AssetFileDescriptor(other[0], 0, AssetFileDescriptor.UNKNOWN_LENGTH);
+        same(all.getLength(), AssetFileDescriptor.UNKNOWN_LENGTH);
+        other[1].close();
+        same(all.createInputStream().read(), -1);
+        all.close();
+    }
+
+    private void assetOutput(File d) throws Exception {
+        try (OutputStream out = middle(d).createOutputStream()) {
+            out.write('a');
+            out.write("bc".getBytes());
+            out.write("-defg".getBytes(), 1, 4);  // two too many
+            out.write('h');
+        }
+        same(text(d), "01abcde789");
+        try (OutputStream out = new AssetFileDescriptor(parcel(d), 0, AssetFileDescriptor.UNKNOWN_LENGTH).createOutputStream()) {
+            out.write("0123456789AB".getBytes());
+        }
+        same(text(d), "0123456789AB");
+    }
+
+    private static String text(File directory) throws IOException {
+        try (InputStream in = new FileInputStream(new File(directory, "file"))) {
+            return new String(in.readAllBytes());
+        }
+    }
+
+    /** A stream made from a descriptor does not own it. */
+    private void secondStreams(File d) throws Exception {
+        final FileDescriptor a = open(d);
+        for (int i = 0; i < 5; i++) {
+            final FileInputStream in = new FileInputStream(a);
+            same(in.read(), '0' + 2 * i);
+            in.close();
+            same(a.valid(), true);
+            final FileChannel channel = new FileInputStream(a).getChannel();
+            same(channel.read(ByteBuffer.allocate(1)), 1);
+            channel.close();
+        }
+        same(new FileInputStream(a).read(), -1);
+        final FileOutputStream out = new FileOutputStream(a);
+        out.write("AB".getBytes());
+        out.close();
+        try (FileOutputStream more = new FileOutputStream(a)) {
+            more.write("CD".getBytes());
+        }
+        same(text(d), TEXT + "ABCD");
+        // Closing one leaves the others alone.
+        final FileInputStream one = new FileInputStream(a), two = new FileInputStream(a);
+        one.getChannel().position(3);
+        one.close();
+        same(two.read(), (int) '3');
+        Os.close(a);
+        fails(IOException.class, two::read);
+        two.close();
+        fails(IOException.class, () -> new FileInputStream(a).read());
+
+        final ParcelFileDescriptor p = parcel(d);
+        new FileInputStream(p.getFileDescriptor()).close();
+        try (InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(p)) {
+            same(in.read(), (int) '0');
+        }
+        same(p.getFileDescriptor().valid(), false);
+    }
+
+    /** Streams and system calls move the same position. */
+    private void positions(File d) throws Exception {
+        final FileDescriptor a = open(d);
+        final byte[] b = new byte[4];
+        same(Os.lseek(a, 3, OsConstants.SEEK_SET), 3L);
+        final FileInputStream in = new FileInputStream(a);
+        same(in.read(), (int) '3');
+        same(Os.lseek(a, 0, OsConstants.SEEK_CUR), 4L);
+        same(Os.read(a, b, 0, 2), 2);
+        same(b[1], (byte) '5');
+        same(in.read(), (int) '6');
+        same(Os.lseek(a, -1, OsConstants.SEEK_END), 9L);
+        same(in.read(), (int) '9');
+        in.close();
+        same(Os.lseek(a, 1, OsConstants.SEEK_SET), 1L);
+        try (FileInputStream next = new FileInputStream(a)) {
+            same(next.read(), (int) '1');
+        }
+        same(Os.write(a, "ab".getBytes(), 0, 2), 2);
+        try (FileOutputStream out = new FileOutputStream(a)) {
+            out.write("cd".getBytes());
+        }
+        same(Os.write(a, "ef".getBytes(), 0, 2), 2);
+        same(text(d), "01abcdef89");
+        final FileDescriptor copy = Os.dup(a);
+        same(new FileInputStream(copy).read(), (int) '8');
+        Os.close(copy);
+        Os.close(a);
+
+        final ParcelFileDescriptor p = parcel(d);
+        same(new FileInputStream(p.getFileDescriptor()).skip(6), 6L);
+        final FileDescriptor adopted = ParcelFileDescriptor.adoptFd(p.detachFd()).getFileDescriptor();
+        same(Os.read(adopted, b, 0, 4), 4);
+        same(new String(b), "ef89");
+        Os.close(adopted);
+
+        final FileDescriptor from = open(d), to = Os.open(d + "/copy", OsConstants.O_CREAT | OsConstants.O_RDWR, 0600);
+        final FileOutputStream out = new FileOutputStream(to);
+        same(new FileInputStream(from).skip(4), 4L);
+        out.write('<');
+        same(Os.sendfile(to, from, null, 3), 3L);
+        out.write('>');
+        same(new FileInputStream(from).read(), (int) 'f');
+        same(Os.pread(to, new byte[9], 0, 9, 0), 5);
+        same(Os.pread(to, b, 0, 4, 1), 4);
+        same(new String(b), "cde>");
+        Os.close(from);
+        Os.close(to);
+    }
+
+    /** Any calls, against an array with one position. */
+    private void anyPositions(File d) throws Exception {
+        final java.util.Random random = new java.util.Random(63);
+        for (int round = 0; round < 60; round++) {
+            final byte[] file = new byte[200];
+            random.nextBytes(file);
+            try (FileOutputStream out = new FileOutputStream(new File(d, "file"))) {
+                out.write(file);
+            }
+            final FileDescriptor fd = open(d);
+            FileInputStream in = null;
+            FileOutputStream out = null;
+            int position = 0;
+            for (int i = 0; i < 60; i++) {
+                final byte[] b = new byte[random.nextInt(9) + 1];
+                int left = 200 - position, read = -2;
+                switch (random.nextInt(9)) {
+                    case 0: {
+                        if (in != null && random.nextBoolean()) in.close();
+                        in = new FileInputStream(fd);
+                        break;
+                    }
+                    case 1: {
+                        if (out != null && random.nextBoolean()) out.close();
+                        out = new FileOutputStream(fd);
+                        break;
+                    }
+                    case 2:
+                        if (in == null) continue;
+                        same(in.available(), left);
+                        read = in.read(b);
+                        break;
+                    case 3:
+                        if (in == null) continue;
+                        read = in.getChannel().read(ByteBuffer.wrap(b));
+                        break;
+                    case 4:
+                        read = Os.read(fd, b, 0, b.length) - (left == 0 ? 1 : 0);
+                        break;
+                    case 5:
+                    case 6: {
+                        if (left < b.length) continue;
+                        random.nextBytes(b);
+                        if (out != null && random.nextBoolean()) out.write(b);
+                        else same(Os.write(fd, b, 0, b.length), b.length);
+                        System.arraycopy(b, 0, file, position, b.length);
+                        position += b.length;
+                        break;
+                    }
+                    case 7: {
+                        position = random.nextInt(201);
+                        final int whence = random.nextInt(2) * 2;
+                        same(Os.lseek(fd, whence == 0 ? position : position - 200, whence), (long) position);
+                        break;
+                    }
+                    default:
+                        same(Os.lseek(fd, 0, OsConstants.SEEK_CUR), (long) position);
+                }
+                if (read == -2) continue;
+                same(read, left == 0 ? -1 : Math.min(left, b.length));
+                for (int k = 0; k < read; k++) same(b[k], file[position + k]);
+                position += Math.max(read, 0);
+            }
+            Os.close(fd);
+            try (InputStream all = new FileInputStream(new File(d, "file"))) {
+                same(java.util.Arrays.equals(all.readAllBytes(), file), true);
+            }
+        }
+    }
+
+    /** How AndroidX's ExifInterface replaces what is in a file: rewinds, copies it, rewinds, writes and cuts it off. */
+    private void rewritten(File d) throws Exception {
+        try (ParcelFileDescriptor p = parcel(d)) {
+            final FileDescriptor fd = p.getFileDescriptor();
+            final byte[] old;
+            Os.lseek(fd, 0, OsConstants.SEEK_SET);
+            try (FileInputStream in = new FileInputStream(fd)) {
+                old = in.readAllBytes();
+            }
+            same(new String(old), TEXT);
+            Os.lseek(fd, 0, OsConstants.SEEK_SET);
+            try (FileOutputStream out = new FileOutputStream(fd)) {
+                out.write("new ".getBytes());
+                out.write(old, 0, 3);
+            }
+            Os.ftruncate(fd, Os.lseek(fd, 0, OsConstants.SEEK_CUR));
+        }
+        same(text(d), "new 012");
+    }
+
     private void provider(File d) throws Exception {
         final Uri uri = Uri.parse("content://axrb.test.descriptors/" + d.getName() + "/file");
         try (OutputStream out = getContentResolver().openOutputStream(uri)) {
@@ -368,6 +743,15 @@ public class MainActivity extends Activity {
             test("parcel_streams", this::parcelStreams);
             test("streams", this::streams);
             test("assets", this::assets);
+            test("asset_part", this::assetPart);
+            test("asset_twice", this::assetTwice);
+            test("asset_channel", this::assetChannel);
+            test("asset_pipe", this::assetPipe);
+            test("asset_output", this::assetOutput);
+            test("second_streams", this::secondStreams);
+            test("positions", this::positions);
+            test("any_positions", this::anyPositions);
+            test("rewritten", this::rewritten);
             test("provider", this::provider);
             test("media", this::media);
             test("two_close", this::twoClose);

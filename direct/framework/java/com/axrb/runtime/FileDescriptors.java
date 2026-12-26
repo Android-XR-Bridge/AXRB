@@ -1,8 +1,12 @@
 package com.axrb.runtime;
 
+import java.io.Closeable;
 import java.io.FileDescriptor;
+import java.io.FileInputStream;
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.AbstractList;
 
 /**
  * Android's FileDescriptor.getInt$()/setInt$(): the descriptor number of a
@@ -21,6 +25,11 @@ public final class FileDescriptors {
     // What the JDK's streams close it with. It clears the field first, under the
     // FileDescriptor's lock: whoever comes second closes nothing.
     private static final Method CLOSE;
+    // For Streams: whether the JDK's streams have closed the FileDescriptor already,
+    // those made from it, and a stream's position. All or none.
+    private static final Field CLOSED;
+    private static final Field STREAMS;
+    private static final Method POSITION;
 
     static {
         GUEST = field(GuestFiles.WINDOWS ? "fd" : "handle");
@@ -39,6 +48,92 @@ public final class FileDescriptors {
             // the host's descriptors stay open
         }
         CLOSE = close;
+        Field closed = field("closed"), streams = field("otherParents");
+        Method position = null;
+        try {
+            position = FileInputStream.class.getDeclaredMethod("position0");
+            position.setAccessible(true);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            // a stream closes the descriptor it was made from, as the JDK's do
+        }
+        final boolean all = closed != null && streams != null && position != null;
+        CLOSED = all ? closed : null;
+        STREAMS = all ? streams : null;
+        POSITION = all ? position : null;
+    }
+
+    /**
+     * On Android a stream made from a FileDescriptor does not own it: closing the stream leaves it open for the next
+     * one. The JDK closes it with the first stream, but not when it takes it for closed already.
+     *
+     * Android's streams and system calls also move one and the same position. Here each side has its own. This is in
+     * place of the FileDescriptor's list of streams, so it hears of each new one, and brings the two together.
+     */
+    private static final class Streams extends AbstractList<Closeable> {
+        private final FileDescriptor fd;
+        private final FileInputStream java;  // to ask for the position and to change it
+        private long last = -1;  // where both were last together. -1: no stream so far
+
+        Streams(FileDescriptor fd) throws IllegalAccessException {
+            this.fd = fd;
+            java = new FileInputStream(fd);
+            STREAMS.set(fd, this);
+            CLOSED.setBoolean(fd, true);
+        }
+
+        /** The JDK, for a new stream. Not kept: there can be any number. */
+        @Override
+        public boolean add(Closeable stream) {
+            try {
+                if (last < 0) last = (long) POSITION.invoke(java);
+            } catch (ReflectiveOperationException e) {
+                // closed
+            }
+            sync();
+            return true;
+        }
+
+        @Override
+        public Closeable get(int index) {
+            throw new IndexOutOfBoundsException(index);
+        }
+
+        @Override
+        public int size() {
+            return 0;
+        }
+
+        /** The side that has moved is right. */
+        void sync() {
+            if (last < 0 || !isFile(fd)) return;
+            try {
+                final int number = FileDescriptors.get(fd);
+                final long streams = (long) POSITION.invoke(java), calls = OsHost.call(62, (long) number, 0L, 1L);  // lseek, SEEK_CUR
+                if (streams != last) {
+                    OsHost.call(62, (long) number, streams, 0L);  // SEEK_SET
+                    last = streams;
+                } else if (calls >= 0 && calls != last) {
+                    java.skip(calls - last);
+                    last = calls;
+                }
+            } catch (ReflectiveOperationException | IOException e) {
+                // closed
+            }
+        }
+    }
+
+    /** Before and after a system call that uses or moves the position: Java's streams may have moved it, and see it moved. */
+    public static void sync(FileDescriptor fd) {
+        if (STREAMS == null || fd == null) return;
+        try {
+            if (STREAMS.get(fd) instanceof Streams streams) {
+                synchronized (fd) {
+                    streams.sync();
+                }
+            }
+        } catch (IllegalAccessException e) {
+            // cannot be: it is accessible
+        }
     }
 
     private static Field field(String name) {
@@ -74,6 +169,7 @@ public final class FileDescriptors {
                     if (host == -1) return;
                     if (GuestFiles.WINDOWS) HOST.setLong(fd, host);
                     else HOST.setInt(fd, (int) host);
+                    if (STREAMS != null) new Streams(fd);
                 }
             } catch (IllegalAccessException | UnsatisfiedLinkError e) {
                 // no host handle: the descriptor serves native code only
@@ -85,6 +181,7 @@ public final class FileDescriptors {
     public static int release(FileDescriptor fd) {
         if (fd == null) return -1;
         synchronized (fd) {
+            sync(fd);
             final int number = get(fd);
             set(fd, -1);
             return number;
