@@ -3,6 +3,7 @@
 #include "native_libs.h"
 #include "system_fonts.h"
 
+#include "../file_watch.h"
 #include "../jit_warm.h"
 #include "../log.h"
 #include "../platform/host_fs.h"
@@ -10,6 +11,7 @@
 #include "../vfs.h"
 
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 
@@ -206,6 +208,9 @@ int launch(LaunchOptions& options) {
     h.env = default_environment();
     for (auto& e : options.env) h.env.push_back(e);
     h.props = options.props;
+    // inotify and android.os.FileObserver. 0: they never report anything.
+    const char* watches = std::getenv("AXRB_DIRECT_FILE_WATCHES");
+    if (!watches || std::strcmp(watches, "0") != 0) use_file_watches();
     const int code = hle_main(h);
     LOGI("main", "HLE runtime exited (%d)", code);
     log_flush();

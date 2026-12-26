@@ -347,6 +347,26 @@ loads every class of `framework.jar`.
 The microphone is the PC's default one for apps with the permission;
 `AXRB_MICROPHONE=0` is silence and `tone` a test tone.
 
+### Files that are watched
+
+`inotify` and `android.os.FileObserver` report changes (`src/file_watch.cpp`).
+What the app does with system calls is told at once and with the events Linux
+has for it, in Linux's order. Everything else that changes the files - Java's
+file classes, SQLite, another process, the user in Explorer - comes from Windows
+(`src/platform/dir_watch_windows.cpp`), which knows less:
+
+- Nothing about files that are only opened, read or closed unchanged.
+- Written data is reported when the file is closed or flushed, not with each
+  write. `IN_CLOSE_WRITE` follows as soon as nobody has the file open any more,
+  readers included.
+- A file that a program elsewhere moves in from outside the app's storage and
+  that is empty counts as a new one.
+
+A file that is renamed while the app has it open is reported under both names.
+Without a watch none of this runs, and no thread exists for it.
+`AXRB_DIRECT_FILE_WATCHES=0` turns it off: the calls succeed and never report
+anything, as they do on macOS and Linux hosts and in the other runtimes.
+
 ### What is missing
 
 - What only Meta's servers or a real headset can answer: attestation,

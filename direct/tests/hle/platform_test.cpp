@@ -2,6 +2,7 @@
 // run on Windows, macOS and Linux; with AXRB_DIRECT_PAGE_GRANULE=16384 the page
 // tests see a 4 KiB host the way Apple Silicon is.
 #include "platform/atomics.h"
+#include "platform/dir_watch.h"
 #include "platform/faults.h"
 #include "platform/host_fs.h"
 #include "platform/os.h"
@@ -505,6 +506,115 @@ void test_files() {
     CHECK(!os::path_exists(root));
 }
 
+#ifdef _WIN32
+// inotify tells a change of the guest's own once because the host's record of
+// it is there when the call has returned, whichever thread waits for records,
+// and loses none of the changes that others make at the same time.
+void test_directory_watch() {
+    const std::wstring root = os::temporary_directory() + L"axrb watch " + std::to_wstring(os::process_id());
+    const std::wstring own = root + L"\\own", others = root + L"\\others";
+    os::make_directories(own);
+    os::make_directories(others);
+    auto watch = os::DirectoryWatch::open(root);
+    CHECK(os::DirectoryWatch::supported() && watch);
+    if (!watch) return;
+    std::mutex lock;
+    std::atomic<bool> stop{false};
+    std::atomic<int> wrong{0}, added{0}, removed{0};
+    // With the lock: the changes in `own`; those in `others` are counted.
+    const auto take = [&](bool all) {
+        std::vector<os::DirectoryChange> changes, mine;
+        CHECK(watch->take(changes, all));
+        for (os::DirectoryChange& change : changes) {
+            if (change.path.starts_with(own + L"\\")) mine.push_back(change);
+            else if (change.kind == os::DirectoryChange::kAdded) ++added;
+            else if (change.kind == os::DirectoryChange::kRemoved) ++removed;
+        }
+        return mine;
+    };
+    const auto unexpected = [&](const char* when, const std::vector<os::DirectoryChange>& changes) {
+        ++wrong;
+        std::printf("%s:", when);
+        for (const os::DirectoryChange& c : changes) std::printf(" %d %s", c.kind, narrow(c.path.substr(own.size())).c_str());
+        std::printf("\n");
+    };
+    std::thread waiting([&] {
+        while (!stop) {
+            watch->wait(-1);
+            std::lock_guard<std::mutex> held(lock);
+            if (const auto changes = take(false); !changes.empty()) unexpected("meanwhile", changes);
+        }
+    });
+    const auto make = [](const std::wstring& path, os::File& file) {
+        os::OpenHow how;
+        how.write = how.create = how.exclusive = true;
+        CHECK(os::file_open(path, how, file) == 0);
+    };
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t)
+        threads.emplace_back([&, t] {
+            const std::wstring path = own + L"\\" + std::to_wstring(t);
+            os::File file = os::kNoFile;
+            const auto change = [&](auto&& work, os::DirectoryChange::Kind kind) {
+                std::lock_guard<std::mutex> held(lock);
+                if (const auto changes = take(true); !changes.empty()) unexpected("before", changes);
+                work();
+                auto changes = take(true);
+                // Now and then Windows tells of written data twice.
+                if (changes.size() == 2 && kind == os::DirectoryChange::kModified && changes[1].kind == kind) changes.pop_back();
+                if (changes.size() != 1 || changes[0].kind != kind || changes[0].path != path) unexpected("after", changes);
+            };
+            for (int i = 0; i < 300; ++i) {
+                change([&] { make(path, file); }, os::DirectoryChange::kAdded);
+                CHECK(os::file_write(file, "x", 1, 0) == 1);
+                if (i == 0) {
+                    // Whoever closes a file makes the host record what others wrote to it.
+                    change([&] { CHECK(os::file_in_use(path)); }, os::DirectoryChange::kModified);
+                    CHECK(os::file_write(file, "y", 1, 1) == 1);
+                }
+                change([&] { os::file_close(file); }, os::DirectoryChange::kModified);
+                if (i == 0) CHECK(!os::file_in_use(path));
+                change([&] { os::remove_file(path); }, os::DirectoryChange::kRemoved);
+            }
+        });
+    int made = 0;
+    std::thread other([&] {
+        for (; !stop; ++made) {
+            const std::wstring path = others + L"\\" + std::to_wstring(made);
+            os::File file = os::kNoFile;
+            make(path, file);
+            os::file_close(file);
+            os::remove_file(path);
+        }
+    });
+    for (std::thread& t : threads) t.join();
+    stop = true;
+    other.join();
+    watch->wake();
+    waiting.join();
+    CHECK(take(true).empty() && wrong == 0);
+    CHECK(made > 0 && added == made && removed == made);
+    // A new one while the last one ends.
+    for (int i = 0; i < 100 && watch; ++i) {
+        std::thread end([last = std::move(watch)]() mutable { last.reset(); });
+        watch = os::DirectoryWatch::open(root);
+        end.join();
+        CHECK(watch);
+    }
+    if (!watch) return;
+    os::File file = os::kNoFile;
+    make(own + L"\\last", file);
+    os::file_close(file);
+    os::remove_file(own + L"\\last");
+    const auto last = take(true);
+    CHECK(last.size() == 2 && last[0].kind == os::DirectoryChange::kAdded && last[1].kind == os::DirectoryChange::kRemoved);
+    // The watch holds nothing below the directory.
+    CHECK(os::remove_empty_directory(own) == 0 && os::remove_empty_directory(others) == 0);
+    watch.reset();
+    CHECK(os::remove_empty_directory(root) == 0);
+}
+#endif
+
 // A socket and its watch, as net.cpp has them.
 struct Watched {
     os::Socket socket = os::kNoSocket;
@@ -674,6 +784,9 @@ int main() {
         {"time", test_time},       {"events", test_events}, {"locks", test_locks}, {"threads", test_threads},
         {"faults", test_faults},   {"atomics", test_atomics}, {"pages", test_pages}, {"code", test_code},
         {"files", test_files},     {"sockets", test_sockets}, {"text and process", test_text_and_process},
+#ifdef _WIN32
+        {"directory watch", test_directory_watch},
+#endif
     };
     for (const auto& t : tests) {
         const int before = failures.load();

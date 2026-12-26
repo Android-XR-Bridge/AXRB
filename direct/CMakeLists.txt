@@ -160,7 +160,7 @@ target_compile_options(axrb-native-libs-test PRIVATE /W3 /utf-8 /EHsc)
 target_link_libraries(axrb-native-libs-test PRIVATE arun_package bcrypt psapi iphlpapi ws2_32 advapi32 synchronization onecore)
 add_test(NAME native-libs COMMAND axrb-native-libs-test)
 # What src/platform promises of the host's operating system, the same everywhere.
-add_executable(axrb-platform-test tests/hle/platform_test.cpp src/log.cpp ${AXRB_PLATFORM_SOURCES})
+add_executable(axrb-platform-test tests/hle/platform_test.cpp src/log.cpp ${AXRB_PLATFORM_SOURCES} src/platform/dir_watch_windows.cpp)
 target_include_directories(axrb-platform-test PRIVATE src)
 target_compile_definitions(axrb-platform-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
 target_compile_options(axrb-platform-test PRIVATE /W3 /utf-8 /EHa)
@@ -228,6 +228,7 @@ add_executable(axrb-direct
   ${AXRB_HLE_SOURCES}
   ${AXRB_XR_SOURCES}
   ${AXRB_PLATFORM_SOURCES}
+  src/platform/dir_watch_windows.cpp
   src/audio_windows.cpp
   src/crash.cpp
   src/profiler.cpp
@@ -323,6 +324,20 @@ add_test(NAME extra-libc COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/e
   --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
   --hle "${_extra_libc_so}" --hle-entry axrb_extra_libc_test)
 set_tests_properties(extra-libc PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "extra libc test: 0 failure")
+
+# inotify against Linux's events, from guest code (tests/hle/inotify_test.cpp).
+set(_inotify_so "${CMAKE_BINARY_DIR}/tests/libaxrb_inotify_test.so")
+add_custom_command(OUTPUT "${_inotify_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_inotify_test.so -Wl,--no-undefined "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/inotify_test.cpp"
+    -landroid -o "${_inotify_so}"
+  DEPENDS tests/hle/inotify_test.cpp VERBATIM)
+add_custom_target(axrb-inotify-test ALL DEPENDS "${_inotify_so}")
+add_dependencies(axrb-inotify-test axrb-direct)
+add_test(NAME inotify COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/inotify-data"
+  --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --hle "${_inotify_so}" --hle-entry axrb_inotify_test)
+set_tests_properties(inotify PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "inotify test: 0 failure")
 
 # AXRB's OpenXR runtime (arm64, built with the NDK) and the host GPU-share layer,
 # installed beside the runner when they have been built.

@@ -95,6 +95,9 @@ public:
     const std::wstring& host_path() const { return host_path_; }
     bool read_only() const { return read_only_; }
     int64_t position() const { return position_; }
+    // For inotify (file_watch.h): that it is open, read and closed is told from now on.
+    void report_use() { reports_use_ = true; }
+    void report(uint32_t event);
 
 private:
     void load_directory();
@@ -112,6 +115,8 @@ private:
     };
     std::vector<Entry> entries_;
     bool listed_ = false;
+    bool reports_use_ = false;
+    std::atomic<uint64_t> unwatched_{0};  // watch::generation() when nobody watched it
 };
 
 // Read-only content generated at open time (/proc, /sys, synthetic dirs).

@@ -173,7 +173,7 @@ else()
   target_link_libraries(axrb-canvas PRIVATE axrb_zlib)
 endif()
 
-add_executable(axrb-hle src/main_hle.cpp ${AXRB_HLE_SOURCES} ${AXRB_XR_SOURCES} ${AXRB_PLATFORM_SOURCES}
+add_executable(axrb-hle src/main_hle.cpp ${AXRB_HLE_SOURCES} ${AXRB_XR_SOURCES} ${AXRB_PLATFORM_SOURCES} src/platform/dir_watch_posix.cpp
   src/crash_posix.cpp src/digitalis_none.cpp src/bc7_portable.cpp src/hle/native_entry.S)
 target_include_directories(axrb-hle PRIVATE "${AXRB_VULKAN_HEADERS}" ${AXRB_JNI_INCLUDE} "${AXRB_ROOT}/protocol"
   "${AXRB_ROOT}/third_party/openxr-headers/include")

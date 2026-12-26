@@ -1,6 +1,7 @@
 #include "files.h"
 
 #include "cpu.h"
+#include "file_watch.h"
 #include "log.h"
 #include "memory.h"
 #include "platform/host_fs.h"
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <optional>
 #include <set>
 
 namespace axrb {
@@ -96,7 +98,22 @@ HostFile::HostFile(os::File handle, std::wstring host_path, bool directory, bool
     : handle_(handle), host_path_(std::move(host_path)), directory_(directory), read_only_(read_only) {}
 
 HostFile::~HostFile() {
-    if (handle_ != os::kNoFile) os::file_close(handle_);
+    if (handle_ == os::kNoFile) return;
+    const bool writes = (status_flags & O_ACCMODE_) != O_RDONLY_;
+    if (!writes || !watch::generation()) {
+        os::file_close(handle_);
+        if (reports_use_) report(IN_CLOSE_NOWRITE_);
+        return;
+    }
+    watch::Change change(host_path_);
+    os::file_close(handle_);
+    if (reports_use_) change.add(IN_CLOSE_WRITE_, false);
+}
+
+void HostFile::report(uint32_t event) {
+    const uint64_t now = watch::generation();
+    if (!now || now == unwatched_.load(std::memory_order_relaxed)) return;
+    if (!watch::tell(host_path_, directory_, event)) unwatched_.store(now, std::memory_order_relaxed);
 }
 
 int64_t HostFile::pread_host(void* buf, uint64_t len, uint64_t offset) {
@@ -130,7 +147,9 @@ int64_t HostFile::pread(GuestThread&, uint64_t buf, uint64_t len, int64_t offset
     if ((status_flags & O_ACCMODE_) == O_WRONLY_) return -EBADF_;
     if (offset < 0) return -EINVAL_;
     if (!guest_buffer_ready(buf, len, true)) return -EFAULT_;
-    return pread_host(reinterpret_cast<void*>(buf), len, static_cast<uint64_t>(offset));
+    const int64_t got = pread_host(reinterpret_cast<void*>(buf), len, static_cast<uint64_t>(offset));
+    if (got > 0) report(IN_ACCESS_);
+    return got;
 }
 
 int64_t HostFile::pwrite(GuestThread&, uint64_t buf, uint64_t len, int64_t offset) {
@@ -138,7 +157,9 @@ int64_t HostFile::pwrite(GuestThread&, uint64_t buf, uint64_t len, int64_t offse
     if ((status_flags & O_ACCMODE_) == O_RDONLY_) return -EBADF_;
     if (offset < 0) return -EINVAL_;
     if (!guest_buffer_ready(buf, len, false)) return -EFAULT_;
-    return pwrite_host(reinterpret_cast<const void*>(buf), len, static_cast<uint64_t>(offset));
+    const int64_t wrote = pwrite_host(reinterpret_cast<const void*>(buf), len, static_cast<uint64_t>(offset));
+    if (wrote > 0) report(IN_MODIFY_);
+    return wrote;
 }
 
 int64_t HostFile::lseek(int64_t offset, int whence) {
@@ -230,6 +251,7 @@ int64_t HostFile::getdents64(uint64_t buf, uint64_t len) {
     if (!directory_) return -ENOTDIR_;
     std::lock_guard<std::mutex> held(lock_);
     if (!listed_ || position_ == 0) load_directory();
+    report(IN_ACCESS_);
     return emit_dirents(buf, len, position_, [&](size_t i, std::string& name, uint8_t& type, uint64_t& ino) {
         if (i >= entries_.size()) return false;
         name = entries_[i].name;
@@ -242,19 +264,24 @@ int64_t HostFile::getdents64(uint64_t buf, uint64_t len) {
 int64_t HostFile::truncate(int64_t length) {
     if (directory_) return -EISDIR_;
     if (read_only_) return -EROFS_;
-    return os::file_resize(handle_, static_cast<uint64_t>(length));
+    watch::Change change(host_path_);
+    const int64_t e = os::file_resize(handle_, static_cast<uint64_t>(length));
+    if (!e) change.add(IN_MODIFY_, false);
+    return e;
 }
 
 int64_t HostFile::sync() {
-    if (!directory_ && !read_only_) os::file_sync(handle_);
+    if (directory_ || read_only_) return 0;
+    watch::Change change(host_path_);
+    os::file_sync(handle_);
     return 0;
 }
 
 int64_t HostFile::fallocate(int mode, int64_t offset, int64_t length) {
     if (mode != 0 && mode != 1) return -EOPNOTSUPP_;  // only plain and KEEP_SIZE
     if (read_only_) return -EBADF_;
-    if (mode == 1) return 0;
-    if (offset + length > os::file_size(handle_)) return truncate(offset + length);
+    if (mode == 0 && offset + length > os::file_size(handle_)) return truncate(offset + length);
+    report(IN_MODIFY_);
     return 0;
 }
 
@@ -916,6 +943,9 @@ int64_t stat_path(const std::string& path, bool follow, kstat& st) {
     }
 }
 
+// A flag of open_path's own: inotify hears nothing of the descriptor.
+static constexpr uint32_t kUnreported = 0x80000000;
+
 int64_t open_path(GuestThread&, const std::string& path, uint32_t flags, uint32_t mode, std::shared_ptr<OpenFile>& out) {
     (void)mode;
     Resolved r;
@@ -961,8 +991,18 @@ int64_t open_path(GuestThread&, const std::string& path, uint32_t flags, uint32_
             how.truncate = (flags & O_TRUNC_) != 0;
             how.directory = directory;
             os::File h;
+            const bool created = !exists, emptied = exists && how.truncate && how.write;
+            std::optional<watch::Change> change;
+            if (watch::generation() && (created || emptied)) change.emplace(r.host);
             if (int64_t error = os::file_open(r.host, how, h)) return error;
             auto file = std::make_shared<HostFile>(h, r.host, directory, r.read_only);
+            if (change && created) change->add(IN_CREATE_, false);
+            if (change && emptied) change->add(IN_MODIFY_, false);
+            if (!(flags & (O_PATH_ | kUnreported))) {
+                file->report_use();
+                if (change) change->add(IN_OPEN_, false);
+                else file->report(IN_OPEN_);
+            }
             out = file;
             break;
         }
@@ -1016,7 +1056,25 @@ static int64_t remove_path(const std::string& path, bool directory) {
     if (!os::path_exists(r.host, &is_dir)) return -ENOENT_;
     if (directory && !is_dir) return -ENOTDIR_;
     if (!directory && is_dir) return -EISDIR_;
-    return is_dir ? os::remove_empty_directory(r.host) : os::remove_file(r.host);
+    watch::Change change(r.host);
+    const int64_t error = is_dir ? os::remove_empty_directory(r.host) : os::remove_file(r.host);
+    if (!error) change.add(IN_DELETE_, is_dir);
+    return error;
+}
+
+// Modes, owners and times are not kept, but who asks to change them may be watched.
+static int64_t attributes_changed(int dirfd, uint64_t path_addr) {
+    std::shared_ptr<OpenFile> file;
+    std::string path;
+    Resolved r;
+    if (!watch::generation()) return 0;
+    if (!path_addr) file = fds().get(dirfd);
+    if (file) path = file->guest_path();
+    else if (path_at(dirfd, path_addr, path)) return 0;
+    bool directory = false;
+    if (!vfs().resolve(path, true, r) && r.kind == Resolved::Host && os::path_exists(r.host, &directory))
+        watch::tell(r.host, directory, IN_ATTRIB_);
+    return 0;
 }
 
 static int64_t rename_path(const std::string& from, const std::string& to, uint32_t flags) {
@@ -1034,9 +1092,12 @@ static int64_t rename_path(const std::string& from, const std::string& to, uint3
     if (!os::path_exists(a.host, &from_directory)) return -ENOENT_;
     const bool target = os::path_exists(b.host, &to_directory);
     if (target && !replace) return -EEXIST_;
+    watch::Change change(a.host, &b.host);
     // Only succeeds when empty, as Linux requires.
     if (target && to_directory && from_directory) os::remove_empty_directory(b.host);
-    return os::rename_path(a.host, b.host, replace);
+    const int64_t error = os::rename_path(a.host, b.host, replace);
+    if (!error && a.host != b.host) change.add(IN_MOVED_FROM_, from_directory);
+    return error;
 }
 
 static int64_t poll_files(GuestThread& t, uint64_t fds_addr, uint64_t count, int64_t deadline) {
@@ -1250,7 +1311,10 @@ int64_t sys_files(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled)
             if (int e = vfs().resolve(path, true, r)) return e;
             if (r.kind != Resolved::Host) return -EEXIST_;
             if (r.read_only) return os::path_exists(r.host) ? -EEXIST_ : -EROFS_;
-            return os::make_directory(r.host);
+            watch::Change change(r.host);
+            const int64_t error = os::make_directory(r.host);
+            if (!error) change.add(IN_CREATE_, true);
+            return error;
         }
         case 35: {  // unlinkat
             std::string path;
@@ -1286,7 +1350,7 @@ int64_t sys_files(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled)
             std::string path;
             if (int64_t e = path_at(AT_FDCWD_, a[0], path)) return e;
             std::shared_ptr<OpenFile> file;
-            if (int64_t e = open_path(t, path, O_WRONLY_, 0, file)) return e;
+            if (int64_t e = open_path(t, path, O_WRONLY_ | kUnreported, 0, file)) return e;
             return file->truncate(static_cast<int64_t>(a[1]));
         }
         case 46: {  // ftruncate
@@ -1332,7 +1396,8 @@ int64_t sys_files(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled)
             process().cwd = file->guest_path();
             return 0;
         }
-        case 52: case 53: case 54: case 55: return 0;  // fchmod, fchmodat, fchownat, fchown
+        case 52: case 55: return attributes_changed(fd_arg(0), 0);     // fchmod, fchown
+        case 53: case 54: return attributes_changed(fd_arg(0), a[1]);  // fchmodat, fchownat
         case 56: {  // openat
             std::string path;
             if (int64_t e = path_at(fd_arg(0), a[1], path)) return e;
@@ -1420,9 +1485,11 @@ int64_t sys_files(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled)
                 if (got > 0) in->lseek(position + got, 0);
             }
             if (got <= 0) return got;
+            if (auto file = std::dynamic_pointer_cast<HostFile>(in)) file->report(IN_ACCESS_);
             // Write via a host-side path when possible.
             int64_t written = out->pwrite_host(data.data(), static_cast<uint64_t>(got), static_cast<uint64_t>(out->lseek(0, 1)));
             if (written > 0) out->lseek(written, 1);
+            if (auto file = std::dynamic_pointer_cast<HostFile>(out); file && written > 0) file->report(IN_MODIFY_);
             if (offset >= 0 && a[2]) {
                 offset += got;
                 guest_write(a[2], &offset, 8);
@@ -1512,7 +1579,7 @@ int64_t sys_files(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled)
             timer->gettime(value);
             return guest_write(a[1], &value, sizeof value) ? 0 : -EFAULT_;
         }
-        case 88: return 0;  // utimensat
+        case 88: return attributes_changed(fd_arg(0), a[1]);  // utimensat
         case 19: {  // eventfd2
             auto file = std::make_shared<EventFile>(a[0] & 0xffffffffull, (a[1] & 1) != 0);
             if (a[1] & O_NONBLOCK_) file->status_flags |= O_NONBLOCK_;
@@ -1593,13 +1660,27 @@ int64_t sys_files(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled)
                 }
             return 0;
         }
-        case 26: {  // inotify_init1: a descriptor that never reports changes
-            auto file = std::make_shared<EventFile>(0, false);
+        case 26: {  // inotify_init1
+            std::shared_ptr<OpenFile> file;
+            if (!watch::enabled()) file = std::make_shared<EventFile>(0, false);  // never reports changes
+            else if (static_cast<uint32_t>(a[0]) & ~(O_NONBLOCK_ | O_CLOEXEC_)) return -EINVAL_;
+            else file = watch::make_inotify();
             if (a[0] & O_NONBLOCK_) file->status_flags |= O_NONBLOCK_;
             return fds().install(file, (a[0] & O_CLOEXEC_) != 0);
         }
-        case 27: return 1;  // inotify_add_watch
-        case 28: return 0;  // inotify_rm_watch
+        case 27: {  // inotify_add_watch
+            if (!watch::enabled()) return 1;
+            auto file = fds().get(fd_arg(0));
+            if (!file) return -EBADF_;
+            std::string path;
+            if (int64_t e = path_at(AT_FDCWD_, a[1], path)) return e;
+            return watch::add(file, path, static_cast<uint32_t>(a[2]));
+        }
+        case 28: {  // inotify_rm_watch
+            if (!watch::enabled()) return 0;
+            auto file = fds().get(fd_arg(0));
+            return file ? watch::remove(file, fd_arg(1)) : -EBADF_;
+        }
         case 5: case 6: case 7: return -EOPNOTSUPP_;   // setxattr family
         case 8: case 9: case 10: return -ENODATA_;     // getxattr family
         case 11: case 12: case 13: return 0;           // listxattr family: none
