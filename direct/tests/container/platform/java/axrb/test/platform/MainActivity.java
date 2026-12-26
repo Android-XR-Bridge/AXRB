@@ -133,6 +133,7 @@ public class MainActivity extends Activity {
             test("configuration_update", () -> Configurations.update(this));
             test("configuration_contexts", () -> Configurations.contexts(this));
             test("configuration_threads", () -> Configurations.contextThreads(this));
+            test("configuration_lists", () -> Configurations.contextLists(this));
             test("package", this::packages);
             test("web", this::web);
             test("plugin", this::plugin);

@@ -15,8 +15,10 @@ import android.util.DisplayMetrics;
 import android.view.ContextThemeWrapper;
 import android.view.LayoutInflater;
 import android.widget.TextView;
+import java.util.Arrays;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** What an app does with configurations and lists of languages, most of all to choose a language of its own. */
 final class Configurations {
@@ -181,30 +183,75 @@ final class Configurations {
         return color;
     }
 
-    /** Two languages at the same time on several threads. */
+    /** Two configurations at the same time on several threads: texts, and arrays, plurals and styles, whose sizes differ. */
     static void contextThreads(Context context) throws Exception {
         final Configuration change = new Configuration();
-        change.setLocale(Locale.GERMANY);
-        final Context german = context.createConfigurationContext(change);
         change.setLocale(HEBREW);
-        final Context hebrew = context.createConfigurationContext(change);
+        final Context hebrew = new ContextThemeWrapper(context.createConfigurationContext(change), R.style.Configured);
+        change.setLocale(Locale.GERMANY);
+        change.uiMode = Configuration.UI_MODE_NIGHT_YES;
+        final Context german = new ContextThemeWrapper(context.createConfigurationContext(change), R.style.Configured);
+        final String[] want = {"\u05e9\u05dc\u05d5\u05dd [\u05d0] \u05e9\u05e2\u05ea\u05d9\u05d9\u05dd " + Color.WHITE,
+                "Guten Tag [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24] 2 Stunden " + 0xFF102030};
         final long end = System.nanoTime() + 700_000_000L;
-        final AtomicInteger wrong = new AtomicInteger(), right = new AtomicInteger();
+        final AtomicInteger right = new AtomicInteger();
+        final AtomicReference<Object> wrong = new AtomicReference<>();
         final Thread[] threads = new Thread[4];
         for (int i = 0; i < threads.length; i++) {
-            final Context own = i % 2 == 0 ? german : hebrew;
-            final int length = i % 2 == 0 ? 9 : 4;
+            final int which = i % 2;
+            final Context own = which == 1 ? german : hebrew;
             threads[i] = new Thread(() -> {
-                while (System.nanoTime() < end) {
-                    for (int k = 0; k < 50; k++) (own.getString(R.string.greeting).length() == length ? right : wrong).incrementAndGet();
-                    if (own == german) SystemClock.sleep(1); // so that the other one also reads without a lock
+                try {
+                    while (System.nanoTime() < end && wrong.get() == null) {
+                        for (int k = 0; k < 50; k++) {
+                            final String got = own.getString(R.string.greeting) + " " + Arrays.toString(own.getResources().getStringArray(R.array.things)) + " "
+                                    + own.getResources().getQuantityString(R.plurals.hours, 2, 2) + " " + ground(own);
+                            if (got.equals(want[which])) right.incrementAndGet();
+                            else wrong.set(got);
+                        }
+                        if (own == german) SystemClock.sleep(1); // so that the other one also reads without a lock
+                    }
+                } catch (Throwable e) {
+                    wrong.set(e);
                 }
             });
             threads[i].start();
         }
         for (Thread t : threads) t.join();
-        same(wrong.get(), 0);
+        same(wrong.get(), null);
         same(right.get() > 1000, true);
+    }
+
+    /** Lists alone, as often as possible: the native code throws them away when the other configuration comes. */
+    static void contextLists(Context context) throws Exception {
+        final Configuration change = new Configuration();
+        change.setLocale(Locale.GERMANY);
+        final Resources german = context.createConfigurationContext(change).getResources();
+        change.setLocale(HEBREW);
+        final Resources hebrew = context.createConfigurationContext(change).getResources();
+        final long end = System.nanoTime() + 1_500_000_000L;
+        final AtomicReference<Object> wrong = new AtomicReference<>();
+        final Thread[] threads = new Thread[4];
+        for (int i = 0; i < threads.length; i++) {
+            final Resources own = i % 2 == 0 ? german : hebrew;
+            final int length = i % 2 == 0 ? 24 : 1;
+            threads[i] = new Thread(() -> {
+                try {
+                    while (System.nanoTime() < end && wrong.get() == null) {
+                        for (int k = 0; k < 100; k++) {
+                            final int got = own.getIntArray(R.array.things).length;
+                            if (got != length) wrong.set(got);
+                            own.getQuantityText(R.plurals.hours, 2);
+                        }
+                    }
+                } catch (Throwable e) {
+                    wrong.set(e);
+                }
+            });
+            threads[i].start();
+        }
+        for (Thread t : threads) t.join();
+        same(wrong.get(), null);
     }
 
     /** The language that the activity set before it was made anew is still there, as on Android. The application has its own. */

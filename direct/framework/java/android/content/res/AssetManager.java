@@ -156,7 +156,8 @@ public final class AssetManager implements AutoCloseable {
 
     /**
      * For a read without the lock: the state of the tables, or -1 if they are set to another configuration. What was
-     * read counts only if sChanges is still this afterwards.
+     * read counts only if sChanges is still this afterwards; so does an exception, as a value and what it refers to can
+     * then be from two configurations.
      */
     private int unlocked() {
         final int changes = sChanges;
@@ -178,7 +179,12 @@ public final class AssetManager implements AutoCloseable {
     boolean getResourceValue(int resId, int densityDpi, TypedValue outValue, boolean resolveRefs) {
         int[] v = new int[STYLE_NUM_ENTRIES];
         final int state = unlocked();
-        boolean found = state >= 0 && nativeGetResourceValue(resId, densityDpi, resolveRefs, v);
+        boolean found = false;
+        try {
+            found = state >= 0 && nativeGetResourceValue(resId, densityDpi, resolveRefs, v);
+        } catch (RuntimeException e) {
+            if (state == sChanges) throw e;
+        }
         if (state != sChanges) {
             synchronized (sTables) {
                 select();
@@ -208,11 +214,7 @@ public final class AssetManager implements AutoCloseable {
 
     /** Hidden: [specFlags, count, (key, type, data, cookie)*] or null if not a bag. */
     int[] getBag(int resId) {
-        final int state = unlocked();
-        if (state >= 0) {
-            final int[] bag = nativeGetBag(resId);
-            if (state == sChanges) return bag;
-        }
+        // Always with the lock: nativeGetBag reads a list that the native code throws away when the tables are set.
         synchronized (sTables) {
             select();
             return nativeGetBag(resId);
@@ -234,7 +236,12 @@ public final class AssetManager implements AutoCloseable {
     boolean getThemeValue(int theme, int attr, TypedValue outValue, boolean resolveRefs) {
         int[] v = new int[STYLE_NUM_ENTRIES];
         final int state = unlocked();
-        boolean found = state >= 0 && nativeThemeGetAttribute(theme, attr, resolveRefs, v);
+        boolean found = false;
+        try {
+            found = state >= 0 && nativeThemeGetAttribute(theme, attr, resolveRefs, v);
+        } catch (RuntimeException e) {
+            if (state == sChanges) throw e;
+        }
         if (state != sChanges) {
             synchronized (sTables) {
                 select();
@@ -250,9 +257,13 @@ public final class AssetManager implements AutoCloseable {
             int defStyleAttr, int defStyleRes, int[] attrs, int[] outData, int[] outIndices) {
         final int state = unlocked();
         if (state >= 0) {
-            nativeApplyStyle(theme, xmlIds, xmlTypes, xmlData, styleType, styleData, defStyleAttr, defStyleRes, attrs,
-                    outData, outIndices);
-            if (state == sChanges) return;
+            try {
+                nativeApplyStyle(theme, xmlIds, xmlTypes, xmlData, styleType, styleData, defStyleAttr, defStyleRes, attrs,
+                        outData, outIndices);
+                if (state == sChanges) return;
+            } catch (RuntimeException e) {
+                if (state == sChanges) throw e;
+            }
         }
         synchronized (sTables) {
             select();
@@ -264,8 +275,12 @@ public final class AssetManager implements AutoCloseable {
     void retrieveAttributes(int[] xmlIds, int[] xmlTypes, int[] xmlData, int[] attrs, int[] outData, int[] outIndices) {
         final int state = unlocked();
         if (state >= 0) {
-            nativeRetrieveAttributes(xmlIds, xmlTypes, xmlData, attrs, outData, outIndices);
-            if (state == sChanges) return;
+            try {
+                nativeRetrieveAttributes(xmlIds, xmlTypes, xmlData, attrs, outData, outIndices);
+                if (state == sChanges) return;
+            } catch (RuntimeException e) {
+                if (state == sChanges) throw e;
+            }
         }
         synchronized (sTables) {
             select();
