@@ -465,6 +465,13 @@ void test_files() {
     CHECK(os::file_read(file, text, 32, 0) == 14 && !std::memcmp(text, "0123456789\0\0XY", 14));
     CHECK(os::file_read(file, text, 32, 14) == 0 && os::file_read(file, text, 4, 3) == 4 && !std::memcmp(text, "3456", 4));
     CHECK(os::file_resize(file, 5) == 0 && os::file_size(file) == 5);
+    // At the end, whoever has written there since.
+    CHECK(os::file_open(path, how, again) == 0);
+    CHECK(os::file_write(file, "ab", 2, os::kFileEnd) == 2 && os::file_write(again, "cd", 2, os::kFileEnd) == 2);
+    CHECK(os::file_write(file, "e", 1, os::kFileEnd) == 1 && os::file_write(file, "", 0, os::kFileEnd) == 0);
+    CHECK(os::file_read(file, text, 32, 0) == 10 && !std::memcmp(text, "01234abcde", 10));
+    os::file_close(again);
+    CHECK(os::file_resize(file, 5) == 0);
     how.exclusive = true;
     CHECK(os::file_open(path, how, again) == -17);
     os::FileInfo info;

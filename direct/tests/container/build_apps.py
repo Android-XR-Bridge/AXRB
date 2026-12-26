@@ -4,6 +4,7 @@
            a second activity and a JNI library (bitmaps, sockets, files, threads)
   software NativeActivity (native_app_glue) drawing with ANativeWindow_lock
   gles     the same drawing with EGL and OpenGL ES 3
+  descriptors  Java only: how it gets file descriptors and lets go of them
   vulkan   the same drawing with a Vulkan swapchain
   glview   Java only: GLSurfaceView with OpenGL ES 2 and 1, EGL14 offscreen
   media    android.media and the NDK's media library on a small clip
@@ -37,6 +38,7 @@ APPS = {
     "views": {"dir": "views", "native": {"arm64-v8a": ["views/native.cpp"]}, "lib": "viewstest", "flags": ["-ljnigraphics", "-landroid", "-llog"]},
     "software": {"dir": "native", "define": "SOFTWARE", "flags": []},
     "gles": {"dir": "native", "define": "GLES", "flags": ["-lEGL", "-lGLESv3"]},
+    "descriptors": {"dir": "descriptors", "native": {}, "flags": []},
     "vulkan": {"dir": "native", "define": "VULKAN", "flags": ["-lvulkan"]},
     "glview": {"dir": "glview", "native": {}, "flags": []},
     "media": {"dir": "media", "native": {"arm64-v8a": ["media/native.cpp", "media/microphone.cpp"]}, "lib": "mediatest", "flags": ["-lmediandk", "-landroid", "-llog", "-laaudio", "-lOpenSLES"]},

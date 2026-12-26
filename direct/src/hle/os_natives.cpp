@@ -7,12 +7,60 @@
 #include "../files.h"
 #include "../kernel.h"
 
+#include <algorithm>
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 namespace axrb::hle {
 
 namespace {
+
+// The threads whose read or write for Java may wait, so that wake() finds them.
+// They are woken as on Android: libcore interrupts them with a signal that
+// bionic keeps for itself, so no app has a handler for it or blocks it.
+struct Wait {
+    enum Woken { kNo, kInterrupted, kClosed };
+    GuestThread& thread;
+    const int fd;
+    Woken woken = kNo;
+
+    static inline std::mutex lock;
+    static inline std::vector<Wait*> all;
+    static constexpr uint64_t kSignal = 1ull << (34 - 1);
+
+    Wait(GuestThread& t, int descriptor) : thread(t), fd(descriptor), mask_(t.sigmask) {
+        thread.sigmask &= ~kSignal;
+        std::lock_guard<std::mutex> held(lock);
+        all.push_back(this);
+    }
+    ~Wait() {
+        std::lock_guard<std::mutex> held(lock);
+        all.erase(std::find(all.begin(), all.end(), this));
+        if (woken) thread.pending.fetch_and(~kSignal);
+        thread.sigmask = mask_;
+    }
+
+private:
+    const uint64_t mask_;
+};
+
+int64_t wakeable_syscall(GuestThread& t, uint32_t number, const uint64_t (&a)[6]) {
+    Wait wait(t, static_cast<int>(a[0]));
+    const int64_t result = do_syscall(t, number, a[0], a[1], a[2], a[3], a[4], a[5]);
+    std::lock_guard<std::mutex> held(Wait::lock);
+    return wait.woken == Wait::kClosed ? -linux_abi::ECANCELED_ : result;
+}
+
+void JNICALL wake(JNIEnv*, jclass, jint fd, jboolean closed) {
+    std::lock_guard<std::mutex> held(Wait::lock);
+    for (Wait* wait : Wait::all) {
+        if (wait->fd != fd) continue;
+        wait->woken = std::max(wait->woken, closed ? Wait::kClosed : Wait::kInterrupted);
+        wait->thread.pending.fetch_or(Wait::kSignal);
+        os::event_set(wait->thread.event);
+    }
+}
 
 jlong JNICALL call(JNIEnv* env, jclass, jint number, jobjectArray arguments) {
     const jclass string = env->FindClass("java/lang/String");
@@ -51,7 +99,9 @@ jlong JNICALL call(JNIEnv* env, jclass, jint number, jobjectArray arguments) {
     }
     GuestThread* t = current_thread();
     if (!t) t = libc::adopt_current_thread();
-    const int64_t result = do_syscall(*t, static_cast<uint32_t>(number), values[0], values[1], values[2], values[3], values[4], values[5]);
+    const int64_t result = number == 63 || number == 64  // read, write
+                               ? wakeable_syscall(*t, static_cast<uint32_t>(number), values)
+                               : do_syscall(*t, static_cast<uint32_t>(number), values[0], values[1], values[2], values[3], values[4], values[5]);
     for (const Memory& m : memory) {
         if (m.array) env->SetByteArrayRegion(m.array, 0, static_cast<jsize>(m.data.size() - 1), reinterpret_cast<const jbyte*>(m.data.data()));
     }
@@ -92,6 +142,7 @@ bool register_os_natives(JNIEnv* env) {
     const char* host = "com/axrb/runtime/OsHost";
     const Native natives[] = {
         {host, "call", "(I[Ljava/lang/Object;)J", (void*)&call},
+        {host, "wake", "(IZ)V", (void*)&wake},
         {host, "getenv", "(Ljava/lang/String;)Ljava/lang/String;", (void*)&get_env},
         {host, "setenv", "(Ljava/lang/String;Ljava/lang/String;Z)I", (void*)&set_env},
         {host, "environ", "()[Ljava/lang/String;", (void*)&environment},
