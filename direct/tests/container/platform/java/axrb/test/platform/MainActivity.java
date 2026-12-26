@@ -149,6 +149,7 @@ public class MainActivity extends Activity {
             test("scrollers", () -> Scrolls.run(this));
             test("velocities", Velocities::run);
             test("edge_effect", () -> Edges.run(this));
+            test("public_members", PublicMembers::run);
             recreated = true;
             runOnUiThread(this::recreate);
         }).start();

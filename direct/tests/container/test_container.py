@@ -369,7 +369,7 @@ class ContainerTest(unittest.TestCase):
     def test_platform(self):
         run = Run("platform", "wait 20000", limit=40)
         self.finished(run)
-        areas = ("json sqlite sqlite_helper sqlite_threads sqlite_errors os_files os_sockets text services broadcasts managers package web plugin").split()
+        areas = ("json sqlite sqlite_helper sqlite_threads sqlite_errors os_files os_sockets text services broadcasts managers package web plugin public_members").split()
         self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
         self.assertEqual({name: got for name, got in run.results.items() if got != ["ok"] and name not in ("recreated", "retained")}, {})
         self.assertEqual((run.results["recreated"], run.results["retained"]), (["yes"], ["object"]))
