@@ -89,6 +89,24 @@ long put(int s, Way way, sockaddr_in to) {
     }
 }
 
+// An IPv6 socket on this PC's own address only: a port on all of them would make
+// Windows' firewall ask. Mapped: ::ffff:127.0.0.1, which reaches IPv4, else ::1.
+int local_ipv6(bool mapped) {
+    const int s = socket(AF_INET6, SOCK_DGRAM, 0), only = !mapped;
+    CHECK_IS(result(setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &only, sizeof only)), 0);
+    sockaddr_in6 at{};
+    at.sin6_family = AF_INET6;
+    at.sin6_addr = in6addr_loopback;
+    const in_addr v4 = local(0).sin_addr;
+    if (mapped) {
+        memset(&at.sin6_addr, 0, 10);
+        memset(reinterpret_cast<char*>(&at.sin6_addr) + 10, 0xff, 2);
+        memcpy(reinterpret_cast<char*>(&at.sin6_addr) + 12, &v4, 4);
+    }
+    CHECK_IS(result(bind(s, reinterpret_cast<sockaddr*>(&at), sizeof at)), 0);
+    return s;
+}
+
 bool mapped(const sockaddr_in6& a, uint16_t port) {
     const sockaddr_in v4 = local(port);
     static const unsigned char kPrefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
@@ -105,7 +123,7 @@ void test_plain_ipv4() {
     for (int w = 0; w < kWays; ++w) {
         const Way way = static_cast<Way>(w);
         what = std::string("IPv6 UDP to an IPv4 address, ") + kWayNames[way];
-        const int s = socket(AF_INET6, SOCK_DGRAM, 0);
+        const int s = local_ipv6(true);
         CHECK_IS(put(s, way, to), 1);
         pollfd ready{receiver, POLLIN, 0}, answered{s, POLLIN, 0};
         CHECK_IS(poll(&ready, 1, 5000), 1);
@@ -130,14 +148,15 @@ void test_plain_ipv4() {
         close(s);
 
         what = std::string("IPv6 alone, ") + kWayNames[way];
-        const int only = socket(AF_INET6, SOCK_DGRAM, 0), on = 1;
-        CHECK_IS(result(setsockopt(only, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof on)), 0);
+        const int only = local_ipv6(false);
         CHECK_IS(put(only, way, to) < 0, true);
         close(only);
         CHECK_IS(poll(&ready, 1, 20), 0);
     }
     what = "IPv4 UDP to an IPv6 address";
     const int s = socket(AF_INET, SOCK_DGRAM, 0);
+    const sockaddr_in own = local(0);
+    CHECK_IS(result(bind(s, reinterpret_cast<const sockaddr*>(&own), sizeof own)), 0);
     sockaddr_in6 v6{};
     v6.sin6_family = AF_INET6;
     v6.sin6_port = to.sin_port;
