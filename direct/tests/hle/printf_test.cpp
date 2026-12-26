@@ -149,6 +149,33 @@ std::string numbered(const char* format, size_t arguments) {
     return text;
 }
 
+// One argument, an integer or the address of a text.
+std::string one(const char* format, uint64_t value) {
+    struct Value final : ArgSource {
+        uint64_t value;
+        uint64_t next_int() override { return value; }
+        double next_double() override { return ++failures, 0; }
+        Quad next_quad() override { return ++failures, Quad{}; }
+    } argument;
+    argument.value = value;
+    return libc::format(format, argument);
+}
+
+// Binary numbers and Android's own names: not every C library has them. What is
+// expected is what Android 16 prints.
+void test_android() {
+    CHECK(one("%b", 5) == "101" && one("%B", 5) == "101" && one("%hhb", 0x1ff) == "11111111" && one("%lb", 1ull << 40) == '1' + std::string(40, '0'));
+    CHECK(one("%#b", 5) == "0b101" && one("%#B", 5) == "0B101" && one("%#b", 0) == "0" && one("%.0b", 0).empty() && one("%+b", 5) == "101");
+    CHECK(one("%08b", 5) == "00000101" && one("%#010b", 5) == "0b00000101" && one("%#06B", 0) == "000000" && one("%#03b", 5) == "0b101");
+    CHECK(one("%.8b", 5) == "00000101" && one("%#12.8b", 5) == "  0b00000101" && one("%012.8b", 5) == "    00000101" && one("%.2b", 5) == "101");
+    CHECK(one("%8b|", 5) == "     101|" && one("%-#8b|", 5) == "0b101   |" && one("%0-8b|", 5) == "101     |" && one("%.70b", 5) == std::string(67, '0') + "101");
+    const uint32_t wide[] = {0x1f600, 'x', 0};
+    CHECK(one("%S", reinterpret_cast<uint64_t>(wide)) == "\xf0\x9f\x98\x80x" && one("%7S|", reinterpret_cast<uint64_t>(wide)) == "  \xf0\x9f\x98\x80x|");
+    CHECK(one("%.3S", reinterpret_cast<uint64_t>(wide)).empty() && one("%.4ls", reinterpret_cast<uint64_t>(wide)) == "\xf0\x9f\x98\x80");
+    CHECK(one("%C", 0xe9) == "\xc3\xa9" && one("%S", 0) == "(null)");
+    CHECK(one("%D", static_cast<uint64_t>(-5000000000)) == "-5000000000" && one("%U", ~0ull) == "18446744073709551615" && one("%#O", 1ull << 33) == "0100000000000");
+}
+
 void test_known() {
     CHECK(numbered("%2$s is %1$d", 2) == "text is -42");
     CHECK(numbered("%1$d %1$d %1$x", 1) == "-42 -42 ffffffd6");
@@ -170,6 +197,7 @@ int main(int argc, char** argv) {
     const uint64_t cases = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 200000;
     const uint64_t first = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 1;
     test_known();
+    test_android();
     for (uint64_t seed = first; seed < first + cases; ++seed) {
         Random random(seed);
         const Formats f = make(random);

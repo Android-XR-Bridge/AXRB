@@ -153,8 +153,10 @@ std::string format_with(const char* fmt, ArgSource& args, NumberedArgs* numbered
             length = 6;
             ++p;
         }
-        const char conv = *p;
+        char conv = *p;
         if (!conv) break;
+        // Android's names of old: %S is %ls, %C is %lc, %D is %ld, %O is %lo, %U is %lu.
+        if (std::strchr("SCDOU", conv)) length = 3, conv += 'a' - 'A';
         // The C library's printf, with the flags, the width and the precision.
         const auto print = [&](std::string_view conversion, auto value) {
             std::string spec = "%";
@@ -199,18 +201,25 @@ std::string format_with(const char* fmt, ArgSource& args, NumberedArgs* numbered
             case 'x':
             case 'X':
             case 'o':
-            case 'b': {
+            case 'b':
+            case 'B': {
                 uint64_t v = args.next_int();
                 if (length == 1) v = static_cast<uint8_t>(v);
                 else if (length == 2) v = static_cast<uint16_t>(v);
                 else if (length == 0) v = static_cast<uint32_t>(v);
-                if (conv == 'b') {
-                    std::string bits;
-                    do {
-                        bits.insert(bits.begin(), static_cast<char>('0' + (v & 1)));
-                        v >>= 1;
-                    } while (v);
-                    print("s", bits.c_str());
+                if (conv == 'b' || conv == 'B') {  // not in every C library
+                    std::string prefix, bits;
+                    if (v && flags.find('#') != std::string::npos) prefix = {'0', conv};
+                    for (; v; v >>= 1) bits.insert(bits.begin(), static_cast<char>('0' + (v & 1)));
+                    int digits = 1;
+                    if (has_precision) {
+                        digits = std::atoi(precision.c_str());
+                        std::erase(flags, '0');
+                    } else if (flags.find('0') != std::string::npos && flags.find('-') == std::string::npos) {
+                        digits = std::max(digits, std::atoi(width.c_str()) - static_cast<int>(prefix.size()));
+                    }
+                    if (static_cast<size_t>(digits) > bits.size()) bits.insert(0, static_cast<size_t>(digits) - bits.size(), '0');
+                    pad(prefix + bits);
                 } else {
                     const char conversion[] = {'l', 'l', conv};
                     print({conversion, 3}, static_cast<unsigned long long>(v));
@@ -242,9 +251,12 @@ std::string format_with(const char* fmt, ArgSource& args, NumberedArgs* numbered
                 const size_t limit = has_precision ? static_cast<size_t>(std::atoll(precision.c_str())) : SIZE_MAX;
                 if (address && length == 3) {
                     std::string text;
-                    for (const uint32_t* w = reinterpret_cast<const uint32_t*>(address); *w && text.size() < limit; ++w)
+                    size_t whole = 0;  // the bytes of the characters that fit
+                    for (const uint32_t* w = reinterpret_cast<const uint32_t*>(address); *w && text.size() < limit; ++w) {
                         append_utf8(text, *w);
-                    if (text.size() > limit) text.resize(limit);
+                        if (text.size() <= limit) whole = text.size();
+                    }
+                    text.resize(whole);
                     pad(text);
                 } else {
                     const char* s = address ? reinterpret_cast<const char*>(address) : "(null)";
