@@ -110,8 +110,8 @@ void surface_present(uint64_t surface, media::PicturePtr picture) {
     if (!surface || !picture) return;
     const auto queue = surface_queue(surface);
     if (!queue) return surface_show(surface, std::move(picture));
-    picture = media::picture_in_memory(std::move(picture));
-    if (picture && picture->valid()) queue->push(std::move(picture));
+    if (!queue->takes_gpu_pictures) picture = media::picture_in_memory(std::move(picture));
+    if (picture && (picture->gpu || picture->valid())) queue->push(std::move(picture));
 }
 
 }  // namespace axrb::hle

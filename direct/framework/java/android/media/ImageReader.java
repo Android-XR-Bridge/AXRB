@@ -33,7 +33,7 @@ public class ImageReader implements AutoCloseable {
         mMaxImages = maxImages;
         mUsage = usage;
         mSurface = Surface.forConsumer("ImageReader", width, height);
-        mQueue = new MediaHost.Queue(mSurface, maxImages, new Runnable() {
+        mQueue = new MediaHost.Queue(mSurface, maxImages, false, new Runnable() {
             @Override
             public void run() {
                 arrived();

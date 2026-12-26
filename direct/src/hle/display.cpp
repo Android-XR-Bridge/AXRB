@@ -4,6 +4,7 @@
 #include "question.h"
 #include "ui_frame.h"
 #include "media/surface_queue.h"
+#include "video_texture.h"
 
 #include "../app.h"
 #include "../kernel.h"
@@ -924,7 +925,8 @@ bool surfaces_keep_pictures() {
 }
 
 bool surface_shows_gpu_pictures(uint64_t surface) {
-    return surfaces_keep_pictures() && display().options.kind == DisplayKind::kWindow && desktop_shows_pictures() && !surface_queue(surface);
+    if (const auto queue = surface_queue(surface)) return queue->takes_gpu_pictures && video_textures_work();
+    return surfaces_keep_pictures() && display().options.kind == DisplayKind::kWindow && desktop_shows_pictures();
 }
 
 void surface_show(uint64_t surface, media::PicturePtr picture) {

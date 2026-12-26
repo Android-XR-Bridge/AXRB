@@ -8,6 +8,8 @@
 
 #include <windows.h>
 
+struct ID3D11Texture2D;
+
 #include <vector>
 
 namespace axrb::hle {
@@ -22,6 +24,8 @@ bool video_layers_need(const char* what, bool ok);
 // Draws the picture `width` x `height` pixels large into `window`, which nobody
 // else draws in. False: not possible (any more). Not on the window's own thread.
 bool video_layer_show(HWND window, const media::Picture& picture, int width, int height);
+// Draws it into a texture of the decoders' device.
+bool video_layer_draw(const media::Picture& picture, ID3D11Texture2D* target, int width, int height);
 // Lets go of a window, before it is destroyed. Null: of all.
 void video_layer_close(HWND window);
 

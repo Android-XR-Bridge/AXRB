@@ -53,7 +53,7 @@ public class SurfaceTexture {
         mTexName = texName;
         mAttached = attached;
         mProducer = Surface.forConsumer("SurfaceTexture", 1, 1);
-        mQueue = new MediaHost.Queue(mProducer, 3, new Runnable() {
+        mQueue = new MediaHost.Queue(mProducer, 3, true, new Runnable() {
             @Override
             public void run() {
                 arrived();

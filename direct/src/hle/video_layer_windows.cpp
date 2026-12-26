@@ -212,6 +212,13 @@ bool video_layer_show(HWND window, const media::Picture& picture, int width, int
     return SUCCEEDED(hr) || (IsWindow(window) ? failed("Present", hr) : false);
 }
 
+bool video_layer_draw(const media::Picture& picture, ID3D11Texture2D* target, int width, int height) {
+    if (!video_layers_work() || !picture.gpu) return false;
+    Renderer& r = renderer();
+    std::lock_guard<std::mutex> held(r.lock);
+    return prepare(r) && draw(r, picture, target, width, height);
+}
+
 void video_layer_close(HWND window) {
     Renderer& r = renderer();
     std::lock_guard<std::mutex> held(r.lock);
