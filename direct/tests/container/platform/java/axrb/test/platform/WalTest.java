@@ -252,7 +252,7 @@ final class WalTest {
         db.execSQL("CREATE TABLE t (a, b)");
         db.execSQL("CREATE INDEX t_a ON t (a)");
         db.execSQL("CREATE INDEX t_b ON t (b)");
-        db.execSQL("INSERT INTO t WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 5000) SELECT 1, -x FROM c");
+        db.execSQL("INSERT INTO t WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 5000) SELECT x % 2, -x FROM c");
         db.execSQL("ANALYZE");
         db.execSQL("UPDATE t SET a = _rowid_ / 2");
         final Task<String> order = () -> DatabaseUtils.stringForQuery(db, "SELECT group_concat(r) FROM (SELECT _rowid_ AS r FROM t WHERE a = 1 AND b BETWEEN -9 AND 0)", null);
@@ -456,10 +456,17 @@ final class WalTest {
             longest = Math.max(longest, log.length());
             pause(5);
         }
+        // Each of these alone makes the log long, so it is never seen short although it begins anew each time.
+        long longestOfLarge = 0;
+        for (int i = 0; i < 8; i++) {
+            db.execSQL("REPLACE INTO big WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 18) SELECT x, randomblob(1 << 20) FROM c");
+            longestOfLarge = Math.max(longestOfLarge, log.length());
+            pause(110);
+        }
         stop.set(true);
         for (Thread t : threads) t.join();
         same(reads.get() > 10, true);
-        if (longest > 48 << 20) throw new AssertionError("the log had " + longest + " bytes");
+        if (Math.max(longest, longestOfLarge) > 48 << 20) throw new AssertionError("the log had " + longest + " bytes, with large writes " + longestOfLarge);
         db.close();
     }
 
