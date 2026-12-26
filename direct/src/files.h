@@ -2,13 +2,13 @@
 
 #include "kernel.h"
 #include "linux.h"
+#include "pipe_bytes.h"
 #include "platform/host_fs.h"
 #include "vfs.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -205,10 +205,15 @@ bool linux_shutdown();
 
 using OpenFiles = std::vector<std::shared_ptr<OpenFile>>;
 
+// Pipes made from now on keep their bytes in a block (pipe_bytes.h). The HLE
+// runtime turns this on, unless AXRB_DIRECT_PIPE_BLOCKS is 0.
+void use_pipe_blocks(bool on);
+bool pipe_blocks();
+
 // Byte pipe shared by a read end and a write end (also socketpair halves).
 struct PipeBuffer {
     std::mutex lock;
-    std::deque<uint8_t> bytes;
+    PipeBytes bytes{pipe_blocks()};
     bool writer_closed = false;
     bool reader_closed = false;
     // The end itself is still open, but was shut down (use_linux_shutdown).

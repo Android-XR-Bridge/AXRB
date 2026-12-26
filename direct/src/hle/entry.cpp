@@ -7,6 +7,7 @@
 #include "system_fonts.h"
 
 #include "../code_store.h"
+#include "../files.h"
 #include "../jit_warm.h"
 #include "../log.h"
 #include "../platform/host_fs.h"
@@ -174,6 +175,8 @@ int launch(LaunchOptions& options) {
     arun::pkg::UseFastZipReading(true);
     os::set_file_read_ahead(true);  // before the first file
     os::keep_timer_resolution_when_hidden();
+    const char* pipe_blocks = std::getenv("AXRB_DIRECT_PIPE_BLOCKS");
+    use_pipe_blocks(!(pipe_blocks && pipe_blocks[0] == '0'));
     std::wstring data = options.data.empty() ? data_root() : options.data;
     os::make_directories(data + L"\\hle-root");
     os::make_directories(data + L"\\data\\local\\tmp");
