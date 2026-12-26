@@ -116,6 +116,8 @@ class Graphics {
   // Premultiplied top-down 0xAARRGGBB copies as stored: the whole bitmap out,
   // and pixels of the bitmap's size (`stride` in pixels) in.
   bool CopyPixels(NativeBitmap* b, std::vector<std::uint32_t>* out);
+  // Such pixels of a part of the bitmap, without gaps between its rows (render.cc only).
+  bool CopyPart(NativeBitmap* b, int x, int y, int w, int h, std::vector<std::uint32_t>* out);
   bool StorePixels(NativeBitmap* b, const std::uint32_t* in, int stride);
   // format: 0 JPEG, 1 PNG. Empty on failure.
   std::vector<std::uint8_t> Encode(NativeBitmap* b, int format, int quality, std::string* error);

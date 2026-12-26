@@ -47,6 +47,7 @@ set(AXRB_HLE_SOURCES
   src/hle/libvulkan.cpp
   src/hle/module_libraries.cpp
   src/hle/display.cpp
+  src/hle/ui_frame.cpp
   src/hle/jvm.cpp
   src/hle/jni_guest.cpp
   src/hle/framework_natives.cpp

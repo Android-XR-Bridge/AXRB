@@ -173,6 +173,13 @@ target_compile_definitions(axrb-canvas-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
 target_compile_options(axrb-canvas-test PRIVATE /W3 /utf-8 /EHsc)
 target_link_libraries(axrb-canvas-test PRIVATE user32 gdi32 ole32 windowscodecs d2d1 dwrite)
 add_test(NAME canvas COMMAND axrb-canvas-test)
+# The picture of an app's views when only what differs is drawn (src/hle/ui_frame.h).
+add_executable(axrb-ui-frame-test tests/ui_frame_test.cpp src/hle/ui_frame.cpp vm/framework-host/src/render.cc)
+target_include_directories(axrb-ui-frame-test PRIVATE vm/framework-host/src)
+target_compile_definitions(axrb-ui-frame-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
+target_compile_options(axrb-ui-frame-test PRIVATE /W3 /utf-8 /EHsc)
+target_link_libraries(axrb-ui-frame-test PRIVATE user32 gdi32 ole32 windowscodecs d2d1 dwrite)
+add_test(NAME ui-frame COMMAND axrb-ui-frame-test)
 # The arguments of an arm64 IFUNC resolver (src/hle/ifunc_arg.h).
 add_executable(axrb-ifunc-arg-test tests/hle/ifunc_arg_test.cpp)
 target_include_directories(axrb-ifunc-arg-test PRIVATE src)

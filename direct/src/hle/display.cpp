@@ -2,6 +2,7 @@
 
 #include "input_script.h"
 #include "question.h"
+#include "ui_frame.h"
 #include "media/surface_queue.h"
 
 #include "../app.h"
@@ -67,6 +68,7 @@ struct Display {
     // `lock`, and never on the desktop's thread, which the holder waits for.
     std::mutex showing;
     std::vector<uint32_t> next;  // main thread: the UI shown before, for the next one
+    std::vector<uint32_t> part;  // main thread: what is new of it
 
     std::mutex lock;  // everything below
     std::vector<uint32_t> shown;  // the last presented UI, premultiplied
@@ -547,6 +549,7 @@ int64_t display_open(const std::string& title, int size[2], std::string& error) 
     d.graphics->Pin(d.ui);
     display_prepare_canvas(Graphics::Handle(d.ui));
     d.graphics->EraseColor(d.ui, kBackground);
+    ui_frame().open(d.graphics, d.ui);
     d.open = true;
     {
         std::lock_guard<std::mutex> held(d.lock);
@@ -589,17 +592,33 @@ void display_present() {
     if (!d.transparent_ui) {
         std::lock_guard<std::mutex> held(d.lock);
         d.transparent_ui = !d.layers.empty();  // holes need alpha
-        if (d.transparent_ui) d.graphics->SetHasAlpha(d.ui, true);
+        if (d.transparent_ui) {
+            d.graphics->SetHasAlpha(d.ui, true);
+            ui_frame().restart();
+        }
     }
+    const int width = d.graphics->Width(d.ui), height = d.graphics->Height(d.ui);
+    Rect part = ui_frame().finish();  // that is new
+    part = {part.left, part.top, std::min(part.right, width), std::min(part.bottom, height)};
+    bool whole = part.width() >= width && part.height() >= height;
+#ifdef _WIN32  // ui_frame is off elsewhere
+    if (!whole && part.width() > 0) whole = !d.graphics->CopyPart(d.ui, part.left, part.top, part.width(), part.height(), &d.part);
+#endif
     // New memory for every picture would cost more than the copy.
-    d.graphics->CopyPixels(d.ui, &d.next);
+    if (whole) d.graphics->CopyPixels(d.ui, &d.next);
     std::vector<LayerPlace> moved;
     std::vector<uint64_t> resized;
     {
         std::lock_guard<std::mutex> held(d.lock);
-        d.shown.swap(d.next);
-        d.shown_width = d.graphics->Width(d.ui);
-        d.shown_height = d.graphics->Height(d.ui);
+        if (whole) {
+            d.shown.swap(d.next);
+            d.shown_width = width;
+            d.shown_height = height;
+        } else {
+            for (int y = 0; y < part.height(); ++y)
+                std::memcpy(&d.shown[static_cast<size_t>(part.top + y) * width + part.left], &d.part[static_cast<size_t>(y) * part.width()], size_t{4} * part.width());
+            if (ui_frame().checks() && d.graphics->CopyPixels(d.ui, &d.next) && d.next != d.shown) LOGE("display", "wrong pixels in the copy of the views");
+        }
         windows = has_window_layer(d);
         for (auto& [id, layer] : d.layers) {
             if (layer.video && layer.place) moved.push_back(place_of(d, id, layer));
@@ -609,12 +628,15 @@ void display_present() {
     }
     if (!desktop_is_open()) return;
     // Once more after the last native layer went, to take the overlay away.
+    const bool same_layers = windows == d.overlay && moved.empty();
     if (!moved.empty()) desktop_place_with_overlay(moved);
-    else if (windows || d.overlay) desktop_update_overlay();
+    else if (!same_layers) desktop_update_overlay();
+    else if (windows && part.width() > 0) desktop_update_overlay(part);
     d.overlay = windows;
     for (const uint64_t id : resized) show_on_gpu(d, id);
     if (windows) check_videos(d, 0);
-    desktop_repaint();
+    if (!same_layers) desktop_repaint();
+    else if (part.width() > 0) desktop_repaint(&part);
 }
 
 void display_close() {
@@ -631,6 +653,7 @@ void display_close() {
         d.composed = {};
     }
     d.next = {};
+    ui_frame().close();
     d.graphics->Free(d.ui);
     d.ui = nullptr;
 }
@@ -656,6 +679,7 @@ bool display_next_event(DisplayEvent& event) {
             std::string error;
             if (!d.graphics->Resize(d.ui, event.width, event.height, kBackground, &error))
                 LOGE("display", "cannot resize to %dx%d: %s", event.width, event.height, error.c_str());
+            ui_frame().restart();
             std::lock_guard<std::mutex> held(d.lock);
             d.shown_width = d.graphics->Width(d.ui);
             d.shown_height = d.graphics->Height(d.ui);

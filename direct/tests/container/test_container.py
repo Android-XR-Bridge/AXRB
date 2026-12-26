@@ -130,6 +130,7 @@ class Run:
             command += ["--size", size]
         command += options
         environment = {k: v for k, v in os.environ.items() if not k.startswith("AXRB_") or k == "AXRB_DIRECT_PAGE_GRANULE"}
+        environment["AXRB_DIRECT_REDRAW"] = "check"  # every frame is also drawn as a whole, and compared
         environment.update(env or {})
         with open(self.dir / "log.txt", "wb") as log:
             process = subprocess.Popen([str(c) for c in command], stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=environment)
@@ -162,6 +163,7 @@ class ContainerTest(unittest.TestCase):
         self.assertNotIn("FATAL EXCEPTION", run.log)
         self.assertNotRegex(run.log, "NoSuch(Method|Field)Error")
         self.assertNotIn("time limit", run.log)
+        self.assertNotIn("wrong pixels", run.log)
 
     def near(self, image, x, y, colour, what):
         got = image[2](x, y)
@@ -194,6 +196,8 @@ class ContainerTest(unittest.TestCase):
         ]))
         self.finished(run)
         r = run.results
+        if os.name == "nt":
+            self.assertRegex(run.log, r"frames checked, [1-9]\d* drawn in part, 0 wrong")
         self.assertEqual(r["application"], ["true"])
         self.assertEqual(r["title"], ["Container test"])
         self.assertEqual(r["model"], ["AXRB/AXRB Container"])
@@ -390,7 +394,7 @@ class ContainerTest(unittest.TestCase):
             for seed in range(1 if setting else 2):
                 with self.subTest(setting=setting, seed=seed):
                     choose = random.Random(f"{setting} {seed}")
-                    changes = [f"key {k}" for k in "CSMMVGTDN"] + [f"resize {choose.randrange(200, 640)} {choose.randrange(200, 480)}" for _ in range(2)]
+                    changes = [f"key {k}" for k in "CSMMVGTDNLLL"] + [f"resize {choose.randrange(200, 640)} {choose.randrange(200, 480)}" for _ in range(2)]
                     script, pictures = ["wait 1000"], {}
                     for step in range(0, 16, 2):  # P: pause and play
                         for name, then in ((f"{step:02}", ["wait 100"]), (f"{step + 1:02}", ["key P", "wait 150"])):

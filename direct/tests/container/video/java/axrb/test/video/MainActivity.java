@@ -22,7 +22,7 @@ public class MainActivity extends Activity {
     private View bar;
     private TextView text;
     private boolean playing = true, small, onTop;
-    private int step;
+    private int step, seconds = 12;
 
     /** A looping player with a view of its own. */
     private class Video implements SurfaceHolder.Callback {
@@ -110,6 +110,9 @@ public class MainActivity extends Activity {
             case KeyEvent.KEYCODE_C:  // the controls
                 bar.setVisibility(bar.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
                 text.setVisibility(bar.getVisibility());
+                break;
+            case KeyEvent.KEYCODE_L:  // only their text
+                text.setText("0:" + ++seconds + " / 3:45");
                 break;
             case KeyEvent.KEYCODE_S:  // small, at an odd place
                 small = !small;

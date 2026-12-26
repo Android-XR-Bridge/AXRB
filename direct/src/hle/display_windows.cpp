@@ -131,11 +131,13 @@ void place_layer(Desktop& d, HWND window, const Rect& r, bool visible, bool on_t
 // Shows the UI above the swapchain windows, or hides the overlay when there are none.
 // `layers` get their places right before it: in this order, and with nothing between,
 // the desktop compositor nearly always shows both in the same frame.
-void update_overlay(Desktop& d, const std::vector<LayerPlace>& layers = {}) {
+// `new_part`: the views are as they were everywhere else.
+void update_overlay(Desktop& d, const std::vector<LayerPlace>& layers = {}, const Rect* new_part = nullptr) {
     const auto place_layers = [&] {
         for (const LayerPlace& l : layers) place_layer(d, static_cast<HWND>(l.layer), l.rect, l.visible, l.on_top, static_cast<HWND>(l.beneath));
     };
     if (!d.window) return place_layers();
+    RECT part{};
     const bool wanted = display_paint_overlay([&](const uint32_t* pixels, int width, int height) {
         if (d.overlay_size.cx != width || d.overlay_size.cy != height) {
             drop_overlay_bitmap(d);
@@ -147,9 +149,15 @@ void update_overlay(Desktop& d, const std::vector<LayerPlace>& layers = {}) {
             SelectObject(d.overlay_dc, d.overlay_bitmap);
             d.overlay_pixels = static_cast<uint32_t*>(bits);
             d.overlay_size = {width, height};
+            new_part = nullptr;
         }
         GdiFlush();
-        std::memcpy(d.overlay_pixels, pixels, static_cast<size_t>(width) * height * 4);
+        part = {0, 0, width, height};
+        if (new_part) part = {std::max(new_part->left, 0), std::max(new_part->top, 0), std::min(new_part->right, width), std::min(new_part->bottom, height)};
+        for (LONG y = part.top; y < part.bottom; ++y) {
+            const size_t at = static_cast<size_t>(y) * width + part.left;
+            std::memcpy(d.overlay_pixels + at, pixels + at, static_cast<size_t>(std::max(part.right - part.left, 0L)) * 4);
+        }
     });
     if (!wanted) {
         if (d.overlay && IsWindowVisible(d.overlay)) {
@@ -178,7 +186,13 @@ void update_overlay(Desktop& d, const std::vector<LayerPlace>& layers = {}) {
     // Above the layers so far; place_layer puts the others beneath it, or above.
     SetWindowPos(d.overlay, HWND_TOP, 0, 0, size.cx, size.cy, SWP_NOACTIVATE | SWP_SHOWWINDOW | (created ? 0 : SWP_NOZORDER));
     place_layers();
-    video_layers_need("the views above it cannot be shown", UpdateLayeredWindow(d.overlay, screen, &target, &size, d.overlay_dc, &source, 0, &blend, ULW_ALPHA));
+    UPDATELAYEREDWINDOWINFO info{sizeof info, screen, &target, &size, d.overlay_dc, &source, 0, &blend, ULW_ALPHA, new_part && !created ? &part : nullptr};
+    BOOL shown = UpdateLayeredWindowIndirect(d.overlay, &info);
+    if (!shown && info.prcDirty) {
+        info.prcDirty = nullptr;
+        shown = UpdateLayeredWindowIndirect(d.overlay, &info);
+    }
+    video_layers_need("the views above it cannot be shown", shown);
     ReleaseDC(nullptr, screen);
 }
 
@@ -533,6 +547,10 @@ void desktop_repaint(const Rect* part) {
 
 void desktop_update_overlay() {
     on_window_thread([] { update_overlay(desktop()); });
+}
+
+void desktop_update_overlay(const Rect& part) {
+    on_window_thread([&] { update_overlay(desktop(), {}, &part); });
 }
 
 void desktop_place_with_overlay(const std::vector<LayerPlace>& layers) {

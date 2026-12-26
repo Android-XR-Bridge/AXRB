@@ -717,6 +717,21 @@ bool Graphics::CopyPixels(NativeBitmap* b, std::vector<std::uint32_t>* out) {
   });
 }
 
+bool Graphics::CopyPart(NativeBitmap* b, int x, int y, int w, int h, std::vector<std::uint32_t>* out) {
+  std::lock_guard<std::mutex> hold(impl_->lock);
+  if (x < 0 || y < 0 || w < 0 || h < 0 || x + w > b->width || y + h > b->height) return false;
+  impl_->Flush(b);
+  out->resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
+  const std::uint32_t opaque = b->has_alpha ? 0 : 0xff000000u;
+  return WithPixels(b->wic.get(), b->width, b->height, WICBitmapLockRead, [&](BYTE* data, UINT row_bytes) {
+    for (int row = 0; row < h; ++row) {
+      const auto* src = reinterpret_cast<const std::uint32_t*>(data + static_cast<std::size_t>(y + row) * row_bytes) + x;
+      std::uint32_t* dst = out->data() + static_cast<std::size_t>(row) * static_cast<std::size_t>(w);
+      for (int col = 0; col < w; ++col) dst[col] = src[col] | opaque;
+    }
+  });
+}
+
 bool Graphics::StorePixels(NativeBitmap* b, const std::uint32_t* in, int stride) {
   std::lock_guard<std::mutex> hold(impl_->lock);
   impl_->Flush(b);
