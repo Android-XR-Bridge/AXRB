@@ -3,6 +3,7 @@
 #include "native_libs.h"
 #include "system_fonts.h"
 
+#include "../files.h"
 #include "../jit_warm.h"
 #include "../log.h"
 #include "../platform/host_fs.h"
@@ -151,6 +152,8 @@ void warm_start_profile(const LaunchOptions& options, const std::wstring& data) 
 }  // namespace
 
 int launch(LaunchOptions& options) {
+    const char* pipe_blocks = std::getenv("AXRB_DIRECT_PIPE_BLOCKS");
+    use_pipe_blocks(!(pipe_blocks && pipe_blocks[0] == '0'));
     std::wstring data = options.data.empty() ? data_root() : options.data;
     os::make_directories(data + L"\\hle-root");
     os::make_directories(data + L"\\data\\local\\tmp");
