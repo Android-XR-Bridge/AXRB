@@ -58,6 +58,9 @@ public class ActivityInfo extends ComponentInfo {
     public static final int CONFIG_DENSITY = 0x1000;
     public static final int CONFIG_LAYOUT_DIRECTION = 0x2000;
     public static final int CONFIG_COLOR_MODE = 0x4000;
+    public static final int CONFIG_GRAMMATICAL_GENDER = 0x8000;
+    public static final int CONFIG_FONT_WEIGHT_ADJUSTMENT = 0x10000000;
+    public static final int CONFIG_ASSETS_PATHS = 0x80000000;
     public static final int CONFIG_FONT_SCALE = 0x40000000;
 
     public static final int RESIZE_MODE_UNRESIZEABLE = 0;
