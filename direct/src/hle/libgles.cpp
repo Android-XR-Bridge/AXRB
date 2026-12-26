@@ -20,6 +20,7 @@
 #include "hle.h"
 #include "jni_util.h"
 #include "libandroid.h"
+#include "video_texture.h"
 #include "media/surface_queue.h"
 
 #include "../kernel.h"
@@ -695,21 +696,27 @@ void forget_picture_texture(PictureTexture& s) {
     s = {};
 }
 
-bool show_picture(const media::Picture& picture, int texture, PictureTexture& s) {
+bool show_picture(const media::PicturePtr& shown, int texture, PictureTexture& s) {
     EGL(eglCreateImageKHR, Handle, Handle, Handle, unsigned, Handle, const int*);
     EGL(eglGetCurrentContext, Handle, void);
     EGL(glEGLImageTargetTexture2DOES, void, unsigned, Handle);
     EGL(glBindTexture, void, unsigned, int);
     if (!eglCreateImageKHR || !glEGLImageTargetTexture2DOES || !eglGetCurrentContext()) return false;
-    const int width = static_cast<int>(picture.crop_width), height = static_cast<int>(picture.crop_height);
-    static thread_local std::vector<uint8_t> rgba;
-    rgba.resize(size_t{4} * width * height);
-    media::picture_to_rgba(picture, rgba.data(), size_t{4} * width);
-
+    const int width = static_cast<int>(shown->crop_width), height = static_cast<int>(shown->crop_height);
     bool ok = true;
     if (s.texture && (s.width != width || s.height != height)) forget_picture_texture(s);
     const bool made = !s.texture;
-    gles_upload(reinterpret_cast<uint32_t*>(&s.texture), picture.crop_width, picture.crop_height, rgba.data());
+    auto* const plain = reinterpret_cast<uint32_t*>(&s.texture);
+    if (shown->gpu && made) gles_upload(plain, shown->crop_width, shown->crop_height, nullptr);
+    if (!shown->gpu || !video_texture_update(open_display(), shown, *plain)) {
+        const media::PicturePtr picture = media::picture_in_memory(shown);
+        if (picture && picture->valid()) {
+            static thread_local std::vector<uint8_t> rgba;
+            rgba.resize(size_t{4} * width * height);
+            media::picture_to_rgba(*picture, rgba.data(), size_t{4} * width);
+            gles_upload(plain, picture->crop_width, picture->crop_height, rgba.data());
+        }
+    }
     if (made) {
         s.width = width, s.height = height;
         const int attributes[] = {0x30BC, 0, kNone};  // level 0
@@ -742,7 +749,7 @@ jboolean JNICALL java_texture_show(JNIEnv* env, jclass, jlong id, jint texture, 
     const media::PicturePtr picture = held_picture(id);
     bool ok = true;
     if (picture) {
-        ok = show_picture(*picture, texture, s);
+        ok = show_picture(picture, texture, s);
         env->SetIntArrayRegion(state, 0, 4, reinterpret_cast<const jint*>(&s));
     } else {
         EGL(glBindTexture, void, unsigned, int);

@@ -236,6 +236,7 @@ add_executable(axrb-direct
   src/hle/question.cpp
   src/hle/native_entry.asm
   src/hle/video_layer_windows.cpp
+  src/hle/video_texture_windows.cpp
   # The ART mode's.
   src/exec.cpp
   src/app.cpp

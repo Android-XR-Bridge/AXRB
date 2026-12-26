@@ -86,7 +86,7 @@ public final class MediaHost {
 
     private static final ConcurrentHashMap<Long, Runnable> sListeners = new ConcurrentHashMap<>();
 
-    private static native long queueCreate(long surface, int capacity);
+    private static native long queueCreate(long surface, int capacity, boolean textures);
 
     private static native void queueListen(long queue, boolean on);
 
@@ -103,10 +103,13 @@ public final class MediaHost {
         private final long mSurface;
         private long mQueue;
 
-        /** `arrived` runs on the producer's thread, after each picture. */
-        public Queue(Surface surface, int capacity, Runnable arrived) {
+        /**
+         * `arrived` runs on the producer's thread, after each picture. With `textures` the pictures are
+         * for textureShow only: their pixels may be on the GPU, where nothing else finds them.
+         */
+        public Queue(Surface surface, int capacity, boolean textures, Runnable arrived) {
             mSurface = surface.getNativeHandle();
-            mQueue = queueCreate(mSurface, capacity);
+            mQueue = queueCreate(mSurface, capacity, textures);
             if (arrived != null) {
                 sListeners.put(mQueue, arrived);
                 queueListen(mQueue, true);

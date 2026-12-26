@@ -24,6 +24,10 @@ public class MainActivity extends Activity {
     private boolean playing = true, small, onTop;
     private int step;
 
+    static void report(String name, Object value) {
+        Log.i("Test", "RESULT " + name + "=" + value);
+    }
+
     /** A looping player with a view of its own. */
     private class Video implements SurfaceHolder.Callback {
         final SurfaceView view = new SurfaceView(MainActivity.this);
@@ -162,6 +166,20 @@ public class MainActivity extends Activity {
                     second.player.release();
                     second = null;
                 }
+                break;
+            case KeyEvent.KEYCODE_1:  // the clip as OpenGL ES textures
+            case KeyEvent.KEYCODE_2:
+                new Thread("textures") {
+                    @Override
+                    public void run() {
+                        try {
+                            new Textures(getAssets(), code).run(200);
+                        } catch (Exception e) {
+                            Log.e("Test", "FATAL EXCEPTION", e);
+                        }
+                        runOnUiThread(() -> finish());
+                    }
+                }.start();
                 break;
             default:
                 return super.onKeyDown(code, event);

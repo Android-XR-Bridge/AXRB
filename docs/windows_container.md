@@ -139,13 +139,22 @@ Audio is WASAPI, or silent with the same timing.
 
 On Windows, a layer whose video the GPU decoded has a window of its own, as a
 swapchain's has, and the pixels stay on the GPU (`video_layer_windows.h`). The
-CPU gets them for screenshots, `SurfaceTexture` and `ImageReader`, where a
+CPU gets them for screenshots and `ImageReader`, where a
 drawn surface covers a part of the video, and always when the GPU cannot do
 it: without a decoder for the format, on a monitor another GPU has, or after an
 error, which the log names ("video goes through the CPU").
 `AXRB_DIRECT_VIDEO_WINDOW=0` turns this off: each picture is then converted by
 the CPU at once. With `fail:N`, `fail:N+` or `fail:N*` the N-th call of Direct3D
 fails, all from there on or every N-th, which the tests use.
+
+A `SurfaceTexture` gets such a picture without the CPU as well
+(`video_texture.h`): Direct3D converts it into memory that it shares with
+ANGLE's Vulkan device, and OpenGL ES copies it into the texture the CPU's pixels
+would go to. The first picture and the fourth are compared with the CPU's. If
+they differ, on any error, for OpenGL ES 1, and when ANGLE does not draw on the
+GPU that decodes, the CPU does it for the rest of the session, which the log names
+("SurfaceTexture: video goes through the CPU").
+`AXRB_DIRECT_VIDEO_TEXTURE=0` turns this off.
 
 ### Scripts
 
