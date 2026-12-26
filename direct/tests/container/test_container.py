@@ -1033,6 +1033,23 @@ class ContainerTest(unittest.TestCase):
                 for name in ("rgb", "srgb", "rgba", "srgba", "a1", "sa1") if setting == "exact" else ():
                     self.assertEqual(run.results[f"random_{name}"], off.results[f"random_{name}"], name)
 
+    @needs_surfaces
+    def test_buffer_objects_in_opengl_es(self):
+        """The same whether static buffers that are mapped for every batch stay static for ANGLE or not."""
+        sums = []
+        for setting in ("0", "1"):
+            run = Run("glstreams", "wait 100000", label=f"glstreams-{setting}", env={"AXRB_DIRECT_GLES_STREAMS": setting}, limit=120)
+            self.finished(run)
+            r = run.results
+            self.assertNotIn("failed", r, r.get("failed"))
+            self.assertEqual((r["done"], len(r["sum"])), (["true"], 3))
+            sums.append(r["sum"])
+            if setting == "0":
+                self.assertNotIn("static buffers that are mapped", run.log)
+            elif "NVIDIA" in r["renderer"][0]:  # not on GPUs whose memory the processor reaches anyway
+                self.assertIn("static buffers that are mapped", run.log)
+        self.assertEqual(*sums)
+
     def test_wrong_abi_is_refused(self):
         run = Run("x86", "close")
         self.assertEqual(run.code, 8)

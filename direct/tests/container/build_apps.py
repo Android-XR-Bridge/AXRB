@@ -25,6 +25,7 @@
   glbuffers  native only: AHardwareBuffers and an ImageReader with OpenGL ES
   httpbody  Java only: the bodies HttpURLConnection gives, with servers of its own
   gletc2   native only: ETC2 and EAC textures with OpenGL ES
+  glstreams  native only: OpenGL ES buffer objects, filled, mapped and drawn at random
   x86      a copy of views with x86_64 code only, which must be refused
   onload   libraries whose JNI_OnLoad fails
 
@@ -75,6 +76,7 @@ APPS = {
                   "flags": ["-lEGL", "-lGLESv3", "-lmediandk", "-lnativewindow"]},
     "httpbody": {"dir": "httpbody", "native": {}, "flags": []},
     "gletc2": {"dir": "buffers", "native": {"arm64-v8a": ["buffers/etc2.cpp"]}, "define": "GLETC2", "flags": ["-lEGL", "-lGLESv3"]},
+    "glstreams": {"dir": "buffers", "native": {"arm64-v8a": ["buffers/streams.cpp"]}, "define": "GLSTREAMS", "flags": ["-lEGL", "-lGLESv3"]},
     "x86": {"dir": "views", "native": {"x86_64": ["views/native.cpp"]}, "lib": "viewstest", "flags": ["-ljnigraphics", "-landroid", "-llog"]},
 }
 APPS["shrunk"] = {**APPS["platform"], "r8": "-keep interface axrb.test.** { *; }"}  # what the plugin may use
