@@ -167,7 +167,6 @@ void start_dump_thread() {
 
 int hle_main(const HleOptions& input) {
     HleOptions o = input;
-    process().cap_resident = true;
     // The HLE runtime's CPU defaults (strict exclusive stores, guest call
     // stack). Nothing here tags pointers (the heap is the runtime's own), so
     // translated code need not clear address tags. AXRB_DIRECT_TBI=1 keeps the
@@ -288,6 +287,7 @@ int hle_main(const HleOptions& input) {
 
 int run(const HleOptions& o, const ContainerPlan& plan) {
     Process& proc = process();
+    proc.cap_resident = true;
     proc.pid = 4242;
     proc.next_tid = proc.pid + 1;
     proc.cwd = "/";
