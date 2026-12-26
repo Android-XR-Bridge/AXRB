@@ -296,6 +296,7 @@ int ANativeWindow_lock_(NativeWindowHle* w, WindowBuffer* out, u64) {
 }
 int ANativeWindow_unlockAndPost_(NativeWindowHle* w) {
     if (!w || w->locked_width <= 0) return -22;
+    display_minimized_turn(w->handle);
     const size_t count = static_cast<size_t>(w->locked_width) * w->locked_height;
     std::vector<uint32_t> argb(count);
     if (w->format == kFormatRgb565) {

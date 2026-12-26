@@ -35,6 +35,7 @@ struct DisplayOptions {
     int width = 1280, height = 800, density = 160;
     bool sized = false;  // take the size as it is, whatever the monitor's scale and size
     float refresh_rate = 60;
+    bool slow_when_minimized = false;  // display_draws_slowly
     std::vector<std::string> script;  // input_script.h
     std::wstring screenshot_dir;      // relative screenshot paths of the script start here
 };
@@ -128,6 +129,17 @@ void surface_release(uint64_t surface);
 // A window for swapchains on the surface, made on first use: an HWND, a
 // CAMetalLayer* on macOS. Null where native surfaces cannot be shown.
 void* surface_window(uint64_t surface, int width, int height);
+// Whether the calling thread's drawing is to slow down to ten frames a second:
+// the app's window is minimised, so nobody sees it. Everything else goes on as
+// ever: timers, sound, network, the activity's state and video, which has its
+// own times. Not for drawing that keeps time with something that is heard or
+// recorded; the two calls below say so and hold for a second.
+bool display_draws_slowly();
+void display_keep_thread_pace();  // this thread hands over sound
+void display_keep_pace();         // pictures go through a queue (media/surface_queue.h): any thread may be the one that takes them
+// If so, waits until a tenth of a second after `producer`'s last frame. For
+// what an app draws, before the frame takes its turn.
+void display_minimized_turn(uint64_t producer);
 // Waits until the display takes another frame from `producer` (a surface or
 // swapchain): one per refresh, of which two may be ahead, as in Android's
 // queue of buffers. A loop that only draws thus runs at the display's rate.

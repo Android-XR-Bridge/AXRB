@@ -427,6 +427,7 @@ void desktop_fit(DisplayOptions& options) {
 }
 
 bool desktop_is_open() { return desktop().window != nullptr; }
+bool desktop_is_minimized() { return IsIconic(desktop().window) != 0; }
 
 bool desktop_open(const std::string& title, int size[2], std::string& error) {
     Desktop& d = desktop();

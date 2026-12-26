@@ -69,7 +69,9 @@ struct PresentInfo {  // VkPresentInfoKHR
 };
 void present_turn(uint64_t info) {
     const auto* p = reinterpret_cast<const PresentInfo*>(info);
-    if (p && p->swapchain_count) display_frame_turn(p->swapchains[0]);
+    if (!p || !p->swapchain_count) return;
+    display_minimized_turn(p->swapchains[0]);
+    display_frame_turn(p->swapchains[0]);
 }
 
 }  // namespace

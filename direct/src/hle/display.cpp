@@ -569,6 +569,41 @@ void* surface_window(uint64_t surface, int width, int height) {
     return window;
 }
 
+namespace {
+constexpr int64_t kKeepPaceNs = 1000000000;
+std::atomic<int64_t> g_keep_pace_until{0};
+thread_local int64_t t_keep_pace_until = 0;
+}  // namespace
+
+void display_keep_pace() {
+    if (display().options.slow_when_minimized) g_keep_pace_until = monotonic_ns() + kKeepPaceNs;
+}
+void display_keep_thread_pace() {
+    if (display().options.slow_when_minimized) t_keep_pace_until = monotonic_ns() + kKeepPaceNs;
+}
+
+bool display_draws_slowly() {
+    if (!display().options.slow_when_minimized || !desktop_is_minimized()) return false;
+    const int64_t now = monotonic_ns();
+    return now >= g_keep_pace_until && now >= t_keep_pace_until;
+}
+
+void display_minimized_turn(uint64_t producer) {
+    using namespace std::chrono;
+    if (!display_draws_slowly() || surface_queue(producer)) return;
+    static std::mutex lock;
+    static std::map<uint64_t, steady_clock::time_point> last;  // a producer's last frame
+    steady_clock::time_point turn;
+    {
+        std::lock_guard<std::mutex> held(lock);
+        const auto now = steady_clock::now();
+        if (last.size() > 32) std::erase_if(last, [&](const auto& entry) { return entry.second < now; });
+        turn = last[producer] + milliseconds(100);
+        last[producer] = std::max(turn, now);
+    }
+    std::this_thread::sleep_until(turn);  // not longer than that, so whoever waits for this thread goes on as well
+}
+
 void display_frame_turn(uint64_t producer) {
     using namespace std::chrono;
     static std::mutex lock;
