@@ -52,6 +52,9 @@ jlong JNICALL call(JNIEnv* env, jclass, jint number, jobjectArray arguments) {
     GuestThread* t = current_thread();
     if (!t) t = libc::adopt_current_thread();
     const int64_t result = do_syscall(*t, static_cast<uint32_t>(number), values[0], values[1], values[2], values[3], values[4], values[5]);
+    if (number == 43 || number == 44) {
+        if (const int64_t error = libc::statfs_error(static_cast<uint64_t>(number), values[0])) return error;
+    }
     for (const Memory& m : memory) {
         if (m.array) env->SetByteArrayRegion(m.array, 0, static_cast<jsize>(m.data.size() - 1), reinterpret_cast<const jbyte*>(m.data.data()));
     }

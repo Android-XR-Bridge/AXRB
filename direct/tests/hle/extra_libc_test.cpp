@@ -43,8 +43,11 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #include <sys/timerfd.h>
+#include <sys/vfs.h>
 #include <time.h>
 #include <uchar.h>
 #include <unistd.h>
@@ -508,6 +511,56 @@ void test_math() {
     CHECK(classify && classify(0.0) == FP_ZERO && classify(INFINITY) == FP_INFINITE);
     auto scale = reinterpret_cast<double (*)(double, int)>(dlsym(RTLD_DEFAULT, "ldexp"));
     CHECK(scale && scale(0.75, 4) == 12);
+}
+
+// Free space is that of a path or a descriptor that is there.
+void test_free_space() {
+    const std::string folder = "/data/local/tmp/space";
+    mkdir(folder.c_str(), 0700);
+    const std::string file = folder + "/file", link = folder + "/link", dangling = folder + "/dangling";
+    close(open(file.c_str(), O_CREAT | O_WRONLY, 0600));
+    const bool links = !symlink(file.c_str(), link.c_str());  // the runtime has none
+    if (links) CHECK(!symlink((folder + "/none").c_str(), dangling.c_str()));
+    // 0 or errno, the same from both functions and from the system call.
+    auto ask = [](const char* path) {
+        struct statfs a = {}, c = {};
+        struct statvfs b = {};
+        errno = 0;
+        const int first = statfs(path, &a) ? errno : 0;
+        errno = 0;
+        const int second = statvfs(path, &b) ? errno : 0;
+        errno = 0;
+        const int third = syscall(__NR_statfs, path, &c) ? errno : 0;
+        CHECK(first == second && first == third && a.f_blocks == c.f_blocks);
+        CHECK(first || (a.f_bsize > 0 && b.f_frsize > 0 && a.f_blocks == b.f_blocks));
+        return first;
+    };
+    for (const std::string& path : {folder, folder + "/", file, links ? link : file, std::string("/data"), std::string("/"), std::string("/proc")})
+        CHECK(!ask(path.c_str()));
+    for (const std::string& path : {folder + "/none", folder + "/none/none", dangling, std::string("/none"), std::string("none"), std::string()})
+        CHECK(ask(path.c_str()) == ENOENT);
+    CHECK(ask(nullptr) == EFAULT);
+    for (const char* path : {"/system/bin", "/vendor", "/mnt"}) CHECK(!ask(path));  // also where the runtime has no such folder
+
+    auto ask_open = [](int fd) {
+        struct statfs a = {}, c = {};
+        struct statvfs b = {};
+        errno = 0;
+        const int first = fstatfs(fd, &a) ? errno : 0;
+        errno = 0;
+        const int second = fstatvfs(fd, &b) ? errno : 0;
+        errno = 0;
+        const int third = syscall(__NR_fstatfs, fd, &c) ? errno : 0;
+        CHECK(first == second && first == third && a.f_blocks == c.f_blocks);
+        return first;
+    };
+    const int open_file = open(file.c_str(), O_RDONLY), open_folder = open(folder.c_str(), O_RDONLY | O_DIRECTORY);
+    int ends[2];
+    CHECK(!pipe(ends) && !ask_open(ends[0]) && !ask_open(open_file) && !ask_open(open_folder));
+    for (int fd : {ends[0], ends[1], open_file, open_folder}) close(fd);
+    CHECK(ask_open(open_file) == EBADF && ask_open(-1) == EBADF);
+    for (const std::string& path : {file, link, dangling}) unlink(path.c_str());
+    rmdir(folder.c_str());
 }
 
 std::atomic<int> ticks{0};
@@ -1093,6 +1146,7 @@ extern "C" __attribute__((visibility("default"))) int axrb_extra_libc_test(int a
     test_search();
     test_patterns();
     test_math();
+    test_free_space();
     test_time();
     test_appending();
     test_zlib();
