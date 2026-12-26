@@ -297,6 +297,18 @@ void within_paths(NativeBitmap* t, const State& s, const Area& a, Call call) {
         });
     });
 }
+// How opaque a group is does not matter for which pixels a call covers.
+State without_groups(const State& s) {
+    State plain = s;
+    plain.clip_paths.clear();
+    for (size_t at = 0, end; at + 6 <= s.clip_paths.size(); at = end) {
+        const auto from = s.clip_paths.begin() + static_cast<std::ptrdiff_t>(at);
+        end = std::min(at + 6 + static_cast<size_t>(from[5]), s.clip_paths.size());
+        if (!(static_cast<int>(from[0]) & kClipGroup)) plain.clip_paths.insert(plain.clip_paths.end(), from, s.clip_paths.begin() + static_cast<std::ptrdiff_t>(end));
+    }
+    plain.paths = plain.clip_paths;
+    return plain;
+}
 State without_paths(const State& s) {
     State plain = s;
     plain.clip_paths.clear();
@@ -312,7 +324,8 @@ void drawn(NativeBitmap* t, const State& s, const PaintSpec& p, Within area, Dra
     const Area a = area();
     const int w = a.r - a.l, h = a.b - a.t;
     if (w <= 0 || h <= 0) return;
-    const auto alone = [&](const PaintSpec& paint, float alpha) {
+    const State covering = without_groups(s);
+    const auto alone = [&](const PaintSpec& paint, float alpha, const State& s) {
         Words pixels;
         std::string error;
         if (NativeBitmap* b = graphics()->CreateBitmap(w, h, true, &error)) {
@@ -335,7 +348,7 @@ void drawn(NativeBitmap* t, const State& s, const PaintSpec& p, Within area, Dra
     full.shader = {};
     full.bitmap = nullptr;
     const bool is_full = s.mode == kClear || (p.color >> 24 == 255 && p.shader.empty() && s.alpha == 1 && (!p.bitmap || !graphics()->HasAlpha(p.bitmap)));
-    const Words source = s.mode == kClear ? alone(full, 1) : alone(p, s.alpha), covered = blends_empty(s.mode) && !is_full ? alone(full, 1) : nullptr;
+    const Words source = s.mode == kClear ? alone(full, 1, covering) : alone(p, s.alpha, s), covered = blends_empty(s.mode) && !is_full ? alone(full, 1, covering) : nullptr;
     if (!source || (blends_empty(s.mode) && !is_full && !covered)) return;  // no memory
     blend(t, s.mode, a, source.get(), !blends_empty(s.mode) ? nullptr : is_full ? source.get() : covered.get(), w);
 }
@@ -347,7 +360,7 @@ jboolean JNICALL canvas_blends(JNIEnv*, jclass) {
     const char* setting = std::getenv("AXRB_DIRECT_BLEND");
     return setting && setting[0] == '0' ? JNI_FALSE : JNI_TRUE;
 }
-jboolean JNICALL canvas_clips_paths(JNIEnv*, jclass) { return clip_paths() != ClipPaths::kOff; }
+jint JNICALL canvas_clips_paths(JNIEnv*, jclass) { return static_cast<jint>(clip_paths()); }
 void clear(NativeBitmap* t, State s, uint32_t c) {
     if (s.left_out()) return within_paths(t, s, clip(t, s), [&] { clear(t, without_paths(s), c); });
     if (!s.clip_paths.empty() && s.mode != kSrcOver) {
@@ -905,7 +918,7 @@ bool register_graphics_natives(JNIEnv* env) {
                       kColorFilter[] = "android/graphics/ColorFilter";
     const Native natives[] = {
         {kCanvas, "nativeBlends", "()Z", (void*)&canvas_blends},
-        {kCanvas, "nativeClipsPaths", "()Z", (void*)&canvas_clips_paths},
+        {kCanvas, "nativeClipsPaths", "()I", (void*)&canvas_clips_paths},
         {kCanvas, "nativeClear", "(J[FI)V", (void*)&canvas_clear},
         {kCanvas, "nativeDrawRect", "(J[FFFFFFFIIFF[F)V", (void*)&canvas_rect},
         {kCanvas, "nativeDrawOval", "(J[FFFFFIIFF[F)V", (void*)&canvas_oval},

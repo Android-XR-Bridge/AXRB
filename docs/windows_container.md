@@ -165,6 +165,12 @@ bounds. As on Android only outlines that are rectangles or have one corner radiu
 clip a view. `AXRB_DIRECT_CLIP_PATHS=0` clips to the bounds everywhere and leaves
 outlines alone; `pixels` makes Windows do as macOS does, for tests.
 
+The alpha of a view belongs to all of it: what lies below in the view does not
+show through what lies above. As on Android that goes for views whose
+`hasOverlappingRendering` says so; the others put the alpha into each call. On
+Windows a layer of Direct2D mixes such a group (`kClipGroup` in `render.h`),
+elsewhere a bitmap. `AXRB_DIRECT_BLEND=0` turns this off too.
+
 Java's message loop also serves the descriptors native code gives its thread's
 `ALooper`, and `AChoreographer` (`looper_watch`).
 
