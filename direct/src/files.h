@@ -422,7 +422,7 @@ private:
     std::set<int> asked_;  // the entries that every wait puts there: those that do not tell()
     int strays_ = 0;       // how often a look(true) found one that was not there, since the last that was
 
-    std::atomic<bool> edge_{false}, once_{false};  // had an entry for wait(), or one with EPOLLONESHOT
+    std::atomic<bool> edge_{false};  // had an entry for wait()
     uint64_t edges_ = 0;  // of the interests, see edges()
     int first_ = 0;       // where wait() begins without a list_: the entry there was no room for
     // The next look(true) of a wait(), in monotonic_ns(), the time to the one

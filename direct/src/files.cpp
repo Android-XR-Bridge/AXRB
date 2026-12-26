@@ -1066,9 +1066,21 @@ int64_t EpollFile::wait(GuestThread& t, uint64_t events, int max, int64_t deadli
                 continue;
             }
             Interest& in = it->second;
+            // One with EPOLLET came during this wait (see LinuxEpollFile::wait):
+            // it is told of once, too.
+            const bool edge = linux_epoll() && (in.events & EPOLLET_) != 0;
+            const uint64_t edges = edge ? file->edges(in.events) : 0;
+            if (edge && !in.armed && edges == in.seen) {
+                ++it;
+                continue;
+            }
             uint32_t mask = file->poll_mask() & (in.events | EPOLLERR_ | EPOLLHUP_);
             if (mask && !in.disabled && static_cast<int>(ready.size()) < max) {
                 ready.push_back({mask, 0, in.data});
+                if (edge) {
+                    in.armed = false;
+                    in.seen = edges;
+                }
                 if (in.events & EPOLLONESHOT_) in.disabled = true;
             }
             ++it;
@@ -1174,10 +1186,7 @@ void LinuxEpollFile::look_locked(bool thorough) {
 }
 
 int64_t LinuxEpollFile::ctl(int op, int fd, const kepoll_event* event) {
-    if (op != EPOLL_CTL_DEL_) {
-        if (event->events & EPOLLONESHOT_) once_ = true;
-        if ((event->events & EPOLLET_) || dynamic_cast<EpollFile*>(fds().get(fd).get())) edge_ = true;
-    }
+    if (op != EPOLL_CTL_DEL_ && ((event->events & EPOLLET_) || dynamic_cast<EpollFile*>(fds().get(fd).get()))) edge_ = true;
     {
         std::lock_guard<std::mutex> held(lock_);
         if (auto it = interests_.find(fd); it != interests_.end()) {
@@ -1226,12 +1235,7 @@ void LinuxEpollFile::unlisten(int fd, Interest& interest) {
 }
 
 int64_t LinuxEpollFile::wait(GuestThread& t, uint64_t events, int max, int64_t deadline) {
-    if (!edge_) {
-        const int64_t r = EpollFile::wait(t, events, max, deadline);
-        // An entry with EPOLLET can have come meanwhile: then that was not the
-        // answer, unless an entry with EPOLLONESHOT was reported in it.
-        if (r <= 0 || !edge_ || once_) return r;
-    }
+    if (!edge_) return EpollFile::wait(t, events, max, deadline);
     if (max <= 0) return -EINVAL_;
     std::vector<kepoll_event> ready;
     // The queues, not the files: a close by another thread takes effect at once.
