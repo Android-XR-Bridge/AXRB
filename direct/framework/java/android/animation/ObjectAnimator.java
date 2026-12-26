@@ -1,5 +1,7 @@
 package android.animation;
 
+import android.graphics.Path;
+import android.graphics.PointF;
 import android.util.Property;
 
 /** Animates a property of a target object, through a Property or a setter found by name. */
@@ -117,7 +119,39 @@ public final class ObjectAnimator extends ValueAnimator {
         return anim;
     }
 
-    public static ObjectAnimator ofPropertyValuesHolder(Object target, PropertyValuesHolder... values) {
+    // Along a path: its x and y for two properties, or its points for one.
+
+    public static ObjectAnimator ofInt(Object target, String xPropertyName, String yPropertyName, Path path) {
+        return ofPropertyValuesHolder(target, PropertyValuesHolder.alongPath(xPropertyName, yPropertyName, path, true));
+    }
+
+    public static <T> ObjectAnimator ofInt(T target, Property<T, Integer> xProperty, Property<T, Integer> yProperty, Path path) {
+        return ofPropertyValuesHolder(target, PropertyValuesHolder.alongPath(xProperty, yProperty, path, true));
+    }
+
+    public static ObjectAnimator ofFloat(Object target, String xPropertyName, String yPropertyName, Path path) {
+        return ofPropertyValuesHolder(target, PropertyValuesHolder.alongPath(xPropertyName, yPropertyName, path, false));
+    }
+
+    public static <T> ObjectAnimator ofFloat(T target, Property<T, Float> xProperty, Property<T, Float> yProperty, Path path) {
+        return ofPropertyValuesHolder(target, PropertyValuesHolder.alongPath(xProperty, yProperty, path, false));
+    }
+
+    public static ObjectAnimator ofObject(Object target, String propertyName, TypeConverter<PointF, ?> converter, Path path) {
+        return ofPropertyValuesHolder(target, PropertyValuesHolder.ofObject(propertyName, converter, path));
+    }
+
+    public static <T, V> ObjectAnimator ofObject(T target, Property<T, V> property, TypeConverter<PointF, V> converter, Path path) {
+        return ofPropertyValuesHolder(target, PropertyValuesHolder.ofObject(property, converter, path));
+    }
+
+    public static <T, V, P> ObjectAnimator ofObject(T target, Property<T, P> property, TypeConverter<V, P> converter,
+            TypeEvaluator<V> evaluator, V... values) {
+        return ofPropertyValuesHolder(target, PropertyValuesHolder.ofObject(property, converter, evaluator, values));
+    }
+
+    public static ObjectAnimator ofPropertyValuesHolder(
+Object target, PropertyValuesHolder... values) {
         ObjectAnimator anim = new ObjectAnimator();
         anim.setTarget(target);
         anim.setValues(values);

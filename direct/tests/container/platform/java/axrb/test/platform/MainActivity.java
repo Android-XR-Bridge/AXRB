@@ -133,6 +133,7 @@ public class MainActivity extends Activity {
             test("region", Regions::run);
             test("provider_client", () -> Providers.run(this));
             test("path_interpolator", () -> Easings.run(this));
+            test("path_animation", () -> PathAnimations.run(this));
             test("web", this::web);
             test("plugin", this::plugin);
             recreated = true;
