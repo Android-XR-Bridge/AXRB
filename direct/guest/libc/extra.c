@@ -764,7 +764,18 @@ int timer_delete(timer_t id) {
     return 0;
 }
 
-int pthread_sigqueue(pthread_t thread, int signal, const union sigval value) { (void)value; return pthread_kill(thread, signal); }
+int pthread_sigqueue(pthread_t thread, int signal, const union sigval value) {
+    if (!signal) return pthread_kill(thread, 0);
+    const int old = errno;
+    siginfo_t info = {.si_signo = signal, .si_code = SI_QUEUE};
+    info.si_pid = getpid();
+    info.si_uid = getuid();
+    info.si_value = value;
+    const pid_t tid = pthread_gettid_np(thread);
+    const int result = tid < 0 ? ESRCH : syscall(SYS_rt_tgsigqueueinfo, getpid(), tid, signal, &info) ? errno : 0;
+    errno = old;
+    return result;
+}
 char* ctermid(char* out) {
     static char name[L_ctermid];
     return strcpy(out ? out : name, "/dev/tty");

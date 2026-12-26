@@ -254,11 +254,62 @@ int sigismember_(const uint64_t* set, int sig) {
 }
 int sigpending_(u64 set) { return static_cast<int>(sys(136, set, 8)); }
 int sigsuspend_(u64 set) { return static_cast<int>(sys(133, set, 8)); }
+
+// Signals to the process. The kernel gives one to a thread that does not block
+// it or waits for it in sigwait() and the like, the first thread before others.
+// While there is none it stays with the first thread here, until another waits
+// for it. All under threads_lock:
+std::map<int, uint64_t> g_waiting;  // what each thread in such a wait waits for
+uint64_t g_left_with_first = 0;     // what stays with the first thread
+
+i64 send_to_process(int sig, const ksiginfo& info) {
+    const uint64_t bit = 1ull << (sig - 1);
+    std::lock_guard<std::mutex> held(process().threads_lock);  // until the target has been kicked, as for kill
+    for (auto& [tid, thread] : process().threads) {
+        const auto waits = g_waiting.find(tid);
+        if (!(thread->sigmask & bit) || (waits != g_waiting.end() && (waits->second & bit))) return send_signal(*thread, sig, info);
+    }
+    if (process().threads.empty()) return -ESRCH_;
+    g_left_with_first |= bit;
+    return send_signal(*process().threads.begin()->second, sig, info);
+}
+// rt_sigtimedwait, with the signals to the process.
+i64 wait_for_signal(u64 set, u64 info, u64 timeout) {
+    GuestThread& t = self();
+    uint64_t wanted = 0;
+    guest_read(set, &wanted, 8);
+    struct Waiting {
+        int tid;
+        ~Waiting() {
+            std::lock_guard<std::mutex> held(process().threads_lock);
+            g_waiting.erase(tid);
+        }
+    } waiting{t.tid};
+    std::vector<ksiginfo> sent;
+    {
+        std::lock_guard<std::mutex> held(process().threads_lock);
+        g_waiting[t.tid] = wanted;
+        const uint64_t left = g_left_with_first & wanted;
+        GuestThread& first = *process().threads.begin()->second;
+        if (left && &first != &t) {
+            std::lock_guard<std::mutex> signals(first.signal_lock);
+            for (auto it = first.pending_info.begin(); it != first.pending_info.end();) {
+                const bool take = (left >> (it->si_signo - 1)) & 1;
+                if (take) sent.push_back(*it);
+                it = take ? first.pending_info.erase(it) : it + 1;
+            }
+            first.pending.fetch_and(~left);
+        }
+        g_left_with_first &= ~left;
+    }
+    for (const ksiginfo& s : sent) send_signal(t, s.si_signo, s);
+    return sys_raw(137, set, info, timeout, 8);
+}
 // Not interrupted by the handlers of other signals: they run and the wait goes
 // on, as in bionic (signal.cpp, sigwait64).
 int sigwait_(const uint64_t* set, int* sig) {
     for (;;) {
-        const i64 r = sys_raw(137, reinterpret_cast<u64>(set), 0, 0, 8);
+        const i64 r = wait_for_signal(reinterpret_cast<u64>(set), 0, 0);
         if (r >= 0) {
             *sig = static_cast<int>(r);
             return 0;
@@ -267,22 +318,43 @@ int sigwait_(const uint64_t* set, int* sig) {
         deliver_signals_now(self());
     }
 }
-int sigwaitinfo_(u64 set, u64 info) { return static_cast<int>(sys(137, set, info, 0, 8)); }
-int sigtimedwait_(u64 set, u64 info, u64 timeout) { return static_cast<int>(sys(137, set, info, timeout, 8)); }
+int sigtimedwait_(u64 set, u64 info, u64 timeout) {
+    const i64 r = wait_for_signal(set, info, timeout);
+    if (r >= 0) return static_cast<int>(r);
+    set_errno(static_cast<int>(-r));
+    return -1;
+}
+int sigwaitinfo_(u64 set, u64 info) { return sigtimedwait_(set, info, 0); }
 int raise_(int sig) { return static_cast<int>(sys(131, static_cast<u64>(process().pid), static_cast<u64>(self().tid), static_cast<u64>(sig))); }
-int kill_(int pid, int sig) { return static_cast<int>(sys(129, static_cast<u64>(static_cast<i64>(pid)), static_cast<u64>(sig))); }
+// kill or sigqueue: `info` to this process, the only one there is.
+int signal_process(int pid, int sig, ksiginfo& info) {
+    info.si_signo = sig;
+    info.fields.rt.pid = process().pid;
+    info.fields.rt.uid = process().uid;
+    i64 r = 0;
+    if (pid != process().pid && pid != 0 && pid != -1) r = -ESRCH_;
+    else if (sig < 0 || sig > NSIG_) r = -EINVAL_;
+    else if (sig) r = send_to_process(sig, info);
+    if (!r) return 0;
+    set_errno(static_cast<int>(-r));
+    return -1;
+}
+int kill_(int pid, int sig) {
+    ksiginfo info{};
+    info.si_code = SI_USER_;
+    return signal_process(pid, sig, info);
+}
 int killpg_(int pgrp, int sig) { return kill_(-pgrp, sig); }
 int tgkill_(int tgid, int tid, int sig) { return static_cast<int>(sys(131, static_cast<u64>(tgid), static_cast<u64>(tid), static_cast<u64>(sig))); }
 int sigaltstack_(u64 next, u64 old) { return static_cast<int>(sys(132, next, old)); }
 int sigqueue_(int pid, int sig, u64 value) {
     ksiginfo info{};
-    info.si_signo = sig;
     info.si_code = SI_QUEUE_;
-    (void)value;
-    return static_cast<int>(sys(138, static_cast<u64>(pid), static_cast<u64>(sig), reinterpret_cast<u64>(&info)));
+    info.fields.rt.value = value;
+    return signal_process(pid, sig, info);
 }
 // What the kernel sends when a timer expires (guest/libc/extra.c): to a thread,
-// or (tid 0) to the process, where the first thread not blocking it takes it.
+// or (tid 0) to the process.
 void timer_signal_(int tid, int sig, u64 value, int overrun) {
     if (sig < 1 || sig > NSIG_) return;
     ksiginfo info{};
@@ -290,16 +362,10 @@ void timer_signal_(int tid, int sig, u64 value, int overrun) {
     info.si_code = SI_TIMER_;
     info.fields.timer.overrun = overrun;
     info.fields.timer.value = value;
-    GuestThread* target = nullptr;
-    std::lock_guard<std::mutex> held(process().threads_lock);  // until the target has been kicked, as for kill
-    for (auto& [id, thread] : process().threads) {
-        if (tid && id != tid) continue;
-        if (!target) target = thread;
-        if (thread->sigmask & (1ull << (sig - 1))) continue;
-        target = thread;
-        break;
-    }
-    if (target) send_signal(*target, sig, info);
+    if (!tid) return void(send_to_process(sig, info));
+    std::lock_guard<std::mutex> held(process().threads_lock);
+    const auto it = process().threads.find(tid);
+    if (it != process().threads.end()) send_signal(*it->second, sig, info);
 }
 int sigrtmin_() { return 35; }  // bionic reserves the first three real-time signals
 int sigrtmax_() { return 64; }

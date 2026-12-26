@@ -526,6 +526,92 @@ void test_sigwait() {
     sigaction(SIGUSR1, &old, nullptr);
 }
 
+// Signals to the process. While every thread blocks one, it waits for the first
+// thread that takes it in sigwaitinfo(), whichever that is and whenever it asks.
+siginfo_t got_info;
+std::atomic<int> got{0};
+void on_info(int, siginfo_t* info, void*) {
+    got_info = *info;
+    got.fetch_add(1);
+}
+bool is_from_us(const siginfo_t& info, int code, int value) {
+    return info.si_signo == SIGUSR2 && info.si_code == code && (code == SI_TIMER || (info.si_pid == getpid() && info.si_uid == getuid())) &&
+           (code == SI_USER || info.si_value.sival_int == value);
+}
+struct WaitContext {
+    std::atomic<bool> started{false};
+    int result = 0;
+    siginfo_t info{};
+};
+void* wait_for_usr2(void* arg) {
+    auto* c = static_cast<WaitContext*>(arg);
+    const sigset_t usr2 = set_of({SIGUSR2});
+    const timespec limit{2, 0};
+    c->started.store(true);
+    c->result = sigtimedwait(&usr2, &c->info, &limit);
+    return nullptr;
+}
+template <class Send>
+void one_waits(const char* what, int code, int value, Send&& send) {
+    for (const bool sent_before : {false, true}) {
+        WaitContext c;
+        pthread_t t;
+        if (sent_before) {
+            send();
+            usleep(50000);
+        }
+        pthread_create(&t, nullptr, wait_for_usr2, &c);
+        if (!sent_before) {
+            while (!c.started.load()) usleep(1000);
+            usleep(50000);
+            send();
+        }
+        pthread_join(t, nullptr);
+        if (c.result != SIGUSR2 || !is_from_us(c.info, code, value)) {
+            ++failures;
+            printf("FAIL %s, %s the wait: result %d, code %d, value %d\n", what, sent_before ? "before" : "during", c.result, c.info.si_code,
+                   c.info.si_value.sival_int);
+        }
+        sigset_t pending;
+        CHECK(sigpending(&pending) == 0 && !sigismember(&pending, SIGUSR2));
+    }
+}
+void test_process_signals() {
+    struct sigaction sa {}, old {};
+    sa.sa_sigaction = on_info;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGUSR2, &sa, &old);
+    sigval value{};
+    value.sival_int = 1234;
+    CHECK(sigqueue(getpid(), SIGUSR2, value) == 0 && got.load() == 1 && is_from_us(got_info, SI_QUEUE, 1234));
+    value.sival_int = 5678;
+    CHECK(pthread_sigqueue(pthread_self(), SIGUSR2, value) == 0 && got.load() == 2 && is_from_us(got_info, SI_QUEUE, 5678));
+    CHECK(kill(getpid(), SIGUSR2) == 0 && got.load() == 3 && is_from_us(got_info, SI_USER, 0));
+    CHECK(sigqueue(getpid(), 0, value) == 0 && pthread_sigqueue(pthread_self(), 0, value) == 0 && kill(getpid(), 0) == 0 && got.load() == 3);
+    CHECK(sigqueue(getpid(), 65, value) == -1 && errno == EINVAL);
+
+    const sigset_t usr2 = set_of({SIGUSR2});
+    pthread_sigmask(SIG_BLOCK, &usr2, nullptr);
+    one_waits("kill", SI_USER, 0, [] { CHECK(kill(getpid(), SIGUSR2) == 0); });
+    one_waits("sigqueue", SI_QUEUE, 5678, [&] { CHECK(sigqueue(getpid(), SIGUSR2, value) == 0); });
+    timer_t timer;
+    sigevent event{};
+    event.sigev_notify = SIGEV_SIGNAL;
+    event.sigev_signo = SIGUSR2;
+    event.sigev_value.sival_int = 91;
+    CHECK(timer_create(CLOCK_MONOTONIC, &event, &timer) == 0);
+    one_waits("a timer", SI_TIMER, 91, [&] {
+        const itimerspec soon{{0, 0}, {0, 1000000}};
+        CHECK(timer_settime(timer, 0, &soon, nullptr) == 0);
+    });
+    timer_delete(timer);
+    // Nobody waits: the first thread keeps it until it unblocks it.
+    CHECK(kill(getpid(), SIGUSR2) == 0 && got.load() == 3);
+    pthread_sigmask(SIG_UNBLOCK, &usr2, nullptr);
+    CHECK(got.load() == 4);
+    sigaction(SIGUSR2, &old, nullptr);
+}
+
 // The way collectors of garbage stop the world (Boehm's, which Unity's IL2CPP
 // has): a signal whose handler reports and then waits in sigsuspend for a second
 // signal, everything else blocked. A thread that returns from sigsuspend before
@@ -601,6 +687,7 @@ extern "C" __attribute__((visibility("default"))) int axrb_syscall_gate_test(int
     test_signals();
     test_unblocking_calls();
     test_sigwait();
+    test_process_signals();
     test_stop_the_world();
     printf("syscall gate test: %d failure(s), %ld syscall() calls\n", failures, calls.load());
     fflush(stdout);
