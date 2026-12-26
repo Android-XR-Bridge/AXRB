@@ -466,54 +466,6 @@ char* dirname_(const char* path) {
     return buffer;
 }
 
-bool match(const char* pattern, const char* s, int flags) {
-    constexpr int FNM_NOESCAPE = 2, FNM_PATHNAME = 1, FNM_PERIOD = 4, FNM_CASEFOLD = 16;
-    const bool fold = flags & FNM_CASEFOLD;
-    auto eq = [&](char a, char b) { return fold ? std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b)) : a == b; };
-    (void)FNM_PERIOD;
-    for (; *pattern; ++pattern, ++s) {
-        switch (*pattern) {
-            case '?':
-                if (!*s || ((flags & FNM_PATHNAME) && *s == '/')) return false;
-                break;
-            case '*': {
-                while (pattern[1] == '*') ++pattern;
-                if (!pattern[1]) return !(flags & FNM_PATHNAME) || !std::strchr(s, '/');
-                for (; *s; ++s) {
-                    if (match(pattern + 1, s, flags)) return true;
-                    if ((flags & FNM_PATHNAME) && *s == '/') return false;
-                }
-                return match(pattern + 1, s, flags);
-            }
-            case '[': {
-                if (!*s) return false;
-                const char* p = pattern + 1;
-                bool negate = *p == '!' || *p == '^';
-                if (negate) ++p;
-                bool found = false;
-                for (bool first = true; *p && (first || *p != ']'); first = false, ++p) {
-                    if (p[1] == '-' && p[2] && p[2] != ']') {
-                        if (*s >= p[0] && *s <= p[2]) found = true;
-                        p += 2;
-                    } else if (eq(*p, *s)) {
-                        found = true;
-                    }
-                }
-                if (!*p || found == negate) return false;
-                pattern = p;
-                break;
-            }
-            case '\\':
-                if (!(flags & FNM_NOESCAPE) && pattern[1]) ++pattern;
-                [[fallthrough]];
-            default:
-                if (!eq(*pattern, *s)) return false;
-        }
-    }
-    return !*s;
-}
-int fnmatch_(const char* pattern, const char* s, int flags) { return match(pattern, s, flags) ? 0 : 1; }
-
 // --- random ------------------------------------------------------------------
 
 uint64_t g_rand48 = 0x1234abcd330eull;
@@ -722,7 +674,6 @@ void register_libc_string(HostLibrary& lib) {
     lib.fn<&basename_>("basename");
     lib.fn<&basename_>("__gnu_basename");
     lib.fn<&dirname_>("dirname");
-    lib.fn<&fnmatch_>("fnmatch");
     lib.fn<&rand_>("rand");
     lib.fn<&srand_>("srand");
     lib.fn<&random_>("random");

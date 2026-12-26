@@ -64,7 +64,7 @@ axrb_guest(lib64/libaxrb_libc.so KIND lib SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/l
 # The objects' other needs resolve to the runtime's libraries.
 set(_bionic_libc
     __set_errno _def_time _rand48 arpa_inet base64 bionic_time_conversions c16rtomb c32rtomb
-    fpclassify ftok fts ftw get_device_api_level getdomainname getloadavg getopt_long getpgrp gets
+    fnmatch fpclassify ftok fts ftw get_device_api_level getdomainname getloadavg getopt_long getpgrp gets
     getsubopt glob hcreate hcreate_r hdestroy_r hsearch_r htonl htons iconv inet_lnaof inet_makeaddr
     inet_netof inotify_init insque langinfo lcong48 lfs64_support lsearch mbrtoc16 mbrtoc32 mkfifo
     mktemp mntent netdb netinet_ether netinet_in nl_types ns_name ns_netint ns_parse ns_print
