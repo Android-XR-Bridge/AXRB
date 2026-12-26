@@ -127,6 +127,9 @@ public class MainActivity extends Activity {
             test("broadcasts", this::broadcasts);
             test("managers", this::managers);
             test("parcel_values", () -> ParcelValues.run(this));
+            test("configurations", Configurations::values);
+            test("locale_lists", Configurations::locales);
+            test("configuration_update", () -> Configurations.update(this));
             test("package", this::packages);
             test("web", this::web);
             test("plugin", this::plugin);
