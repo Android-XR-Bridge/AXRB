@@ -68,6 +68,11 @@ program, and in the Android SDK's emulator (`emulator\lib64\gles_angle`). It
 does not ship them. Without them apps get no EGL display; Vulkan and Android's
 own drawing work.
 
+ANGLE before 2.1.25992 does not survive textures on two threads whose contexts
+share nothing, such as two `GLSurfaceView`s. The SDK's emulator still has such a
+version. With it, the runtime lets all contexts of an app take turns, as those
+that share objects do anyway. `AXRB_DIRECT_GLES_TAKE_TURNS=0` turns this off.
+
 ## How it is divided
 
 ```

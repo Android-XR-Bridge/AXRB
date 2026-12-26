@@ -11,6 +11,7 @@
            services, broadcasts
   buffers  native only: AHardwareBuffers, of video as well, in Vulkan
   glbuffers  native only: AHardwareBuffers and an ImageReader with OpenGL ES
+  glthreads  native only: OpenGL ES on four threads whose contexts share nothing
   x86      a copy of views with x86_64 code only, which must be refused
 
 usage: build_apps.py --out DIR [--only NAME]...
@@ -45,6 +46,7 @@ APPS = {
                 "shaders": ["buffers/sample.comp"], "flags": ["-lvulkan", "-lmediandk", "-lnativewindow"]},
     "glbuffers": {"dir": "buffers", "native": {"arm64-v8a": ["buffers/gles.cpp"]}, "define": "GLBUFFERS",
                   "flags": ["-lEGL", "-lGLESv3", "-lmediandk", "-lnativewindow"]},
+    "glthreads": {"dir": "buffers", "native": {"arm64-v8a": ["buffers/threads.cpp"]}, "define": "GLTHREADS", "flags": ["-lEGL", "-lGLESv3"]},
     "x86": {"dir": "views", "native": {"x86_64": ["views/native.cpp"]}, "lib": "viewstest", "flags": ["-ljnigraphics", "-landroid", "-llog"]},
 }
 
