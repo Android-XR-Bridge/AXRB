@@ -117,7 +117,8 @@ async function checkSetup() {
   const [{ UninstallString }] = await installed();
   await setup(/^"([^"]+)"/.exec(UninstallString)[1], ['/S']);
   await until('the end of the program folder', () => !existsSync(program), 120);
-  assert.deepEqual(await listed(), []);
+  // The uninstaller takes its entry off the list after that.
+  await until('the end of the entry under installed apps', async () => !(await listed()).length, 30);
   for (const file of [path.join(containers, app), path.join(process.env.APPDATA, 'AXRB-Emulatorless')]) assert.ok(existsSync(file), file);
 }
 
