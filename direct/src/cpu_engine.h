@@ -1,4 +1,5 @@
 #pragma once
+#include "jit_recycle.h"
 #include "kernel.h"
 #include "../digitalis/digitalis.h"
 #include <dynarmic/interface/A64/a64.h>
@@ -24,6 +25,9 @@ public:
             default: return PrecompileResult::Full;
         }
     }
+    // Whether another thread can go on with the code it holds, and that thread's start (jit_recycle.h).
+    bool Recyclable() const { return dynarmic_ && !dynarmic_->IsExecuting(); }
+    void Recycle() { recycle_jit(*dynarmic_); }
     size_t CodeCacheUsed() const { return dynarmic_ ? dynarmic_->CodeCacheUsed() : digitalis::code_bytes(digitalis_); }
     // Dynarmic: the block containing host code (profilers; the thread is stopped).
     bool HostCodeBlock(const void* code, uint64_t& guest_pc, uint64_t& start, uint32_t& bytes) const {

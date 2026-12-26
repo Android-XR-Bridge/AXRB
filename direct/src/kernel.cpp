@@ -100,8 +100,12 @@ int64_t sys_memory(GuestThread&, uint64_t nr, const uint64_t* a, bool& handled) 
         }
         case 216: {  // mremap
             bool exec = space.any_exec(a[0], a[1]);
+            // Code it is moved over is gone as well. (Only where a new thread
+            // may have a translator that knows it: the others start with none.)
+            bool over = keeps_translators() && (a[3] & MREMAP_FIXED_) && space.any_exec(a[4], page_up(a[2]));
             int64_t r = space.mremap(a[0], a[1], a[2], static_cast<uint32_t>(a[3]), a[4]);
             if (exec && r >= 0) invalidate_code(a[0], page_up(a[1]));
+            if (over && r >= 0) invalidate_code(a[4], page_up(a[2]));
             return r;
         }
         case 233:  // madvise

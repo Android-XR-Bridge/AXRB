@@ -491,6 +491,35 @@ sections below.
   once on addresses without any, where every one of them goes through these
   routines, and compares the results (`axrb-jit-fallbacks-test PROGRAMS SEED`
   for more of them); `jit-decoder` compares the two tables entry by entry.
+- A thread that ends leaves its translator, with the code it translated, to a
+  new one (`new_guest_thread`, `end_guest_thread`, `cpu.cpp`): an app that
+  makes a thread per task translates the task once and not in every thread.
+  - Translated code holds the addresses of its translator and of its thread, so
+    the new `GuestThread` is made where the old one was. It is a new object;
+    of the translator, `recycle_jit` (`jit_recycle.h`) clears everything but
+    the code.
+  - While no thread has it, a translator hears of changed code like that of a
+    thread that sleeps (`invalidate_code`), and acts on it before it runs
+    again. More than 64 changed ranges become one around all of them. It also
+    hears of memory that `mremap` puts over code, and it forgets everything
+    when an app flushes the cache at an address where no code can run: that is
+    how a JIT engine with a second, writable view of its code does it.
+  - Not kept: the translator of a thread that met a fault or an address with no
+    code, that ran a signal handler, or that translated more than 2 MiB of
+    code; and any other than Dynarmic's.
+  - A new thread gets the last one kept from a thread with the same start
+    function, or else the oldest. Up to 8 are kept;
+    `AXRB_DIRECT_KEEP_TRANSLATORS=<n>` sets another number, 0 turns it off. One
+    holds 0.3 to 1.2 MB of memory after a small task, and 22 MB of commit charge.
+  - Code that changes without any of this (no cache flush, `munmap`,
+    `mprotect`, `mmap` or `mremap`) is not noticed, as in any thread that ran
+    it before. A new thread used to see it.
+  - `AXRB_DIRECT_TRACE=threads` logs which translators are kept and taken over.
+
+  Tests in the build: `jit-recycle` (`jitfuzz recycle`, "Other tools" below)
+  and `thread-reuse` (`direct/tests/hle/thread_reuse_test.cpp`): threads that
+  come and go while code changes in every way, that leave registers, signals
+  and reservations behind, and that end in a handler or after a fault.
 - Condition flags that every path behind a block sets again before reading them
   are not stored (`omit_dead_flags`, `frontend/A64/nzcv_liveness.cpp`): a
   compare and branch is a compare and a branch. The code behind the block is
@@ -1422,6 +1451,10 @@ result too, and a single round is reported as not confirmed.
   - `BR`, `BLR`, `RET` and a `RET` inside a call, each to ~0: each must end in
     the exception for no code with the pc at ~0, and the translator must run
     ordinary code afterwards.
+- `jitfuzz.exe recycle [THREADS] [SEED]`: random threads of random programs,
+  each run by a new translator and by one that earlier threads used, while the
+  programs are replaced between and during the threads. Registers, flags,
+  vectors and memory must be the same behind every program.
 - `jitfuzz.exe flags-code`: blocks that leave their flags out. The code behind
   them changes so that the flags matter, and back, and is invalidated in three
   ways; and 8000 blocks with a common exit must not take longer each to

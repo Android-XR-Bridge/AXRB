@@ -70,10 +70,21 @@
 //                                 branches, calls and returns to ~0; each with
 //                                 and without cycle counting. FUZZ_STATS=1
 //                                 prints how often the cache was emptied
+//
+// Translators that go from one guest thread to the next (direct/src/jit_recycle.h):
+//
+//   jitfuzz recycle [THREADS] [SEED]
+//                                 random threads of random programs, each run
+//                                 by a new translator and by one that other
+//                                 threads used before, while the programs are
+//                                 replaced between and during the threads: the
+//                                 state behind every program must be the same
 
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/A64/config.h>
 #include <dynarmic/interface/exclusive_monitor.h>
+
+#include "../../src/jit_recycle.h"
 
 #include <windows.h>
 #include <intrin.h>
@@ -1070,6 +1081,8 @@ public:
 #ifdef JITFUZZ_HAS_SITE_DISPATCH
     uint64_t cache_clears = 0;  // the code cache filled up and was emptied
     void CodeCacheCleared() override { ++cache_clears; }
+    uint64_t compiled = 0;
+    void BlockCompiled(uint64_t, uint32_t, uint64_t) override { ++compiled; }
 #endif
     uint64_t GetCNTPCT() override { return 0x1234; }
 };
@@ -2477,6 +2490,218 @@ int flags_code_test() {
     std::printf("flags-code: %s\n", failures ? "FAILED" : "passed");
     return failures ? 1 : 0;
 }
+
+#ifdef JITFUZZ_HAS_FALLBACKS_ON_DEMAND
+// A new thread that goes on with an ended thread's translator, against the same
+// thread with a translator of its own. What the runtime does around the
+// translator (GuestCpu in cpu.cpp: ranges queued with a halt, applied when Run
+// returned with it) is done here as well.
+constexpr uint64_t kRecycleSlot = 0x1000;  // of a program: what a change drops is counted in pages
+constexpr uint32_t kRecyclePrograms = 14, kRecycleKept = 3;
+
+struct RecycleGuest {
+    Env env;
+    size_t processor;
+    std::unique_ptr<Dynarmic::A64::Jit> jit;
+    std::vector<std::pair<uint64_t, uint64_t>> queued;
+
+    RecycleGuest(Dynarmic::ExclusiveMonitor& monitor, size_t processor) : processor(processor) {
+        Dynarmic::A64::UserConfig config = make_config(env, monitor, processor);
+        config.omit_dead_flags = config.exclusive_loops_as_atomics = config.guest_call_stack = true;
+        config.memory_fallbacks_on_demand = true;
+        config.code_cache_size = 32 << 20;
+        jit = std::make_unique<Dynarmic::A64::Jit>(config);
+        env.jit = jit.get();
+    }
+    void code_changed(uint64_t address, uint64_t size) {
+        queued.push_back({address, size});
+        jit->HaltExecution(Dynarmic::HaltReason::UserDefined4);
+    }
+    void apply() {
+        for (auto& [address, size] : queued) jit->InvalidateCacheRange(address, size);
+        queued.clear();
+    }
+    void run() {
+        for (;;) {
+            const Dynarmic::HaltReason reason = jit->Run();
+            if (Dynarmic::Has(reason, Dynarmic::HaltReason::UserDefined4)) apply();
+            using enum Dynarmic::HaltReason;
+            if (Dynarmic::Has(reason, UserDefined1 | UserDefined2 | UserDefined3)) return;
+        }
+    }
+};
+
+struct RecycleStep {
+    int replaced = -1;            // a program replaced before this one runs
+    std::vector<uint32_t> words;  // by this
+    uint32_t program = 0;
+    bool all_registers = false;  // or only those the programs need, over what is there
+    std::array<uint64_t, 31> x{};
+    std::array<Dynarmic::A64::Vector, 32> v{};
+    std::optional<uint32_t> pstate, fpcr;
+    uint64_t memory_seed = 0;
+};
+
+void recycle_write(uint32_t program, const std::vector<uint32_t>& words) {
+    auto* at = reinterpret_cast<uint32_t*>(kCode + kRecycleSlot * program);
+    std::memset(at, 0, kRecycleSlot);
+    std::memcpy(at, words.data(), words.size() * 4);
+}
+
+uint64_t recycle_hash(RecycleGuest& guest) {
+    Dynarmic::A64::Jit& jit = *guest.jit;
+    const auto x = jit.GetRegisters();
+    const auto v = jit.GetVectors();
+    const uint64_t rest[] = {jit.GetSP(), jit.GetPC(), jit.GetPstate(), jit.GetFpcr(), jit.GetFpsr(), guest.env.exception, guest.env.device};
+    return fnv(fnv(fnv(0xcbf29ce484222325ull, x.data(), sizeof x), v.data(), sizeof v), rest, sizeof rest);
+}
+
+int recycle_test(uint32_t threads, uint64_t seed) {
+    Rng rng{seed * 0x9e3779b97f4a7c15ull + 0x1234567};
+    Dynarmic::ExclusiveMonitor monitor(kRecycleKept + 1);
+    uint32_t replaced = 0;
+    // The first four are about what a thread can leave behind: an exclusive
+    // load without its store, a store without its load, a call that did not
+    // return, and a return to behind that call.
+    const auto make_program = [&](uint32_t program) -> std::vector<uint32_t> {
+        const uint32_t version = 0xd2800000u | ((++replaced & 0xffff) << 5);  // movz x0, #version
+        constexpr uint32_t kSvc = 0xd4000001u;
+        switch (program) {
+            case 0: return {version, 0xc85ffc00u | (kBaseReg << 5) | 1, kSvc};             // ldaxr x1, [base]
+            case 1: return {version, 0xc802fc00u | (kBaseReg << 5) | 3, kSvc};             // stlxr w2, x3, [base]
+            case 2: return {0x94000003u, version, kSvc, kSvc};                             // bl +12
+            case 3: return {0xd65f03c0u};                                                  // ret
+            default: break;
+        }
+        Rng own{rng.next() | 1};
+        Generator generator{own, 20 + own.below(60), 0x7f, {}};
+        generator.generate();
+        return generator.code;
+    };
+    std::vector<std::vector<uint32_t>> programs;
+    for (uint32_t i = 0; i < kRecyclePrograms; ++i) {
+        programs.push_back(make_program(i));
+        if (programs.back().size() * 4 > kRecycleSlot) return std::fprintf(stderr, "a program is too long\n"), 3;
+        recycle_write(i, programs.back());
+    }
+    std::vector<std::unique_ptr<RecycleGuest>> kept;
+    for (uint32_t i = 0; i < kRecycleKept; ++i) kept.push_back(std::make_unique<RecycleGuest>(monitor, i));
+
+    uint64_t new_compiled = 0, kept_compiled = 0, steps_run = 0, compared = 0, given_up = 0;
+    int failures = 0;
+    auto* arena = reinterpret_cast<uint64_t*>(kArena);
+    // The state behind every step; nothing after one that faulted, which only
+    // asks the translator to stop at some point.
+    const auto run_thread = [&](RecycleGuest& guest, const std::vector<RecycleStep>& steps, bool is_kept, std::vector<uint64_t>& hashes) {
+        for (const RecycleStep& step : steps) {
+            if (step.replaced >= 0) {
+                const auto program = static_cast<uint32_t>(step.replaced);
+                recycle_write(program, step.words);
+                if (is_kept) for (auto& other : kept) other->code_changed(kCode + kRecycleSlot * program, kRecycleSlot);
+                else guest.code_changed(kCode + kRecycleSlot * program, kRecycleSlot);
+            }
+            Rng memory{step.memory_seed | 1};
+            for (uint64_t i = 0; i < kArenaSize / 8; ++i) arena[i] = memory.next();
+            Dynarmic::A64::Jit& jit = *guest.jit;
+            if (step.all_registers) {
+                jit.SetRegisters(step.x);
+                jit.SetVectors(step.v);
+            }
+            for (const uint32_t r : {kIndexReg, kDriftReg, kBaseReg, kDeviceReg}) jit.SetRegister(r, step.x[r]);
+            if (step.program == 3) jit.SetRegister(30, kCode + kRecycleSlot * 2 + 4);
+            if (step.pstate) jit.SetPstate(*step.pstate);
+            if (step.fpcr) jit.SetFpcr(*step.fpcr);
+            jit.SetSP(kArena + 0x18000);
+            jit.SetPC(kCode + kRecycleSlot * step.program);
+            guest.env.exception = 0;
+            guest.run();
+            if (guest.env.faulted) return;
+            hashes.push_back(fnv(recycle_hash(guest), arena, kArenaSize));
+        }
+    };
+    for (uint32_t thread = 0; thread < threads && failures < 10; ++thread) {
+        // Programs replaced while no thread has the translators. Some hear of
+        // it by a queued range, some had taken the range over already and
+        // never ran again.
+        for (uint32_t changes = rng.chance(50) ? 0 : 1 + rng.below(2); changes; --changes) {
+            const uint32_t program = rng.below(kRecyclePrograms);
+            programs[program] = make_program(program);
+            recycle_write(program, programs[program]);
+            for (auto& guest : kept) {
+                guest->code_changed(kCode + kRecycleSlot * program, kRecycleSlot);
+                if (rng.chance(40)) guest->apply();
+            }
+        }
+        std::vector<RecycleStep> steps(1 + rng.below(8));
+        for (RecycleStep& step : steps) {
+            if (rng.chance(6)) {
+                step.replaced = static_cast<int>(rng.below(kRecyclePrograms));
+                step.words = make_program(static_cast<uint32_t>(step.replaced));
+            }
+            step.program = rng.chance(40) ? rng.below(4) : rng.below(kRecyclePrograms);
+            step.all_registers = rng.chance(50);
+            for (auto& r : step.x) r = interesting(rng);
+            for (auto& r : step.v) r = {interesting_double(rng), interesting(rng)};
+            step.x[kIndexReg] = rng.below(64);
+            step.x[kDriftReg] = kArena + 0x8000;
+            step.x[kBaseReg] = kArena + 0x10000;
+            step.x[kDeviceReg] = kDevice + 0x8000;
+            if (rng.chance(40)) step.pstate = rng.below(16) << 28;
+            if (rng.chance(30)) step.fpcr = rng.chance(50) ? 0 : 0x03c00000;  // blocks are made per FPCR
+            step.memory_seed = rng.next();
+        }
+
+        RecycleGuest own(monitor, kRecycleKept);
+        const uint32_t which = rng.below(kRecycleKept);
+        RecycleGuest& guest = *kept[which];
+        monitor.ClearProcessor(own.processor);
+        monitor.ClearProcessor(guest.processor);
+        axrb::recycle_jit(*guest.jit);
+        if (!guest.queued.empty()) guest.jit->HaltExecution(Dynarmic::HaltReason::UserDefined4);
+        guest.env.device = 0;
+        const auto differs = [&](const char* where, size_t step) {
+            std::printf("FAIL thread %u (seed %llu), translator %u, step %zu, program %u: %s\n", thread, static_cast<unsigned long long>(seed), which,
+                        step, step < steps.size() ? steps[step].program : 0, where);
+            ++failures;
+        };
+        if (recycle_hash(own) != recycle_hash(guest)) differs("not the state of a new translator", 0);
+
+        std::vector<uint64_t> expected, got;
+        const uint64_t compiled_before = guest.env.compiled;
+        run_thread(own, steps, false, expected);
+        for (uint32_t i = 0; i < kRecyclePrograms; ++i) recycle_write(i, programs[i]);
+        run_thread(guest, steps, true, got);
+        for (const RecycleStep& step : steps)
+            if (step.replaced >= 0) programs[static_cast<size_t>(step.replaced)] = step.words;
+        for (uint32_t i = 0; i < kRecyclePrograms; ++i) recycle_write(i, programs[i]);  // (a fault left some out)
+        new_compiled += own.env.compiled;
+        kept_compiled += guest.env.compiled - compiled_before;
+        steps_run += steps.size();
+        compared += got.size();
+        if (expected.size() != got.size()) differs("a fault in one of them only", std::min(expected.size(), got.size()));
+        for (size_t i = 0; i < std::min(expected.size(), got.size()); ++i) {
+            if (expected[i] == got[i]) continue;
+            differs("another state", i);
+            break;
+        }
+        if (guest.env.faulted || guest.env.exception) {  // the runtime keeps no such translator
+            kept[which] = std::make_unique<RecycleGuest>(monitor, which);
+            ++given_up;
+        } else if (rng.chance(30)) {
+            guest.jit->HaltExecution(rng.chance(50) ? Dynarmic::HaltReason::UserDefined1 : Dynarmic::HaltReason::UserDefined2);
+        }
+    }
+    std::printf("recycle: %u threads, %llu of %llu programs compared, blocks translated by new translators %llu, by kept ones %llu, %llu given up\n",
+                threads, static_cast<unsigned long long>(compared), static_cast<unsigned long long>(steps_run),
+                static_cast<unsigned long long>(new_compiled), static_cast<unsigned long long>(kept_compiled), static_cast<unsigned long long>(given_up));
+    if (kept_compiled * 5 > new_compiled * 4) {
+        std::printf("FAIL the kept translators hardly had any use of what they had translated\n");
+        ++failures;
+    }
+    std::printf(failures ? "RECYCLE_FAIL\n" : "RECYCLE_PASS\n");
+    return failures ? 1 : 0;
+}
+#endif
 }  // namespace
 #endif
 
@@ -2484,7 +2709,8 @@ int main(int argc, char** argv) {
     const bool flags_command = argc >= 2 && std::strcmp(argv[1], "flags-code") == 0;
     const bool exclusive_command = argc >= 2 && std::strncmp(argv[1], "exclusive", 9) == 0;
     const bool indirect_command = argc >= 2 && std::strncmp(argv[1], "indirect", 8) == 0;
-    if (argc >= 2 && (flags_command || exclusive_command || indirect_command || std::strcmp(argv[1], "lse-stress") == 0)) {
+    const bool recycle_command = argc >= 2 && std::strcmp(argv[1], "recycle") == 0;
+    if (argc >= 2 && (flags_command || exclusive_command || indirect_command || recycle_command || std::strcmp(argv[1], "lse-stress") == 0)) {
         if (!VirtualAlloc(reinterpret_cast<void*>(kArena), kArenaSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) ||
             !VirtualAlloc(reinterpret_cast<void*>(kCode), kCodeSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) {
             std::fprintf(stderr, "cannot map the test arenas\n");
@@ -2511,6 +2737,14 @@ int main(int argc, char** argv) {
             return 2;
 #else
             std::printf("indirect: this Dynarmic has no UserConfig::indirect_branch_site_cache\n");
+            return 0;
+#endif
+        }
+        if (recycle_command) {
+#if defined(JITFUZZ_HAS_DEAD_FLAGS) && defined(JITFUZZ_HAS_FALLBACKS_ON_DEMAND) && defined(JITFUZZ_HAS_SITE_DISPATCH)
+            return recycle_test(argc > 2 ? static_cast<uint32_t>(std::strtoul(argv[2], nullptr, 0)) : 2000, argc > 3 ? std::strtoull(argv[3], nullptr, 0) : 1);
+#else
+            std::printf("recycle: this Dynarmic is not AXRB's\n");
             return 0;
 #endif
         }
