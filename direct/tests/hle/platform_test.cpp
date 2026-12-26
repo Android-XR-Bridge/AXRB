@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
@@ -537,6 +538,149 @@ struct Watched {
     }
 };
 
+// Local connects (use_linux_loopback): refused where nobody listens, whatever
+// the address, and patient with a listener whose queue is full.
+struct Client {
+    Watched watched;
+    explicit Client(int family) {
+        CHECK(os::socket_open(family, SOCK_STREAM, 0, watched.socket) == 0);
+        const int both = 0;
+        if (family == AF_INET6) setsockopt(watched.socket, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&both), sizeof both);
+        watched.start();
+    }
+    // 0 or Linux's errno, negative; 1: still connecting.
+    int64_t connect(const sockaddr_storage& to) {
+        const int64_t e = watched.watch->connect(reinterpret_cast<const sockaddr*>(&to),
+                                                 to.ss_family == AF_INET6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in));
+        return e == -115 ? state() : e;  // EINPROGRESS
+    }
+    int64_t state() {
+        int error = watched.connect_error.load();
+        if (!error && watched.watch->connecting()) return 1;
+        os::AddressLength size = sizeof error;
+        const os::SocketState now = os::socket_state(watched.socket);
+        if (!error && now.failed) getsockopt(watched.socket, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &size);
+        if (error) return os::socket_errno(error);
+        return now.writable && !now.failed ? 0 : 1;
+    }
+    int64_t outcome(int ms) {
+        int64_t e = state();
+        for (const int64_t start = now_ns(); e == 1 && now_ns() - start < ms * kMs; e = state()) os::sleep_ms(1);
+        return e;
+    }
+};
+
+sockaddr_storage local_address(const char* ip, uint16_t port) {
+    sockaddr_storage to{};
+    const bool v6 = std::strchr(ip, ':') != nullptr;
+    os::set_address_family(to, v6 ? AF_INET6 : AF_INET);
+    CHECK(inet_pton(v6 ? AF_INET6 : AF_INET, ip,
+                    v6 ? static_cast<void*>(&reinterpret_cast<sockaddr_in6&>(to).sin6_addr) : &reinterpret_cast<sockaddr_in&>(to).sin_addr) == 1);
+    reinterpret_cast<sockaddr_in&>(to).sin_port = htons(port);  // (at the same place in both)
+    return to;
+}
+
+// A listener at `ip`; the address it got goes back into `at`. False without IPv6.
+bool listen_at(const char* ip, int backlog, Watched& listener, sockaddr_storage& at) {
+    at = local_address(ip, 0);
+    os::AddressLength length = at.ss_family == AF_INET6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in);
+    if (os::socket_open(at.ss_family, SOCK_STREAM, 0, listener.socket) != 0) return false;
+    if (bind(listener.socket, reinterpret_cast<sockaddr*>(&at), length) != 0) return false;
+    CHECK(listen(listener.socket, backlog) == 0 && getsockname(listener.socket, reinterpret_cast<sockaddr*>(&at), &length) == 0);
+    listener.start();
+    return true;
+}
+
+// `clients` at once at a listener with a queue of 1; how many it turns away.
+int refused_by_full_queue(const char* ip, int clients) {
+    Watched listener;
+    sockaddr_storage at;
+    if (!listen_at(ip, 1, listener, at)) return 0;
+    std::vector<std::unique_ptr<Client>> all;
+    for (int i = 0; i < clients; ++i) {
+        all.push_back(std::make_unique<Client>(at.ss_family));
+        all.back()->connect(at);
+    }
+    os::sleep_ms(50);
+    std::vector<os::Socket> accepted;
+    int refused = 0, waiting = clients;
+    for (const int64_t start = now_ns(); waiting && now_ns() - start < 12000 * kMs; os::sleep_ms(1)) {
+        os::Socket one = os::kNoSocket;
+        sockaddr_storage from;
+        os::AddressLength length;
+        while (os::socket_accept(listener.socket, one, from, length) == 0) accepted.push_back(one);
+        refused = waiting = 0;
+        for (auto& c : all) {
+            const int64_t state = c->state();
+            refused += state < 0;
+            waiting += state == 1;
+        }
+    }
+    CHECK(waiting == 0);
+    for (const os::Socket s : accepted) os::socket_close(s);
+    return refused;
+}
+
+// Clients that wait at a full queue: some go away while they are being tried
+// again, and the others are refused once the listener has closed.
+void leave_full_queue() {
+    Watched listener;
+    sockaddr_storage at;
+    if (!listen_at("127.0.0.1", 1, listener, at)) return;
+    std::vector<std::unique_ptr<Client>> all;
+    for (int i = 0; i < 60; ++i) {
+        all.push_back(std::make_unique<Client>(at.ss_family));
+        all.back()->connect(at);
+    }
+    os::sleep_ms(20);
+    for (int i = 0; i < 50; ++i) {
+        all.erase(all.begin() + i % static_cast<int>(all.size()));
+        os::sleep_ms(1);
+    }
+    std::erase_if(all, [](auto& c) { return c->state() != 1; });  // those in the queue
+    CHECK(!all.empty());
+    listener.close();
+    for (auto& c : all) CHECK(c->outcome(8000) == -111);  // ECONNREFUSED
+}
+
+void test_loopback() {
+#ifdef _WIN32
+    CHECK(refused_by_full_queue("127.0.0.1", 8) > 0);  // as long as the switch is off
+#endif
+    os::use_linux_loopback();
+    std::vector<const char*> addresses{"127.0.0.1", "::1", "::ffff:127.0.0.1"};
+#ifndef __APPLE__  // has only 127.0.0.1
+    addresses.push_back("127.8.9.10");
+#endif
+    for (const char* ip : addresses) {
+        // The port was free a moment ago.
+        sockaddr_storage at;
+        {
+            Watched listener;
+            if (!listen_at(std::strchr(ip, '.') ? "127.0.0.1" : ip, 1, listener, at)) continue;
+        }
+        const sockaddr_storage to = local_address(ip, ntohs(reinterpret_cast<sockaddr_in&>(at).sin_port));
+        Client client(to.ss_family);
+        int64_t e = client.connect(to);
+        if (e == 1) e = client.outcome(5000);
+        CHECK(e == -111);  // ECONNREFUSED
+    }
+    CHECK(refused_by_full_queue("127.0.0.1", 8) == 0);
+    CHECK(refused_by_full_queue("::1", 8) == 0);
+    leave_full_queue();
+    // A listener for every address, and for both families.
+    for (const char* any : {"0.0.0.0", "::"}) {
+        Watched listener;
+        sockaddr_storage at;
+        if (!listen_at(any, 4, listener, at)) continue;
+        const sockaddr_storage to = local_address(any[0] == ':' ? "::1" : "127.0.0.1", ntohs(reinterpret_cast<sockaddr_in&>(at).sin_port));
+        Client client(to.ss_family);
+        int64_t e = client.connect(to);
+        if (e == 1) e = client.outcome(5000);
+        CHECK(e == 0);
+    }
+}
+
 void test_sockets() {
     os::sockets_init();
     sockaddr_storage address{};
@@ -608,6 +752,7 @@ void test_sockets() {
         CHECK(os::socket_receive(a.socket, &small, 1, 0, &from, &from_length, &truncated) == 4 && truncated && !std::memcmp(rest, "data", 4));
         CHECK(from.ss_family == AF_INET);
     }
+    test_loopback();
 }
 
 void test_text_and_process() {

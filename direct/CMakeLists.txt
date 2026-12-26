@@ -222,6 +222,19 @@ target_compile_options(axrb-container-core-test PRIVATE /W3 /utf-8 /EHsc)
 target_link_libraries(axrb-container-core-test PRIVATE axrb-container-core)
 add_test(NAME container-core COMMAND axrb-container-core-test)
 
+# getaddrinfo(3), every combination of hints (tests/hle/address_info_test.cpp).
+set(_address_info_so "${CMAKE_BINARY_DIR}/tests/libaxrb_address_info_test.so")
+add_custom_command(OUTPUT "${_address_info_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -std=c++20 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_address_info_test.so "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/address_info_test.cpp" -o "${_address_info_so}"
+  DEPENDS tests/hle/address_info_test.cpp VERBATIM)
+add_custom_target(axrb-address-info-test ALL DEPENDS "${_address_info_so}")
+add_dependencies(axrb-address-info-test axrb-direct)
+add_test(NAME address-info COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/address-info-data"
+  --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --hle "${_address_info_so}" --hle-entry axrb_address_info_test)
+set_tests_properties(address-info PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "address info test: 0 failure")
+
 add_executable(axrb-direct
   src/main.cpp
   src/axrb-direct.manifest
@@ -283,6 +296,20 @@ add_dependencies(axrb-direct axrb_guest)
 if(AXRB_BUILD_LEGACY_BOOT)
   add_dependencies(axrb-direct arun_boot_dex)
 endif()
+
+# connect(2) to the same PC, generated cases (tests/hle/local_connect_test.cpp).
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
+set(_local_connect_so "${CMAKE_BINARY_DIR}/tests/libaxrb_local_connect_test.so")
+add_custom_command(OUTPUT "${_local_connect_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -std=c++20 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_local_connect_test.so "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/local_connect_test.cpp" -o "${_local_connect_so}"
+  DEPENDS tests/hle/local_connect_test.cpp VERBATIM)
+add_custom_target(axrb-local-connect-test ALL DEPENDS "${_local_connect_so}")
+add_dependencies(axrb-local-connect-test axrb-direct)
+add_test(NAME local-connect COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/local-connect-data"
+  --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --hle "${_local_connect_so}" --hle-entry axrb_local_connect_test)
+set_tests_properties(local-connect PROPERTIES TIMEOUT 300 PASS_REGULAR_EXPRESSION "local connect test: 0 failure")
 
 # syscall(2) from guest code in the HLE runtime, under each translator: which
 # calls stay in translated code and which go to the run loop, futex wakes

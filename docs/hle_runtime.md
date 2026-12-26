@@ -151,6 +151,27 @@ host calls per frame for the same work (North Star's main thread 926 against
 1512 with the new companion), which `compare.py` reports as different work.
 Compare two runtimes with the same companion beside both.
 
+## Connecting to the same PC
+
+Windows takes two seconds to refuse a TCP client where nobody listens, except
+that AXRB asks for a quick answer on 127.0.0.1. `SocketWatch::connect`
+(`platform/sockets_windows.cpp`) asks for it on every loopback address. Windows
+gives the same answer when the listener's queue is full, where Linux lets the
+client wait. The watch then finds the port in the system's list of listeners and
+connects again, after 10 to 320 ms at first and once a second later, for as long
+as Linux does (127 s). The guest sees one connect in progress, which a signal
+interrupts, `SO_SNDTIMEO` limits, and `shutdown()` and `close()` end. A port
+without a listener refuses at the next attempt.
+
+`getaddrinfo("localhost")` returns 127.0.0.1 first, whatever the hints say, also
+without a network. Android's hosts file has only that address for the name;
+Windows puts `::1` first, where an app's server on 127.0.0.1 is not found.
+
+The ART-based mode keeps the plain connect and the plain list, and
+`AXRB_DIRECT_LINUX_LOOPBACK=0` gives both in the HLE runtime.
+`tests/hle/local_connect_test.cpp` compares generated cases with what Linux does;
+it runs there, too.
+
 ## Loader: `dlopen(NULL)`
 
 `dlopen(NULL)` returns the handle of the main program (`hle/dl_api.h`): not
@@ -227,6 +248,14 @@ Groups can be withheld to see what a game does without them:
   extension is missing. A PC runtime that has the extension answers itself;
   otherwise the answer is "no recommendation", which leaves the game's
   resolution as it is.
+
+## Sockets as on Linux
+
+Where Windows' sockets, or the local ones the runtime makes itself, did something
+else than Linux, the correction depends on `linux_sockets` (`src/linux_sockets.h`).
+The HLE runtime sets it, the ART-based mode keeps what it has always done, and
+`AXRB_DIRECT_LINUX_SOCKETS=0` gives the same in the HLE runtime, to compare. The
+tests also run on Linux itself, where they have to pass, too.
 
 ## Meta's libraries without OVRPort
 

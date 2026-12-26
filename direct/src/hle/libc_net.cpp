@@ -5,7 +5,11 @@
 
 #include "libc.h"
 
+#include "../linux_sockets.h"
 #include "../log.h"
+#include "../platform/text.h"
+
+#include <algorithm>
 
 #ifndef _WIN32
 #include <arpa/inet.h>
@@ -69,28 +73,89 @@ uint64_t guest_sockaddr(const sockaddr* sa, size_t len) {
     return reinterpret_cast<uint64_t>(copy);
 }
 
+// Android's numbers for the flags, which are Windows' as well, and the host's.
+int host_flags(int guest) {
+    static constexpr int kFlags[][2] = {{0x1, AI_PASSIVE}, {0x2, AI_CANONNAME}, {0x4, AI_NUMERICHOST}, {0x8, AI_NUMERICSERV},
+                                        {0x100, AI_ALL}, {0x400, AI_ADDRCONFIG}, {0x800, AI_V4MAPPED}};
+    int host = 0;
+    for (const auto& [android, here] : kFlags)
+        if (guest & android) host |= here;
+    return host;
+}
+
+bool is_number(const char* node) {
+    uint8_t address[16];
+    return node && (inet_pton(AF_INET, node, address) == 1 || inet_pton(AF_INET6, node, address) == 1);
+}
+
+struct Entry {
+    const addrinfo* from;
+    int type, protocol;
+};
+
+// Android gives an entry for each kind of socket an address can be used with,
+// datagrams first, unless the hints say which, and always with the protocol
+// (bionic's explore[] and android_getaddrinfofornetcontext()). Windows leaves
+// open what the hints do; Linux has another order and adds raw sockets. The
+// order of the addresses stays, so the first one is the same.
+std::vector<Entry> as_on_android(const std::vector<addrinfo*>& found, const char* node, int type, int protocol) {
+    std::vector<Entry> kinds, entries;
+    for (const Entry& kind : {Entry{nullptr, SOCK_DGRAM, IPPROTO_UDP}, Entry{nullptr, SOCK_STREAM, IPPROTO_TCP}}) {
+        // A service may exist for one of them only: then the host says so.
+        const auto has = [&](const addrinfo* a) { return !a->ai_socktype || a->ai_socktype == kind.type; };
+        if (linux_sockets && (!type || type == kind.type) && (!protocol || protocol == kind.protocol) && std::any_of(found.begin(), found.end(), has))
+            kinds.push_back(kind);
+    }
+    if (kinds.empty()) {
+        for (const addrinfo* a : found) entries.push_back({a, a->ai_socktype, a->ai_protocol});
+        return entries;
+    }
+    std::vector<const addrinfo*> addresses;
+    for (const addrinfo* a : found)
+        if (a->ai_socktype == found.front()->ai_socktype) addresses.push_back(a);  // (Linux has each once per kind)
+    // Without a name, one address after the other; for a name, one kind after the other.
+    const size_t count = addresses.size() * kinds.size();
+    for (size_t i = 0; i < count; ++i) {
+        const Entry& kind = node ? kinds[i / addresses.size()] : kinds[i % kinds.size()];
+        entries.push_back({node ? addresses[i % addresses.size()] : addresses[i / kinds.size()], kind.type, kind.protocol});
+    }
+    return entries;
+}
+
 int getaddrinfo_(const char* node, const char* service, const GuestAddrinfo* hints, uint64_t* result) {
     addrinfo host_hints{}, *list = nullptr;
     if (hints) {
-        host_hints.ai_flags = hints->flags & (AI_PASSIVE | AI_CANONNAME | AI_NUMERICHOST | AI_NUMERICSERV | AI_ADDRCONFIG | AI_V4MAPPED | AI_ALL);
+        host_hints.ai_flags = host_flags(hints->flags);
         host_hints.ai_family = host_family(hints->family);
         host_hints.ai_socktype = hints->socktype;
         host_hints.ai_protocol = hints->protocol;
     }
+    // Android's hosts file gives "localhost" 127.0.0.1 alone, and servers on it
+    // listen there; Windows puts ::1 first. (It stays, as the second choice.)
+    // The file does not depend on the network, where Windows leaves out what
+    // AI_ADDRCONFIG finds no address for, and the canonical name is its own.
+    const bool localhost = os::g_linux_loopback && node && compare_no_case(node, "localhost") == 0;
+    const bool names = localhost && (host_hints.ai_flags & AI_CANONNAME);
+    if (localhost) host_hints.ai_flags &= ~(AI_ADDRCONFIG | AI_CANONNAME);
     const int r = ::getaddrinfo(node, service, hints ? &host_hints : nullptr, &list);
     if (r != 0) return gai_error(r);
     GuestAddrinfo* first = nullptr;
     GuestAddrinfo** tail = &first;
-    for (addrinfo* a = list; a; a = a->ai_next) {
+    std::vector<addrinfo*> found;
+    for (addrinfo* a = list; a; a = a->ai_next) found.push_back(a);
+    if (localhost) std::stable_partition(found.begin(), found.end(), [](const addrinfo* a) { return a->ai_family == AF_INET; });
+    for (const auto& [a, type, protocol] : as_on_android(found, node, host_hints.ai_socktype, host_hints.ai_protocol)) {
         if (a->ai_family != AF_INET && a->ai_family != AF_INET6) continue;
         auto* g = static_cast<GuestAddrinfo*>(gcalloc(1, sizeof(GuestAddrinfo)));
         g->flags = a->ai_flags;
         g->family = guest_family(a->ai_family);
-        g->socktype = a->ai_socktype;
-        g->protocol = a->ai_protocol;
+        g->socktype = type;
+        g->protocol = protocol;
         g->addrlen = static_cast<uint32_t>(a->ai_addrlen);
         g->addr = guest_sockaddr(a->ai_addr, a->ai_addrlen);
-        if (a->ai_canonname) g->canonname = reinterpret_cast<uint64_t>(gstrdup(a->ai_canonname));
+        const char* name = names && a == found.front() ? "localhost" : a->ai_canonname;
+        if (name && linux_sockets && is_number(node)) name = node;  // (Windows adds the port)
+        if (name) g->canonname = reinterpret_cast<uint64_t>(gstrdup(name));
         *tail = g;
         tail = reinterpret_cast<GuestAddrinfo**>(&g->next);
     }
