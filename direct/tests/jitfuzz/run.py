@@ -32,7 +32,10 @@ without --new-env FUZZ_CALLS=1) have a test and a benchmark of their own too:
 
 --store tests UserConfig::block_store instead, AXRB's side against itself: the
 programs as translated, then stored in a file, then taken from the file by
-another process, then taken and compared with a fresh translation. The special
+another process, then taken and compared with a fresh translation, then with one
+bit changed, which has to be found, and at last on a processor without AVX, which
+must not take any. FUZZ_FEATURES=<mask> runs all of it as on an older processor.
+The special
 tests above run with blocks from a file too (FUZZ_STORE, see jitfuzz.cpp), and
     FUZZ_STORE=<file> build/jitfuzz-new/Release/jitfuzz.exe stored-damage [SEED] [TIMES]
 reads damaged copies of a file's blocks.
@@ -50,6 +53,7 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 ORIG = ROOT / "build" / "jitfuzz-orig" / "Release" / "jitfuzz.exe"
 NEW = ROOT / "build" / "jitfuzz-new" / "Release" / "jitfuzz.exe"
+AVX = 1 << 3  # HostFeature::AVX
 
 
 def run(exe, seed, count, env, index=None):
@@ -66,7 +70,11 @@ def store_test(seed, count, env):
         if code or len(expected.splitlines()) != count:
             return f"translated: exit {code} {errors[-300:]}", 0
         taken = 0
-        for name, extra in (("stored", {"FUZZ_STORE_WRITE": "1"}), ("taken", {}), ("checked", {"FUZZ_STORE_CHECK": "1"})):
+        features = int(env.get("FUZZ_FEATURES", "ffffffffffffffff"), 16)
+        for name, extra in (("stored", {"FUZZ_STORE_WRITE": "1"}), ("taken", {}), ("checked", {"FUZZ_STORE_CHECK": "1"}),
+                            ("sampled", {"FUZZ_STORE_SAMPLE": "1"}), ("another processor", {"FUZZ_FEATURES": f"{features ^ AVX:x}"})):
+            if name == "another processor":  # the unsafe optimizations of FUZZ_FASTFP are not as exact on each
+                _, expected, _ = run(NEW, seed, count, {**env, **extra})
             code, out, errors = run(NEW, seed, count, {**store, **extra})
             if code:
                 return f"{name}: exit {code} {out[-300:] if code == 5 else ''} {errors[-300:]}", taken
@@ -74,7 +82,13 @@ def store_test(seed, count, env):
             if different or len(out) != len(expected):
                 return f"{name}: {len(different)} programs differ (first: {different[:8]})", taken
             found = re.search(r"store: (\d+) blocks taken", errors)
+            if name == "another processor":
+                if int(found[1]):
+                    return f"{name}: {found[1]} blocks were taken", taken
+                break
             taken = int(found[1]) if found else 0
+            if name == "sampled" and "translated again" not in errors:
+                return f"{name}: no block was translated again", taken
             if name != "stored" and not taken:
                 return f"{name}: no block was taken from the file", 0
         return None, taken

@@ -37,10 +37,10 @@ index 6f0813ca..a828ed15 100644
              backend/x64/a64_jitstate.cpp
              backend/x64/a64_jitstate.h
 diff --git a/src/dynarmic/backend/arm64/a64_interface.cpp b/src/dynarmic/backend/arm64/a64_interface.cpp
-index 7d771678..fd7a058f 100644
+index 7d771678..c4828ba3 100644
 --- a/src/dynarmic/backend/arm64/a64_interface.cpp
 +++ b/src/dynarmic/backend/arm64/a64_interface.cpp
-@@ -320,4 +320,13 @@ std::vector<std::string> Jit::Disassemble() const {
+@@ -320,4 +320,23 @@ std::vector<std::string> Jit::Disassemble() const {
      return impl->Disassemble();
  }
  
@@ -50,6 +50,16 @@ index 7d771678..fd7a058f 100644
 +
 +const char* Jit::FlawInStoredBlock(std::span<const std::uint8_t>, std::size_t, const std::function<bool(std::uint64_t, bool)>&,
 +                                   const std::function<bool(VAddr, const std::uint32_t*, std::size_t)>&) {
++    return "not supported";
++}
++
++struct StoredBlockCheck::Impl {};
++
++StoredBlockCheck::StoredBlockCheck(const UserConfig&) {}
++
++StoredBlockCheck::~StoredBlockCheck() = default;
++
++const char* StoredBlockCheck::Differs(std::uint64_t, std::span<const std::uint8_t>) {
 +    return "not supported";
 +}
 +
@@ -2928,16 +2938,17 @@ index 450b16d0..5ef129ff 100644
  }
 diff --git a/src/dynarmic/backend/x64/a64_emit_x64_stored.cpp b/src/dynarmic/backend/x64/a64_emit_x64_stored.cpp
 new file mode 100644
-index 00000000..28c5ad13
+index 00000000..5c1dc842
 --- /dev/null
 +++ b/src/dynarmic/backend/x64/a64_emit_x64_stored.cpp
-@@ -0,0 +1,613 @@
+@@ -0,0 +1,638 @@
 +/* This file is part of the dynarmic project.
 + * Copyright (c) 2026 MerryMage
 + * SPDX-License-Identifier: 0BSD
 + */
 +
 +#include <algorithm>
++#include <array>
 +#include <cstring>
 +
 +#include <mcl/assert.hpp>
@@ -3513,32 +3524,56 @@ index 00000000..28c5ad13
 +
 +u64 A64EmitX64::BlockStoreKey(const A64::UserConfig& conf) {
 +    // Everything that decides what code is made (that the program is the same
-+    // is the store's business). An option that is not here would let blocks of
-+    // one setting run with another.
-+    if (conf.very_verbose_debugging_output || A64::EnvironmentChangesTranslation()) {
++    // is the store's business). An option that were not here would let blocks
++    // of one setting run with another. So all are named: a new one does not
++    // compile until it is added, here and below or to those that do not matter.
++    const auto& [callbacks, processor_id, global_monitor, optimizations, unsafe_optimizations, hook_data_cache_operations, hook_isb,
++                 hook_hint_instructions, guest_call_stack, indirect_branch_site_cache, omit_dead_flags, compact_tables, exclusive_loops_as_atomics,
++                 memory_fallbacks_on_demand, block_store, check_stored_blocks, host_features, block_side_exits, block_instruction_limit,
++                 top_byte_ignore, cntfrq_el0, ctr_el0, dczid_el0, tpidrro_el0, tpidr_el0, page_table, page_table_address_space_bits,
++                 page_table_pointer_mask_bits, silently_mirror_page_table, absolute_offset_page_table, detect_misaligned_access_via_page_table,
++                 only_detect_misalignment_via_page_table_on_page_boundary, fastmem_pointer, recompile_on_fastmem_failure,
++                 fastmem_address_space_bits, silently_mirror_fastmem, fastmem_exclusive_access, recompile_on_exclusive_fastmem_failure,
++                 define_unpredictable_behaviour, wall_clock_cntpct, check_halt_on_memory_access, enable_cycle_counting, code_cache_size,
++                 very_verbose_debugging_output]
++        = conf;
++    // These are named in a block (Symbol), or change where code lies and not what it is.
++    (void)callbacks, (void)processor_id, (void)block_store, (void)check_stored_blocks, (void)compact_tables, (void)memory_fallbacks_on_demand, (void)code_cache_size;
++    if (very_verbose_debugging_output || A64::EnvironmentChangesTranslation()) {
 +        return 0;
 +    }
++
 +    u64 hash = 0xCBF29CE484222325;
-+    const auto add = [&](u64 value) {
++    const auto add = [&hash](u64 value) {
 +        for (int i = 0; i < 8; ++i) {
 +            hash = (hash ^ (value >> (i * 8) & 0xFF)) * 0x100000001B3;
 +        }
 +    };
 +    add(format_version);
-+    add(static_cast<u64>(BlockOfCode::DetectHostFeatures()));
-+    add(static_cast<u64>(conf.optimizations));
-+    for (const bool option : {conf.unsafe_optimizations, conf.hook_data_cache_operations, conf.hook_isb, conf.hook_hint_instructions, conf.guest_call_stack,
-+                              conf.indirect_branch_site_cache, conf.omit_dead_flags, conf.exclusive_loops_as_atomics, conf.top_byte_ignore,
-+                              conf.silently_mirror_page_table, conf.absolute_offset_page_table, conf.only_detect_misalignment_via_page_table_on_page_boundary,
-+                              conf.recompile_on_fastmem_failure, conf.silently_mirror_fastmem, conf.fastmem_exclusive_access,
-+                              conf.recompile_on_exclusive_fastmem_failure, conf.define_unpredictable_behaviour, conf.wall_clock_cntpct,
-+                              conf.check_halt_on_memory_access, conf.enable_cycle_counting, conf.global_monitor != nullptr, conf.tpidr_el0 != nullptr,
-+                              conf.tpidrro_el0 != nullptr, conf.page_table != nullptr, conf.fastmem_pointer.has_value()}) {
++    add(static_cast<u64>(BlockOfCode::DetectHostFeatures(host_features)));
++    // The features are all that the emitters ask about the processor; its model
++    // is here for what nobody thought of.
++    for (const u32 leaf : {0u, 1u}) {
++        std::array<u32, 4> data{};
++        Xbyak::util::Cpu::getCpuid(leaf, data.data());
++        add(data[0]);
++        if (leaf == 0) {
++            add(u64{data[1]} << 32 | data[2]);
++            add(data[3]);
++        }
++    }
++    add(static_cast<u64>(optimizations));
++    for (const bool option : {unsafe_optimizations, hook_data_cache_operations, hook_isb, hook_hint_instructions, guest_call_stack,
++                              indirect_branch_site_cache, omit_dead_flags, exclusive_loops_as_atomics, top_byte_ignore, silently_mirror_page_table,
++                              absolute_offset_page_table, only_detect_misalignment_via_page_table_on_page_boundary, recompile_on_fastmem_failure,
++                              silently_mirror_fastmem, fastmem_exclusive_access, recompile_on_exclusive_fastmem_failure, define_unpredictable_behaviour,
++                              wall_clock_cntpct, check_halt_on_memory_access, enable_cycle_counting, global_monitor != nullptr, tpidr_el0 != nullptr,
++                              tpidrro_el0 != nullptr, page_table != nullptr, fastmem_pointer.has_value()}) {
 +        add(option);
 +    }
-+    for (const u64 value : {u64{conf.block_side_exits}, u64{conf.block_instruction_limit}, u64{conf.cntfrq_el0}, u64{conf.ctr_el0}, u64{conf.dczid_el0},
-+                            u64{conf.page_table_address_space_bits}, static_cast<u64>(conf.page_table_pointer_mask_bits),
-+                            u64{conf.detect_misaligned_access_via_page_table}, u64{conf.fastmem_pointer.value_or(0)}, u64{conf.fastmem_address_space_bits}}) {
++    for (const u64 value : {u64{block_side_exits}, u64{block_instruction_limit}, u64{cntfrq_el0}, u64{ctr_el0}, u64{dczid_el0},
++                            u64{page_table_address_space_bits}, static_cast<u64>(page_table_pointer_mask_bits), u64{detect_misaligned_access_via_page_table},
++                            u64{fastmem_pointer.value_or(0)}, u64{fastmem_address_space_bits}}) {
 +        add(value);
 +    }
 +    return hash;
@@ -3546,13 +3581,14 @@ index 00000000..28c5ad13
 +
 +}  // namespace Dynarmic::Backend::X64
 diff --git a/src/dynarmic/backend/x64/a64_interface.cpp b/src/dynarmic/backend/x64/a64_interface.cpp
-index db6af199..1328df51 100644
+index db6af199..0e4fb0c9 100644
 --- a/src/dynarmic/backend/x64/a64_interface.cpp
 +++ b/src/dynarmic/backend/x64/a64_interface.cpp
-@@ -3,10 +3,12 @@
+@@ -3,10 +3,13 @@
   * SPDX-License-Identifier: 0BSD
   */
  
++#include <algorithm>
 +#include <atomic>
  #include <chrono>
  #include <cstring>
@@ -3562,7 +3598,7 @@ index db6af199..1328df51 100644
  
  #include <boost/icl/interval_set.hpp>
  #include <mcl/assert.hpp>
-@@ -18,8 +20,10 @@
+@@ -18,8 +21,10 @@
  #include "dynarmic/backend/x64/block_of_code.h"
  #include "dynarmic/backend/x64/devirtualize.h"
  #include "dynarmic/backend/x64/jitstate_info.h"
@@ -3573,7 +3609,7 @@ index db6af199..1328df51 100644
  #include "dynarmic/frontend/A64/translate/a64_translate.h"
  #include "dynarmic/interface/A64/a64.h"
  #include "dynarmic/ir/basic_block.h"
-@@ -44,12 +48,13 @@ static std::function<void(BlockOfCode&)> GenRCP(const A64::UserConfig& conf) {
+@@ -44,12 +49,13 @@ static std::function<void(BlockOfCode&)> GenRCP(const A64::UserConfig& conf) {
      return [conf](BlockOfCode& code) {
          if (conf.page_table) {
              code.mov(code.r14, mcl::bit_cast<u64>(conf.page_table));
@@ -3589,12 +3625,36 @@ index db6af199..1328df51 100644
              code.mov(code.r13, *conf.fastmem_pointer);
          }
      };
-@@ -66,10 +71,11 @@ struct Jit::Impl final {
+@@ -62,14 +68,35 @@ static Optimization::PolyfillOptions GenPolyfillOptions(const BlockOfCode& code)
+     };
+ }
+ 
++// StoredBlockCheck's: keeps what the translation makes.
++class CheckStore final : public BlockStore {
++public:
++    explicit CheckStore(BlockStore& real)
++            : real(real) {
++        program = real.program;
++        program_size = real.program_size;
++    }
++    std::span<const std::uint8_t> Find(std::uint64_t) override { return {}; }
++    bool CodeIs(VAddr first, const std::uint32_t* words, std::size_t count) override { return real.CodeIs(first, words, count); }
++    bool Wants(std::uint64_t) override { return true; }
++    bool MayStore(VAddr first, std::size_t count) override { return real.MayStore(first, count); }
++    void Add(std::uint64_t, std::span<const std::uint8_t> block, const void*, std::size_t) override { translated.assign(block.begin(), block.end()); }
++    void Refused(const char* reason) override { refused = reason; }
++
++    BlockStore& real;
++    std::vector<u8> translated;
++    const char* refused = nullptr;
++};
++
+ struct Jit::Impl final {
  public:
      Impl(Jit* jit, UserConfig conf)
              : conf(conf)
 -            , block_of_code(GenRunCodeCallbacks(conf.callbacks, &GetCurrentBlockThunk, this, conf), JitStateInfo{jit_state}, conf.code_cache_size, GenRCP(conf))
-+            , block_of_code(GenRunCodeCallbacks(conf.callbacks, &GetCurrentBlockThunk, this, conf), JitStateInfo{jit_state}, conf.code_cache_size, GenRCP(conf), conf.memory_fallbacks_on_demand)
++            , block_of_code(GenRunCodeCallbacks(conf.callbacks, &GetCurrentBlockThunk, this, conf), JitStateInfo{jit_state}, conf.code_cache_size, GenRCP(conf), conf.memory_fallbacks_on_demand, conf.host_features)
              , emitter(block_of_code, conf, jit)
              , polyfill_options(GenPolyfillOptions(block_of_code)) {
          ASSERT(conf.page_table_address_space_bits >= 12 && conf.page_table_address_space_bits <= 64);
@@ -3602,7 +3662,7 @@ index db6af199..1328df51 100644
      }
  
      ~Impl() = default;
-@@ -106,8 +112,9 @@ public:
+@@ -106,8 +133,9 @@ public:
          return lock;
      }
  
@@ -3613,7 +3673,7 @@ index db6af199..1328df51 100644
      }
  
      bool HostCodeBlock(const void* host, u64& guest_pc, const void*& start, size_t& size) const {
-@@ -115,8 +122,7 @@ public:
+@@ -115,8 +143,7 @@ public:
          if (!block)
              return false;
          guest_pc = A64::LocationDescriptor{block->first}.PC();
@@ -3623,7 +3683,7 @@ index db6af199..1328df51 100644
          return true;
      }
  
-@@ -225,6 +231,15 @@ public:
+@@ -225,6 +252,15 @@ public:
          jit_state.reg.at(index) = value;
      }
  
@@ -3639,7 +3699,27 @@ index db6af199..1328df51 100644
      std::array<u64, 31> GetRegisters() const {
          return jit_state.reg;
      }
-@@ -338,18 +353,109 @@ private:
+@@ -296,6 +332,19 @@ public:
+         return Common::DisassembleX64(block_of_code.GetCodeBegin(), size);
+     }
+ 
++    // For a StoredBlockCheck: whether this is what the block is translated to.
++    bool TranslatesTo(CheckStore& store, IR::LocationDescriptor location, std::span<const u8> stored, bool store_all_flags) {
++        if (block_of_code.SpaceRemaining() < 2 * MINIMUM_REMAINING_CODESIZE) {
++            block_of_code.ClearCache();
++            emitter.ClearCache();
++        }
++        block_of_code.EnsureMemoryCommitted(MINIMUM_REMAINING_CODESIZE);
++        store.translated.clear();
++        store.refused = "not translated";
++        Translate(emitter, location, true, store_all_flags);
++        return std::ranges::equal(store.translated, stored);
++    }
++
+ private:
+     static CodePtr GetCurrentBlockThunk(void* thisptr) {
+         Jit::Impl* this_ = static_cast<Jit::Impl*>(thisptr);
+@@ -338,18 +387,95 @@ private:
              PerformRequestedCacheInvalidationLocked();
              conf.callbacks->CodeCacheCleared();
          }
@@ -3683,30 +3763,16 @@ index db6af199..1328df51 100644
 +    // here must be the same when it is read back.
 +    void CheckStored(IR::LocationDescriptor location, const A64EmitX64::BlockDescriptor& placed) {
 +        if (!check) {
-+            check = std::make_unique<Check>(*this);
++            check = std::make_unique<StoredBlockCheck>(conf);
 +        }
-+        if (check->code.SpaceRemaining() < 2 * MINIMUM_REMAINING_CODESIZE) {
-+            check->code.ClearCache();
-+            check->emitter.ClearCache();
-+        }
-+        check->code.EnsureMemoryCommitted(MINIMUM_REMAINING_CODESIZE);
 +        const std::span<const u8> stored = conf.block_store->Find(location.Value());
-+        const auto same = [](std::span<const u8> a, std::span<const u8> b) { return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size()) == 0; };
-+        const auto translated_same = [&](bool store_all_flags) {
-+            check->store.translated.clear();
-+            check->store.refused = "not translated";
-+            Translate(check->emitter, location, true, store_all_flags);
-+            return same(check->store.translated, stored);
-+        };
-+        // A block that stores flags does not depend on whether what follows it
-+        // reads them: it may be from a time when that did.
-+        const bool as_translated = translated_same(false) || (conf.omit_dead_flags && translated_same(true));
-+        if (check->store.translated.empty()) {
-+            conf.block_store->Differs(location.Value(), check->store.refused);
-+        } else if (!as_translated) {
-+            conf.block_store->Differs(location.Value(), "stored");
-+        } else if (!emitter.ReadBack(stored, placed, check->read_back) || !same(check->read_back, stored)) {
-+            conf.block_store->Differs(location.Value(), "placed");
++        const char* what = check->Differs(location.Value(), stored);
++        std::vector<u8> read_back;
++        if (!what && (!emitter.ReadBack(stored, placed, read_back) || !std::ranges::equal(read_back, stored))) {
++            what = "placed";
++        }
++        if (what) {
++            conf.block_store->Differs(location.Value(), what);
 +        }
 +    }
 +
@@ -3752,7 +3818,7 @@ index db6af199..1328df51 100644
          Optimization::PolyfillPass(ir_block, polyfill_options);
          Optimization::A64CallbackConfigPass(ir_block, conf);
          Optimization::NamingPass(ir_block);
-@@ -364,18 +470,39 @@ private:
+@@ -364,18 +490,39 @@ private:
          if (conf.HasOptimization(OptimizationFlag::MiscIROpt)) {
              Optimization::A64MergeInterpretBlocksPass(ir_block, conf.callbacks);
          }
@@ -3799,7 +3865,7 @@ index db6af199..1328df51 100644
      }
  
      void PerformRequestedCacheInvalidation(HaltReason hr) {
-@@ -398,6 +525,7 @@ private:
+@@ -398,6 +545,7 @@ private:
          if (invalidate_entire_cache) {
              block_of_code.ClearCache();
              emitter.ClearCache();
@@ -3807,45 +3873,11 @@ index db6af199..1328df51 100644
          } else {
              emitter.InvalidateCacheRanges(invalid_cache_ranges);
          }
-@@ -405,8 +533,46 @@ private:
+@@ -405,8 +553,12 @@ private:
          invalidate_entire_cache = false;
      }
  
-+    // CheckStored's JIT, whose code never runs, and its store.
-+    struct Check {
-+        struct Store final : BlockStore {
-+            explicit Store(BlockStore& real)
-+                    : real(real) {
-+                program = real.program;
-+                program_size = real.program_size;
-+            }
-+            std::span<const std::uint8_t> Find(std::uint64_t) override { return {}; }
-+            bool CodeIs(VAddr, const std::uint32_t*, std::size_t) override { return false; }
-+            bool Wants(std::uint64_t) override { return true; }
-+            bool MayStore(VAddr first, std::size_t count) override { return real.MayStore(first, count); }
-+            void Add(std::uint64_t, std::span<const std::uint8_t> block, const void*, std::size_t) override { translated.assign(block.begin(), block.end()); }
-+            void Refused(const char* reason) override { refused = reason; }
-+
-+            BlockStore& real;
-+            std::vector<u8> translated;
-+            const char* refused = nullptr;
-+        };
-+        static UserConfig ConfigFor(UserConfig conf, BlockStore& store) {
-+            conf.block_store = &store;
-+            return conf;
-+        }
-+
-+        explicit Check(Impl& impl)
-+                : store(*impl.conf.block_store)
-+                , code(GenRunCodeCallbacks(impl.conf.callbacks, &GetCurrentBlockThunk, &impl, impl.conf), JitStateInfo{impl.jit_state}, 64 * 1024 * 1024, GenRCP(impl.conf), true)
-+                , emitter(code, ConfigFor(impl.conf, store), nullptr) {}
-+
-+        Store store;
-+        BlockOfCode code;
-+        A64EmitX64 emitter;
-+        std::vector<u8> read_back;
-+    };
-+    std::unique_ptr<Check> check;
++    std::unique_ptr<StoredBlockCheck> check;
 +    A64EmitX64::CodeReads code_reads;
 +
      bool is_executing = false;
@@ -3854,10 +3886,56 @@ index db6af199..1328df51 100644
  
      const UserConfig conf;
      A64JitState jit_state;
-@@ -424,6 +590,24 @@ Jit::Jit(UserConfig conf)
+@@ -424,6 +576,70 @@ Jit::Jit(UserConfig conf)
  
  Jit::~Jit() = default;
  
++struct StoredBlockCheck::Impl {
++    explicit Impl(UserConfig conf)
++            : store(*conf.block_store)
++            , all_flags_too(conf.omit_dead_flags)
++            , jit(nullptr, ConfigFor(conf, store)) {}
++
++    static UserConfig ConfigFor(UserConfig conf, BlockStore& store) {
++        conf.block_store = &store;
++        conf.check_stored_blocks = false;
++        conf.code_cache_size = 16 * 1024 * 1024;
++        return conf;
++    }
++
++    CheckStore store;
++    const bool all_flags_too;
++    Jit::Impl jit;
++};
++
++StoredBlockCheck::StoredBlockCheck(const UserConfig& conf)
++        : impl(std::make_unique<Impl>(conf)) {}
++
++StoredBlockCheck::~StoredBlockCheck() = default;
++
++const char* StoredBlockCheck::Differs(std::uint64_t location, std::span<const std::uint8_t> stored) {
++    const auto view = Stored::Parse(stored, impl->store.program_size);
++    if (!view || view->header->location != location) {
++        return "sizes or offsets that are not possible";
++    }
++    const IR::LocationDescriptor descriptor{location};
++    const auto in_memory = [&] {
++        return view->ForEachCode(A64::LocationDescriptor{descriptor}.PC(), [&](u64 first, const u32* words, size_t count) { return impl->store.CodeIs(first, words, count); });
++    };
++    if (!in_memory()) {
++        return nullptr;
++    }
++    // A block that stores flags does not depend on whether what follows it
++    // reads them: it may be from a time when that did.
++    if (impl->jit.TranslatesTo(impl->store, descriptor, stored, false) || (impl->all_flags_too && impl->jit.TranslatesTo(impl->store, descriptor, stored, true))) {
++        return nullptr;
++    }
++    if (!in_memory()) {
++        return nullptr;  // not any more
++    }
++    return impl->store.translated.empty() ? impl->store.refused : "stored";
++}
++
 +std::uint64_t Jit::BlockStoreKey(const UserConfig& conf) {
 +    return A64EmitX64::BlockStoreKey(conf);
 +}
@@ -3879,7 +3957,7 @@ index db6af199..1328df51 100644
  Jit::PrecompileResult Jit::Precompile(u64 pc, u32 fpcr, size_t min_free) {
      return impl->Precompile(pc, fpcr, min_free);
  }
-@@ -492,6 +676,14 @@ void Jit::SetRegister(size_t index, u64 value) {
+@@ -492,6 +708,14 @@ void Jit::SetRegister(size_t index, u64 value) {
      impl->SetRegister(index, value);
  }
  
@@ -3943,7 +4021,7 @@ index 0929e81e..1743cf8e 100644
  
  }  // namespace Dynarmic::Backend::X64
 diff --git a/src/dynarmic/backend/x64/block_of_code.cpp b/src/dynarmic/backend/x64/block_of_code.cpp
-index 63b87c81..4e2eddbe 100644
+index 63b87c81..f5fcaf67 100644
 --- a/src/dynarmic/backend/x64/block_of_code.cpp
 +++ b/src/dynarmic/backend/x64/block_of_code.cpp
 @@ -18,8 +18,10 @@
@@ -3971,12 +4049,13 @@ index 63b87c81..4e2eddbe 100644
  }  // anonymous namespace
  
 -BlockOfCode::BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp)
-+BlockOfCode::BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp, bool small_prelude)
++BlockOfCode::BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp, bool small_prelude, u64 allowed_features)
          : Xbyak::CodeGenerator(total_code_size, nullptr, &s_allocator)
          , cb(std::move(cb))
          , jsi(jsi)
          , constant_pool(*this, CONSTANT_POOL_SIZE)
-         , host_features(GetHostFeatures()) {
+-        , host_features(GetHostFeatures()) {
++        , host_features(DetectHostFeatures(allowed_features)) {
      EnableWriting();
 -    EnsureMemoryCommitted(PRELUDE_COMMIT_SIZE);
 +    EnsureMemoryCommitted(small_prelude ? SMALL_PRELUDE_COMMIT_SIZE : PRELUDE_COMMIT_SIZE);
@@ -3984,8 +4063,8 @@ index 63b87c81..4e2eddbe 100644
  }
  
 -void BlockOfCode::PreludeComplete() {
-+HostFeature BlockOfCode::DetectHostFeatures() {
-+    return GetHostFeatures();
++HostFeature BlockOfCode::DetectHostFeatures(u64 allowed) {
++    return GetHostFeatures() & static_cast<HostFeature>(allowed);
 +}
 +
 +void BlockOfCode::PreludeComplete(bool cold_region) {
@@ -4322,7 +4401,7 @@ index 63b87c81..4e2eddbe 100644
      }
  
 diff --git a/src/dynarmic/backend/x64/block_of_code.h b/src/dynarmic/backend/x64/block_of_code.h
-index 3f7573af..e6a46a15 100644
+index 3f7573af..6e6150c6 100644
 --- a/src/dynarmic/backend/x64/block_of_code.h
 +++ b/src/dynarmic/backend/x64/block_of_code.h
 @@ -8,7 +8,9 @@
@@ -4348,7 +4427,7 @@ index 3f7573af..e6a46a15 100644
  class BlockOfCode final : public Xbyak::CodeGenerator {
  public:
 -    BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp);
-+    BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp, bool small_prelude = false);
++    BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp, bool small_prelude = false, u64 allowed_features = ~u64{0});
      BlockOfCode(const BlockOfCode&) = delete;
  
      /// Call when external emitters have finished emitting their preludes.
@@ -4553,7 +4632,7 @@ index 3f7573af..e6a46a15 100644
      }
  
 +    /// The features of this processor that the emitters use.
-+    static HostFeature DetectHostFeatures();
++    static HostFeature DetectHostFeatures(u64 allowed);
 +
  private:
 +    template<typename Emit>
@@ -9399,7 +9478,7 @@ index 9c35a8f3..8521fe34 100644
          // HACK: Ensure that this is the first instruction in the block it's emitted in, so the cycle count is most up-to-date.
          if (!ir.block.empty() && !options.wall_clock_cntpct) {
 diff --git a/src/dynarmic/interface/A64/a64.h b/src/dynarmic/interface/A64/a64.h
-index b455857b..1b60e75f 100644
+index b455857b..6960808f 100644
 --- a/src/dynarmic/interface/A64/a64.h
 +++ b/src/dynarmic/interface/A64/a64.h
 @@ -8,7 +8,9 @@
@@ -9447,8 +9526,35 @@ index b455857b..1b60e75f 100644
      /// Read all general-purpose registers.
      std::array<std::uint64_t, 31> GetRegisters() const;
      /// Modify all general-purpose registers.
+@@ -153,6 +176,26 @@ public:
+      */
+     std::vector<std::string> Disassemble() const;
+ 
++private:
++    friend class StoredBlockCheck;
++    struct Impl;
++    std::unique_ptr<Impl> impl;
++};
++
++/// Translates stored blocks again to find a wrong one, on a thread of its own: it
++/// shares nothing with a JIT, and what it translates never runs. (Not on two
++/// threads at once.) Only for the backend that has a Jit::BlockStoreKey.
++class StoredBlockCheck final {
++public:
++    /// `conf`: of a JIT that uses the store. Its callbacks are asked for code and
++    /// must outlive this; so must its block_store, asked CodeIs and MayStore.
++    explicit StoredBlockCheck(const UserConfig& conf);
++    ~StoredBlockCheck();
++
++    /// Null if the block is what the code in memory is translated to now, or if
++    /// the code is not there (any more). Else what is wrong with it.
++    const char* Differs(std::uint64_t location, std::span<const std::uint8_t> stored);
++
+ private:
+     struct Impl;
+     std::unique_ptr<Impl> impl;
 diff --git a/src/dynarmic/interface/A64/config.h b/src/dynarmic/interface/A64/config.h
-index f1b813ca..99e73a4f 100644
+index f1b813ca..7c0d151c 100644
 --- a/src/dynarmic/interface/A64/config.h
 +++ b/src/dynarmic/interface/A64/config.h
 @@ -10,6 +10,7 @@
@@ -9638,7 +9744,7 @@ index f1b813ca..99e73a4f 100644
  struct UserConfig {
      UserCallbacks* callbacks;
  
-@@ -185,6 +330,77 @@ struct UserConfig {
+@@ -185,6 +330,81 @@ struct UserConfig {
      /// instruction is executed.
      bool hook_hint_instructions = false;
  
@@ -9698,6 +9804,10 @@ index f1b813ca..99e73a4f 100644
 +    /// For tests: every block that is taken over is translated too, and compared
 +    /// (BlockStore::Differs).
 +    bool check_stored_blocks = false;
++
++    /// For tests of the x64 backend: the features of the host's processor that
++    /// may be used, by the bits of its HostFeature.
++    std::uint64_t host_features = ~std::uint64_t{0};
 +
 +    /// A block normally ends at every branch. With these set, a conditional
 +    /// branch forwards becomes a side exit of the block and translation goes
