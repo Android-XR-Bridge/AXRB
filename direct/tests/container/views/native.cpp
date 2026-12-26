@@ -35,13 +35,39 @@ extern "C" JNIEXPORT jint JNICALL Java_axrb_test_views_PixelCopies_changeBitmap(
     void *pixels = nullptr, *again = nullptr;
     if (AndroidBitmap_getInfo(env, bitmap, &info) != 0 || AndroidBitmap_lockPixels(env, bitmap, &pixels) != 0) return -1;
     if (AndroidBitmap_lockPixels(env, bitmap, &again) != 0 || again != pixels || AndroidBitmap_unlockPixels(env, bitmap) != 0) return -2;
-    auto* rgba = static_cast<uint32_t*>(pixels);
     uint32_t hash = info.flags;
+    const uint32_t size = info.stride / info.width;
     for (uint32_t i = 0; i < info.width * info.height; ++i) {
-        hash = hash * 16777619u ^ rgba[i];
-        if (i % 3 == 0) rgba[i] = seed ? hash : 0xff000000u;
+        uint64_t pixel = 0;
+        memcpy(&pixel, static_cast<char*>(pixels) + i * size, size);
+        hash = hash * 16777619u ^ static_cast<uint32_t>(pixel ^ pixel >> 32);
+        if (i % 3 != 0) continue;
+        pixel = seed ? hash : 0xff000000u;
+        memcpy(static_cast<char*>(pixels) + i * size, &pixel, size);
     }
     return AndroidBitmap_unlockPixels(env, bitmap) == 0 ? static_cast<jint>(hash) : -3;
+}
+
+extern "C" JNIEXPORT jintArray JNICALL Java_axrb_test_views_BitmapConfigs_info(JNIEnv* env, jclass, jobject bitmap) {
+    AndroidBitmapInfo info;
+    if (AndroidBitmap_getInfo(env, bitmap, &info) != 0) return nullptr;
+    const jint values[] = {static_cast<jint>(info.width), static_cast<jint>(info.height), static_cast<jint>(info.stride), info.format,
+                           static_cast<jint>(info.flags)};
+    jintArray out = env->NewIntArray(5);
+    env->SetIntArrayRegion(out, 0, 5, values);
+    return out;
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL Java_axrb_test_views_BitmapConfigs_exchange(JNIEnv* env, jclass, jobject bitmap, jbyteArray replacement) {
+    AndroidBitmapInfo info;
+    void* pixels = nullptr;
+    if (AndroidBitmap_getInfo(env, bitmap, &info) != 0 || AndroidBitmap_lockPixels(env, bitmap, &pixels) != 0) return nullptr;
+    const auto size = static_cast<jsize>(info.stride * info.height);
+    jbyteArray out = env->NewByteArray(size);
+    env->SetByteArrayRegion(out, 0, size, static_cast<const jbyte*>(pixels));
+    if (replacement && env->GetArrayLength(replacement) <= size)
+        env->GetByteArrayRegion(replacement, 0, env->GetArrayLength(replacement), static_cast<jbyte*>(pixels));
+    return AndroidBitmap_unlockPixels(env, bitmap) == 0 ? out : nullptr;
 }
 
 static std::string files(const std::string& directory) {

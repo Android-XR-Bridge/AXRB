@@ -134,6 +134,10 @@ Bitmaps are kept as Direct2D has them, with blue first. For OpenGL ES textures
 (`hle/bitmap_pixels.h`). `AXRB_DIRECT_QUICK_PIXELS=0` converts them step by
 step, as before; the bytes are the same.
 
+The host has 32 bits per pixel whatever the `Bitmap.Config`. Apps get the sizes
+and bytes of Android: one byte for `ALPHA_8`, two for `RGB_565`, eight for
+`RGBA_F16`. An `ALPHA_8` bitmap is drawn in the colour of the paint.
+
 Java's message loop also serves the descriptors native code gives its thread's
 `ALooper`, and `AChoreographer` (`looper_watch`).
 

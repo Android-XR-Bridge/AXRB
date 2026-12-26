@@ -23,6 +23,8 @@ public final class GLUtils {
             case ARGB_4444:
             case ARGB_8888:
                 return GLES20.GL_RGBA;
+            case RGBA_F16:
+                return GLES30.GL_RGBA16F;
             default:
                 throw new IllegalArgumentException("Unknown internalformat");
         }
@@ -36,8 +38,18 @@ public final class GLUtils {
             case ARGB_4444:
             case ARGB_8888:
                 return GLES20.GL_UNSIGNED_BYTE;
+            case RGBA_F16:
+                return GLES30.GL_HALF_FLOAT;
             default:
                 throw new IllegalArgumentException("Unknown type");
+        }
+    }
+
+    /** RGBA_F16 goes with its own formats and no others, as on Android; the other configs are converted to what is asked for. */
+    private static void checkFormat(Bitmap bitmap, int internalformat, int type) {
+        final boolean floats = bitmap.getConfig() == Bitmap.Config.RGBA_F16;
+        if (floats != (type == GLES30.GL_HALF_FLOAT) || floats && internalformat != GLES30.GL_RGBA16F) {
+            throw new IllegalArgumentException("invalid Bitmap format");
         }
     }
 
@@ -50,6 +62,12 @@ public final class GLUtils {
     /** The rows in the format's layout, bottom of the buffer last. */
     private static ByteBuffer pixels(Bitmap bitmap, int format, int type) {
         final int width = bitmap.getWidth(), height = bitmap.getHeight();
+        if (type == GLES30.GL_HALF_FLOAT) {
+            final ByteBuffer floats = ByteBuffer.allocateDirect(bitmap.getByteCount()).order(ByteOrder.nativeOrder());
+            bitmap.copyPixelsToBuffer(floats);
+            floats.flip();
+            return floats;
+        }
         final boolean packed = type == GLES20.GL_UNSIGNED_SHORT_5_6_5;
         final int size = packed ? 2 : format == GLES20.GL_ALPHA ? 1 : format == GLES20.GL_RGB ? 3 : 4;
         final ByteBuffer quick = nativePixels(bitmap.getNativeInstance(), width, height, size, bitmap.isPremultiplied());
@@ -86,6 +104,7 @@ public final class GLUtils {
         switch (internalformat) {
             case GLES30.GL_RGBA8:
             case GLES30.GL_SRGB8_ALPHA8:
+            case GLES30.GL_RGBA16F:
                 return GLES20.GL_RGBA;
             case GLES30.GL_RGB8:
             case GLES30.GL_SRGB8:
@@ -101,7 +120,7 @@ public final class GLUtils {
     }
 
     public static void texImage2D(int target, int level, int internalformat, Bitmap bitmap, int type, int border) {
-        checked(bitmap);
+        checkFormat(checked(bitmap), internalformat, type);
         final int format = format(internalformat);
         final int[] alignment = new int[1];
         GLES20.glGetIntegerv(GLES20.GL_UNPACK_ALIGNMENT, alignment, 0);
@@ -118,11 +137,11 @@ public final class GLUtils {
     }
 
     public static void texSubImage2D(int target, int level, int xoffset, int yoffset, Bitmap bitmap) {
-        texSubImage2D(target, level, xoffset, yoffset, bitmap, getInternalFormat(bitmap), getType(bitmap));
+        texSubImage2D(target, level, xoffset, yoffset, bitmap, format(getInternalFormat(bitmap)), getType(bitmap));
     }
 
     public static void texSubImage2D(int target, int level, int xoffset, int yoffset, Bitmap bitmap, int format, int type) {
-        checked(bitmap);
+        checkFormat(checked(bitmap), GLES30.GL_RGBA16F, type);
         final int[] alignment = new int[1];
         GLES20.glGetIntegerv(GLES20.GL_UNPACK_ALIGNMENT, alignment, 0);
         GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);

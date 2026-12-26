@@ -6,6 +6,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -34,6 +35,28 @@ inline uint32_t at_most_alpha(uint32_t p) {
     return a << 24 | channel(16) | channel(8) | channel(0);
 }
 
+// The words of RGB_565, and the colour that Android makes of one.
+inline uint16_t packed_565(uint32_t p) { return static_cast<uint16_t>((p >> 8 & 0xf800) | (p >> 5 & 0x07e0) | (p >> 3 & 0x001f)); }
+inline uint32_t unpacked_565(uint32_t w) {
+    const uint32_t r = w >> 11, g = w >> 5 & 63, b = w & 31;
+    return 0xff000000u | (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2);
+}
+
+// The 16-bit floats of RGBA_F16: value / 255 to the nearest, and back. What is
+// below 0, above 1 or not a number has no place in a byte.
+constexpr uint16_t half_of(uint32_t value) {
+    if (!value) return 0;
+    int exponent = 15;
+    for (; value < 255; value <<= 1) --exponent;
+    return static_cast<uint16_t>((exponent << 10) + (value * 2048 / 255 + 1) / 2 - 1024);
+}
+constexpr uint8_t byte_of(uint32_t half) {
+    const uint32_t exponent = half >> 10 & 31, mantissa = 1024 + (half & 1023);
+    if (!exponent || half > 0x7c00) return 0;  // also with a sign
+    if (exponent >= 15) return 255;
+    return static_cast<uint8_t>((mantissa * 255 + (1u << (24 - exponent))) >> (25 - exponent));
+}
+
 constexpr int kPixelBlock = 256;  // so many at a time stay in the first cache
 
 // Whether all pixels of a block are what `colours` asks for already. That is
@@ -55,8 +78,8 @@ inline bool already(const uint32_t* from, int count, Colours colours) {
     return true;
 }
 
-// One row of the canvas as `size` bytes per pixel: 4 are R, G, B, A, 3 are
-// R, G, B, 2 a 5-6-5 word and 1 the alpha.
+// One row of the canvas as `size` bytes per pixel: 8 are R, G, B, A as 16-bit
+// floats, 4 are R, G, B, A, 3 are R, G, B, 2 a 5-6-5 word and 1 the alpha.
 inline void read_row(const uint32_t* from, int width, bool has_alpha, Colours colours, uint8_t* to, int size) {
     const uint32_t opaque = has_alpha ? 0 : 0xff000000u;
     if (!has_alpha && colours == Colours::kPremultiplied) colours = Colours::kStraight;
@@ -80,18 +103,48 @@ inline void read_row(const uint32_t* from, int width, bool has_alpha, Colours co
             }
         } else if (size == 2) {
             uint16_t rgb[kPixelBlock];
-            for (int i = 0; i < count; ++i)
-                rgb[i] = static_cast<uint16_t>((p[i] >> 8 & 0xf800) | (p[i] >> 5 & 0x07e0) | (p[i] >> 3 & 0x001f));
+            for (int i = 0; i < count; ++i) rgb[i] = packed_565(p[i]);
             std::memcpy(to, rgb, static_cast<size_t>(count) * 2);
+        } else if (size == 8) {
+            static constexpr auto kHalf = [] {
+                std::array<uint16_t, 256> all{};
+                for (uint32_t v = 0; v < 256; ++v) all[v] = half_of(v);
+                return all;
+            }();
+            for (int i = 0; i < count; ++i) {
+                const uint16_t rgba[4] = {kHalf[p[i] >> 16 & 255], kHalf[p[i] >> 8 & 255], kHalf[p[i] & 255], kHalf[(p[i] | opaque) >> 24]};
+                std::memcpy(to + 8 * i, rgba, 8);
+            }
         } else {
             for (int i = 0; i < count; ++i) to[i] = static_cast<uint8_t>((p[i] | opaque) >> 24);
         }
     }
 }
 
-// R, G, B, A bytes as one row of the canvas.
-inline void write_row(const uint8_t* from, int width, bool has_alpha, uint32_t* to) {
+// The same bytes as one row of the canvas; `size` is 1, 2, 4 or 8. The canvas
+// has more colours than RGB_565, and keeps its own where the word is the same.
+inline void write_row(const uint8_t* from, int width, bool has_alpha, uint32_t* to, int size = 4) {
     const uint32_t opaque = has_alpha ? 0 : 0xff000000u;
+    if (size == 1) {
+        for (int i = 0; i < width; ++i) to[i] = static_cast<uint32_t>(from[i]) << 24 | opaque;
+        return;
+    }
+    if (size == 2) {
+        for (int i = 0; i < width; ++i) {
+            uint16_t word;
+            std::memcpy(&word, from + 2 * i, 2);
+            to[i] = packed_565(to[i]) == word ? to[i] | 0xff000000u : unpacked_565(word);
+        }
+        return;
+    }
+    if (size == 8) {
+        for (int i = 0; i < width; ++i) {
+            uint16_t rgba[4];
+            std::memcpy(rgba, from + 8 * i, 8);
+            to[i] = static_cast<uint32_t>(byte_of(rgba[3])) << 24 | byte_of(rgba[0]) << 16 | byte_of(rgba[1]) << 8 | byte_of(rgba[2]) | opaque;
+        }
+        return;
+    }
     uint32_t block[kPixelBlock];
     for (int at = 0; at < width; at += kPixelBlock, from += sizeof block, to += kPixelBlock) {
         const int count = std::min(kPixelBlock, width - at);

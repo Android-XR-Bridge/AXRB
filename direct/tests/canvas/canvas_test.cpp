@@ -286,6 +286,16 @@ static void one_pass(const Canvas& c, const std::vector<uint32_t>& to_write, siz
     CHECK(read(2, Colours::kStraight) == texture_by_pixels(c, 2, true));
     CHECK(read(1, Colours::kStored) == texture_by_pixels(c, 1, true));
     CHECK(read(4, Colours::kStored) == rgba_by_pixels(c));
+    auto halves = [](const std::vector<uint8_t>& values, size_t from) {
+        std::vector<uint8_t> out(from);
+        for (size_t i = from; i < values.size(); ++i) {
+            const uint16_t half = half_of(values[i]);
+            out.push_back(static_cast<uint8_t>(half));
+            out.push_back(static_cast<uint8_t>(half >> 8));
+        }
+        return out;
+    };
+    CHECK(read(8, Colours::kStored) == halves(rgba_by_pixels(c), 0));
     CHECK(g->Generation(c.b) == generation);
 
     // `to_write` once as R, G, B, A bytes in one pass, then as the words that StorePixels takes.
@@ -308,12 +318,66 @@ static void one_pass(const Canvas& c, const std::vector<uint32_t>& to_write, siz
     };
     const std::vector<uint32_t> written = words_of_canvas();
     CHECK(g->StorePixels(c.b, words.data(), c.width) && words_of_canvas() == written);
+    std::vector<uint8_t> memory = halves(bytes, shift);
     // Reading and writing back changes nothing.
     bytes = read(4, Colours::kStored);
     CHECK(g->ForEachRow(c.b, c.width, c.height, true, [&](int y, uint32_t* row, bool has_alpha) {
         write_row(bytes.data() + static_cast<size_t>(y) * c.width * 4, c.width, has_alpha, row);
     }));
     CHECK(words_of_canvas() == written);
+
+    // The bytes of the other configs: ALPHA_8, RGB_565 and RGBA_F16.
+    const bool alpha = g->HasAlpha(c.b);
+    const uint32_t opaque = alpha ? 0 : 0xff000000u;
+    auto write = [&](const std::vector<uint8_t>& from, int size) {
+        CHECK(g->ForEachRow(c.b, c.width, c.height, true, [&](int y, uint32_t* row, bool has_alpha) {
+            write_row(from.data() + shift + static_cast<size_t>(y) * c.width * size, c.width, has_alpha, row, size);
+        }));
+        return words_of_canvas();
+    };
+    CHECK(g->ForEachRow(c.b, c.width, c.height, true, [&](int, uint32_t* row, bool) { std::fill_n(row, c.width, 0x01020304u); }));
+    CHECK(write(memory, 8) == written);
+    memory.assign(shift, 0);
+    std::vector<uint32_t> colours;
+    for (const uint32_t p : to_write) {
+        const uint32_t r = p >> 11 & 31, green = p >> 5 & 63, b = p & 31;
+        memory.push_back(static_cast<uint8_t>(p));
+        memory.push_back(static_cast<uint8_t>(p >> 8));
+        colours.push_back(0xff000000u | r * 255 / 31 << 16 | green * 255 / 63 << 8 | b * 255 / 31);
+    }
+    const std::vector<uint32_t> before = words_of_canvas(), after = write(memory, 2);
+    const std::vector<uint8_t> packed = read(2, Colours::kStored);
+    CHECK(std::equal(packed.begin(), packed.end(), memory.begin() + shift));
+    for (size_t i = 0; i < count; ++i) {
+        const bool kept = (after[i] & 0x00ffffff) == (before[i] & 0x00ffffff);
+        bool close = after[i] >> 24 == 255;
+        for (const int s : {0, 8, 16}) close &= std::abs(static_cast<int>(after[i] >> s & 255) - static_cast<int>(colours[i] >> s & 255)) <= (kept ? 8 : 1);
+        CHECK(close);
+    }
+    memory.assign(shift, 0);
+    for (const uint32_t p : to_write) memory.push_back(static_cast<uint8_t>(p >> 9));
+    const std::vector<uint32_t> alphas = write(memory, 1);
+    for (size_t i = 0; i < count; ++i) CHECK(alphas[i] == (static_cast<uint32_t>(memory[shift + i]) << 24 | opaque));
+}
+
+// 16-bit floats against a plain calculation.
+static void test_half_floats() {
+    using namespace axrb::hle;
+    auto value = [](uint32_t half) {
+        const int exponent = half >> 10 & 31;
+        const double v = std::ldexp((half & 1023) + (exponent ? 1024 : 0), (exponent ? exponent : 1) - 25);
+        return half & 0x8000 ? -v : v;
+    };
+    for (uint32_t v = 0; v < 256; ++v) {
+        const uint32_t half = half_of(v);
+        const double error = std::abs(value(half) - v / 255.0);
+        CHECK(error <= std::abs(value(half + 1) - v / 255.0) && (!half || error <= std::abs(value(half - 1) - v / 255.0)));
+        CHECK(byte_of(half) == v);
+    }
+    for (uint32_t half = 0; half < 0x10000; ++half) {
+        const bool number = (half & 0x7fff) <= 0x7c00;
+        CHECK(byte_of(half) == (number ? static_cast<int>(std::clamp(value(half), 0.0, 1.0) * 255 + 0.5) : 0));
+    }
 }
 
 static void test_one_pass() {
@@ -1308,6 +1372,7 @@ int main(int argc, char** argv) {
     } tests[] = {
         {"bitmaps", test_bitmaps, true},
         {"pixels", test_pixels, true},
+        {"half-floats", test_half_floats, true},
         {"one-pass", test_one_pass, true},
         {"clear", test_clear, true},
         {"rects", test_rects, true},

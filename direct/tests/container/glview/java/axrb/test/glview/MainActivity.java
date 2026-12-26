@@ -116,6 +116,7 @@ public class MainActivity extends Activity {
         EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
         EGL14.eglDestroySurface(display, surface);
         EGL14.eglDestroyContext(display, context);
+        report("config_textures", ConfigTextures.result(display));
         report("egl", version[0] + "/" + (EGL14.eglGetError() == EGL14.EGL_SUCCESS));
     }
 
