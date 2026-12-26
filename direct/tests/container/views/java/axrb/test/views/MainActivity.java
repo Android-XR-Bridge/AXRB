@@ -88,6 +88,12 @@ public class MainActivity extends Activity {
         if (System.getenv("AXRB_DIRECT_QUICK_PIXELS") != null) PixelCopies.report();
         Report.result("native", selfTest(getFilesDir().getAbsolutePath()));
         watchLooper();
+        if (System.getenv("AXRB_TEST_REDRAW") != null) {
+            findViewById(R.id.next).postDelayed(() -> {
+                startActivity(new Intent(this, RedrawActivity.class));
+                finish();
+            }, 200);
+        }
         storage();
         network();
     }

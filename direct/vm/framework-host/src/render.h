@@ -120,6 +120,11 @@ class Graphics {
   bool Pinned(NativeBitmap* b);
   // Resizes (contents are lost; filled with `argb`).
   bool Resize(NativeBitmap* b, int width, int height, std::uint32_t argb, std::string* error);
+  // For a bitmap that is drawn into for every frame and into no other (render.cc only).
+  // Direct2D draws into it in place if its width and height are even; of all others it
+  // copies every pixel out and back for each batch. So an odd one gets an unused column
+  // or row, now and when it is resized.
+  void KeepEven(NativeBitmap* b);
 
   // Unpremultiplied ARGB access.
   bool GetPixels(NativeBitmap* b, int x, int y, int w, int h, std::uint32_t* out, int stride);
@@ -130,6 +135,8 @@ class Graphics {
   // Premultiplied top-down 0xAARRGGBB copies as stored: the whole bitmap out,
   // and pixels of the bitmap's size (`stride` in pixels) in.
   bool CopyPixels(NativeBitmap* b, std::vector<std::uint32_t>* out);
+  // Such pixels of a part of the bitmap, without gaps between its rows (render.cc only).
+  bool CopyPart(NativeBitmap* b, int x, int y, int w, int h, std::vector<std::uint32_t>* out);
   bool StorePixels(NativeBitmap* b, const std::uint32_t* in, int stride);
   // Hands `use` every row of premultiplied 0xAARRGGBB as stored, to read or, with `write`,
   // to replace. The lock is held, so it must not call Graphics. False, without a call, if

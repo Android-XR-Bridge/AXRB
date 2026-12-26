@@ -123,8 +123,19 @@ OpenXR headers and `openxr_loader.dll`.
 - `none`: views are laid out but not drawn, for apps that show themselves
   elsewhere. The XR module uses it.
 
+Direct2D draws into a bitmap in place only if its width and height are even.
+All others it copies out and back for every frame. So the bitmap of the views,
+and that of a `SurfaceView`'s canvas, get an unused column or row if theirs are
+odd (`Graphics::KeepEven`). `AXRB_DIRECT_EVEN_CANVAS=0` turns this off.
+
 A picture has layers: the views of all windows, and the surfaces beneath them
 (`SurfaceView`, `NativeActivity`) that software, Vulkan or OpenGL ES fill.
+The framework draws all views again for every frame, but on Windows only the part
+that differs is really drawn, copied and shown: the calls of the canvas are kept
+until the frame is complete and compared with those of the frame before
+(`ui_frame.h`). `AXRB_DIRECT_REDRAW=0` turns this off, and `check` also draws every
+frame as a whole and logs pixels that differ.
+
 Every producer of frames is held to the display's refresh rate with two frames
 ahead (`display_frame_turn`), as Android's queue of buffers does.
 
@@ -168,6 +179,16 @@ they need little memory (`image_turns.h`). `AXRB_DIRECT_PARALLEL_IMAGES=0` does
 all of it under the one lock of the drawing, as before.
 
 Audio is WASAPI, or silent with the same timing.
+
+On Windows, a layer whose video the GPU decoded has a window of its own, as a
+swapchain's has, and the pixels stay on the GPU (`video_layer_windows.h`). The
+CPU gets them for screenshots, `SurfaceTexture` and `ImageReader`, where a
+drawn surface covers a part of the video, and always when the GPU cannot do
+it: without a decoder for the format, on a monitor another GPU has, or after an
+error, which the log names ("video goes through the CPU").
+`AXRB_DIRECT_VIDEO_WINDOW=0` turns this off: each picture is then converted by
+the CPU at once. With `fail:N`, `fail:N+` or `fail:N*` the N-th call of Direct3D
+fails, all from there on or every N-th, which the tests use.
 
 ### Scripts
 

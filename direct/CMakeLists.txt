@@ -91,7 +91,7 @@ target_compile_definitions(axrb-meta-extensions-test PRIVATE NOMINMAX)
 target_compile_options(axrb-meta-extensions-test PRIVATE /W3 /utf-8 /EHsc)
 add_test(NAME meta-extensions COMMAND axrb-meta-extensions-test)
 # The demuxer, the decoders and the picture conversion (src/media_engine.h, media_picture.h).
-add_executable(axrb-media-engine-test tests/media_engine.cpp)
+add_executable(axrb-media-engine-test tests/media_engine.cpp src/hle/video_layer_windows.cpp)
 target_compile_definitions(axrb-media-engine-test PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
 target_compile_options(axrb-media-engine-test PRIVATE /W3 /utf-8 /EHsc)
 target_link_libraries(axrb-media-engine-test PRIVATE ole32)
@@ -177,6 +177,13 @@ add_test(NAME canvas-one-lock COMMAND axrb-canvas-test --one-lock)
 add_test(NAME canvas-late-free COMMAND axrb-canvas-test --late-free)
 add_test(NAME canvas-exit-busy COMMAND axrb-canvas-test --exit-busy)
 set_tests_properties(canvas canvas-one-lock PROPERTIES RESOURCE_LOCK canvas_files)
+# The picture of an app's views when only what differs is drawn (src/hle/ui_frame.h).
+add_executable(axrb-ui-frame-test tests/ui_frame_test.cpp src/hle/ui_frame.cpp vm/framework-host/src/render.cc)
+target_include_directories(axrb-ui-frame-test PRIVATE vm/framework-host/src)
+target_compile_definitions(axrb-ui-frame-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
+target_compile_options(axrb-ui-frame-test PRIVATE /W3 /utf-8 /EHsc)
+target_link_libraries(axrb-ui-frame-test PRIVATE user32 gdi32 ole32 windowscodecs d2d1 dwrite)
+add_test(NAME ui-frame COMMAND axrb-ui-frame-test)
 # The arguments of an arm64 IFUNC resolver (src/hle/ifunc_arg.h).
 add_executable(axrb-ifunc-arg-test tests/hle/ifunc_arg_test.cpp)
 target_include_directories(axrb-ifunc-arg-test PRIVATE src)
@@ -239,6 +246,7 @@ add_executable(axrb-direct
   src/hle/display_windows.cpp
   src/hle/question.cpp
   src/hle/native_entry.asm
+  src/hle/video_layer_windows.cpp
   # The ART mode's.
   src/exec.cpp
   src/app.cpp
