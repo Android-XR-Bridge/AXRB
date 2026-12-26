@@ -597,14 +597,21 @@ public final class ViewRootImpl implements ViewParent {
         return mHasWindowFocus;
     }
 
-    /** Delivers a pointer event in display coordinates. */
-    boolean deliverPointerEvent(int action, float displayX, float displayY, long eventTime) {
+    /** Delivers a pointer event in display coordinates, with the x and y and the times of the moves before it that nobody has seen (or null). */
+    boolean deliverPointerEvent(int action, float displayX, float displayY, long eventTime, float[] history, long[] historyTimes) {
         if (mView == null || mView.mAttachInfo == null) return false;
         if (action == MotionEvent.ACTION_DOWN) {
             mDownTime = eventTime;
             mPointerDown = true;
         }
-        MotionEvent ev = MotionEvent.obtain(mDownTime, eventTime, action, displayX, displayY, 0);
+        final MotionEvent ev;
+        if (history == null) {
+            ev = MotionEvent.obtain(mDownTime, eventTime, action, displayX, displayY, 0);
+        } else {
+            ev = MotionEvent.obtain(mDownTime, historyTimes[0], action, history[0], history[1], 0);
+            for (int i = 1; i < historyTimes.length; i++) ev.addBatch(historyTimes[i], history[i * 2], history[i * 2 + 1], 1, 0, 0);
+            ev.addBatch(eventTime, displayX, displayY, 1, 0, 0);
+        }
         ev.setSource(InputDevice.SOURCE_TOUCHSCREEN);
         ev.offsetLocation(-mWinFrame.left, -mWinFrame.top);
         boolean handled = true;
@@ -725,8 +732,8 @@ public final class ViewRootImpl implements ViewParent {
 
     // --- host callbacks (invoked by the main looper's native poll) ---------------------------------
 
-    static void dispatchPointer(int action, float x, float y, long eventTime) {
-        WindowManagerGlobal.getInstance().dispatchPointer(action, x, y, eventTime);
+    static void dispatchPointer(int action, float x, float y, long eventTime, float[] history, long[] historyTimes) {
+        WindowManagerGlobal.getInstance().dispatchPointer(action, x, y, eventTime, history, historyTimes);
     }
 
     static void dispatchResize(int width, int height) {

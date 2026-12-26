@@ -38,9 +38,16 @@ public final class VelocityTracker {
         if (action == MotionEvent.ACTION_DOWN) clear();
         // Samples are in raw (window) coordinates so that scrolling the view
         // under the pointer does not feed back into the velocity.
-        mTimes[mHead] = event.getEventTime();
-        mX[mHead] = event.getRawX();
-        mY[mHead] = event.getRawY();
+        for (int i = 0; i < event.getHistorySize(); i++) {
+            add(event.getHistoricalEventTime(i), event.getHistoricalRawX(i), event.getHistoricalRawY(i));
+        }
+        add(event.getEventTime(), event.getRawX(), event.getRawY());
+    }
+
+    private void add(long time, float x, float y) {
+        mTimes[mHead] = time;
+        mX[mHead] = x;
+        mY[mHead] = y;
         mHead = (mHead + 1) % HISTORY;
         if (mCount < HISTORY) mCount++;
     }

@@ -73,6 +73,11 @@ struct DisplayEvent {
     enum Kind { kPointer, kKey, kScroll, kResize, kBack, kUnhandledKey, kAnswer } kind = kPointer;
     int action = 0;  // MotionEvent / KeyEvent actions: 0 down, 1 up, 2 move, 3 cancel
     float x = 0, y = 0;
+    struct Move {
+        float x, y;
+        int64_t time;
+    };
+    std::vector<Move> history;  // kPointer: moves before this one that the app has not seen
     float scroll = 0;  // lines, positive away from the user
     int key_code = 0, unicode = 0, meta = 0, repeat = 0;
     int width = 0, height = 0;
