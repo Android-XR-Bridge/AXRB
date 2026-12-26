@@ -14,10 +14,10 @@ await fs.rm(staging, { recursive: true, force: true });
 await fs.mkdir(runtime, { recursive: true });
 // The HLE runtime alone, or the files of the older backends (core/build-profile.mjs).
 const usesHle = windowsUsesHle(buildProfile);
-// The runtime runs only on the Java it was built with, and that has to be the one
-// the launcher installs.
-const java = usesHle ? await javaRelease(path.join(root, 'out/hle')) : null;
-if (usesHle && !sameJava(java, TEMURIN_21)) throw new Error(`out/hle was built with Java ${java.version || '(unknown)'} of ${java.vendor || '(unknown)'}, but the launcher installs ${TEMURIN_21.version} of ${TEMURIN_21.vendor} (core/hle-deps.mjs). Build it with the JDK that launcher/release-java.mjs names.`);
+// The runtime runs only on the Java it was built with, which it brings along. A
+// release has the pinned one: its license, notices and source archive are known.
+const java = usesHle ? await javaRelease(path.join(root, 'out/hle/jdk')) : null;
+if (usesHle && !sameJava(java, TEMURIN_21)) throw new Error(`out/hle was built with Java ${java.version || '(unknown)'} of ${java.vendor || '(unknown)'}, but releases have ${TEMURIN_21.version} of ${TEMURIN_21.vendor} (core/hle-deps.mjs). Build it with the JDK that launcher/release-java.mjs names.`);
 // Match the OpenXR headers pinned in host/src/CMakeLists.txt. The checksum
 // covers Khronos's complete NuGet artifact, not just the extracted desktop DLL.
 const openxr = {
@@ -109,14 +109,14 @@ if (usesHle) {
   // scripts/build/build_hle.ps1 stages it in out/hle. It uses the PC's OpenXR
   // runtime through the loader beside the program.
   const hle = path.join(staging, 'hle'), hashes = {};
-  const parts = (await Promise.all(['bin', 'framework', 'guest'].map(name => tree(`out/hle/${name}`)))).flat().map(([from]) => [from, from.slice('out/hle/'.length)]);
+  const parts = (await Promise.all(['bin', 'framework', 'guest', 'jdk'].map(name => tree(`out/hle/${name}`)))).flat().map(([from]) => [from, from.slice('out/hle/'.length)]);
   for (const [from, to] of [...parts, [`out/distribution/openxr-loader/${loaderEntry}`, 'bin/openxr_loader.dll']]) {
     const bytes = await fs.readFile(path.join(root, from));
     await fs.mkdir(path.dirname(path.join(hle, to)), { recursive: true });
     await fs.writeFile(path.join(hle, to), bytes);
     hashes[to] = digest(bytes);
   }
-  await fs.writeFile(path.join(hle, 'distribution.json'), JSON.stringify({ version: 1, java: { version: java.version, vendor: java.vendor }, sha256: hashes }, null, 2));
+  await fs.writeFile(path.join(hle, 'distribution.json'), JSON.stringify({ version: 1, sha256: hashes }, null, 2));
 }
 const layer = { file_format_version: '1.2.0', layer: { name: 'VK_LAYER_AXRB_gpu_share', type: 'GLOBAL', library_path: '.\\axrb_gpu_layer.dll', api_version: '1.3.0', implementation_version: '1', description: 'AXRB Windows shared eye textures' } };
 if (!usesHle) await fs.writeFile(path.join(runtime, 'out/gpu/Release/axrb_gpu_layer.json'), JSON.stringify(layer));

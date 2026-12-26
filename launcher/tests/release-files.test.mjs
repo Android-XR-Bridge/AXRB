@@ -10,8 +10,8 @@ import release from '../core/hle-release-files.cjs';
 import verifyRelease from '../verify-release.cjs';
 import directRuntimeFiles from '../core/direct-runtime-files.cjs';
 import { buildProfile, windowsUsesHle } from '../core/build-profile.mjs';
-import { builtJava, findRuntimeFiles, hleResources } from '../core/hle.mjs';
-import { TEMURIN_21 } from '../core/hle-deps.mjs';
+import { findRuntimeFiles, hleResources } from '../core/hle.mjs';
+import { TEMURIN_21, jdkHome } from '../core/hle-deps.mjs';
 
 const launcher = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const { hleFiles, launcherFiles, converterLibraries, releaseProblems } = release;
@@ -20,7 +20,7 @@ const complete = [...hleFiles, ...launcherFiles, 'runtime/tools/python/python.ex
   ...['AXRB-LICENSE.txt', 'AXRB-launcher-GPL-3.0.txt', 'THIRD_PARTY_NOTICES.md', 'Apache-2.0.txt', 'JsonCpp.txt', 'NDK-NOTICE.txt', 'aapt2-NOTICE.txt', 'boost.txt', 'dynarmic.txt',
     'fmt.txt', 'mcl.txt', 'robin-map.txt', 'xbyak.txt', 'zycore.txt', 'zydis.txt', 'mimalloc.txt', 'zlib.txt', 'dex2jar.txt', 'dex2jar-NOTICE.txt', 'dex2jar-libraries.txt',
     'openjdk/README.txt', 'openjdk/LICENSE', 'openjdk/java.base/java/io/FileInputStream.java', 'openjdk/java.base/java/util/zip/ZipFile.java', 'npm/react/LICENSE'].map(name => `licenses/${name}`),
-  'app.asar'];
+  'hle/jdk/bin/java.dll', 'hle/jdk/conf/net.properties', 'hle/jdk/legal/java.xml/xerces.md', 'app.asar'];
 
 test('releases play through the HLE runtime', () => {
   assert.deepEqual([buildProfile.emulatorEnabled, buildProfile.artDirectEnabled], [false, false]);
@@ -40,6 +40,8 @@ test('files of the ART-based mode and of the emulator do not belong in a release
     ...['out/android/runtime-arm64-v8a/axrb-openxr-runtime-debug.apk', 'out/host/bin/Release/axrb-host-bridge.exe', 'out/gpu/Release/axrb_gpu_layer.dll', 'out/clock/Release/axrb_whpx_clock.dll',
       'scripts/run/run_windows_game.ps1', 'scripts/emulator/windows_android_emulator.ps1'].map(name => `runtime/${name}`),
     ...['libandroid.so', 'libvulkan.so', 'libEGL.so', 'libGLESv2.so', 'libopenxr_runtime.so'].map(name => `hle/guest/lib64/${name}`),
+    // Of the JDK only what the runtime needs.
+    'hle/jdk/bin/javac.exe', 'hle/jdk/lib/src.zip', 'hle/jdk/jmods/java.base.jmod', 'hle/jdk/include/jni.h', 'hle/release',
     'hle/bin/axrb-direct.pdb', 'hle/framework/framework-work/sources.txt'];
   for (const name of old) assert.deepEqual(releaseProblems([...complete, name]), [`does not belong in a release: ${name}`]);
 });
@@ -62,21 +64,21 @@ test('the release has the files where the launcher looks for them', async t => {
   for (const file of [resources.container, resources.runtime, path.join(resources.bin, 'openxr_loader.dll')]) await fs.access(file);
   const found = await findRuntimeFiles(resources.bin);
   assert.ok(found.framework && found.guest);
+  await fs.writeFile(path.join(resources.bundledJdk, 'release'), 'JAVA_VERSION="21.0.13.1"\nOS_ARCH="x86_64"\n');
+  assert.equal(await jdkHome(resources.bundledJdk, 'windows'), resources.bundledJdk);
 });
 
-test('a package made with another Java than the launcher installs is refused', async t => {
+test('a package with another Java than the pinned one is refused', async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'axrb-package-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5 }));
   for (const name of complete) { const file = path.join(dir, 'resources', name); await fs.mkdir(path.dirname(file), { recursive: true }); await fs.writeFile(file, 'x'); }
-  const manifest = (part, value) => fs.writeFile(path.join(dir, 'resources', part, 'distribution.json'), JSON.stringify({ version: 1, sha256: {}, ...value }));
-  const { version, vendor } = TEMURIN_21;
-  await manifest('runtime', {});
-  await manifest('hle', { java: { version, vendor } });
+  for (const part of ['runtime', 'hle']) await fs.writeFile(path.join(dir, 'resources', part, 'distribution.json'), '{"version":1,"sha256":{}}');
+  const java = (version, vendor) => fs.writeFile(path.join(dir, 'resources/hle/jdk/release'), `IMPLEMENTOR="${vendor}"\nJAVA_RUNTIME_VERSION="${version}-LTS"\n`);
+  await java(TEMURIN_21.version, TEMURIN_21.vendor);
   await verifyRelease({}, dir);
-  assert.deepEqual(await builtJava(path.join(dir, 'resources/hle/bin')), { version, vendor });
-  for (const java of [undefined, { version: '21.0.5+11', vendor }, { version, vendor: 'Oracle Corporation' }]) {
-    await manifest('hle', { java });
-    await assert.rejects(verifyRelease({}, dir), /was built with Java/);
+  for (const other of [['21.0.5+11', TEMURIN_21.vendor], [TEMURIN_21.version, 'Oracle Corporation']]) {
+    await java(...other);
+    await assert.rejects(verifyRelease({}, dir), /The package has Java/);
   }
 });
 
@@ -88,5 +90,5 @@ test('the release scripts build the same flavour', async () => {
   assert.match(installer, /release-java\.mjs/);
   // A release must not need Android's system image.
   assert.doesNotMatch(hle, /sys-img|make_sysroot|build_art_/);
-  for (const name of hleFiles.filter(name => !name.endsWith('openxr_loader.dll'))) assert.ok(hle.includes(`'${path.posix.basename(name)}'`), name);
+  for (const name of hleFiles.filter(name => !name.endsWith('openxr_loader.dll') && !name.startsWith('hle/jdk/'))) assert.ok(hle.includes(`'${path.posix.basename(name)}'`), name);
 });

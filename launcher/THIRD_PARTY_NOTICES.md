@@ -104,11 +104,21 @@ Android's dx (Apache-2.0), ASM 9 (3-clause BSD, copyright INRIA, France Telecom)
 and the ANTLR 3 and 4 runtimes (3-clause BSD, copyright Terence Parr and The
 ANTLR Project); the texts are in `licenses/dex2jar-libraries.txt`.
 
+`jdk` is the Java runtime that games' Java code and the converter run in, made
+with `jlink` from Eclipse Temurin 21 (https://adoptium.net), a build of OpenJDK:
+its modules without the JDK's tools, otherwise unmodified. OpenJDK is under the
+GNU General Public License version 2 with the Classpath Exception; `jdk/legal` has
+that license and those of the parts of others in it, for each module, and
+`jdk/release` the exact version. `jdk/bin` includes the Microsoft C++ runtime
+libraries that Temurin ships. The complete source, `OpenJDK21U-jdk-sources_*.tar.gz`,
+is published beside the setup in each release that contains this Java, and by
+Eclipse Adoptium at https://github.com/adoptium/temurin21-binaries/releases.
+
 `framework/java-base-patch.jar` contains classes of OpenJDK 21's `java.base`,
 such as `java.io.FileInputStream`, which AXRB changed when it was built. They are
 under the GNU General Public License version 2 with the Classpath Exception. The
-license, the list of the classes, their unchanged sources and the exact version of
-the JDK are in `licenses/openjdk`.
+license, the list of the classes and their unchanged sources are in
+`licenses/openjdk`.
 
 `framework/framework.jar` and `framework-res.apk` are AXRB's own. They repeat
 the names and numbers of Android's public API, taken from the Android SDK's
@@ -121,11 +131,9 @@ licenses, zlib under the zlib license. The NDK's complete notices are in
 `licenses/NDK-NOTICE.txt`, copied verbatim. SHA-256:
 `faf0dc52cf6ce9ab09a04b0c074a378dd2565ee1ed9bc1179d83793bcdba012e`.
 
-Setup downloads two things from their publishers after asking, when they are not
-on the computer; neither is in the installer. Eclipse Temurin 21 (GPLv2 with the
-Classpath Exception) comes from https://github.com/adoptium/temurin21-binaries.
-ANGLE is taken out of Google's Android Emulator package after acceptance of the
-Android SDK license. Both keep their notices.
+ANGLE is not in the installer. If the user asks for it, setup takes it out of
+Google's Android Emulator package, downloaded from Google after acceptance of the
+Android SDK license. It keeps its notices.
 
 ### Only in builds with an older backend
 

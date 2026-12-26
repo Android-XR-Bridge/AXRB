@@ -34,7 +34,8 @@ module.exports = async context => {
   console.log('Bundled APK reader verified without SDK, Java or system Python on PATH.');
 };
 // Both programs start with nothing but Windows on PATH: no Visual C++ runtime,
-// no Java, and the framework and guest libraries found from where they are.
+// no Java, and the framework and guest libraries found from where they are. So does
+// Java with its changed classes, which it refuses at once if they are of another update.
 async function verifyHle(bin, env) {
   const fs = require('node:fs/promises'), os = require('node:os');
   const containers = await fs.mkdtemp(path.join(os.tmpdir(), 'axrb-package-'));
@@ -44,6 +45,7 @@ async function verifyHle(bin, env) {
     // Without arguments the runner prints its usage and ends with 2.
     const usage = await execFile(path.join(bin, 'axrb-direct.exe'), [], { env, windowsHide: true }).then(() => null, error => error);
     if (usage?.code !== 2) throw new Error(`axrb-direct did not start: ${usage?.message || 'unexpected exit code 0'}`);
+    await execFile(path.join(bin, '../jdk/bin/java.exe'), [`--patch-module=java.base=${path.join(bin, '../framework/java-base-patch.jar')}`, '-version'], { env, windowsHide: true });
   } finally { await fs.rm(containers, { recursive: true, force: true }); }
   console.log('HLE runtime starts from the packaged app.');
 }

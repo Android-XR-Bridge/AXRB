@@ -16,13 +16,10 @@ hypervisor screen.
 The setup installer lets you choose the program folder. On first launch, the
 runtime data and game-download folders are prefilled with recommended locations.
 Each has a Browse button and a Use recommended option. Runtime data holds the
-installed games and their saves; game downloads include imported ZIPs. Setup then
-downloads what is not in the installer and not on the PC yet:
-
-| Download | Size | Needed for |
-|---|---|---|
-| Java 21 (Eclipse Temurin) | 205 MB | every game; skipped if exactly this version is installed |
-| ANGLE, out of Google's Android Emulator package | 420 MB, of which 14 MB stay | games and apps on OpenGL ES; optional, also later in Settings |
+installed games and their saves; game downloads include imported ZIPs. That is all
+most games need. For games and apps on OpenGL ES, setup can also download ANGLE, out
+of Google's Android Emulator package: 420 MB, of which 14 MB stay. This is optional
+and also possible later in Settings.
 
 What the installed app does not do:
 
@@ -193,12 +190,14 @@ The build makes and packs what `core/build-profile.mjs` names: for a release the
 HLE runtime (`scripts/build/build_hle.ps1`, staged in `out/hle` and packed as
 `resources/hle`). `core/hle-release-files.cjs` lists the files of such a package;
 the build fails when one is missing or when a file of an older backend is in it.
-The runtime is built with the Java that the launcher installs (`TEMURIN_21` in
-`core/hle-deps.mjs`), because `java-base-patch.jar` replaces classes of Java with
-changed ones that may not fit another update. The build downloads that JDK once
-into `out/hle-deps`, unless `AXRB_JDK` or `JAVA_HOME` names the same version; the
-package records it, and packaging stops if it is another one. To move to a newer
-Java, change `TEMURIN_21`.
+The runtime is built with the JDK pinned as `TEMURIN_21` in `core/hle-deps.mjs`,
+and the package brings that Java along without the JDK's tools (127 MB unpacked):
+`java-base-patch.jar` replaces classes of Java with changed ones that may not fit
+another update. The build downloads the JDK once into `out/hle-deps`, unless
+`AXRB_JDK` or `JAVA_HOME` names the same version; packaging stops if the package's
+Java is another one. To move to a newer Java, change `TEMURIN_21`. Its source archive
+has to be published beside the setup, as `release.yml` does
+(`node launcher/release-java.mjs --sources DIR`).
 Each build finalizes the shared source ZIP, then refreshes checksum manifests for
 both package modes present in `out/releases`. Build both packages from the same
 source checkout before publishing; refreshing a manifest does not rebuild its package.
@@ -325,7 +324,7 @@ Source components are in `ui/`, with shared shadcn components in `ui/components/
   leaves the APK untouched.
   Use a current CLI with `patches --json` support; profiled patches also require
   `--extra-patches` support. Older CLIs fail visibly instead of silently ignoring
-  a preset. AXRB bundles neither ovrport nor Java.
+  a preset. AXRB does not bundle ovrport, and a JAR needs a Java installed on the PC.
   Patching writes a separate `axrb-patched/<input-name>-axrb.apk`; installation
   remains a separate explicit action. For an already-installed game, choose
   **Update installation** afterward. General patching does not guarantee every

@@ -7,6 +7,8 @@ const hleFiles = [
   // framework/lib has the DEX converter's libraries, whose names carry versions.
   ...['framework.jar', 'framework-res.apk', 'java-base-patch.jar', 'axrb-converter.jar'].map(name => `hle/framework/${name}`),
   ...['libaxrb_libc.so', 'libaxrb_extra.so', 'libaxrb_nativeactivity.so', 'libaaudio.so', 'libOpenSLES.so'].map(name => `hle/guest/lib64/${name}`),
+  // The Java the runtime was built with, which build_hle.ps1 makes with jlink.
+  ...['bin/java.exe', 'bin/server/jvm.dll', 'lib/modules', 'release', 'legal/java.base/LICENSE'].map(name => `hle/jdk/${name}`),
 ];
 const converterLibraries = ['asm-tree', 'd2j-external', 'dex-ir', 'dex-reader', 'dex-reader-api', 'dex-tools', 'dex-translator'];
 // What the launcher itself needs to read APKs.
@@ -20,6 +22,8 @@ const licenses = ['AXRB-LICENSE.txt', 'AXRB-launcher-GPL-3.0.txt', 'THIRD_PARTY_
 
 const listed = new Set([...hleFiles, ...launcherFiles, ...manifests]);
 const allowed = name => listed.has(name) || /^hle\/framework\/lib\/[^/]+\.jar$/.test(name) || /^runtime\/tools\/python\//.test(name) ||
+  // Of the JDK neither its tools nor its sources.
+  (/^hle\/jdk\/(bin|conf|legal|lib)\//.test(name) && !/\/(jlink|javac)\.exe$|\/src\.zip$/.test(name)) ||
   (name.startsWith('licenses/') && !/AOSP-NOTICE|MinHook/.test(name)) || /^(app\.asar$|app\.asar\.unpacked\/|elevate\.exe$)/.test(name);
 
 // The reasons why these files are not a complete release, [] if they are one.

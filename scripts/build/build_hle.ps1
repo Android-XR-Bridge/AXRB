@@ -4,7 +4,7 @@
 #   framework/  the Android framework for the desktop JVM and the DEX converter
 #   guest/      the arm64 libraries that run beside a game's own
 #   licenses/   the texts of what is built into them, for the installer
-#   release     the JDK's own file that says which Java it was built with
+#   jdk/        the Java it runs on, made from the JDK it was built with
 # openxr_loader.dll goes beside the programs in launcher/prepare-release.mjs.
 # Needs Visual Studio 2022, CMake, Python, a JDK 21 and of the Android SDK the
 # NDK 29.0.14206865, build-tools;35.0.0 and platforms;android-36.
@@ -54,8 +54,17 @@ Copy-Item -LiteralPath (Join-Path $dex2jar[0].FullName 'lib/open-source-license.
 # java-base-patch.jar holds changed classes of this JDK (GPLv2 with the Classpath
 # Exception), so their sources go along.
 Run python @((Join-Path $PSScriptRoot 'openjdk_sources.py'), "$stage/framework/java-base-patch.jar", $Jdk, "$stage/licenses/openjdk")
-# It fits no other version of Java: launcher/prepare-release.mjs records which one it is.
-Copy-Item -LiteralPath (Join-Path $Jdk 'release') -Destination "$stage/release"
+# The jar fits no other version of Java, so the package brings this one along: every
+# module but the JDK's tools. That is Temurin's JRE and jdk.random, which has the
+# algorithm that java.util.random.RandomGenerator.getDefault() asks for.
+$java = Join-Path $Jdk 'bin/java.exe'
+$tools = 'attach', 'compiler', 'editpad', 'hotspot.agent', 'internal.ed', 'internal.jvmstat', 'internal.le', 'internal.opt', 'jartool', 'javadoc', 'jcmd',
+    'jconsole', 'jdeps', 'jdi', 'jlink', 'jpackage', 'jshell', 'jstatd', 'unsupported.desktop' | ForEach-Object { "jdk.$_" }
+$modules = @(& $java --list-modules | ForEach-Object { $_.Split('@')[0] } | Where-Object { $_ -notin $tools })
+if ($LASTEXITCODE -ne 0) { throw "$java failed ($LASTEXITCODE)" }
+Run (Join-Path $Jdk 'bin/jlink.exe') @('--module-path', (Join-Path $Jdk 'jmods'), '--add-modules', ($modules -join ','), '--strip-debug', '--no-header-files', '--no-man-pages',
+    '--dedup-legal-notices=error-if-not-same-content', '--release-info', (Join-Path $Jdk 'release'), '--output', "$stage/jdk")
+Run "$stage/jdk/bin/java.exe" @('-version')
 
 Get-ChildItem -LiteralPath $stage -Recurse -File | ForEach-Object { '{0,10}  {1}' -f $_.Length, $_.FullName.Substring($stage.Length + 1) }
 if (Test-Path -LiteralPath $destination) { Remove-Item -LiteralPath $destination -Recurse -Force }

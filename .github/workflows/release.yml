@@ -105,6 +105,9 @@ jobs:
       - name: Build complete setup
         shell: powershell
         run: ./scripts/build/build-launcher.ps1 -Setup -KeepUnpacked
+      # The setup contains OpenJDK, whose license asks for the source at the same place.
+      - name: Fetch the source of the Java in the setup
+        run: node launcher/release-java.mjs --sources out/releases
       - uses: actions/upload-artifact@v4
         with:
           name: AXRB-${{ needs.version.outputs.version }}-${{ github.run_id }}
@@ -114,6 +117,7 @@ jobs:
             out/releases/AXRB-Emulatorless-Setup-*.exe
             out/releases/AXRB-Emulatorless-Setup-*.exe.blockmap
             out/releases/*-source.zip
+            out/releases/OpenJDK21U-jdk-sources_*.tar.gz
             out/releases/*-setup.txt
             out/releases/*.yml
             !out/releases/builder-debug.yml
