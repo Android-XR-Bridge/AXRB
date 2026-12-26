@@ -57,9 +57,7 @@ public final class Os {
     }
 
     public static void close(FileDescriptor fd) throws ErrnoException {
-        final long number = number(fd);
-        FileDescriptors.set(fd, -1);
-        call("close", 57, number);
+        call("close", 57, (long) FileDescriptors.release(fd));
     }
 
     public static FileDescriptor dup(FileDescriptor oldFd) throws ErrnoException {

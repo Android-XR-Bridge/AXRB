@@ -139,7 +139,7 @@ public abstract class ContentResolver {
         if (provider != null) {
             android.os.ParcelFileDescriptor fd = provider.openFile(uri, mode);
             if (fd == null) throw new FileNotFoundException("No file for " + uri);
-            return new FileOutputStream(fd.getFileDescriptor());
+            return new android.os.ParcelFileDescriptor.AutoCloseOutputStream(fd);
         }
         throw new FileNotFoundException("No content provider: " + uri);
     }

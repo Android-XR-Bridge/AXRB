@@ -263,6 +263,12 @@ class ContainerTest(unittest.TestCase):
     def test_native_software(self):
         self.drawing("software")
 
+    def test_descriptors(self):
+        run = Run("descriptors", "wait 40000", limit=60)
+        self.finished(run)
+        areas = "system copies parcels detached parcel_streams streams assets provider media two_close forgotten".split()
+        self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
+
     def test_native_code_finishes_the_activity(self):
         run = Run("software", "wait 300\nkey F", label="software-finish")
         self.finished(run)
