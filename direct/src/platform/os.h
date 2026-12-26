@@ -156,6 +156,7 @@ void barrier_all_threads();
 // --- process ------------------------------------------------------------------
 
 uint32_t process_id();
+bool process_running(uint32_t id);  // or it cannot be told
 // Ends the process at once: no destructors, no atexit.
 [[noreturn]] void exit_process(int code);
 void random_bytes(void* out, size_t size);

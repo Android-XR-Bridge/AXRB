@@ -155,6 +155,10 @@ int64_t file_temporary(File& out, std::wstring& path) {
     return 0;
 }
 
+int64_t file_until_exit(const std::wstring& path, File& out) {
+    return file_open(path, {.read = true, .write = true, .create = true, .truncate = true}, out);
+}
+
 int64_t path_info(const std::wstring& path, FileInfo& out) {
     struct stat st{};
     if (stat(native_path(path).c_str(), &st) != 0) return last_errno();

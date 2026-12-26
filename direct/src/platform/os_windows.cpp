@@ -211,6 +211,14 @@ int compare_text(const char16_t* a, size_t a_length, const char16_t* b, size_t b
 
 uint32_t process_id() { return GetCurrentProcessId(); }
 
+bool process_running(uint32_t id) {
+    const HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, id);
+    if (!process) return GetLastError() != ERROR_INVALID_PARAMETER;
+    const bool running = WaitForSingleObject(process, 0) != WAIT_OBJECT_0;
+    CloseHandle(process);
+    return running;
+}
+
 ZoneOffsets zone_offsets() {
     TIME_ZONE_INFORMATION info{};
     GetTimeZoneInformation(&info);

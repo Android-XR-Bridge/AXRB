@@ -139,6 +139,12 @@ int64_t file_temporary(File& out, std::wstring& path) {
     return 0;
 }
 
+int64_t file_until_exit(const std::wstring& path, File& out) {
+    out = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, kShareAll, nullptr, CREATE_ALWAYS,
+                      FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OVERLAPPED, nullptr);
+    return out == INVALID_HANDLE_VALUE ? last_errno() : 0;
+}
+
 int64_t path_info(const std::wstring& path, FileInfo& out) {
     WIN32_FILE_ATTRIBUTE_DATA data{};
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) return last_errno();
