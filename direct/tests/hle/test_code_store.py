@@ -296,7 +296,7 @@ def processors(o):
         out = app.run("check", features=features)
         expect(out["state"] == "new" or name == "avx2", f"{name}: another processor's blocks were used")
         app.fill(features=features)
-        for mode in ("check", None):
+        for mode in ("check", "1"):
             app.used(mode, features=features)
         expect(app.run()["state"] == "new" or name == "avx2", f"{name}: its blocks were used on this processor")
     with concurrent.futures.ThreadPoolExecutor(RUNS) as pool:
@@ -314,7 +314,7 @@ def settings(o):
         app = App(o, f"settings-{kind}")
         app.fill(options=kinds[kind])
         for other in kinds:
-            for mode in ("check", None):
+            for mode in ("check", "1"):
                 app.used(mode, options=kinds[other])
     with concurrent.futures.ThreadPoolExecutor(RUNS) as pool:
         list(pool.map(one, kinds))
@@ -340,7 +340,7 @@ def elsewhere(o):
         shutil.copy(o.program, copies[-1])
     bases = set()
     for program in (o.program, *copies):
-        for mode in ("check", None):
+        for mode in ("check", "1"):
             process = app.spawn(mode, program=program)
             bases.add(base_of(process))
             expect(app.result(process)["state"] not in ("new", "off"), "the file is not used")

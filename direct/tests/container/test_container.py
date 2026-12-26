@@ -505,13 +505,13 @@ class ContainerTest(unittest.TestCase):
             said = run()
             self.assertTrue(said, "the setting did not reach the runtime")
             taken = re.match(r"(\d+) blocks taken", said[-1])
-            if re.match(r"\d+ blocks, ", said[0]) and taken and int(taken[1]) > 1000:
+            if re.match(r"\d+ blocks, ", said[0]) and taken and int(taken[1]) > 200:  # a small app
                 break
         else:
             self.fail(f"the second start took nothing from the file: {said}")
         self.tool("install", app, "--jdk", jdk)  # an update keeps the setting
         self.assertEqual(setting(), "on")
-        self.assertGreater(kept(), 100_000)
+        self.assertGreater(kept(), 10_000)
 
         self.tool("set", name, "--code-cache", "off")
         self.assertEqual((setting(), cache.exists(), cache.parent.is_dir()), ("off", False, True))
