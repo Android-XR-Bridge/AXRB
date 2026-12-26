@@ -230,7 +230,6 @@ static size_t max_kept_cpus() {
     return g_hle_cpu.load(std::memory_order_relaxed) ? count : 0;
 }
 bool keeps_translators() { return max_kept_cpus() != 0; }
-static void forget_kept_code();
 
 // AXRB_DIRECT_TRACE=hle: every host function call, with the caller.
 static void trace_host_call(uint32_t id) {
@@ -774,9 +773,10 @@ public:
                                          Dynarmic::A64::VAddr value) override {
         if (op == Dynarmic::A64::InstructionCacheOperation::InvalidateByVAToPoU) {
             invalidate_code(value & ~63ull, 64);
-            // Not where code runs, so perhaps where it is written: another view
-            // of the same memory.
-            if (keeps_translators() && !address_space().check(untag(value) & ~63ull, 4, PROT_EXEC_)) forget_kept_code();
+            // CTR_EL0 above says that the cache goes by physical addresses:
+            // code written through another view may be flushed there.
+            if (address_space().has_file_views())
+                address_space().executable_views(untag(value) & ~63ull, 64, [](uint64_t at, uint64_t bytes) { invalidate_code(at, bytes); });
         } else {
             invalidate_code(address_space().arena_base(), address_space().arena_end() - address_space().arena_base());
             if (address_space().overlaps_guest(0, 0x100000000ull)) invalidate_code(0, 0x100000000ull);
@@ -963,12 +963,6 @@ void detach_cpu(GuestThread& thread) {
     cpu.reset();
     release_processor(thread.processor_id);
     if (t_current == &thread) t_current = nullptr;
-}
-
-// Every block of the translators no thread has.
-static void forget_kept_code() {
-    std::lock_guard<std::mutex> held(g_cpus_lock);
-    for (const KeptCpu& kept : g_kept) kept.cpu->queue_invalidation_kept(0, ~0ull);
 }
 
 GuestThread* new_guest_thread(uint64_t routine) {

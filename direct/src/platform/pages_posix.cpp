@@ -32,6 +32,7 @@ constexpr uint8_t kPresent = 0x80;  // with the Access in the low bits
 uint64_t g_base = 0, g_end = 0;
 // One byte a page. The table itself is lazy memory: a page of it covers 16 MiB.
 std::atomic<uint8_t>* g_state = nullptr;
+bool g_want_views = false;
 
 std::atomic<uint8_t>& state(uint64_t address) { return g_state[(address - g_base) / kGuestPage]; }
 bool in_arena(uint64_t address) { return address >= g_base && address < g_end; }
@@ -141,6 +142,21 @@ bool reserve(uint64_t preferred_base, uint64_t preferred_end, uint64_t& base, ui
 }
 
 void reserve_low(std::vector<std::pair<uint64_t, uint64_t>>&) {}
+
+void want_views() { g_want_views = true; }
+
+// With larger host pages a view would have to begin where both the guest's
+// address and the file's offset allow it, and share its last page with nothing.
+bool can_view() { return g_want_views && granule() == kGuestPage; }
+
+bool view(uint64_t start, uint64_t end, void* file, uint64_t offset, uint64_t, bool, Access access) {
+    const int descriptor = static_cast<int>(reinterpret_cast<intptr_t>(file));
+    if (mmap(at(start), end - start, host_protection(access), MAP_SHARED | MAP_FIXED, descriptor, static_cast<off_t>(offset)) == MAP_FAILED)
+        return false;
+    for (uint64_t page = start; page < end; page += kGuestPage)
+        state(page).store(kPresent | static_cast<uint8_t>(access), std::memory_order_release);
+    return true;
+}
 
 bool present(uint64_t address) { return in_arena(address) && (state(address).load(std::memory_order_acquire) & kPresent); }
 

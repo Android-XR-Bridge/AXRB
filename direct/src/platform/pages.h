@@ -30,6 +30,17 @@ enum class Access : uint8_t { None, Read, Write };  // Write: read and write
 // Reserves [base, end) with nothing present: the preferred range, or as much
 // as can be had below it. False when there is no useful range.
 bool reserve(uint64_t preferred_base, uint64_t preferred_end, uint64_t& base, uint64_t& end);
+// Called before reserve(): the arena is to have room for views (below).
+void want_views();
+// Whether it has. Not on Windows before 10 1803, nor where the host's pages
+// are larger than the guest's.
+bool can_view();
+// Makes absent pages present as a view of a file (an os::File of `bytes`
+// bytes, open for writing if `writable`), not as a copy: all views of a file,
+// and reads and writes of the file, see one another. `start` lies before the
+// end of the file, `end` at most on the page behind it, and for_each_run
+// reports the pages as one run. False: nothing changed.
+bool view(uint64_t start, uint64_t end, void* file, uint64_t offset, uint64_t bytes, bool writable, Access access);
 // Free ranges below 4 GiB (Windows only, for ART's compressed references).
 void reserve_low(std::vector<std::pair<uint64_t, uint64_t>>& ranges);
 
@@ -62,19 +73,35 @@ void for_each_run(uint64_t start, uint64_t end, F&& visit) {
     }
 }
 
+// Since the first view the arena is several allocations to Windows, and one
+// call must not span two: these make a call for each.
+extern bool g_divided;
+bool commit_parts(uint64_t start, uint64_t end);
+void protect_parts(uint64_t start, uint64_t end, Access access);
+void release_parts(uint64_t start, uint64_t end);
+
 // Makes absent pages present: zeros, writable.
 inline bool commit(uint64_t start, uint64_t end) {
-    return VirtualAlloc(reinterpret_cast<void*>(start), end - start, MEM_COMMIT, PAGE_READWRITE) != nullptr;
+    return VirtualAlloc(reinterpret_cast<void*>(start), end - start, MEM_COMMIT, PAGE_READWRITE) != nullptr ||
+           (g_divided && commit_parts(start, end));
+}
+
+inline DWORD host_protection(Access access) {
+    return access == Access::Write ? PAGE_READWRITE : access == Access::Read ? PAGE_READONLY : PAGE_NOACCESS;
 }
 
 // Of pages that are all present.
 inline void protect(uint64_t start, uint64_t end, Access access) {
     DWORD old = 0;
-    VirtualProtect(reinterpret_cast<void*>(start), end - start,
-                   access == Access::Write ? PAGE_READWRITE : access == Access::Read ? PAGE_READONLY : PAGE_NOACCESS, &old);
+    if (!VirtualProtect(reinterpret_cast<void*>(start), end - start, host_protection(access), &old) && g_divided)
+        protect_parts(start, end, access);
 }
 
-inline void release(uint64_t start, uint64_t end) { VirtualFree(reinterpret_cast<void*>(start), end - start, MEM_DECOMMIT); }
+// Of a view also the pages outside the range become absent: the next touch
+// brings them back.
+inline void release(uint64_t start, uint64_t end) {
+    if (!VirtualFree(reinterpret_cast<void*>(start), end - start, MEM_DECOMMIT) && g_divided) release_parts(start, end);
+}
 
 #else
 
