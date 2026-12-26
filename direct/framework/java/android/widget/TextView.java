@@ -742,6 +742,29 @@ public class TextView extends View {
         return lineLeft(text) + mTextPaint.measureText(text, 0, column);
     }
 
+    /** The first offset on `line`. */
+    final int lineStart(int line) {
+        layoutLines();
+        return mText.length() == 0 ? 0 : Math.min(mLineStarts.get(line), length());
+    }
+
+    /**
+     * The last offset on `line`: behind its text. Where a line breaks inside of a word that is the start of the next
+     * line, so that it is the last character's there, as on Android.
+     */
+    final int lineEnd(int line) {
+        layoutLines();
+        if (mText.length() == 0) return 0;
+        final String text = mLines.get(line);
+        final int start = mLineStarts.get(line);
+        int end = start + text.length();
+        if (line + 1 < mLines.size() && mLineStarts.get(line + 1) == end && text.length() > 1) {
+            end--;
+            if (end > start + 1 && Character.isLowSurrogate(text.charAt(end - start))) end--;
+        }
+        return Math.min(end, length());
+    }
+
     /** The offset in `line` whose position is nearest to `x`. */
     final int offsetInLine(int line, float x) {
         layoutLines();
@@ -750,7 +773,7 @@ public class TextView extends View {
         final float left = lineLeft(text);
         int best = 0;
         float distance = Float.MAX_VALUE;
-        for (int i = 0; i <= text.length(); i++) {
+        for (int i = 0, last = lineEnd(line) - mLineStarts.get(line); i <= last; i++) {
             if (i > 0 && i < text.length() && Character.isLowSurrogate(text.charAt(i))) continue;
             final float d = Math.abs(left + mTextPaint.measureText(text, 0, i) - x);
             if (d < distance) {
