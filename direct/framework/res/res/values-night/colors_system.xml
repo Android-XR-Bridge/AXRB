@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <color name="system_surface_now">@color/system_surface_dark</color>
+  <color name="system_on_surface_now">@color/system_on_surface_dark</color>
+  <color name="system_outline_now">@color/system_outline_dark</color>
+</resources>
