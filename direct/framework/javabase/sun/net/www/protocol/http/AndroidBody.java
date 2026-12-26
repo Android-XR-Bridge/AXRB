@@ -11,6 +11,7 @@ import java.net.UnknownHostException;
 import java.util.zip.GZIPInputStream;
 import sun.net.util.IPAddressUtil;
 import sun.net.www.MessageHeader;
+import sun.net.www.WholeBody;
 
 /**
  * The body of an answer as Android's HttpURLConnection gives it, for one connection (AndroidHttpURLConnection,
@@ -18,8 +19,10 @@ import sun.net.www.MessageHeader;
  * what comes is unpacked. The app does not see it: Content-Encoding and Content-Length are gone from the headers.
  * An app that asks for an encoding itself gets the server's bytes and headers.
  *
- * Everything is as in the JDK for a server on this computer, where packing takes longer than sending, and with
+ * Nothing is asked for from a server on this computer, where packing takes longer than sending, and with
  * AXRB_DIRECT_HTTP_GZIP=0.
+ *
+ * Packed or not, a body that ends before its Content-Length is an error (WholeBody).
  */
 public final class AndroidBody {
     /** An object of its own, by which the header is known as this class's. */
@@ -82,6 +85,7 @@ public final class AndroidBody {
 
     /** After the last answer (not a redirect's), or an error: the body for the app, made from HttpURLConnection's, which may be null. */
     public synchronized InputStream of(InputStream stream) {
+        WholeBody.check(stream);
         if (!asked) return stream;
         if (!answered) readHeaders();
         if (stream != raw) {

@@ -9,6 +9,7 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.ProtocolException;
 import java.net.URL;
 import java.security.KeyStore;
 import java.util.Arrays;
@@ -73,6 +74,7 @@ final class Bodies {
             test(report, "ways_to_read" + after, b::waysToRead);
             test(report, "ways_to_ask" + after, b::waysToAsk);
             test(report, "broken" + after, b::broken);
+            test(report, "cut_short" + after, b::cutShort);
             test(report, "local" + after, b::local);
             test(report, "reuse" + after, b::reuse);
             test(report, "disconnect" + after, b::disconnect);
@@ -279,6 +281,31 @@ final class Bodies {
             same(c.getResponseCode(), 200);
             fails(IOException.class, () -> text(c.getInputStream()));
         }
+        asked();
+    }
+
+    /** Plain text that ends before its Content-Length: the app gets what has come, then an error. */
+    private void cutShort() throws Exception {
+        final String half = TEXT.substring(0, TEXT.length() / 2);
+        for (String path : new String[] {"cut", "404/cut", "cut/chunked"}) {
+            final HttpURLConnection c = open(path);
+            c.setRequestProperty("Accept-Encoding", "identity");
+            final InputStream in = c.getResponseCode() == 404 ? c.getErrorStream() : c.getInputStream();
+            same(new String(in.readNBytes(half.length())), half);
+            for (int i = 0; i < 2; ++i) fails(path.equals("cut/chunked") ? IOException.class : ProtocolException.class, in::read);
+            in.close();
+        }
+        // Without a length nobody can tell, and an app that has enough does not hear of it.
+        final HttpURLConnection close = open("cut/close");
+        close.setRequestProperty("Accept-Encoding", "identity");
+        same(text(close.getInputStream()), half);
+        final HttpURLConnection enough = open("cut");
+        enough.setRequestProperty("Accept-Encoding", "identity");
+        try (InputStream in = enough.getInputStream()) {
+            same(new String(in.readNBytes(half.length())), half);
+        }
+        for (int i = 0; i < 5; ++i) same(text(open("plain").getInputStream()), TEXT);
+        same(server.late.get(), 0);
         asked();
     }
 

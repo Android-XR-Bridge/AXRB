@@ -413,16 +413,16 @@ class ContainerTest(unittest.TestCase):
         java = {"JAVA_TOOL_OPTIONS": f'"{self.hosts()}"'}
         run = Run("httpbody", "wait 40000", limit=60, env=java)
         self.finished(run)
-        areas = "unseen app_asks no_body errors redirects ways_to_read ways_to_ask broken local reuse disconnect slow".split()
+        areas = "unseen app_asks no_body errors redirects ways_to_read ways_to_ask broken cut_short local reuse disconnect slow".split()
         areas += [name + "_https" for name in areas] + ["https"]
         self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
         run = Run("httpbody", "wait 40000", label="httpbody-off", limit=60, env={**java, "AXRB_DIRECT_HTTP_GZIP": "0"})
         self.finished(run)
         self.assertRegex(run.results["unseen"][0], "got <1000")  # the length of the plain text
-        self.assertEqual(run.results["errors"], ["ok"])
+        self.assertEqual([run.results[name] for name in ("errors", "cut_short", "cut_short_https")], [["ok"]] * 3)
 
     def test_http_bodies_fuzz(self):
-        """Made-up requests and answers (HttpBodyFuzz.java): what an app gets is the same with gzip and without."""
+        """Made-up requests and answers (HttpBodyFuzz.java): the app gets the same with gzip and without, and an error if something is missing."""
         jdk, here, work = build_apps.find_jdk(OPTIONS.jdk), HERE / "httpbody", OPTIONS.work / "httpbody-fuzz"
         shutil.rmtree(work, ignore_errors=True)
         work.mkdir(parents=True)
@@ -446,7 +446,7 @@ class ContainerTest(unittest.TestCase):
             hidden = new["hidden"]
             if new["wrong"] or old["wrong"] or new["code"] != old["code"] or new["headers"] != shown(old, hidden):
                 return True
-            if new["whole"] == "broken":
+            if new["whole"] != "whole":
                 # Packed and plain break at different places. But the app must not take a part for the whole if it did not before.
                 return hidden and new["last"] == "end" and new["got"] != new["plain"] and old["last"] != "end"
             if hidden and new["got"] == "0:1" and old["last"] == "no stream":
@@ -456,7 +456,8 @@ class ContainerTest(unittest.TestCase):
         new, old = found
         self.assertEqual([(f, old[n]) for n, f in new.items() if different(f, old[n])][:5], [])
         self.assertGreater(sum(f["hidden"] != "" for f in new.values()), count // 3)
-        self.assertGreater(sum(f["whole"] == "broken" for f in new.values()), count // 10)
+        for how in ("broken", "early"):
+            self.assertGreater(sum(f["whole"] == how for f in new.values()), count // 20)
 
     def test_wrong_abi_is_refused(self):
         run = Run("x86", "close")

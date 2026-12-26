@@ -21,7 +21,7 @@ import javax.net.ServerSocketFactory;
 /**
  * An HTTP/1.1 server on this machine. Its text is packed for whoever accepts gzip. The words of a path, separated
  * by slashes, change the answer: a number is its code; "chunked" and "close" (with the connection) say how the
- * body ends, else it has a Content-Length; "cut" drops the connection after half of it; "empty" has none; "wrong"
+ * body ends, else it has a Content-Length; "cut" ends the connection after half of it; "empty" has none; "wrong"
  * calls plain text gzip; "slow" sends half of it and the rest after `rest`; "to-..." redirects to "/...".
  */
 final class Server {
@@ -31,6 +31,8 @@ final class Server {
     /** "METHOD path Accept-Encoding" of every request. */
     final List<String> requests = Collections.synchronizedList(new ArrayList<>());
     volatile CountDownLatch rest;
+    /** Requests on a connection that the server had ended. */
+    final AtomicInteger late = new AtomicInteger();
     private final ServerSocket socket;
 
     Server(ServerSocketFactory factory) throws IOException {
@@ -42,6 +44,8 @@ final class Server {
                 start(() -> {
                     try (s) {
                         while (answer(new BufferedInputStream(s.getInputStream()), s.getOutputStream())) {}
+                        s.shutdownOutput();
+                        if (s.getInputStream().read() >= 0) late.incrementAndGet();
                     }
                 });
             }
