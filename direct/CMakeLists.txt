@@ -284,6 +284,20 @@ if(AXRB_BUILD_LEGACY_BOOT)
   add_dependencies(axrb-direct arun_boot_dex)
 endif()
 
+# connect(2) to the same PC, generated cases (tests/hle/local_connect_test.cpp).
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
+set(_local_connect_so "${CMAKE_BINARY_DIR}/tests/libaxrb_local_connect_test.so")
+add_custom_command(OUTPUT "${_local_connect_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -std=c++20 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_local_connect_test.so "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/local_connect_test.cpp" -o "${_local_connect_so}"
+  DEPENDS tests/hle/local_connect_test.cpp VERBATIM)
+add_custom_target(axrb-local-connect-test ALL DEPENDS "${_local_connect_so}")
+add_dependencies(axrb-local-connect-test axrb-direct)
+add_test(NAME local-connect COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/local-connect-data"
+  --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --hle "${_local_connect_so}" --hle-entry axrb_local_connect_test)
+set_tests_properties(local-connect PROPERTIES TIMEOUT 300 PASS_REGULAR_EXPRESSION "local connect test: 0 failure")
+
 # syscall(2) from guest code in the HLE runtime, under each translator: which
 # calls stay in translated code and which go to the run loop, futex wakes
 # against waits, and signals around both (tests/hle/syscall_gate_test.cpp, an

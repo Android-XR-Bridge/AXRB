@@ -46,7 +46,9 @@ int64_t socket_connect(Socket socket, const sockaddr* to, AddressLength length);
 // loopback address behaves as on Linux, which refuses it at once when nobody
 // listens, and waits when the listener's queue is full. Without this, on
 // Windows, only 127.0.0.1 refuses at once, and there a full queue does so, too.
-void use_linux_loopback();
+// (Its getaddrinfo("localhost") depends on it as well.)
+inline bool g_linux_loopback = false;
+inline void use_linux_loopback() { g_linux_loopback = true; }
 struct SocketBuffer {
     void* data;
     size_t bytes;
@@ -81,10 +83,17 @@ public:
     // attempt that failed and is repeated (use_linux_loopback).
     int64_t connect(const sockaddr* to, AddressLength length);
 #ifdef _WIN32
-    bool connecting() const { return connecting_; }
+    bool connecting() const { return connecting_ != kIdle; }
+    // Whether the last connect was one that may be repeated: only `changed`
+    // tells its outcome, and SO_ERROR keeps what the attempts have left.
+    bool repeats() const { return repeats_; }
 #else
     bool connecting() const { return false; }
+    bool repeats() const { return false; }
 #endif
+    // Gives up while connecting(): `changed` is told that the connection was
+    // reset, and no attempt follows. False: there is nothing to give up.
+    bool stop_connecting();
 
 private:
     Socket socket_;
@@ -94,11 +103,14 @@ private:
     static void CALLBACK on_timer(PTP_CALLBACK_INSTANCE, void* self, PTP_TIMER);
     void on_connect();
     int refused();
-    void connected(int error);
+    bool connected(int error);
     HANDLE event_ = nullptr;
     HANDLE wait_ = nullptr;
-    std::atomic<bool> connecting_{false};
-    PTP_TIMER again_ = nullptr;  // the next attempt
+    enum { kIdle, kConnecting, kTelling };  // (the outcome, to `changed`)
+    std::atomic<int> connecting_{kIdle};
+    std::atomic<bool> repeats_{false};   // the last connect was one that may be repeated
+    std::atomic<bool> given_up_{false};  // ... and stop_connecting() ended it
+    PTP_TIMER again_ = nullptr;          // the next attempt
     sockaddr_storage to_{};
     AddressLength to_length_ = 0;
     uint64_t connect_start_ms_ = 0;

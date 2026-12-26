@@ -158,13 +158,19 @@ that AXRB asks for a quick answer on 127.0.0.1. `SocketWatch::connect`
 (`platform/sockets_windows.cpp`) asks for it on every loopback address. Windows
 gives the same answer when the listener's queue is full, where Linux lets the
 client wait. The watch then finds the port in the system's list of listeners and
-connects again after 10 to 320 ms, for as long as Linux does (127 s); the guest
-sees one connect in progress. The ART-based mode keeps the plain connect, and
-`AXRB_DIRECT_LINUX_LOOPBACK=0` gives the same in the HLE runtime.
+connects again, after 10 to 320 ms at first and once a second later, for as long
+as Linux does (127 s). The guest sees one connect in progress, which a signal
+interrupts, `SO_SNDTIMEO` limits, and `shutdown()` and `close()` end. A port
+without a listener refuses at the next attempt.
 
-`getaddrinfo("localhost")` returns 127.0.0.1 first. Android's hosts file has only
-that address for the name; Windows puts `::1` first, where an app's server on
-127.0.0.1 is not found.
+`getaddrinfo("localhost")` returns 127.0.0.1 first, whatever the hints say, also
+without a network. Android's hosts file has only that address for the name;
+Windows puts `::1` first, where an app's server on 127.0.0.1 is not found.
+
+The ART-based mode keeps the plain connect and the plain list, and
+`AXRB_DIRECT_LINUX_LOOPBACK=0` gives both in the HLE runtime.
+`tests/hle/local_connect_test.cpp` compares generated cases with what Linux does;
+it runs there, too.
 
 ## Loader: `dlopen(NULL)`
 

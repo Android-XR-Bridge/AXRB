@@ -452,12 +452,39 @@ void test_localhost() {
     }
     while (count) close(accepted[--count]);
     close(server);
-    addrinfo hints = {}, *list = nullptr;  // IPv6, when it is asked for
-    hints.ai_family = AF_INET6;
-    if (getaddrinfo("localhost", nullptr, &hints, &list) == 0) {
-        CHECK(list->ai_family == AF_INET6);
-        freeaddrinfo(list);
-    }
+    // Whatever the hints say. (::1 when it is asked for, if the PC has it.)
+    for (const int family : {AF_UNSPEC, AF_INET, AF_INET6})
+        for (const int type : {0, SOCK_STREAM, SOCK_DGRAM})
+            for (const int flags : {0, AI_ADDRCONFIG, AI_CANONNAME, AI_ADDRCONFIG | AI_CANONNAME, AI_NUMERICSERV, AI_PASSIVE, AI_NUMERICHOST}) {
+                addrinfo hints = {}, *list = nullptr;
+                hints.ai_family = family;
+                hints.ai_socktype = type;
+                hints.ai_flags = flags;
+                const int error = getaddrinfo("localhost", "80", &hints, &list);
+                if (flags == AI_NUMERICHOST) {
+                    CHECK(error == EAI_NONAME);
+                    continue;
+                }
+                CHECK(error == 0 || family == AF_INET6);
+                if (error) continue;
+                CHECK(list->ai_family == (family == AF_INET6 ? AF_INET6 : AF_INET));
+                CHECK(list->ai_socktype == type || !type);
+                CHECK((flags & AI_CANONNAME) ? list->ai_canonname && !strcmp(list->ai_canonname, "localhost") : !list->ai_canonname);
+                int found = 0;
+                for (const addrinfo* a = list; a; a = a->ai_next) {
+                    const uint8_t loopback[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+                    if (a->ai_family == AF_INET) {
+                        const auto* to = reinterpret_cast<const sockaddr_in*>(a->ai_addr);
+                        CHECK(to->sin_addr.s_addr == htonl(INADDR_LOOPBACK) && to->sin_port == htons(80));
+                        ++found;
+                    } else {
+                        const auto* to = reinterpret_cast<const sockaddr_in6*>(a->ai_addr);
+                        CHECK(!memcmp(&to->sin6_addr, loopback, 16) && to->sin6_port == htons(80));
+                    }
+                }
+                CHECK(found || family == AF_INET6);
+                freeaddrinfo(list);
+            }
 }
 
 }  // namespace
