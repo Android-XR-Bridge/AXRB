@@ -65,6 +65,7 @@ public final class Main {
 
     public static void main(String[] args) throws Exception {
         if ((args.length == 2 || args.length == 3) && args[0].equals("--patch-jdk")) {
+            AppendingWrites.patch(Path.of(args[1]), args.length == 3 ? args[2] : null);
             patchJdk(Path.of(args[1]), args.length == 3 ? args[2] : null);
             return;
         }
