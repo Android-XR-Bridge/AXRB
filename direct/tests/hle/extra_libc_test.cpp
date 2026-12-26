@@ -317,6 +317,56 @@ void test_zlib() {
     unlink("/data/local/tmp/extra.gz");
 }
 
+// /proc/self/status keeps the blank before the number, where Unreal Engine's
+// GameActivity cuts the line, and tells of no more than the device has. With
+// `large` the process has more than that in use. This takes 10 GB of the
+// computer's memory, so only axrb_resident_size_test does it, run by hand.
+void test_resident_size(bool large) {
+    constexpr size_t kSize = 64 << 20;
+    const int file = memfd_create("resident", MFD_CLOEXEC);
+    CHECK(file >= 0 && ftruncate(file, kSize) == 0);
+    static char* views[164];  // 10.25 GB
+    const int count = large ? 164 : 1;
+    long sum = 0;
+    for (int k = 0; k < count; ++k) {
+        char* view = views[k] = static_cast<char*>(mmap(nullptr, kSize, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0));
+        CHECK(view != MAP_FAILED);
+        for (size_t i = 0; view != MAP_FAILED && i < kSize; i += 4096) sum += view[i];
+    }
+    CHECK(sum == 0);
+    struct sysinfo info {};
+    CHECK(sysinfo(&info) == 0);
+    int found = 0;
+    char line[256];
+    FILE* f = fopen("/proc/self/status", "re");
+    CHECK(f);
+    while (f && fgets(line, sizeof line, f)) {
+        if (strncmp(line, "VmHWM:", 6) && strncmp(line, "VmRSS:", 6) && strncmp(line, "RssAnon:", 8)) continue;
+        ++found;
+        char* unit = strrchr(line, ' ');
+        CHECK(unit && !strcmp(unit, " kB\n"));
+        if (unit) *unit = 0;
+        const char* number = strrchr(line, ' ');
+        CHECK(number && atoll(number) > (large ? 1 << 20 : 0) && atoll(number) * 1024 <= static_cast<long long>(info.totalram));
+    }
+    CHECK(found == 3);
+    if (f) fclose(f);
+    for (int k = 0; k < count; ++k) munmap(views[k], kSize);
+    close(file);
+}
+
+void test_mincore() {
+    const size_t page = static_cast<size_t>(getpagesize());
+    auto* p = static_cast<char*>(mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    CHECK(p != MAP_FAILED);
+    p[page] = 1;
+    unsigned char present[3] = {7, 0, 7};
+    CHECK(mincore(p, 2 * page, present) == 0 && (present[1] & 1) && present[2] == 7);
+    present[0] = 7;
+    CHECK(mincore(p + page + 8, page - 8, present) == -1 && errno == EINVAL && present[0] == 7);
+    munmap(p, 2 * page);
+}
+
 void test_configuration() {
     AConfiguration *a = AConfiguration_new(), *b = AConfiguration_new();
     AConfiguration_setDensity(b, AConfiguration_getDensity(a) + 40);
@@ -413,12 +463,21 @@ extern "C" __attribute__((visibility("default"))) int axrb_extra_libc_test() {
     test_time();
     test_zlib();
     test_configuration();
+    test_resident_size(false);
+    test_mincore();
     test_epoll_grows();
     test_timer_wakes();
     warnx("own");
     CHECK(own_warnings == 1);
     CHECK(getprogname() && *getprogname());
     printf("extra libc test: %d failure(s)\n", failures);
+    fflush(stdout);
+    return failures ? 1 : 0;
+}
+
+extern "C" __attribute__((visibility("default"))) int axrb_resident_size_test() {
+    test_resident_size(true);
+    printf("resident size test: %d failure(s)\n", failures);
     fflush(stdout);
     return failures ? 1 : 0;
 }

@@ -205,6 +205,13 @@ void* mremap_(u64 old_addr, u64 old_size, u64 new_size, int flags, VarArgs& rest
     const u64 new_addr = (flags & MREMAP_FIXED_) ? rest.next_int() : 0;
     return reinterpret_cast<void*>(sys(216, old_addr, old_size, new_size, static_cast<u64>(flags), new_addr));
 }
+int mincore_(u64 addr, u64 length, u64 present) {
+    if (addr % kPageSize) {
+        set_errno(EINVAL_);
+        return -1;
+    }
+    return static_cast<int>(sys(232, addr, length, present));
+}
 
 }  // namespace
 
@@ -237,7 +244,7 @@ void register_libc_memory(HostLibrary& lib) {
     syscall_export<229, int, u64, u64>(lib, "munlock");
     syscall_export<230, int, int>(lib, "mlockall");
     syscall_export<231, int>(lib, "munlockall");
-    syscall_export<232, int, u64, u64, u64>(lib, "mincore");
+    lib.fn<&mincore_>("mincore");
     syscall_export<233, int, u64, u64, int>(lib, "madvise");
     syscall_export<233, int, u64, u64, int>(lib, "posix_madvise");
     syscall_export<214, int, u64>(lib, "brk");

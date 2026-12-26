@@ -287,6 +287,7 @@ int hle_main(const HleOptions& input) {
 
 int run(const HleOptions& o, const ContainerPlan& plan) {
     Process& proc = process();
+    proc.cap_resident = true;
     proc.pid = 4242;
     proc.next_tid = proc.pid + 1;
     proc.cwd = "/";
