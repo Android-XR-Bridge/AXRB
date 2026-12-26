@@ -576,7 +576,7 @@ int64_t PipeFile::receive(GuestThread& t, const std::vector<kiovec>& vecs, int f
             if (!in_->empty()) {
                 const size_t available = messages ? in_->messages.front() : in_->reach(in_->bytes.size());
                 const auto n = static_cast<size_t>(std::min<uint64_t>(room, available));
-                const std::vector<uint8_t> chunk(in_->bytes.begin(), in_->bytes.begin() + static_cast<ptrdiff_t>(n));
+                const std::vector<uint8_t> chunk = in_->bytes.front(n);
                 size_t done = 0;
                 for (const kiovec& v : vecs) {
                     const auto part = static_cast<size_t>(std::min<uint64_t>(v.len, n - done));
@@ -586,10 +586,11 @@ int64_t PipeFile::receive(GuestThread& t, const std::vector<kiovec>& vecs, int f
                 (files ? *files : lost) = in_->take(messages ? 1 : n, (flags & MSG_PEEK_) != 0);
                 if (messages && available > n) out_flags |= MSG_TRUNC_;
                 if (!(flags & MSG_PEEK_)) {
+                    const bool space = socket_ || in_->bytes.size() >= in_->capacity;  // as in read()
                     // What does not fit of a message is lost.
-                    in_->bytes.erase(in_->bytes.begin(), in_->bytes.begin() + static_cast<ptrdiff_t>(messages ? available : n));
+                    in_->bytes.drop(messages ? available : n);
                     if (messages) in_->messages.pop_front();
-                    in_->waiters.wake_all();  // writers waiting for space
+                    in_->waiters.wake_all(space ? POLLOUT_ : 0);  // writers waiting for space
                 }
                 return static_cast<int64_t>(messages && (flags & MSG_TRUNC_) ? available : n);
             }
@@ -636,9 +637,9 @@ int64_t PipeFile::send_message(GuestThread& t, const std::vector<kiovec>& vecs, 
             if (out_->reader_closed || out_->writer_shut) return -EPIPE_;
             if (out_->fits(data.size())) {
                 out_->pass(1, files);
-                out_->bytes.insert(out_->bytes.end(), data.begin(), data.end());
+                out_->bytes.append(data.data(), data.size());
                 out_->messages.push_back(data.size());
-                out_->waiters.wake_all();
+                out_->waiters.wake_all(POLLIN_);
                 return static_cast<int64_t>(data.size());
             }
         }
