@@ -122,6 +122,8 @@ public class MainActivity extends Activity {
             test("sqlite_errors", this::errors);
             test("os_files", this::files);
             test("os_renames", () -> Renames.run(this));
+            test("atomic_file", () -> Saving.atomicFile(this));
+            test("base64_streams", Saving::base64);
             test("os_sockets", this::sockets);
             test("text", this::text);
             test("services", this::services);
