@@ -84,6 +84,22 @@ target_include_directories(axrb-vrapi-layers-test PRIVATE src "${AXRB_ROOT}/thir
 target_compile_definitions(axrb-vrapi-layers-test PRIVATE NOMINMAX)
 target_compile_options(axrb-vrapi-layers-test PRIVATE /W3 /utf-8 /EHsc)
 add_test(NAME vrapi-layers COMMAND axrb-vrapi-layers-test)
+# Graphics pipelines compiled in the background (src/vk_pipelines.h), on a driver that checks every call.
+add_executable(axrb-vk-pipelines-test tests/vk_pipelines.cpp src/vk_pipelines.cpp src/log.cpp ${AXRB_PLATFORM_SOURCES})
+target_include_directories(axrb-vk-pipelines-test PRIVATE src "${CMAKE_BINARY_DIR}/vulkan-headers")
+target_compile_definitions(axrb-vk-pipelines-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE
+  "AXRB_VULKAN_HEADERS=\"${CMAKE_BINARY_DIR}/vulkan-headers\"" "AXRB_VULKAN_COMMANDS=\"${CMAKE_CURRENT_SOURCE_DIR}/src/vk_entries.inc\"")
+target_compile_options(axrb-vk-pipelines-test PRIVATE /W3 /utf-8 /EHa)
+target_link_libraries(axrb-vk-pipelines-test PRIVATE bcrypt psapi iphlpapi ws2_32 advapi32 synchronization onecore)
+add_test(NAME vk-pipelines COMMAND axrb-vk-pipelines-test)
+# The same with this PC's drivers: a picture drawn with and without it.
+add_executable(axrb-gpu-pipelines-test tests/gpu_pipelines.cpp src/vk_pipelines.cpp src/log.cpp ${AXRB_PLATFORM_SOURCES})
+target_include_directories(axrb-gpu-pipelines-test PRIVATE src "${CMAKE_BINARY_DIR}/vulkan-headers")
+target_compile_definitions(axrb-gpu-pipelines-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
+target_compile_options(axrb-gpu-pipelines-test PRIVATE /W3 /utf-8 /EHa)
+target_link_libraries(axrb-gpu-pipelines-test PRIVATE bcrypt psapi iphlpapi ws2_32 advapi32 synchronization onecore)
+add_test(NAME gpu-pipelines COMMAND axrb-gpu-pipelines-test)
+set_tests_properties(gpu-pipelines PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL ON)  # it keeps the GPU's compiler busy
 # Meta's OpenXR extensions on runtimes that lack them (src/hle/xr/meta_extensions.h, haptic_player.h).
 add_executable(axrb-meta-extensions-test tests/meta_extensions.cpp)
 target_include_directories(axrb-meta-extensions-test PRIVATE src "${AXRB_ROOT}/third_party/openxr-headers/include")
