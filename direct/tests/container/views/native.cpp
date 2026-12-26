@@ -29,6 +29,68 @@ extern "C" JNIEXPORT jint JNICALL Java_axrb_test_views_MainActivity_fillBitmap(J
     return AndroidBitmap_unlockPixels(env, bitmap) == 0 ? static_cast<jint>(info.width) : -3;
 }
 
+// Locked twice, as nested code does: both see the same memory.
+extern "C" JNIEXPORT jint JNICALL Java_axrb_test_views_PixelCopies_changeBitmap(JNIEnv* env, jclass, jobject bitmap, jint seed) {
+    AndroidBitmapInfo info;
+    void *pixels = nullptr, *again = nullptr;
+    if (AndroidBitmap_getInfo(env, bitmap, &info) != 0 || AndroidBitmap_lockPixels(env, bitmap, &pixels) != 0) return -1;
+    if (AndroidBitmap_lockPixels(env, bitmap, &again) != 0 || again != pixels || AndroidBitmap_unlockPixels(env, bitmap) != 0) return -2;
+    uint32_t hash = info.flags;
+    const uint32_t size = info.stride / info.width;
+    for (uint32_t i = 0; i < info.width * info.height; ++i) {
+        uint64_t pixel = 0;
+        memcpy(&pixel, static_cast<char*>(pixels) + i * size, size);
+        hash = hash * 16777619u ^ static_cast<uint32_t>(pixel ^ pixel >> 32);
+        if (i % 3 != 0) continue;
+        pixel = seed ? hash : 0xff000000u;
+        memcpy(static_cast<char*>(pixels) + i * size, &pixel, size);
+    }
+    return AndroidBitmap_unlockPixels(env, bitmap) == 0 ? static_cast<jint>(hash) : -3;
+}
+
+extern "C" JNIEXPORT jintArray JNICALL Java_axrb_test_views_BitmapConfigs_info(JNIEnv* env, jclass, jobject bitmap) {
+    AndroidBitmapInfo info;
+    if (AndroidBitmap_getInfo(env, bitmap, &info) != 0) return nullptr;
+    const jint values[] = {static_cast<jint>(info.width), static_cast<jint>(info.height), static_cast<jint>(info.stride), info.format,
+                           static_cast<jint>(info.flags)};
+    jintArray out = env->NewIntArray(5);
+    env->SetIntArrayRegion(out, 0, 5, values);
+    return out;
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL Java_axrb_test_views_BitmapConfigs_exchange(JNIEnv* env, jclass, jobject bitmap, jbyteArray replacement) {
+    AndroidBitmapInfo info;
+    void* pixels = nullptr;
+    if (AndroidBitmap_getInfo(env, bitmap, &info) != 0 || AndroidBitmap_lockPixels(env, bitmap, &pixels) != 0) return nullptr;
+    const auto size = static_cast<jsize>(info.stride * info.height);
+    jbyteArray out = env->NewByteArray(size);
+    env->SetByteArrayRegion(out, 0, size, static_cast<const jbyte*>(pixels));
+    if (replacement && env->GetArrayLength(replacement) <= size)
+        env->GetByteArrayRegion(replacement, 0, env->GetArrayLength(replacement), static_cast<jbyte*>(pixels));
+    return AndroidBitmap_unlockPixels(env, bitmap) == 0 ? out : nullptr;
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_axrb_test_views_BitmapReuse_reconfigureLocked(JNIEnv* env, jclass, jobject bitmap, jint width, jint height,
+                                                                                       jobject config) {
+    void *pixels = nullptr, *again = nullptr;
+    const int locked = AndroidBitmap_lockPixels(env, bitmap, &pixels);
+    jclass type = env->GetObjectClass(bitmap);
+    env->CallVoidMethod(bitmap, env->GetMethodID(type, "reconfigure", "(IILandroid/graphics/Bitmap$Config;)V"), width, height, config);
+    if (env->ExceptionCheck()) return nullptr;
+    char results[64];
+    const int second = AndroidBitmap_lockPixels(env, bitmap, &again);
+    const int unlocked = AndroidBitmap_unlockPixels(env, bitmap);
+    snprintf(results, sizeof results, "%d %d %d", locked, second, unlocked);
+    return env->NewStringUTF(results);
+}
+
+// Native methods bound by name: two of one name, told apart by the parameters
+// in the symbol, one whose name has an underscore, one no class declares.
+extern "C" JNIEXPORT jint JNICALL Java_axrb_test_views_MainActivity_00024Names_pick__I(JNIEnv*, jclass, jint) { return 1; }
+extern "C" JNIEXPORT jint JNICALL Java_axrb_test_views_MainActivity_00024Names_pick__Ljava_lang_String_2_3I(JNIEnv*, jclass, jstring, jintArray) { return 2; }
+extern "C" JNIEXPORT jint JNICALL Java_axrb_test_views_MainActivity_00024Names_under_1score(JNIEnv*, jclass) { return 3; }
+extern "C" JNIEXPORT jint JNICALL Java_axrb_test_views_MainActivity_00024Names_undeclared(JNIEnv*, jclass) { return 4; }
+
 static std::string files(const std::string& directory) {
     const std::string path = directory + "/native.txt";
     FILE* f = fopen(path.c_str(), "w");

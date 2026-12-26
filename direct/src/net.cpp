@@ -3,10 +3,13 @@
 #include "net.h"
 
 #include "cpu.h"
+#include "linux_sockets.h"
 #include "log.h"
 #include "memory.h"
+#include "time_math.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <optional>
@@ -216,13 +219,28 @@ void raise_sigpipe(GuestThread& t) {
 // Internet sockets on the host's. The host socket is always non-blocking;
 // blocking calls wait the guest way, interruptibly.
 
+// SO_RCVTIMEO or SO_SNDTIMEO in nanoseconds. Too many are as many as fit.
+int64_t timeout_ns(const ktimeval& tv) {
+    if (!linux_sockets) return tv.tv_sec * 1000000000 + tv.tv_usec * 1000;
+    if (tv.tv_sec < 0) return -1;  // Linux: does not wait at all
+    return add_time(scale_time(tv.tv_sec, 1000000000, 1), tv.tv_usec * 1000);
+}
+
+// When a wait with such a timeout ends, for block_until (0: never, also where
+// the timeout has never counted).
+int64_t linux_deadline(int64_t ns) {
+    return linux_sockets && ns ? add_time(ticks_now(), scale_time(ns, ticks_per_second(), 1000000000)) : 0;
+}
+
 class SocketFile : public OpenFile {
 public:
     SocketFile(os::Socket socket, int family, int type, int protocol)
         : socket_(socket), family_(family), type_(type), protocol_(protocol) {
-        watch_.emplace(socket_, [this](int connect_error) {
+        watch_.emplace(socket_, [this](int connect_error, uint32_t events) {
             if (connect_error) connect_error_ = connect_error;
-            waiters_.wake_all();
+            static const bool lose = std::getenv("AXRB_TEST_LOSE_SOCKET_SIGNALS") != nullptr;  // see epoll_random_test.cpp
+            if (edge_watched_ && lose) return;
+            waiters_.wake_all(edge_watched_ ? told(events) : events);
         });
         assign_inode("socket:" + std::to_string(static_cast<uint64_t>(socket_)));
     }
@@ -247,6 +265,10 @@ public:
     int64_t writev(GuestThread& t, const std::vector<kiovec>& vecs) override {
         return send(t, vecs.data(), vecs.size(), 0, nullptr, 0);
     }
+    int64_t readv(GuestThread& t, const std::vector<kiovec>& vecs) override {
+        if (!linux_sockets) return OpenFile::readv(t, vecs);
+        return receive(t, vecs.data(), vecs.size(), 0, 0, 0);
+    }
     int64_t stat(kstat& st) override {
         std::memset(&st, 0, sizeof st);
         st.st_mode = S_IFSOCK_ | 0777;
@@ -270,10 +292,12 @@ public:
         return OpenFile::ioctl(t, request, arg);
     }
     uint32_t poll_mask() override {
+        const bool connecting = watch_->connecting();  // first: its error is told before it is over
         if (int error = connect_error_.load()) {
             (void)error;
             return POLLERR_ | POLLHUP_ | POLLOUT_ | POLLIN_;
         }
+        if (connecting) return 0;
         if (type_ == SOCK_STREAM_ && state_ == State::Fresh) return POLLOUT_ | POLLHUP_;
         const os::SocketState now = os::socket_state(socket_);
         uint32_t mask = 0;
@@ -282,22 +306,74 @@ public:
             mask |= POLLOUT_;
             if (state_ == State::Connecting && !now.failed) state_ = State::Connected;
         }
+        // Full: the watch has to tell when there is room again.
+        if (linux_sockets && !now.writable && type_ == SOCK_STREAM_ && state_ == State::Connected && os::socket_await_room(socket_))
+            mask |= POLLOUT_;
         if (now.hung_up) mask |= POLLHUP_ | POLLIN_ | POLLRDHUP_;
         if (now.failed) mask |= POLLERR_;
+        const int shut = shut_ | (now.peer_finished ? kShutReceive : 0);
+        if (shut & kShutReceive) mask |= POLLIN_ | POLLRDHUP_;
+        if (shut & kShutSend) mask |= POLLOUT_;
+        if (shut == (kShutReceive | kShutSend)) mask |= POLLHUP_;
+        if (linux_sockets) mask |= (mask & POLLIN_ ? POLLRDNORM_ : 0) | (mask & POLLOUT_ ? POLLWRNORM_ : 0);
         return mask;
     }
     WaitQueue* wait_queue() override { return &waiters_; }
+    bool tells() const override { return true; }
+    uint64_t edges(uint32_t events) override {
+        if (!edge_watched_) {
+            std::lock_guard<std::mutex> held(receive_lock_);
+            edge_watched_ = true;
+            untold_ = ~poll_mask();
+            if (counts_data()) new_data(false);
+        }
+        return waiters_.edges(events);
+    }
+    void look(bool thorough) override {
+        if (!edge_watched_ || (type_ == SOCK_STREAM_ && state_ == State::Fresh)) return;
+        uint32_t found = 0;
+        {
+            std::lock_guard<std::mutex> held(receive_lock_);
+            // POLLRDNORM and POLLWRNORM say the same as POLLIN and POLLOUT, of which
+            // the watch tells.
+            uint32_t ask = untold_ & (thorough ? ~0u : kReadEvents | kWriteEvents) & ~(POLLRDNORM_ | POLLWRNORM_);
+            if (counts_data()) {
+                if (new_data(false)) found = POLLIN_;
+                if (!thorough || arrived_ > received_) ask &= ~kReadEvents;  // otherwise it is the end of the data
+            }
+            if (ask) found |= poll_mask() & ask;
+            untold_ &= ~found;
+            // Once can be chance: the signal may just be on its way, and Windows
+            // takes it back when the data is read before.
+            if (found && thorough && ++found_alone_ == 3) {
+                static std::atomic<bool> logged{false};
+                if (!logged.exchange(true)) LOGW("net", "a socket's signals are missing; epoll found event %x by looking", found);
+            }
+        }
+        if (found) waiters_.wake_all(found);
+    }
+
+    // Before connect(): the watch owes a signal for everything.
+    void expect_signals() { untold_ = ~0u; }
 
     int64_t receive(GuestThread& t, const kiovec* iov, size_t count, int flags, uint64_t from, uint64_t from_len,
                     int* out_flags = nullptr) {
         std::vector<os::SocketBuffer> buffers;
         if (int64_t e = host_buffers(iov, count, buffers)) return e;
         return block(t, (flags & MSG_DONTWAIT_) != 0, rcvtimeo_ns_, POLLIN_, [&]() -> int64_t {
+            if (watch_->connecting()) return -EAGAIN_;
             sockaddr_storage address{};
             os::AddressLength address_len = 0;
             bool truncated = false;
+            std::unique_lock<std::mutex> held(receive_lock_, std::defer_lock);
+            if (linux_epoll()) held.lock();
             const int64_t got = os::socket_receive(socket_, buffers.data(), buffers.size(), host_msg_flags(flags), from ? &address : nullptr,
                                                    &address_len, &truncated);
+            if (held) {
+                if (got > 0 && !(flags & MSG_PEEK_)) received_ += static_cast<uint64_t>(got);
+                if (got == -EAGAIN_) untold_ |= POLLIN_;
+                held.unlock();
+            }
             if (got < 0) return got;
             if (truncated && out_flags) *out_flags |= MSG_TRUNC_;
             if (from && !truncated)
@@ -307,39 +383,71 @@ public:
     }
 
     int64_t send(GuestThread& t, const kiovec* iov, size_t count, int flags, const sockaddr* to, os::AddressLength to_len) {
+        const bool told = edge_watched_ && !(untold_.fetch_or(POLLOUT_) & POLLOUT_);  // before the signal can come
         std::vector<os::SocketBuffer> buffers;
         if (int64_t e = host_buffers(iov, count, buffers)) return e;
-        const int64_t r = block(t, (flags & MSG_DONTWAIT_) != 0, sndtimeo_ns_, POLLOUT_, [&] {
+        sockaddr_storage mapped;
+        to = in_own_family(to, to_len, mapped);
+        const int64_t r = block(t, (flags & MSG_DONTWAIT_) != 0, sndtimeo_ns_, POLLOUT_, [&]() -> int64_t {
+            if (watch_->connecting()) return -EAGAIN_;
             return os::socket_send(socket_, buffers.data(), buffers.size(), host_msg_flags(flags), to, to_len);
         });
+        if (told && r != -EAGAIN_) untold_ &= ~POLLOUT_;
         if (r == -EPIPE_ && type_ == SOCK_STREAM_ && !(flags & MSG_NOSIGNAL_)) raise_sigpipe(t);
         return r;
     }
 
     int64_t connect(GuestThread& t, const sockaddr* address, os::AddressLength len) {
-        connect_error_ = 0;
-        const int64_t r = os::socket_connect(socket_, address, len);
+        // A client that waits at a full queue here (SocketWatch::connecting)
+        // waits as on Linux: SO_SNDTIMEO counts, and a second connect() that
+        // may wait joins the first.
+        const bool again = watch_->connecting() && !nonblocking();
+        if (!again) connect_error_ = 0;
+        sockaddr_storage mapped;
+        address = in_own_family(address, len, mapped);
+        // The host may tell of the connection before its connect() returns: who
+        // looks then must not find a socket that never tried, which reports
+        // POLLHUP.
+        const bool begins = !again && type_ == SOCK_STREAM_ && state_ == State::Fresh;
+        if (begins) state_ = State::Connecting;
+        const int64_t r = again ? -EINPROGRESS_ : watch_->connect(address, len);
         if (r == 0) {
             state_ = State::Connected;
             return 0;
         }
-        if (r != -EINPROGRESS_) return r;
+        if (r != -EINPROGRESS_) {
+            if (begins) state_ = State::Fresh;
+            // The second connect() may be the one that is told of the failure.
+            if (os::kSocketKeepsOutcome && state_ == State::Connecting && r != -EALREADY_ && r != -EISCONN_) state_ = State::Fresh;
+            return r;
+        }
         state_ = State::Connecting;
         if (nonblocking() || type_ != SOCK_STREAM_) return type_ == SOCK_STREAM_ ? -EINPROGRESS_ : 0;
+        const int64_t deadline = !linux_sockets && watch_->connecting() && sndtimeo_ns_ > 0
+                                     ? add_time(ticks_now(), scale_time(sndtimeo_ns_, ticks_per_second(), 1000000000))
+                                     : linux_deadline(sndtimeo_ns_);
         waiters_.add(&t);
-        int64_t w = block_until(t, [&] { return (poll_mask() & (POLLOUT_ | POLLERR_)) != 0; }, 0, "connect");
+        int64_t w = block_until(t, [&] { return (poll_mask() & (POLLOUT_ | POLLERR_)) != 0; }, deadline, "connect");
         waiters_.remove(&t);
         if (w == -EINTR_) return -EINTR_;
-        return take_error();
+        if (w == -ETIMEDOUT_) return again ? -EALREADY_ : -EINPROGRESS_;  // it goes on nevertheless
+        const int64_t error = take_error();
+        if (error) os::socket_connect_failed(socket_);
+        return error;
     }
+
+    // shutdown() of a socket that waits at a full queue here: that ends it.
+    bool stop_connecting() { return watch_->stop_connecting(); }
 
     // SO_ERROR: the pending asynchronous error, cleared by reading it.
     int64_t take_error() {
+        const bool connecting = watch_->connecting();  // (first, as in poll_mask)
         int error = connect_error_.exchange(0);
         if (error) {
             state_ = State::Fresh;
             return os::socket_errno(error);
         }
+        if (connecting || (watch_->repeats() && state_ == State::Fresh)) return 0;
         int value = 0;
         os::AddressLength len = sizeof value;
         getsockopt(socket_, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&value), &len);
@@ -347,8 +455,47 @@ public:
             if (state_ == State::Connecting) state_ = State::Fresh;
             return os::socket_errno(value);
         }
-        if (state_ == State::Connecting) state_ = State::Connected;
+        // No error may also mean that it is not over yet.
+        if (state_ == State::Connecting && (!os::kSocketKeepsOutcome || os::socket_state(socket_).writable)) state_ = State::Connected;
         return 0;
+    }
+
+    // shutdown() as on Linux (use_linux_shutdown). That a direction is shut is
+    // remembered here, where the threads that wait look: Winsock wakes nobody.
+    int64_t shutdown(int how) {
+        if (how < SHUT_RD_ || how > SHUT_RDWR_) return -EINVAL_;
+        const bool receiving = how != SHUT_WR_, sending = how != SHUT_RD_;
+        int64_t result = 0;
+        if (type_ != SOCK_STREAM_) {
+            // Linux says so, but shuts it nevertheless.
+            sockaddr_storage address;
+            os::AddressLength len = sizeof address;
+            if (getpeername(socket_, reinterpret_cast<sockaddr*>(&address), &len) != 0) result = -ENOTCONN_;
+            if (sending) os::socket_shutdown(socket_, false, true);
+        } else if (state_ == State::Fresh) {
+            return -ENOTCONN_;
+        } else if (state_ == State::Listening) {
+            if (!receiving) return 0;
+            // (The host's goes on listening, for a listen() that follows:
+            // clients still enter its queue until it is closed.)
+            state_ = State::Fresh;
+            waiters_.wake_all();
+            return 0;
+        } else if (state_ == State::Connecting && !(poll_mask() & (POLLOUT_ | POLLERR_))) {
+            connect_error_ = os::kConnectionReset;  // for the thread in connect(), or SO_ERROR
+            waiters_.wake_all();
+            return 0;
+        } else if (sending) {
+            // The host learns of the receiving side only together with the other
+            // one and when all is read: Winsock drops unread data then and
+            // resets the connection, where Linux still delivers it. (After
+            // SHUT_RD alone Linux even delivers what comes later.)
+            result = os::socket_shutdown(socket_, receiving && os::socket_available(socket_) == 0, true);
+            if (result < 0) return result;
+        }
+        shut_ |= (receiving ? kShutReceive : 0) | (sending ? kShutSend : 0);
+        waiters_.wake_all();
+        return result;
     }
 
     void mark_connected() { state_ = State::Connected; }
@@ -357,19 +504,33 @@ public:
     void mark_bound() {
         if (state_ == State::Fresh && type_ != SOCK_STREAM_) state_ = State::Connected;
     }
+    int64_t accept(os::Socket& out, sockaddr_storage& from, os::AddressLength& from_length) {
+        std::unique_lock<std::mutex> held(receive_lock_, std::defer_lock);
+        if (linux_epoll()) held.lock();
+        const int64_t r = os::socket_accept(socket_, out, from, from_length);
+        if (r == -EAGAIN_) untold_ |= POLLIN_;
+        return r;
+    }
 
     int64_t rcvtimeo_ns_ = 0;
     int64_t sndtimeo_ns_ = 0;
 
 private:
     enum class State { Fresh, Connecting, Connected, Listening };
+    static constexpr int kShutReceive = 1, kShutSend = 2;
 
     template <class F>
     int64_t block(GuestThread& t, bool dont_wait, int64_t timeout_ns, uint32_t want, F&& attempt) {
-        int64_t deadline = timeout_ns ? ticks_now() + timeout_ns * ticks_per_second() / 1000000000 : 0;
+        const int64_t deadline = linux_sockets ? linux_deadline(timeout_ns)
+                                 : timeout_ns  ? ticks_now() + timeout_ns * ticks_per_second() / 1000000000
+                                               : 0;
         for (;;) {
+            // Looked at before the attempt: what came before the shutdown is still read.
+            const bool ended = want == POLLIN_ && (shut_ & kShutReceive);
             int64_t r = attempt();
             if (r != -EAGAIN_) return r;
+            // (Linux: a datagram socket that does not wait is told EAGAIN.)
+            if (ended && (type_ == SOCK_STREAM_ || !(nonblocking() || dont_wait))) return 0;
             if (nonblocking() || dont_wait) return -EAGAIN_;
             waiters_.add(&t);
             int64_t w = block_until(t, [&] { return (poll_mask() & (want | POLLERR_ | POLLHUP_)) != 0; }, deadline, "socket");
@@ -377,6 +538,43 @@ private:
             if (w == -EINTR_) return -EINTR_;
             if (w == -ETIMEDOUT_) return -EAGAIN_;
         }
+    }
+
+    // For a socket that is in an epoll with EPOLLET, under receive_lock_:
+
+    // The watch alone does not say whether data is new (kWatchFollowsReceive).
+    bool counts_data() const { return os::kWatchFollowsReceive && type_ == SOCK_STREAM_; }
+    // Whether there is unread data that was not there at the last call;
+    // `unknown` if the host does not say.
+    bool new_data(bool unknown) {
+        const int64_t available = os::socket_available(socket_);
+        const uint64_t before = arrived_;
+        arrived_ = received_ + static_cast<uint64_t>(std::max<int64_t>(0, available));
+        return available < 0 ? unknown : available > 0 && arrived_ > before;
+    }
+    // The watch told of `events`; returns those that are new.
+    uint32_t told(uint32_t events) {
+        std::lock_guard<std::mutex> held(receive_lock_);
+        found_alone_ = 0;
+        if (events == ~0u) untold_ = ~poll_mask();
+        else untold_ &= ~events;
+        const bool data = !counts_data() || !(events & POLLIN_) || new_data(true);
+        return data || events == ~0u ? events : events & ~POLLIN_;
+    }
+    // A UDP socket of IPv6 takes a plain IPv4 address on Linux. Windows wants
+    // it in the socket's own family, as ::ffff:a.b.c.d, which is the same peer.
+    const sockaddr* in_own_family(const sockaddr* address, os::AddressLength& length, sockaddr_storage& mapped) const {
+        if (!linux_sockets || !address || type_ != SOCK_DGRAM_ || family_ != AF_INET6_ || address->sa_family != AF_INET) return address;
+        const auto* v4 = reinterpret_cast<const sockaddr_in*>(address);
+        std::memset(&mapped, 0, sizeof mapped);
+        os::set_address_family(mapped, AF_INET6);
+        auto* v6 = reinterpret_cast<sockaddr_in6*>(&mapped);
+        v6->sin6_port = v4->sin_port;
+        uint8_t* bytes = reinterpret_cast<uint8_t*>(&v6->sin6_addr);
+        bytes[10] = bytes[11] = 0xff;
+        std::memcpy(bytes + 12, &v4->sin_addr, 4);
+        length = sizeof(sockaddr_in6);
+        return reinterpret_cast<const sockaddr*>(&mapped);
     }
 
     static int64_t host_buffers(const kiovec* iov, size_t count, std::vector<os::SocketBuffer>& out) {
@@ -392,8 +590,17 @@ private:
     int family_, type_, protocol_;
     std::optional<os::SocketWatch> watch_;
     WaitQueue waiters_;
+    std::mutex receive_lock_;  // around a receive and its count
+    uint64_t received_ = 0;    // bytes, by the guest
+    uint64_t arrived_ = 0;     // received_ and what was unread, at the last new_data()
+    std::atomic<bool> edge_watched_{false};
+    // What was not ready when the guest or told() saw it last: the watch owes a
+    // signal for it, see look().
+    std::atomic<uint32_t> untold_{~0u};
+    int found_alone_ = 0;  // how often look() found something since the watch told of anything
     std::atomic<int> connect_error_{0};
     std::atomic<State> state_{State::Fresh};
+    std::atomic<int> shut_{0};  // kShut...
 };
 
 // ---------------------------------------------------------------------------
@@ -505,7 +712,13 @@ public:
     void set_peer(std::shared_ptr<OpenFile> peer, std::string peer_path) {
         std::lock_guard<std::mutex> held(lock_);
         peer_ = std::move(peer);
+        pass_timeouts();
         peer_path_ = std::move(peer_path);
+    }
+    // The connection's data and space wake who waited for this socket before.
+    void share_queues(PipeBuffer& in, PipeBuffer& out) {
+        in.waiters = waiters_;
+        out.waiters = space_waiters_;
     }
     const std::string& bound() const { return bound_; }
     std::string peer_path() {
@@ -518,6 +731,12 @@ public:
         if (!p) return -ENOTCONN_;
         p->status_flags = (p->status_flags & ~O_NONBLOCK_) | (status_flags & O_NONBLOCK_);
         return p->read(t, buf, len);
+    }
+    int64_t readv(GuestThread& t, const std::vector<kiovec>& vecs) override {
+        auto p = peer();
+        if (!p) return -ENOTCONN_;
+        p->status_flags = (p->status_flags & ~O_NONBLOCK_) | (status_flags & O_NONBLOCK_);
+        return p->readv(t, vecs);
     }
     int64_t write(GuestThread& t, uint64_t buf, uint64_t len) override {
         auto p = peer();
@@ -538,6 +757,15 @@ public:
         st.st_blksize = 4096;
         return 0;
     }
+    void wait_queues(uint32_t events, std::vector<WaitQueue>& out) override {
+        if (auto p = peer()) return p->wait_queues(events, out);
+        out.push_back(waiters_);
+        if (events & kWriteEvents) out.push_back(space_waiters_);
+    }
+    uint64_t edges(uint32_t events) override {
+        if (auto p = peer()) return p->edges(events);
+        return waiters_.edges(events);
+    }
     int64_t ioctl(GuestThread& t, uint64_t request, uint64_t arg) override {
         if (auto p = peer()) return p->ioctl(t, request, arg);
         return OpenFile::ioctl(t, request, arg);
@@ -545,12 +773,17 @@ public:
     uint32_t poll_mask() override {
         if (auto p = peer()) return p->poll_mask();
         std::lock_guard<std::mutex> held(lock_);
-        if (listening_) return backlog_.empty() ? 0 : POLLIN_;
-        return POLLOUT_ | POLLHUP_;
+        const uint32_t ended = (receive_shut_ ? POLLIN_ | POLLRDHUP_ : 0) | (receive_shut_ && send_shut_ ? POLLHUP_ : 0);
+        if (listening_) return (backlog_.empty() ? 0 : POLLIN_) | ended;
+        return POLLOUT_ | POLLHUP_ | ended;
     }
     WaitQueue* wait_queue() override {
         if (auto p = peer()) return p->wait_queue();
         return &waiters_;
+    }
+    WaitQueue* write_queue() override {
+        auto p = peer();
+        return p ? p->write_queue() : nullptr;
     }
 
     int64_t bind(const std::string& path, const std::shared_ptr<UnixSocketFile>& self) {
@@ -578,32 +811,65 @@ public:
         std::lock_guard<std::mutex> held(lock_);
         return listening_;
     }
+    // shutdown() of a socket that is not connected (use_linux_shutdown).
+    void shutdown(int how) {
+        {
+            std::lock_guard<std::mutex> held(lock_);
+            receive_shut_ |= how != SHUT_WR_;
+            send_shut_ |= how != SHUT_RD_;
+        }
+        waiters_.wake_all();
+    }
+    bool refuses_clients() {
+        std::lock_guard<std::mutex> held(lock_);
+        return receive_shut_;
+    }
+    // SO_RCVTIMEO and SO_SNDTIMEO.
+    void set_timeout(bool receiving, int64_t ns) {
+        std::lock_guard<std::mutex> held(lock_);
+        (receiving ? rcvtimeo_ns_ : sndtimeo_ns_) = ns;
+        pass_timeouts();
+    }
+    int64_t timeout(bool receiving) {
+        std::lock_guard<std::mutex> held(lock_);
+        return receiving ? rcvtimeo_ns_ : sndtimeo_ns_;
+    }
     int64_t accept(GuestThread& t, std::shared_ptr<UnixSocketFile>& out) {
         auto take = [&] {
             std::lock_guard<std::mutex> held(lock_);
-            if (backlog_.empty()) return false;
+            if (backlog_.empty()) return receive_shut_;
             out = backlog_.front();
             backlog_.pop_front();
             return true;
         };
         if (!is_listening()) return -EINVAL_;
-        if (take()) return 0;
+        if (take()) return out ? 0 : -EINVAL_;
         if (nonblocking()) return -EAGAIN_;
         waiters_.add(&t);
-        int64_t w = block_until(t, take, 0, "accept");
+        int64_t w = block_until(t, take, linux_deadline(timeout(true)), "accept");
         waiters_.remove(&t);
-        return w;
+        if (w == -ETIMEDOUT_) return -EAGAIN_;
+        return w || out ? w : -EINVAL_;
     }
 
 private:
+    void pass_timeouts() {
+        if (auto* p = dynamic_cast<PipeFile*>(peer_.get())) {
+            p->rcvtimeo_ns_ = rcvtimeo_ns_;
+            p->sndtimeo_ns_ = sndtimeo_ns_;
+        }
+    }
+
     int type_;
     std::mutex lock_;
     std::shared_ptr<OpenFile> peer_;
     std::string peer_path_;
     std::string bound_;
     bool listening_ = false;
+    bool receive_shut_ = false, send_shut_ = false;
+    int64_t rcvtimeo_ns_ = 0, sndtimeo_ns_ = 0;
     std::deque<std::shared_ptr<UnixSocketFile>> backlog_;
-    WaitQueue waiters_;
+    WaitQueue waiters_, space_waiters_;
 };
 
 void register_unix_service(const std::string& path, std::function<ServiceSocket::Handler()> make) {
@@ -647,6 +913,16 @@ std::string unix_address(const std::string& path) {
     return out;
 }
 
+// One direction of a local connection.
+std::shared_ptr<PipeBuffer> make_buffer(int type) {
+    auto buffer = std::make_shared<PipeBuffer>();
+    if (linux_sockets && type != SOCK_STREAM_) {
+        buffer->type = type == SOCK_SEQPACKET_ ? SOCK_SEQPACKET_ : SOCK_DGRAM_;
+        buffer->capacity = 212992;  // Linux's net.core.wmem_default: the longest message, too
+    }
+    return buffer;
+}
+
 int64_t unix_connect(GuestThread&, const std::shared_ptr<UnixSocketFile>& self, const std::string& path) {
     if (self->peer()) return -EISCONN_;
     std::function<ServiceSocket::Handler()> service;
@@ -666,11 +942,13 @@ int64_t unix_connect(GuestThread&, const std::shared_ptr<UnixSocketFile>& self, 
         return path[0] == '@' ? -ECONNREFUSED_ : -ENOENT_;
     }
     if (listener->type() != self->type()) return -EPROTOTYPE_;
-    auto a = std::make_shared<PipeBuffer>();
-    auto b = std::make_shared<PipeBuffer>();
+    if (listener->refuses_clients()) return -ECONNREFUSED_;
+    auto a = make_buffer(self->type());
+    auto b = make_buffer(self->type());
     auto client_end = std::make_shared<PipeFile>(b, a, true);
     auto server_end = std::make_shared<PipeFile>(a, b, true);
     auto accepted = std::make_shared<UnixSocketFile>(self->type());
+    if (linux_epoll()) self->share_queues(*b, *a);
     accepted->set_peer(server_end, self->bound());
     self->set_peer(client_end, path);
     listener->enqueue(accepted);
@@ -817,7 +1095,7 @@ int64_t set_option(SocketFile& s, int level, int name, uint64_t value_addr, uint
             case SO_SNDTIMEO_: {
                 ktimeval tv{};
                 if (!guest_read(value_addr, &tv, sizeof tv)) return -EFAULT_;
-                int64_t ns = tv.tv_sec * 1000000000 + tv.tv_usec * 1000;
+                int64_t ns = timeout_ns(tv);
                 (name == SO_RCVTIMEO_ ? s.rcvtimeo_ns_ : s.sndtimeo_ns_) = ns;
                 return 0;
             }
@@ -903,6 +1181,7 @@ int64_t get_option(SocketFile& s, int level, int name, uint64_t value_addr, uint
         }
     }
     if (level == IPPROTO_TCP_ && name == TCP_NODELAY_) return host_int(IPPROTO_TCP, TCP_NODELAY);
+    if (linux_sockets && level == IPPROTO_IPV6_ && name == 26 && s.family() == AF_INET6_) return host_int(IPPROTO_IPV6, IPV6_V6ONLY);
     int32_t zero = 0;
     return put(&zero, 4);
 }
@@ -912,6 +1191,53 @@ int64_t read_iovecs(uint64_t addr, uint64_t count, std::vector<kiovec>& out) {
     out.resize(static_cast<size_t>(count));
     if (count && !guest_read(addr, out.data(), out.size() * sizeof(kiovec))) return -EFAULT_;
     return 0;
+}
+
+// The open files behind the descriptors in a message's SCM_RIGHTS (Linux's
+// __scm_send). They stay open until somebody has received them.
+int64_t files_to_pass(const kmsghdr& msg, OpenFiles& files) {
+    if (msg.msg_controllen > 131072) return -ENOBUFS_;  // net.core.optmem_max
+    std::vector<uint8_t> control(static_cast<size_t>(msg.msg_controllen));
+    if (!guest_read(msg.msg_control, control.data(), control.size())) return -EFAULT_;
+    for (size_t at = 0; at + sizeof(kcmsghdr) <= control.size();) {
+        kcmsghdr head;
+        std::memcpy(&head, control.data() + at, sizeof head);
+        if (head.cmsg_len < sizeof head || head.cmsg_len > control.size() - at) return -EINVAL_;
+        if (head.cmsg_level == SOL_SOCKET_ && head.cmsg_type == SCM_RIGHTS_) {
+            std::vector<int32_t> list(static_cast<size_t>(head.cmsg_len - sizeof head) / sizeof(int32_t));
+            if (files.size() + list.size() > 253) return -EINVAL_;  // SCM_MAX_FD
+            std::memcpy(list.data(), control.data() + at + sizeof head, list.size() * sizeof(int32_t));
+            for (const int32_t fd : list) {
+                auto file = fds().get(fd);
+                if (!file) return -EBADF_;
+                files.push_back(std::move(file));
+            }
+        }
+        at += static_cast<size_t>(head.cmsg_len + 7) & ~size_t{7};
+    }
+    // As many as may be open (RLIMIT_NOFILE, kernel.cpp).
+    return !files.empty() && PipeBuffer::on_way > 32768 ? -ETOOMANYREFS_ : 0;
+}
+
+// Opens the files that came with a message as descriptors, as many as
+// msg_control has room for (Linux's scm_detach_fds). Returns the new msg_controllen.
+uint64_t receive_files(const OpenFiles& files, const kmsghdr& msg, int flags, int& out_flags) {
+    const uint64_t room = msg.msg_control && msg.msg_controllen > sizeof(kcmsghdr) ? (msg.msg_controllen - sizeof(kcmsghdr)) / sizeof(int32_t) : 0;
+    kcmsghdr head{sizeof(kcmsghdr), SOL_SOCKET_, SCM_RIGHTS_};
+    size_t n = 0;
+    for (; n < files.size() && n < room; ++n) {
+        const int32_t fd = fds().install(files[n], (flags & MSG_CMSG_CLOEXEC_) != 0);
+        if (fd < 0) break;
+        if (!guest_write(msg.msg_control + head.cmsg_len, &fd, sizeof fd)) {
+            fds().close(fd);
+            break;
+        }
+        head.cmsg_len += sizeof fd;
+    }
+    if (n < files.size()) out_flags |= MSG_CTRUNC_;
+    if (!n) return 0;
+    guest_write(msg.msg_control, &head, sizeof head);
+    return std::min<uint64_t>(msg.msg_controllen, (head.cmsg_len + 7) & ~uint64_t{7});
 }
 
 int64_t send_message(GuestThread& t, int fd, const kmsghdr& msg, const std::vector<kiovec>& iov, int flags) {
@@ -927,6 +1253,9 @@ int64_t send_message(GuestThread& t, int fd, const kmsghdr& msg, const std::vect
         }
         return s->send(t, iov.data(), iov.size(), flags, to_len ? reinterpret_cast<sockaddr*>(&to) : nullptr, to_len);
     }
+    OpenFiles files;
+    if (linux_sockets && msg.msg_controllen)
+        if (int64_t e = files_to_pass(msg, files)) return e;
     std::shared_ptr<OpenFile> target = file;
     if (auto* u = dynamic_cast<UnixSocketFile*>(file.get())) {
         target = u->peer();
@@ -940,13 +1269,27 @@ int64_t send_message(GuestThread& t, int fd, const kmsghdr& msg, const std::vect
         }
         if (!target) return -ENOTCONN_;
     }
+    if (linux_sockets && file->nonblocking()) flags |= MSG_DONTWAIT_;
+    if (auto* p = linux_shutdown() || !files.empty() ? dynamic_cast<PipeFile*>(target.get()) : nullptr; p && p->is_socket())
+        return p->send(t, iov, flags, std::move(files));
     return target->writev(t, iov);
+}
+
+// SO_RCVTIMEO and SO_SNDTIMEO of a local socket.
+void set_local_timeout(OpenFile& file, bool receiving, int64_t ns) {
+    if (auto* u = dynamic_cast<UnixSocketFile*>(&file)) u->set_timeout(receiving, ns);
+    else if (auto* p = dynamic_cast<PipeFile*>(&file)) (receiving ? p->rcvtimeo_ns_ : p->sndtimeo_ns_) = ns;
+}
+int64_t local_timeout(OpenFile& file, bool receiving) {
+    if (auto* u = dynamic_cast<UnixSocketFile*>(&file)) return u->timeout(receiving);
+    if (auto* p = dynamic_cast<PipeFile*>(&file)) return receiving ? p->rcvtimeo_ns_ : p->sndtimeo_ns_;
+    return 0;
 }
 
 // Receives into `iov`; the source address goes to (name, name_len_addr) when
 // both are given (zero length for AF_UNIX peers).
 int64_t receive_message(GuestThread& t, int fd, std::vector<kiovec>& iov, int flags, uint64_t name,
-                        uint64_t name_len_addr, int& out_flags) {
+                        uint64_t name_len_addr, int& out_flags, OpenFiles* files = nullptr) {
     auto file = fds().get(fd);
     if (!file) return -EBADF_;
     int64_t r;
@@ -957,6 +1300,12 @@ int64_t receive_message(GuestThread& t, int fd, std::vector<kiovec>& iov, int fl
         if (auto* u = dynamic_cast<UnixSocketFile*>(file.get())) {
             source = u->peer();
             if (!source) return -ENOTCONN_;
+        }
+        if (auto* p = linux_sockets ? dynamic_cast<PipeFile*>(source.get()) : nullptr; p && p->is_socket()) {
+            r = p->receive(t, iov, flags | (file->nonblocking() ? MSG_DONTWAIT_ : 0), out_flags, files);
+            uint32_t none = 0;
+            if (r >= 0 && name && name_len_addr) guest_write(name_len_addr, &none, 4);
+            return r;
         }
         uint32_t saved = source->status_flags;
         if (flags & MSG_DONTWAIT_) source->status_flags |= O_NONBLOCK_;
@@ -993,10 +1342,12 @@ int64_t do_recvmsg(GuestThread& t, int fd, uint64_t msg_addr, int flags) {
     std::vector<kiovec> iov;
     if (int64_t e = read_iovecs(msg.msg_iov, msg.msg_iovlen, iov)) return e;
     int out_flags = 0;
-    int64_t r = receive_message(t, fd, iov, flags, msg.msg_name, msg_addr + offsetof(kmsghdr, msg_namelen), out_flags);
+    OpenFiles files;
+    int64_t r = receive_message(t, fd, iov, flags, msg.msg_name, msg_addr + offsetof(kmsghdr, msg_namelen), out_flags, &files);
     if (r < 0) return r;
-    uint64_t no_control = 0;
-    guest_write(msg_addr + offsetof(kmsghdr, msg_controllen), &no_control, 8);
+    const uint64_t control = files.empty() ? 0 : receive_files(files, msg, flags, out_flags);
+    if (linux_sockets) out_flags |= flags & MSG_CMSG_CLOEXEC_;
+    guest_write(msg_addr + offsetof(kmsghdr, msg_controllen), &control, 8);
     guest_write(msg_addr + offsetof(kmsghdr, msg_flags), &out_flags, 4);
     return r;
 }
@@ -1028,6 +1379,10 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
                 if (int64_t e = os::socket_open(domain == AF_INET6_ ? AF_INET6 : AF_INET, type == SOCK_STREAM_ ? SOCK_STREAM : SOCK_DGRAM,
                                                 protocol, s))
                     return e;
+                // Linux' IPv6 sockets speak IPv4, too (::ffff:a.b.c.d), until
+                // they are told not to. Windows' have to be asked to.
+                const int only = 0;
+                if (linux_sockets && domain == AF_INET6_) setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&only), sizeof only);
                 file = std::make_shared<SocketFile>(s, domain, type, protocol);
             } else {
                 TRACE("net", "socket(%d, %d) unsupported", domain, type);
@@ -1040,8 +1395,8 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
         }
         case 199: {  // socketpair
             if (a[0] != AF_UNIX_) return -EAFNOSUPPORT_;
-            auto x = std::make_shared<PipeBuffer>();
-            auto y = std::make_shared<PipeBuffer>();
+            auto x = make_buffer(static_cast<int>(a[1]) & 0xf);
+            auto y = make_buffer(static_cast<int>(a[1]) & 0xf);
             auto one = std::make_shared<PipeFile>(x, y, true);
             auto two = std::make_shared<PipeFile>(y, x, true);
             uint32_t flags = (a[1] & SOCK_NONBLOCK_) ? O_NONBLOCK_ : 0;
@@ -1059,6 +1414,8 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
                 uint32_t len = static_cast<uint32_t>(std::min<uint64_t>(a[2], 128));
                 std::vector<uint8_t> bytes(len);
                 if (!guest_read(a[1], bytes.data(), len)) return -EFAULT_;
+                if (linux_sockets && nr == 203 && s->type() == SOCK_DGRAM_ && len >= 2 && !bytes[0] && !bytes[1])  // AF_UNSPEC
+                    return os::socket_disconnect(s->socket(), s->family() == AF_INET6_ ? AF_INET6 : AF_INET);
                 sockaddr_storage address{};
                 os::AddressLength address_len = 0;
                 if (int64_t e = to_host_address(bytes.data(), len, address, address_len)) return e;
@@ -1068,6 +1425,7 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
                     s->mark_bound();
                     return 0;
                 }
+                s->expect_signals();
                 int64_t r = s->connect(t, reinterpret_cast<sockaddr*>(&address), address_len);
                 TRACE("net", "connect(%d) = %lld", fd, (long long)r);
                 return r;
@@ -1100,11 +1458,12 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
             std::string peer_address;
             if (auto* s = dynamic_cast<SocketFile*>(file.get())) {
                 if (!s->listening()) return -EINVAL_;
+                const int64_t deadline = linux_deadline(s->rcvtimeo_ns_);
                 for (;;) {
                     sockaddr_storage address{};
                     os::AddressLength len = 0;
                     os::Socket c;
-                    const int64_t error = os::socket_accept(s->socket(), c, address, len);
+                    const int64_t error = s->accept(c, address, len);
                     if (error == 0) {
                         auto connection = std::make_shared<SocketFile>(c, s->family(), s->type(), s->protocol());
                         connection->mark_connected();
@@ -1115,9 +1474,11 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
                     if (error != -EAGAIN_) return error;
                     if (s->nonblocking()) return -EAGAIN_;
                     s->wait_queue()->add(&t);
-                    int64_t w = block_until(t, [&] { return (s->poll_mask() & POLLIN_) != 0; }, 0, "accept");
+                    int64_t w = block_until(t, [&] { return (s->poll_mask() & POLLIN_) != 0 || !s->listening(); }, deadline, "accept");
                     s->wait_queue()->remove(&t);
+                    if (w == -ETIMEDOUT_) return -EAGAIN_;
                     if (w) return w;
+                    if (!s->listening()) return -EINVAL_;  // shut down meanwhile
                 }
             } else if (auto* u = dynamic_cast<UnixSocketFile*>(file.get())) {
                 std::shared_ptr<UnixSocketFile> connection;
@@ -1140,7 +1501,14 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
                 os::AddressLength len = sizeof address;
                 int rc = nr == 204 ? getsockname(s->socket(), reinterpret_cast<sockaddr*>(&address), &len)
                                    : getpeername(s->socket(), reinterpret_cast<sockaddr*>(&address), &len);
-                if (rc != 0) return os::socket_errno();
+                if (rc != 0) {
+                    const int64_t error = os::socket_errno();
+                    // Without a port yet: Windows has no name for it, Linux one of zeros.
+                    if (!linux_sockets || nr != 204 || error != -EINVAL_) return error;
+                    std::memset(&address, 0, sizeof address);
+                    os::set_address_family(address, s->family() == AF_INET6_ ? AF_INET6 : AF_INET);
+                    len = s->family() == AF_INET6_ ? sizeof(sockaddr_in6) : sizeof(sockaddr_in);
+                }
                 return put_address(a[1], a[2], to_guest_address(reinterpret_cast<sockaddr*>(&address), len));
             }
             if (auto* u = dynamic_cast<UnixSocketFile*>(file.get())) {
@@ -1210,6 +1578,11 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
             if (!file) return -EBADF_;
             if (auto* s = dynamic_cast<SocketFile*>(file.get()))
                 return set_option(*s, static_cast<int>(a[1]), static_cast<int>(a[2]), a[3], static_cast<uint32_t>(a[4]));
+            if (linux_shutdown() && a[1] == SOL_SOCKET_ && (a[2] == SO_RCVTIMEO_ || a[2] == SO_SNDTIMEO_)) {
+                ktimeval tv{};
+                if (!guest_read(a[3], &tv, sizeof tv)) return -EFAULT_;
+                set_local_timeout(*file, a[2] == SO_RCVTIMEO_, timeout_ns(tv));
+            }
             return 0;
         }
         case 209: {  // getsockopt(fd, level, name, value, len*)
@@ -1225,9 +1598,17 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
                 guest_write(a[3], cred, n);
                 return guest_write(a[4], &n, 4) ? 0 : -EFAULT_;
             }
+            if (linux_shutdown() && a[1] == SOL_SOCKET_ && (a[2] == SO_RCVTIMEO_ || a[2] == SO_SNDTIMEO_)) {
+                const int64_t ns = local_timeout(*file, a[2] == SO_RCVTIMEO_);
+                const ktimeval tv{ns / 1000000000, (ns % 1000000000) / 1000};
+                const uint32_t n = std::min<uint32_t>(room, sizeof tv);
+                guest_write(a[3], &tv, n);
+                return guest_write(a[4], &n, 4) ? 0 : -EFAULT_;
+            }
             int32_t value = 0;
             if (a[1] == SOL_SOCKET_ && a[2] == SO_TYPE_) {
                 if (auto* u = dynamic_cast<UnixSocketFile*>(file.get())) value = u->type();
+                else if (auto* p = dynamic_cast<PipeFile*>(file.get()); p && p->is_socket()) value = p->type();
                 else value = SOCK_STREAM_;
             } else if (a[1] == SOL_SOCKET_ && (a[2] == SO_SNDBUF_ || a[2] == SO_RCVBUF_)) {
                 value = 65536;
@@ -1242,11 +1623,20 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
             auto file = fds().get(fd);
             if (!file) return -EBADF_;
             int how = static_cast<int>(a[1]);
+            if (auto* s = dynamic_cast<SocketFile*>(file.get()); s && how >= SHUT_RD_ && how <= SHUT_RDWR_ && s->stop_connecting()) return 0;
             if (auto* s = dynamic_cast<SocketFile*>(file.get())) {
+                if (linux_shutdown()) return s->shutdown(how);
                 return os::socket_shutdown(s->socket(), how != SHUT_WR_, how != SHUT_RD_);
             }
             std::shared_ptr<OpenFile> target = file;
-            if (auto* u = dynamic_cast<UnixSocketFile*>(file.get())) target = u->peer();
+            if (linux_shutdown() && (how < SHUT_RD_ || how > SHUT_RDWR_)) return -EINVAL_;
+            if (auto* u = dynamic_cast<UnixSocketFile*>(file.get())) {
+                target = u->peer();
+                if (!target && linux_shutdown()) {
+                    u->shutdown(how);
+                    return 0;
+                }
+            }
             if (auto* p = dynamic_cast<PipeFile*>(target.get())) {
                 p->shutdown(how);
                 return 0;

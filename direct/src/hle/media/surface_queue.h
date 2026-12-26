@@ -41,6 +41,8 @@ public:
     // held. An empty one waits for a call in progress and ends the calls.
     void set_listener(std::function<void()> listener);
     const std::shared_ptr<HardwareBufferPool>& buffers() const { return buffers_; }
+    // Whether its owner takes pictures that are not in memory (media::GpuPicture). Set before it has producers.
+    bool takes_gpu_pictures = false;
     // Ends waits of producers; pictures pushed later are dropped.
     void close();
 

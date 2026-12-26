@@ -17,9 +17,11 @@
 
 #include "display.h"
 #include "gles_buffers.h"
+#include "gles_streams.h"
 #include "hle.h"
 #include "jni_util.h"
 #include "libandroid.h"
+#include "video_texture.h"
 #include "media/surface_queue.h"
 
 #include "../kernel.h"
@@ -34,6 +36,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -286,6 +289,40 @@ int eglGetError_() {
     return eglGetError ? eglGetError() : kNotInitialized;
 }
 
+StreamBuffers g_streams;
+bool g_change_usage = false;  // set with the display
+
+// Whether this ANGLE has static buffers where the processor cannot write
+// (gles_streams.h). With Vulkan, unless its own switch for it says otherwise,
+// which is on for integrated GPUs.
+bool usage_matters(Handle display) {
+    const char* setting = std::getenv("AXRB_DIRECT_GLES_STREAMS");
+    if (setting && setting[0] == '0') return false;
+    EGL(eglQueryDisplayAttribANGLE, unsigned, Handle, int, int64_t*);
+    EGL(eglQueryStringiANGLE, const char*, Handle, int, int);
+    int64_t count = 0;
+    if (!eglQueryDisplayAttribANGLE || !eglQueryStringiANGLE || !(eglQueryDisplayAttribANGLE(display, 0x3465, &count) & 1)) return false;
+    for (int i = 0; i < count; ++i) {
+        const char *name = eglQueryStringiANGLE(display, 0x3460, i), *status = eglQueryStringiANGLE(display, 0x3464, i);
+        if (name && status && !std::strcmp(name, "preferDeviceLocalMemoryHostVisible")) return !std::strcmp(status, "disabled");
+    }
+    return false;
+}
+// Until 2.1.25992, ANGLE with Vulkan keeps the samplers of all contexts in one
+// table and guards it only among contexts that share objects
+// (https://anglebug.com/440364873). Textures in two others, on two threads,
+// soon end the process.
+bool g_take_turns = false;  // set with the display
+bool must_take_turns(Handle display) {
+    const char* setting = std::getenv("AXRB_DIRECT_GLES_TAKE_TURNS");
+    if (setting && setting[0] == '0') return false;
+    EGL(eglQueryString, const char*, Handle, int);
+    const char *version = eglQueryString ? eglQueryString(display, 0x3054) : nullptr, *extensions = version ? eglQueryString(display, 0x3055) : nullptr;
+    int revision = 0;
+    if (const char* angle = version ? std::strstr(version, "ANGLE 2.1.") : nullptr) revision = std::atoi(angle + 10);
+    return revision < 25992 && extensions && std::strstr(extensions, "EGL_ANGLE_display_semaphore_share_group");
+}
+
 // The one display, initialized with the first ANGLE backend that works here.
 Handle open_display() {
     static const Handle opened = [] {
@@ -309,6 +346,8 @@ Handle open_display() {
             int major = 0, minor = 0;
             if (!display || !(eglInitialize(display, &major, &minor) & 1)) continue;
             LOGI("gles", "EGL %d.%d on %s: %s", major, minor, name, eglQueryString ? eglQueryString(display, 0x3054) : "");
+            g_change_usage = type == kVulkan && usage_matters(display);
+            g_take_turns = type == kVulkan && must_take_turns(display);
             return display;
         }
         LOGW("gles", "ANGLE has no display here");
@@ -446,6 +485,7 @@ unsigned eglSwapBuffers_(Handle display, Handle surface) {
     if (s.queue) {
         if (auto picture = gles_read_surface(s.width, s.height, s.time_ns ? s.time_ns : monotonic_ns())) surface_present(s.queue, std::move(picture));
     } else if (g_swap_interval > 0 && s.producer) {
+        display_minimized_turn(s.producer);
         display_frame_turn(s.producer);
     }
     return eglSwapBuffers(display, surface);
@@ -510,6 +550,143 @@ void glEGLImageTargetTexStorageEXT_(unsigned target, Handle image, const int* at
     gles_buffer_image_used(image);
     if (glEGLImageTargetTexStorageEXT) glEGLImageTargetTexStorageEXT(target, image, attributes);
 }
+
+bool is_etc2(int format) { return format == 0x8D64 || (format >= 0x9270 && format <= 0x9279); }  // or EAC
+
+// ANGLE frees deleted textures and used upload buffers after a certain amount of
+// uploads. With angle_etc2_on_gpu it sees only the small blocks, and an app that
+// never waits for the GPU, as without a window, would hold gigabytes. ANGLE also
+// does it when it is asked for a fence. This does not wait for the fence.
+void uploaded(int size) {
+    EGL(eglGetCurrentDisplay, Handle, void);
+    EGL(eglCreateSyncKHR, Handle, Handle, unsigned, const int*);
+    EGL(eglClientWaitSyncKHR, int, Handle, Handle, int, uint64_t);
+    EGL(eglDestroySyncKHR, unsigned, Handle, Handle);
+    constexpr int64_t kOften = 4 << 20;  // blocks of up to 32 MB of pixels
+    thread_local int64_t bytes = 0;
+    if ((bytes += size) < kOften || !eglCreateSyncKHR || !eglClientWaitSyncKHR || !eglDestroySyncKHR) return;
+    bytes = 0;
+    const Handle display = eglGetCurrentDisplay();
+    if (const Handle fence = eglCreateSyncKHR(display, 0x30F9, nullptr)) {  // EGL_SYNC_FENCE_KHR
+        eglClientWaitSyncKHR(display, fence, 0, 0);
+        eglDestroySyncKHR(display, fence);
+    }
+}
+
+// ETC2 and EAC blocks in a pixel buffer object, while the GPU transcodes them
+// (angle_etc2_on_gpu): ANGLE would leave them there for its command buffer to
+// copy, which may also have what writes them. So they are read here, as ANGLE
+// does to decode them.
+template <typename Upload>
+void with_blocks(unsigned format, int size, const void* data, const Upload& upload) {
+    EGL(glGetString, const char*, unsigned);
+    EGL(glGetError, unsigned, void);
+    EGL(glGetIntegerv, void, unsigned, int*);
+    EGL(glGetBufferParameteriv, void, unsigned, unsigned, int*);
+    EGL(glGetBufferParameteri64v, void, unsigned, unsigned, int64_t*);
+    EGL(glGenBuffers, void, int, int*);
+    EGL(glDeleteBuffers, void, int, const int*);
+    EGL(glBindBuffer, void, unsigned, int);
+    EGL(glBufferData, void, unsigned, int64_t, const void*, unsigned);
+    EGL(glCopyBufferSubData, void, unsigned, unsigned, int64_t, int64_t, int64_t);
+    EGL(glMapBufferRange, void*, unsigned, int64_t, int64_t, unsigned);
+    EGL(glUnmapBuffer, uint8_t, unsigned);
+    constexpr unsigned kUnpack = 0x88EC, kUnpackBinding = 0x88EF, kSize = 0x8764, kMapped = 0x88BC, kRead = 1;
+    int buffer = 0;
+    if (is_etc2(static_cast<int>(format)) && size > 0 && angle_etc2_on_gpu()) {
+        const char* version = glGetString(0x1F02);  // "OpenGL ES 3.1.0 (...", or "OpenGL ES-CM 1.1..."
+        if (version && std::strncmp(version, "OpenGL ES ", 10) == 0 && version[10] >= '3') glGetIntegerv(kUnpackBinding, &buffer);
+        uploaded(size);
+    }
+    if (!buffer) return upload(data);
+    int64_t bytes = 0;
+    int mapped = 0;
+    glGetBufferParameteri64v(kUnpack, kSize, &bytes);
+    glGetBufferParameteriv(kUnpack, kMapped, &mapped);
+    const auto offset = reinterpret_cast<int64_t>(data);
+    if (mapped || offset < 0 || offset > bytes - size) return upload(data);  // for its errors
+    if (const void* blocks = glMapBufferRange(kUnpack, offset, size, kRead)) {
+        glBindBuffer(kUnpack, 0);
+        upload(blocks);
+        glBindBuffer(kUnpack, buffer);
+        glUnmapBuffer(kUnpack);
+        return;
+    }
+    // One of glBufferStorageEXT that may not be read (GL_INVALID_OPERATION): by way of one that may.
+    while (glGetError()) {}
+    int copy = 0;
+    glGenBuffers(1, &copy);
+    glBindBuffer(kUnpack, copy);
+    glBufferData(kUnpack, size, nullptr, 0x88E1);  // GL_STREAM_READ
+    constexpr unsigned kSource = 0x8F36;           // GL_COPY_READ_BUFFER, and its binding
+    int source = 0;
+    glGetIntegerv(kSource, &source);
+    glBindBuffer(kSource, buffer);
+    glCopyBufferSubData(kSource, kUnpack, offset, 0, size);
+    glBindBuffer(kSource, source);
+    if (const void* blocks = glMapBufferRange(kUnpack, 0, size, kRead)) {
+        glBindBuffer(kUnpack, 0);
+        upload(blocks);
+    }
+    glBindBuffer(kUnpack, buffer);
+    glDeleteBuffers(1, &copy);
+}
+void glCompressedTexImage2D_(unsigned target, int level, unsigned format, int width, int height, int border, int size, const void* data) {
+    EGL(glCompressedTexImage2D, void, unsigned, int, unsigned, int, int, int, int, const void*);
+    if (!glCompressedTexImage2D) return;
+    with_blocks(format, size, data, [&](const void* p) { glCompressedTexImage2D(target, level, format, width, height, border, size, p); });
+}
+void glCompressedTexSubImage2D_(unsigned target, int level, int x, int y, int width, int height, unsigned format, int size, const void* data) {
+    EGL(glCompressedTexSubImage2D, void, unsigned, int, int, int, int, int, unsigned, int, const void*);
+    if (!glCompressedTexSubImage2D) return;
+    with_blocks(format, size, data, [&](const void* p) { glCompressedTexSubImage2D(target, level, x, y, width, height, format, size, p); });
+}
+void glCompressedTexImage3D_(unsigned target, int level, unsigned format, int width, int height, int depth, int border, int size, const void* data) {
+    EGL(glCompressedTexImage3D, void, unsigned, int, unsigned, int, int, int, int, int, const void*);
+    if (!glCompressedTexImage3D) return;
+    with_blocks(format, size, data, [&](const void* p) { glCompressedTexImage3D(target, level, format, width, height, depth, border, size, p); });
+}
+void glCompressedTexSubImage3D_(unsigned target, int level, int x, int y, int z, int width, int height, int depth, unsigned format, int size, const void* data) {
+    EGL(glCompressedTexSubImage3D, void, unsigned, int, int, int, int, int, int, int, unsigned, int, const void*);
+    if (!glCompressedTexSubImage3D) return;
+    with_blocks(format, size, data, [&](const void* p) { glCompressedTexSubImage3D(target, level, x, y, z, width, height, depth, format, size, p); });
+}
+
+// What the GPU has of an ETC2 or EAC texture then are not the app's blocks, and
+// a copy to or from a texture of integers would show that. Like ANGLE when it
+// decodes the blocks, this gives GL_INVALID_OPERATION.
+int texture_format(int texture, unsigned target, int level) {
+    EGL(glIsTexture, uint8_t, int);
+    EGL(glGetIntegerv, void, unsigned, int*);
+    EGL(glBindTexture, void, unsigned, int);
+    EGL(glGetTexLevelParameterivANGLE, void, unsigned, int, unsigned, int*);
+    constexpr unsigned kInternalFormat = 0x1003, kCube = 0x8513, kCubeFace = 0x8515;
+    const unsigned binding = target == 0x0DE1 ? 0x8069 : target == 0x806F ? 0x806A : target == 0x8C1A ? 0x8C1D  // 2D, 3D, 2D array,
+                             : target == kCube ? 0x8514 : target == 0x9009 ? 0x900A : 0;                        // cube map and array
+    int before = 0, format = 0;
+    if (!binding || !glGetTexLevelParameterivANGLE || !glIsTexture(texture)) return 0;
+    glGetIntegerv(binding, &before);
+    glBindTexture(target, texture);
+    glGetTexLevelParameterivANGLE(target == kCube ? kCubeFace : target, level, kInternalFormat, &format);
+    glBindTexture(target, before);
+    return format;
+}
+// One for each name: ANGLE has the first in OpenGL ES 3.2 only.
+enum CopyImage { kCopyImage, kCopyImageEXT, kCopyImageOES };
+template <CopyImage kWhich>
+void glCopyImageSubData_(int from, unsigned from_target, int from_level, int from_x, int from_y, int from_z, int to, unsigned to_target,
+                         int to_level, int to_x, int to_y, int to_z, int width, int height, int depth) {
+    using Copy = void(__stdcall*)(int, unsigned, int, int, int, int, int, unsigned, int, int, int, int, int, int, int);
+    static const auto copy = egl<Copy>(kWhich == kCopyImage      ? "glCopyImageSubData"
+                                       : kWhich == kCopyImageEXT ? "glCopyImageSubDataEXT"
+                                                                 : "glCopyImageSubDataOES");
+    EGL(glBeginQuery, void, unsigned, int);
+    if (!copy) return;
+    if (angle_etc2_on_gpu() && is_etc2(texture_format(from, from_target, from_level)) != is_etc2(texture_format(to, to_target, to_level)))
+        return glBeginQuery(0x8C2F, 0);  // whose error is this one, always
+    copy(from, from_target, from_level, from_x, from_y, from_z, to, to_target, to_level, to_x, to_y, to_z, width, height, depth);
+}
+
 void eglSetBlobCacheFuncsANDROID_(Handle, uint64_t, uint64_t) {}
 // The host cannot call guest code from its own threads.
 void glDebugMessageCallback_(uint64_t, uint64_t) {}
@@ -523,6 +700,116 @@ uint64_t eglGetProcAddress_(const char* name) {
     if (const auto it = known.find(name); it != known.end()) return it->second;
     const Command* command = find_command(name);
     return command && angle().find(name) ? library->lookup(name) : 0;
+}
+
+// --- buffers written anew for every batch (gles_streams.h) ------------------------------------
+
+constexpr unsigned kStaticDraw = 0x88E4, kDynamicDraw = 0x88E8, kBufferUsage = 0x8765;
+
+Handle current_context() {
+    EGL(eglGetCurrentContext, Handle, void);
+    return eglGetCurrentContext ? eglGetCurrentContext() : 0;
+}
+// 0 for a target that is not known here.
+int bound_buffer(unsigned target) {
+    static constexpr unsigned kBindings[][2] = {
+        {0x8892, 0x8894}, {0x8893, 0x8895},  // GL_ARRAY_BUFFER, GL_ELEMENT_ARRAY_BUFFER
+        {0x88EB, 0x88ED}, {0x88EC, 0x88EF},  // GL_PIXEL_PACK_BUFFER, GL_PIXEL_UNPACK_BUFFER
+        {0x8A11, 0x8A28}, {0x8C2A, 0x8C2A},  // GL_UNIFORM_BUFFER, GL_TEXTURE_BUFFER
+        {0x8C8E, 0x8C8F}, {0x8F36, 0x8F36},  // GL_TRANSFORM_FEEDBACK_BUFFER, GL_COPY_READ_BUFFER
+        {0x8F37, 0x8F37}, {0x8F3F, 0x8F43},  // GL_COPY_WRITE_BUFFER, GL_DRAW_INDIRECT_BUFFER
+        {0x90D2, 0x90D3}, {0x90EE, 0x90EF},  // GL_SHADER_STORAGE_BUFFER, GL_DISPATCH_INDIRECT_BUFFER
+        {0x92C0, 0x92C1},                    // GL_ATOMIC_COUNTER_BUFFER
+    };
+    EGL(glGetIntegerv, void, unsigned, int*);
+    int name = 0;
+    for (const auto& [of, binding] : kBindings)
+        if (of == target && glGetIntegerv) glGetIntegerv(binding, &name);
+    return name;
+}
+bool for_vertices(unsigned target) { return target == 0x8892 || target == 0x8893; }
+
+void glBufferData_(unsigned target, int64_t size, const void* data, unsigned usage) {
+    EGL(glBufferData, void, unsigned, int64_t, const void*, unsigned);
+    if (!glBufferData) return;
+    if (g_change_usage && size >= 0) {
+        if (data || usage != kStaticDraw || !for_vertices(target)) {
+            if (g_streams.any()) g_streams.replaced(current_context(), bound_buffer(target));
+        } else if (g_streams.filled(current_context(), bound_buffer(target), size, monotonic_ns())) {
+            usage = kDynamicDraw;
+            static std::once_flag once;
+            std::call_once(once, [] { LOGI("gles", "static buffers that are mapped for every batch are kept where the processor can write"); });
+        }
+    }
+    glBufferData(target, size, data, usage);
+}
+void glBufferStorageEXT_(unsigned target, int64_t size, const void* data, unsigned flags) {
+    EGL(glBufferStorageEXT, void, unsigned, int64_t, const void*, unsigned);
+    if (g_streams.any()) g_streams.replaced(current_context(), bound_buffer(target));
+    if (glBufferStorageEXT) glBufferStorageEXT(target, size, data, flags);
+}
+void glDeleteBuffers_(int count, const int* names) {
+    EGL(glDeleteBuffers, void, int, const int*);
+    if (g_streams.any() && names)
+        for (int i = 0; i < count; ++i) g_streams.deleted(current_context(), names[i]);
+    if (glDeleteBuffers) glDeleteBuffers(count, names);
+}
+
+template <typename T>
+void app_usage(unsigned target, unsigned name, T* value) {
+    if (name == kBufferUsage && value && *value == T{kDynamicDraw} && g_streams.any() && g_streams.changed(current_context(), bound_buffer(target)))
+        *value = kStaticDraw;
+}
+void glGetBufferParameteriv_(unsigned target, unsigned name, int* value) {
+    EGL(glGetBufferParameteriv, void, unsigned, unsigned, int*);
+    if (!glGetBufferParameteriv) return;
+    glGetBufferParameteriv(target, name, value);
+    app_usage(target, name, value);
+}
+void glGetBufferParameteri64v_(unsigned target, unsigned name, int64_t* value) {
+    EGL(glGetBufferParameteri64v, void, unsigned, unsigned, int64_t*);
+    if (!glGetBufferParameteri64v) return;
+    glGetBufferParameteri64v(target, name, value);
+    app_usage(target, name, value);
+}
+
+void buffer_mapped(unsigned target, int64_t offset, int64_t length, unsigned access) {
+    if (g_streams.any()) g_streams.mapped(current_context(), bound_buffer(target), offset, length, access);
+}
+uint64_t glMapBufferOES_(unsigned target, unsigned access) {
+    EGL(glMapBufferOES, uint64_t, unsigned, unsigned);
+    const uint64_t at = glMapBufferOES ? glMapBufferOES(target, access) : 0;
+    if (at) buffer_mapped(target, 0, -1, StreamBuffers::kWrite);  // the only access there is
+    return at;
+}
+uint64_t glMapBufferRange_(unsigned target, int64_t offset, int64_t length, unsigned access) {
+    EGL(glMapBufferRange, uint64_t, unsigned, int64_t, int64_t, unsigned);
+    const uint64_t at = glMapBufferRange ? glMapBufferRange(target, offset, length, access) : 0;
+    if (at) buffer_mapped(target, offset, length, access);
+    return at;
+}
+uint64_t glMapBufferRangeEXT_(unsigned target, int64_t offset, int64_t length, unsigned access) {
+    EGL(glMapBufferRangeEXT, uint64_t, unsigned, int64_t, int64_t, unsigned);
+    const uint64_t at = glMapBufferRangeEXT ? glMapBufferRangeEXT(target, offset, length, access) : 0;
+    if (at) buffer_mapped(target, offset, length, access);
+    return at;
+}
+Handle eglCreateContext_(Handle display, Handle config, Handle shared, const int* attributes) {
+    EGL(eglCreateContext, Handle, Handle, Handle, Handle, const int*);
+    if (!eglCreateContext) return 0;
+    Handle context = 0;
+    if (g_take_turns) {
+        // ANGLE has one lock per group of contexts that share something. This attribute makes it one for
+        // all, and nothing is shared but the names of semaphores (GL_EXT_semaphore).
+        constexpr int kDisplaySemaphoreShareGroup = 0x348D;
+        std::vector<int> all;
+        for (const int* a = attributes; a && *a != kNone; a += 2) all.insert(all.end(), {a[0], a[1]});
+        all.insert(all.end(), {kDisplaySemaphoreShareGroup, 1, kNone});
+        context = eglCreateContext(display, config, shared, all.data());
+    }
+    if (!context) context = eglCreateContext(display, config, shared, attributes);
+    if (context && g_change_usage) g_streams.context_created(context, shared);
+    return context;
 }
 
 // Commands done here, by name. The first kGlesOwn are in the GLES libraries,
@@ -580,12 +867,27 @@ const Own kOwn[] = {
     own<&glDebugMessageCallback_>("glDebugMessageCallbackKHR"),
     own<&glEGLImageTargetTexture2DOES_>("glEGLImageTargetTexture2DOES"),
     own<&glEGLImageTargetTexStorageEXT_>("glEGLImageTargetTexStorageEXT"),
+    own<&glCompressedTexImage2D_>("glCompressedTexImage2D"),
+    own<&glCompressedTexSubImage2D_>("glCompressedTexSubImage2D"),
+    own<&glCompressedTexImage3D_>("glCompressedTexImage3D"),
+    own<&glCompressedTexSubImage3D_>("glCompressedTexSubImage3D"),
+    own<&glCopyImageSubData_<kCopyImage>>("glCopyImageSubData"),
+    own<&glCopyImageSubData_<kCopyImageEXT>>("glCopyImageSubDataEXT"),
+    own<&glCopyImageSubData_<kCopyImageOES>>("glCopyImageSubDataOES"),
 #if AXRB_GLES_EXTERNAL_AS_2D
     own<&glBindTexture_>("glBindTexture"),
     own<&glTexParameteri_>("glTexParameteri"),
     own<&glGetString_>("glGetString"),
     own<&glShaderSource_>("glShaderSource"),
 #endif
+    own<&glBufferData_>("glBufferData"),
+    own<&glBufferStorageEXT_>("glBufferStorageEXT"),
+    own<&glDeleteBuffers_>("glDeleteBuffers"),
+    own<&glGetBufferParameteriv_>("glGetBufferParameteriv"),
+    own<&glGetBufferParameteri64v_>("glGetBufferParameteri64v"),
+    own<&glMapBufferOES_>("glMapBufferOES"),
+    own<&glMapBufferRange_>("glMapBufferRange"),
+    own<&glMapBufferRangeEXT_>("glMapBufferRangeEXT"),
     own<&eglGetError_>("eglGetError"),
     own<&eglQueryString_>("eglQueryString"),
     own<&eglGetNativeClientBufferANDROID_>("eglGetNativeClientBufferANDROID"),
@@ -598,6 +900,7 @@ const Own kOwn[] = {
     own<&eglGetPlatformDisplay_>("eglGetPlatformDisplayEXT"),
     own<&eglChooseConfig_>("eglChooseConfig"),
     own<&eglGetConfigAttrib_>("eglGetConfigAttrib"),
+    own<&eglCreateContext_>("eglCreateContext"),
     own<&eglCreateWindowSurface_>("eglCreateWindowSurface"),
     own<&eglCreatePlatformWindowSurface_>("eglCreatePlatformWindowSurface"),
     own<&eglCreateWindowSurface_>("eglCreatePlatformWindowSurfaceEXT"),
@@ -613,7 +916,7 @@ const Own kOwn[] = {
     own<&eglDebugMessageControlKHR_>("eglDebugMessageControlKHR"),
     own<&eglGetProcAddress_>("eglGetProcAddress"),
 };
-constexpr size_t kGlesOwn = AXRB_GLES_EXTERNAL_AS_2D ? 8 : 4;
+constexpr size_t kGlesOwn = AXRB_GLES_EXTERNAL_AS_2D ? 23 : 19;
 
 void* own_function(size_t index) {
     static const std::vector<void*> own = [] {
@@ -695,21 +998,27 @@ void forget_picture_texture(PictureTexture& s) {
     s = {};
 }
 
-bool show_picture(const media::Picture& picture, int texture, PictureTexture& s) {
+bool show_picture(const media::PicturePtr& shown, int texture, PictureTexture& s) {
     EGL(eglCreateImageKHR, Handle, Handle, Handle, unsigned, Handle, const int*);
     EGL(eglGetCurrentContext, Handle, void);
     EGL(glEGLImageTargetTexture2DOES, void, unsigned, Handle);
     EGL(glBindTexture, void, unsigned, int);
     if (!eglCreateImageKHR || !glEGLImageTargetTexture2DOES || !eglGetCurrentContext()) return false;
-    const int width = static_cast<int>(picture.crop_width), height = static_cast<int>(picture.crop_height);
-    static thread_local std::vector<uint8_t> rgba;
-    rgba.resize(size_t{4} * width * height);
-    media::picture_to_rgba(picture, rgba.data(), size_t{4} * width);
-
+    const int width = static_cast<int>(shown->crop_width), height = static_cast<int>(shown->crop_height);
     bool ok = true;
     if (s.texture && (s.width != width || s.height != height)) forget_picture_texture(s);
     const bool made = !s.texture;
-    gles_upload(reinterpret_cast<uint32_t*>(&s.texture), picture.crop_width, picture.crop_height, rgba.data());
+    auto* const plain = reinterpret_cast<uint32_t*>(&s.texture);
+    if (shown->gpu && made) gles_upload(plain, shown->crop_width, shown->crop_height, nullptr);
+    if (!shown->gpu || !video_texture_update(open_display(), shown, *plain)) {
+        const media::PicturePtr picture = media::picture_in_memory(shown);
+        if (picture && picture->valid()) {
+            static thread_local std::vector<uint8_t> rgba;
+            rgba.resize(size_t{4} * width * height);
+            media::picture_to_rgba(*picture, rgba.data(), size_t{4} * width);
+            gles_upload(plain, picture->crop_width, picture->crop_height, rgba.data());
+        }
+    }
     if (made) {
         s.width = width, s.height = height;
         const int attributes[] = {0x30BC, 0, kNone};  // level 0
@@ -742,7 +1051,7 @@ jboolean JNICALL java_texture_show(JNIEnv* env, jclass, jlong id, jint texture, 
     const media::PicturePtr picture = held_picture(id);
     bool ok = true;
     if (picture) {
-        ok = show_picture(*picture, texture, s);
+        ok = show_picture(picture, texture, s);
         env->SetIntArrayRegion(state, 0, 4, reinterpret_cast<const jint*>(&s));
     } else {
         EGL(glBindTexture, void, unsigned, int);

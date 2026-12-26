@@ -1,6 +1,9 @@
 package android.util;
 
-public final class SizeF {
+import android.os.Parcel;
+import android.os.Parcelable;
+
+public final class SizeF implements Parcelable {
     private final float mWidth;
     private final float mHeight;
 
@@ -35,5 +38,29 @@ public final class SizeF {
     @Override
     public int hashCode() {
         return Float.floatToIntBits(mWidth) ^ Float.floatToIntBits(mHeight);
+    }
+
+    public static final Parcelable.Creator<SizeF> CREATOR = new Parcelable.Creator<SizeF>() {
+        @Override
+        public SizeF createFromParcel(Parcel in) {
+            final float width = in.readFloat();
+            return new SizeF(width, in.readFloat());
+        }
+
+        @Override
+        public SizeF[] newArray(int size) {
+            return new SizeF[size];
+        }
+    };
+
+    @Override
+    public int describeContents() {
+        return 0;
+    }
+
+    @Override
+    public void writeToParcel(Parcel out, int flags) {
+        out.writeFloat(getWidth());
+        out.writeFloat(getHeight());
     }
 }

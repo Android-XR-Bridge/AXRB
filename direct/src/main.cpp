@@ -141,7 +141,7 @@ int wmain(int argc, wchar_t** argv) {
     timeBeginPeriod(1);
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
 
-    if (!address_space().init(options.low_memory)) return 3;
+    if (!address_space().init(options.low_memory, options.hle_mode && hle::share_files_wanted())) return 3;
     install_fault_handler();
     net_init();
 

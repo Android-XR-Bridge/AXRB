@@ -16,6 +16,7 @@ import android.os.PatternMatcher;
 import android.util.Log;
 import android.util.TypedValue;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import org.xmlpull.v1.XmlPullParser;
 
@@ -56,6 +57,8 @@ final class AppManifest {
     final ArrayList<android.content.pm.ProviderInfo> providers = new ArrayList<android.content.pm.ProviderInfo>();
     /** The broadcast receivers, which have the same description as activities. */
     final ArrayList<Activity> receivers = new ArrayList<Activity>();
+    /** What the &lt;property&gt; tags say, of the application itself (null) and of its components by class name. */
+    final HashMap<String, HashMap<String, PackageManager.Property>> properties = new HashMap<>();
     final ArrayList<Service> services = new ArrayList<Service>();
     final ArrayList<String> requestedPermissions = new ArrayList<String>();
     final ArrayList<String> features = new ArrayList<String>();
@@ -73,6 +76,7 @@ final class AppManifest {
 
     /** The app's service for an intent, null if there is none. */
     android.content.pm.ServiceInfo resolveService(Intent intent) {
+        if (intent.getComponent() == null && intent.getSelector() != null) intent = intent.getSelector();
         final ComponentName component = intent.getComponent();
         if (component != null ? !component.getPackageName().equals(packageName)
                 : intent.getPackage() != null && !intent.getPackage().equals(packageName)) return null;
@@ -119,6 +123,7 @@ final class AppManifest {
     /** Activities of this package whose filters match an implicit intent, best match first. */
     List<ResolveInfo> query(Intent intent, int flags) {
         ArrayList<ResolveInfo> out = new ArrayList<ResolveInfo>();
+        if (intent.getComponent() == null && intent.getSelector() != null) intent = intent.getSelector();
         if (intent.getComponent() != null) {
             ActivityInfo info = resolveComponent(intent.getComponent());
             if (info != null && info.enabled) {
@@ -378,6 +383,8 @@ final class AppManifest {
                 } else if (tag.equals("meta-data")) {
                     if (app.metaData == null) app.metaData = new Bundle();
                     readMetaData(app.metaData);
+                } else if (tag.equals("property")) {
+                    readProperty(m, null);
                 }
             }
         }
@@ -417,6 +424,8 @@ final class AppManifest {
                 } else if (tag.equals("meta-data")) {
                     if (a.metaData == null) a.metaData = new Bundle();
                     readMetaData(a.metaData);
+                } else if (tag.equals("property")) {
+                    readProperty(m, a.name);
                 }
             }
             // exported defaults to "has intent filters" (targetSdk < 31 rule; S+ requires it explicitly).
@@ -447,6 +456,8 @@ final class AppManifest {
                 } else if (tag.equals("meta-data")) {
                     if (info.metaData == null) info.metaData = new Bundle();
                     readMetaData(info.metaData);
+                } else if (tag.equals("property")) {
+                    readProperty(m, info.name);
                 }
             }
             info.exported = bool(android.R.attr.exported, !service.filters.isEmpty());
@@ -479,6 +490,8 @@ final class AppManifest {
                 if (p.getName().equals("meta-data")) {
                     if (info.metaData == null) info.metaData = new Bundle();
                     readMetaData(info.metaData);
+                } else if (p.getName().equals("property")) {
+                    readProperty(m, info.name);
                 }
             }
             m.providers.add(info);
@@ -515,6 +528,28 @@ final class AppManifest {
                 }
             }
             return f;
+        }
+
+        /** Written like meta-data, but kept with its type. */
+        void readProperty(AppManifest m, String component) {
+            final Bundle read = new Bundle();
+            readMetaData(read);
+            final String name = string(android.R.attr.name);
+            final Object value = name != null ? read.get(name) : null;
+            final PackageManager.Property property;
+            if (value instanceof Boolean) {
+                property = new PackageManager.Property(name, (Boolean) value, pkg, component);
+            } else if (value instanceof Float) {
+                property = new PackageManager.Property(name, (Float) value, pkg, component);
+            } else if (value instanceof Integer) {
+                property = new PackageManager.Property(name, (Integer) value, index(android.R.attr.resource) >= 0,
+                        pkg, component);
+            } else if (value != null) {
+                property = new PackageManager.Property(name, value.toString(), pkg, component);
+            } else {
+                return;
+            }
+            m.properties.computeIfAbsent(component, c -> new HashMap<>()).put(name, property);
         }
 
         void readMetaData(Bundle into) {

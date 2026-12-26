@@ -6,6 +6,7 @@
 #include "libandroid.h"
 #include "media/hardware_buffer.h"
 
+#include "asset_stream.h"
 #include "device_profile.h"
 #include "display.h"
 #include "hle.h"
@@ -22,12 +23,16 @@
 
 #include <jni.h>
 
+#include <array>
 #include <bit>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
+#include <string_view>
 #include <thread>
+#include <utility>
 
 namespace axrb::hle {
 using namespace linux_abi;
@@ -48,11 +53,11 @@ struct Looper {
         int events;
         uint64_t callback;
         uint64_t data;
-        std::function<bool(GuestThread&)> host;  // in place of `callback`
+        std::function<bool(GuestThread&, int happened)> host;  // in place of `callback`
     };
     std::mutex lock;
     std::map<int, Request> requests;
-    std::atomic<bool> watched{false};  // a watch must hear of new requests
+    int watch_fd = -1;  // eventfd that makes the LooperWatch wait anew. Only the watch reads it
 };
 
 namespace {
@@ -84,13 +89,26 @@ struct EpollEvent {
 };
 static_assert(sizeof(EpollEvent) == 16);
 
+int add_eventfd(Looper* l) {
+    const int fd = static_cast<int>(sys_raw(19, 0, O_NONBLOCK_ | O_CLOEXEC_));
+    EpollEvent ev{EPOLLIN_, 0, static_cast<uint64_t>(fd)};
+    sys_raw(21, static_cast<u64>(l->epoll_fd), EPOLL_CTL_ADD_, static_cast<u64>(fd), reinterpret_cast<u64>(&ev));
+    return fd;
+}
+void signal_eventfd(int fd) {
+    uint64_t one = 1;
+    sys_raw(64, static_cast<u64>(fd), reinterpret_cast<u64>(&one), 8);
+}
+void drain_eventfd(int fd) {
+    uint64_t count;
+    sys_raw(63, static_cast<u64>(fd), reinterpret_cast<u64>(&count), 8);
+}
+
 Looper* looper_new(bool allow_non_callbacks) {
     auto* l = new Looper();
     l->allow_non_callbacks = allow_non_callbacks;
     l->epoll_fd = static_cast<int>(sys_raw(20, O_CLOEXEC_));
-    l->wake_fd = static_cast<int>(sys_raw(19, 0, O_NONBLOCK_ | O_CLOEXEC_));
-    EpollEvent ev{EPOLLIN_, 0, static_cast<uint64_t>(l->wake_fd)};
-    sys_raw(21, static_cast<u64>(l->epoll_fd), EPOLL_CTL_ADD_, static_cast<u64>(l->wake_fd), reinterpret_cast<u64>(&ev));
+    l->wake_fd = add_eventfd(l);
     return l;
 }
 
@@ -108,23 +126,20 @@ void ALooper_release_(Looper* l) {
         delete l;
     }
 }
-void ALooper_wake_(Looper* l) {
-    uint64_t one = 1;
-    sys_raw(64, static_cast<u64>(l->wake_fd), reinterpret_cast<u64>(&one), 8);
-}
+void ALooper_wake_(Looper* l) { signal_eventfd(l->wake_fd); }
 int add_request(Looper* l, int fd, Looper::Request request) {
     std::lock_guard<std::mutex> held(l->lock);
-    const bool existing = l->requests.count(fd) != 0;
     const int events = request.events;
+    // Not EPOLL_CTL_MOD: the descriptor may have been closed since, and its number be another file's.
+    if (l->requests.count(fd)) sys_raw(21, static_cast<u64>(l->epoll_fd), EPOLL_CTL_DEL_, static_cast<u64>(fd), 0);
     l->requests[fd] = std::move(request);
     EpollEvent ev{to_epoll(events), 0, static_cast<uint64_t>(fd)};
-    const i64 r = sys_raw(21, static_cast<u64>(l->epoll_fd), existing ? EPOLL_CTL_MOD_ : EPOLL_CTL_ADD_, static_cast<u64>(fd),
-                          reinterpret_cast<u64>(&ev));
+    const i64 r = sys_raw(21, static_cast<u64>(l->epoll_fd), EPOLL_CTL_ADD_, static_cast<u64>(fd), reinterpret_cast<u64>(&ev));
     if (r < 0) {
         l->requests.erase(fd);
         return -1;
     }
-    if (l->watched) ALooper_wake_(l);
+    if (l->watch_fd >= 0) signal_eventfd(l->watch_fd);
     return 1;
 }
 int ALooper_addFd_(Looper* l, int fd, int ident, int events, uint64_t callback, uint64_t data) {
@@ -137,6 +152,7 @@ int ALooper_removeFd_(Looper* l, int fd) {
     std::lock_guard<std::mutex> held(l->lock);
     if (!l->requests.erase(fd)) return 0;
     sys_raw(21, static_cast<u64>(l->epoll_fd), EPOLL_CTL_DEL_, static_cast<u64>(fd), 0);
+    if (l->watch_fd >= 0) signal_eventfd(l->watch_fd);  // its wait keeps the file open, also when the descriptor is closed next
     return 1;
 }
 
@@ -151,8 +167,7 @@ int poll_once(GuestThread& t, int timeout, int* out_fd, int* out_events, uint64_
     for (i64 i = 0; i < n; ++i) {
         const int fd = static_cast<int>(events[i].data);
         if (fd == l->wake_fd) {
-            uint64_t count;
-            sys_raw(63, static_cast<u64>(fd), reinterpret_cast<u64>(&count), 8);
+            drain_eventfd(fd);
             continue;
         }
         Looper::Request request{};
@@ -164,7 +179,7 @@ int poll_once(GuestThread& t, int timeout, int* out_fd, int* out_events, uint64_
         }
         const int happened = from_epoll(events[i].events);
         if (request.host) {
-            if (!request.host(t)) ALooper_removeFd_(l, fd);
+            if (!request.host(t, happened)) ALooper_removeFd_(l, fd);
             result = kPollCallback;
         } else if (request.callback) {
             // int callback(int fd, int events, void* data); 0 removes it.
@@ -296,20 +311,22 @@ int ANativeWindow_lock_(NativeWindowHle* w, WindowBuffer* out, u64) {
 }
 int ANativeWindow_unlockAndPost_(NativeWindowHle* w) {
     if (!w || w->locked_width <= 0) return -22;
+    display_minimized_turn(w->handle);
     const size_t count = static_cast<size_t>(w->locked_width) * w->locked_height;
-    std::vector<uint32_t> argb(count);
-    if (w->format == kFormatRgb565) {
-        const auto* from = reinterpret_cast<const uint16_t*>(w->pixels.data());
-        for (size_t i = 0; i < count; ++i) {
-            const uint32_t p = from[i], r = p >> 11, g = p >> 5 & 63, b = p & 31;
-            argb[i] = 0xff000000u | (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2);
+    surface_post(w->handle, w->locked_width, w->locked_height, [&](std::vector<uint32_t>& argb) {
+        argb.resize(count);
+        if (w->format == kFormatRgb565) {
+            const auto* from = reinterpret_cast<const uint16_t*>(w->pixels.data());
+            for (size_t i = 0; i < count; ++i) {
+                const uint32_t p = from[i], r = p >> 11, g = p >> 5 & 63, b = p & 31;
+                argb[i] = 0xff000000u | (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2);
+            }
+        } else {
+            const auto* from = reinterpret_cast<const uint32_t*>(w->pixels.data());  // R, G, B, A bytes
+            const uint32_t opaque = w->format == kFormatRgba8 ? 0 : 0xff000000u;
+            for (size_t i = 0; i < count; ++i) argb[i] = opaque | (from[i] & 0xff00ff00u) | (from[i] & 0xff) << 16 | (from[i] >> 16 & 0xff);
         }
-    } else {
-        const auto* from = reinterpret_cast<const uint32_t*>(w->pixels.data());  // R, G, B, A bytes
-        const uint32_t opaque = w->format == kFormatRgba8 ? 0 : 0xff000000u;
-        for (size_t i = 0; i < count; ++i) argb[i] = opaque | (from[i] & 0xff00ff00u) | (from[i] & 0xff) << 16 | (from[i] >> 16 & 0xff);
-    }
-    surface_post(w->handle, argb.data(), w->locked_width, w->locked_height, w->locked_width);
+    });
     w->locked_width = w->locked_height = 0;
     return 0;
 }
@@ -325,21 +342,9 @@ std::shared_ptr<arun::pkg::ZipReader> apk() {
 }
 
 struct Asset {
-    const arun::pkg::ZipEntry* entry = nullptr;
-    std::vector<uint8_t> data;  // whole content (compressed entries, or after getBuffer)
-    bool loaded = false;
-    int64_t position = 0;
-    int64_t length = 0;
+    const arun::pkg::ZipEntry* entry;
+    AssetStream stream;
 };
-
-bool load(Asset* a) {
-    if (a->loaded) return true;
-    auto bytes = apk()->Extract(*a->entry);
-    if (!bytes.ok()) return false;
-    a->data = std::move(*bytes);
-    a->loaded = true;
-    return true;
-}
 
 uint64_t g_asset_manager = 0;
 
@@ -353,39 +358,29 @@ uint64_t AAssetManager_open_(uint64_t, const char* name, int) {
     while (!path.empty() && path.front() == '/') path.erase(path.begin());
     const arun::pkg::ZipEntry* e = apk()->Find("assets/" + path);
     if (!e || e->is_directory) return 0;
-    auto* a = new Asset();
-    a->entry = e;
-    a->length = static_cast<int64_t>(e->uncompressed_size);
-    return reinterpret_cast<uint64_t>(a);
+    return reinterpret_cast<uint64_t>(new Asset{e, AssetStream(apk(), *e)});
 }
 int AAsset_read_(Asset* a, uint8_t* out, size_t count) {
-    if (!a || !load(a)) return -1;
-    const int64_t n = std::min<int64_t>(static_cast<int64_t>(count), a->length - a->position);
-    if (n <= 0) return 0;
-    std::memcpy(out, a->data.data() + a->position, static_cast<size_t>(n));
-    a->position += n;
-    return static_cast<int>(n);
+    return a ? static_cast<int>(a->stream.read(out, std::min<size_t>(count, INT32_MAX))) : -1;
 }
 int64_t AAsset_seek64_(Asset* a, int64_t offset, int whence) {
     if (!a) return -1;
-    int64_t next = whence == 0 ? offset : whence == 1 ? a->position + offset : a->length + offset;
-    if (next < 0 || next > a->length) return -1;
-    a->position = next;
-    return next;
+    const int64_t next = whence == 0 ? offset : whence == 1 ? a->stream.position() + offset : a->stream.length() + offset;
+    return a->stream.seek(next) ? next : -1;
 }
 int64_t AAsset_seek_(Asset* a, int64_t offset, int whence) { return AAsset_seek64_(a, offset, whence); }
 void AAsset_close_(Asset* a) { delete a; }
-uint64_t AAsset_getBuffer_(Asset* a) { return a && load(a) ? reinterpret_cast<uint64_t>(a->data.data()) : 0; }
-int64_t AAsset_getLength_(Asset* a) { return a ? a->length : 0; }
-int64_t AAsset_getRemainingLength_(Asset* a) { return a ? a->length - a->position : 0; }
-int AAsset_isAllocated_(Asset* a) { return a && a->loaded; }
+uint64_t AAsset_getBuffer_(Asset* a) { return a ? reinterpret_cast<uint64_t>(a->stream.buffer()) : 0; }
+int64_t AAsset_getLength_(Asset* a) { return a ? a->stream.length() : 0; }
+int64_t AAsset_getRemainingLength_(Asset* a) { return a ? a->stream.length() - a->stream.position() : 0; }
+int AAsset_isAllocated_(Asset* a) { return a && a->stream.allocated(); }
 int AAsset_openFileDescriptor64_(Asset* a, int64_t* start, int64_t* length) {
     if (!a || a->entry->method != arun::pkg::CompressionMethod::kStore) return -1;
     const i64 fd = sys_raw(56, static_cast<u64>(static_cast<i64>(AT_FDCWD_)), reinterpret_cast<u64>(app_environment().guest_apk.c_str()),
                            O_RDONLY_ | O_CLOEXEC_, 0);
     if (fd < 0) return -1;
     *start = static_cast<int64_t>(a->entry->data_offset);
-    *length = a->length;
+    *length = a->stream.length();
     return static_cast<int>(fd);
 }
 int AAsset_openFileDescriptor_(Asset* a, int64_t* start, int64_t* length) {
@@ -427,15 +422,35 @@ void AAssetDir_close_(AssetDir* d) { delete d; }
 // --- AConfiguration -------------------------------------------------------------
 
 struct Configuration {
+    using Code = std::array<char, 2>;
     int32_t density = 0, orientation = 0, screen_size = 0, sdk = kAndroidSdk;
     int32_t width_dp = 0, height_dp = 0, smallest_dp = 0, touchscreen = 1, keyboard = 1, navigation = 1;
     int32_t ui_mode_type = 1, ui_mode_night = 1, layout_direction = 0, keys_hidden = 1, nav_hidden = 1, screen_long = 2,
             screen_round = 1, mcc = 0, mnc = 0;
-    char language[2] = {'e', 'n'}, country[2] = {'U', 'S'};
+    Code language{'e', 'n'}, country{'U', 'S'};
 };
+// A language (base 'a') or country ('0') as resource tables have it: two letters, or three characters in 15 bits
+// (ResTable_config::packLanguageOrRegion).
+Configuration::Code packed_code(std::string_view code, char base) {
+    if (code.size() < 2) return {};
+    if (code.size() == 2 || code[2] == '-') return {code[0], code[1]};
+    const auto bits = [&](size_t i) { return (code[i] - base) & 0x7f; };
+    return {static_cast<char>(0x80 | bits(2) << 2 | bits(1) >> 3), static_cast<char>(bits(1) << 5 | bits(0))};
+}
+// The same of a Java Locale's: tables have the old codes of three languages (ResourcesImpl.adjustLanguageTag), and none longer than three.
+Configuration::Code packed_language(std::string_view code) {
+    if (code == "he") return {'i', 'w'};
+    if (code == "id") return {'i', 'n'};
+    if (code == "yi") return {'j', 'i'};
+    return code.size() > 3 ? Configuration::Code{} : packed_code(code, 'a');
+}
+
+std::mutex g_app_configuration_lock;
+std::optional<AppConfiguration> g_app_configuration;  // none until the app has Java resources
+
 // The display's, as the framework computes them (ResourcesHost.java), unless
 // the device has its own.
-Configuration current_configuration() {
+Configuration display_configuration() {
     Configuration c;
     const DisplayInfo display = display_info();
     c.density = display.density;
@@ -457,6 +472,36 @@ Configuration current_configuration() {
         c.keyboard = 2;     // QWERTY
         c.touchscreen = 3;  // FINGER
     }
+    return c;
+}
+// With what Java's resources say laid over it.
+Configuration current_configuration() {
+    Configuration c = display_configuration();
+    std::lock_guard lock(g_app_configuration_lock);
+    if (!g_app_configuration) return c;
+    const AppConfiguration& app = *g_app_configuration;
+    const auto set = [](int32_t& field, int32_t value) {
+        if (value) field = value;
+    };
+    c.language = packed_language(app.language);
+    c.country = packed_code(app.country, '0');
+    set(c.layout_direction, app.screen_layout >> 6 & 3);
+    set(c.ui_mode_type, app.ui_mode & 0x0f);
+    set(c.ui_mode_night, app.ui_mode >> 4 & 3);
+    set(c.mcc, app.mcc);
+    set(c.mnc, app.mnc);
+    set(c.density, app.density);
+    if (app_environment().device.native_configuration) return c;  // screen and input stay the device's
+    set(c.orientation, app.orientation);
+    set(c.touchscreen, app.touchscreen);
+    set(c.keyboard, app.keyboard);
+    set(c.navigation, app.navigation);
+    set(c.smallest_dp, app.smallest_dp);
+    set(c.width_dp, app.width_dp);
+    set(c.height_dp, app.height_dp);
+    set(c.screen_size, app.screen_layout & 0x0f);
+    set(c.screen_long, app.screen_layout >> 4 & 3);
+    set(c.screen_round, app.screen_layout >> 8 & 3);
     return c;
 }
 uint64_t AConfiguration_new_() { return reinterpret_cast<uint64_t>(new Configuration(current_configuration())); }
@@ -510,10 +555,10 @@ CONFIG_SET(Mcc, mcc)
 CONFIG_SET(Mnc, mnc)
 #undef CONFIG_SET
 void AConfiguration_setLanguage_(Configuration* c, const char* code) {
-    if (c && code) std::memcpy(c->language, code, 2);
+    if (c && code) c->language = packed_code({code, strnlen(code, 3)}, 'a');
 }
 void AConfiguration_setCountry_(Configuration* c, const char* code) {
-    if (c && code) std::memcpy(c->country, code, 2);
+    if (c && code) c->country = packed_code({code, strnlen(code, 3)}, '0');
 }
 // The ACONFIGURATION_* bits of what differs.
 int32_t AConfiguration_diff_(const Configuration* a, const Configuration* b) {
@@ -522,7 +567,7 @@ int32_t AConfiguration_diff_(const Configuration* a, const Configuration* b) {
     auto differs = [&](bool different, int32_t bit) { d |= different ? bit : 0; };
     differs(a->mcc != b->mcc, 0x1);
     differs(a->mnc != b->mnc, 0x2);
-    differs(std::memcmp(a->language, b->language, 2) || std::memcmp(a->country, b->country, 2), 0x4);
+    differs(a->language != b->language || a->country != b->country, 0x4);
     differs(a->touchscreen != b->touchscreen, 0x8);
     differs(a->keyboard != b->keyboard, 0x10);
     differs(a->keys_hidden != b->keys_hidden || a->nav_hidden != b->nav_hidden, 0x20);
@@ -542,8 +587,8 @@ int32_t AConfiguration_match_(const Configuration* c, const Configuration* devic
     if (!c || !device) return 0;
     auto same = [](int32_t wanted, int32_t is) { return !wanted || wanted == is; };
     auto fits = [](int32_t wanted, int32_t is) { return !wanted || wanted <= is; };
-    return same(c->mcc, device->mcc) && same(c->mnc, device->mnc) && (!c->language[0] || !std::memcmp(c->language, device->language, 2)) &&
-           (!c->country[0] || !std::memcmp(c->country, device->country, 2)) && same(c->orientation, device->orientation) &&
+    return same(c->mcc, device->mcc) && same(c->mnc, device->mnc) && (!c->language[0] || c->language == device->language) &&
+           (!c->country[0] || c->country == device->country) && same(c->orientation, device->orientation) &&
            same(c->touchscreen, device->touchscreen) && same(c->keyboard, device->keyboard) && same(c->navigation, device->navigation) &&
            same(c->ui_mode_type, device->ui_mode_type) && same(c->ui_mode_night, device->ui_mode_night) &&
            fits(c->screen_size, device->screen_size) && fits(c->width_dp, device->width_dp) && fits(c->height_dp, device->height_dp) &&
@@ -555,10 +600,10 @@ int32_t AConfiguration_isBetterThan_(const Configuration* base, const Configurat
     return std::popcount(static_cast<unsigned>(from_test)) < std::popcount(static_cast<unsigned>(from_base));
 }
 void AConfiguration_getLanguage_(const Configuration* c, char* out) {
-    if (c && out) std::memcpy(out, c->language, 2);
+    if (c && out) std::memcpy(out, c->language.data(), 2);
 }
 void AConfiguration_getCountry_(const Configuration* c, char* out) {
-    if (c && out) std::memcpy(out, c->country, 2);
+    if (c && out) std::memcpy(out, c->country.data(), 2);
 }
 
 // --- sensors: a PC has none (a headset's are its XR runtime's) ----------------------
@@ -647,7 +692,7 @@ uint64_t AChoreographer_getInstance_() {
     if (!clock) {
         auto* c = new FrameClock();  // for the thread's life, as on Android
         c->timer = static_cast<int>(sys_raw(85, 1 /* CLOCK_MONOTONIC */, O_NONBLOCK_ | O_CLOEXEC_));
-        if (c->timer < 0 || !looper_add_host_fd(t_looper, c->timer, [c](GuestThread& t) { return run_frame(t, c); })) {
+        if (c->timer < 0 || !looper_add_host_fd(t_looper, c->timer, kEventInput, [c](GuestThread& t, int) { return run_frame(t, c); })) {
             delete c;
             return 0;
         }
@@ -707,11 +752,15 @@ Looper* thread_looper(bool prepare) {
     if (!t_looper && prepare) t_looper = looper_new(true);
     return t_looper;
 }
+void drop_thread_looper() {
+    // Another thread may have the last reference.
+    if (Looper* l = std::exchange(t_looper, nullptr)) ALooper_release_(l);
+}
 bool looper_add_fd(Looper* l, int fd, int ident, int events, uint64_t callback, uint64_t data) {
     return ALooper_addFd_(l, fd, ident, events, callback, data) == 1;
 }
-bool looper_add_host_fd(Looper* l, int fd, std::function<bool(GuestThread&)> host) {
-    return l && add_request(l, fd, {kPollCallback, kEventInput, 0, 0, std::move(host)}) == 1;
+bool looper_add_host_fd(Looper* l, int fd, int events, std::function<bool(GuestThread&, int)> host) {
+    return l && add_request(l, fd, {kPollCallback, events, 0, 0, std::move(host)}) == 1;
 }
 void looper_remove_fd(Looper* l, int fd) { ALooper_removeFd_(l, fd); }
 
@@ -723,10 +772,15 @@ struct LooperWatch {
 
     LooperWatch(Looper* l, SharedEvent w) : looper(l), wake(std::move(w)) {
         ALooper_acquire_(l);
-        l->watched = true;
+        std::lock_guard<std::mutex> held(l->lock);
+        l->watch_fd = add_eventfd(l);
     }
     ~LooperWatch() {
         os::event_close(resume);
+        {
+            std::lock_guard<std::mutex> held(looper->lock);
+            sys_raw(57, static_cast<u64>(std::exchange(looper->watch_fd, -1)));
+        }
         ALooper_release_(looper);
     }
     void run() {
@@ -736,6 +790,10 @@ struct LooperWatch {
             const i64 n = sys_raw(22, static_cast<u64>(looper->epoll_fd), reinterpret_cast<u64>(&event), 1, static_cast<u64>(i64{-1}), 0, 8);
             if (n < 0 && n != -EINTR_) return;
             if (n <= 0 || ended) continue;
+            if (event.data == static_cast<uint64_t>(looper->watch_fd)) {
+                drain_eventfd(looper->watch_fd);
+                continue;
+            }
             os::event_set(wake.get());
             os::event_wait(resume);  // until the loop has taken what is ready
         }
@@ -749,11 +807,15 @@ void looper_watch(std::shared_ptr<LooperWatch>& watch, const SharedEvent& wake) 
         if (t_looper->requests.empty()) return;
     }
     auto made = std::make_shared<LooperWatch>(t_looper, wake);
-    std::thread([made] { made->run(); }).detach();
+    std::thread([made]() mutable {
+        made->run();
+        made.reset();  // may close the looper, which takes a guest thread
+        libc::release_adopted_thread();
+    }).detach();
     // The loop's reference ends the watch.
     watch = std::shared_ptr<LooperWatch>(made.get(), [made](LooperWatch* w) {
         w->ended = true;
-        ALooper_wake_(w->looper);
+        signal_eventfd(w->looper->watch_fd);
         os::event_set(w->resume);
     });
 }
@@ -779,6 +841,11 @@ NativeWindowHle* native_window(uint64_t address) {
     auto* w = reinterpret_cast<NativeWindowHle*>(address);
     std::lock_guard<std::mutex> held(g_windows_lock);
     return g_windows.count(w) ? w : nullptr;
+}
+
+void set_app_configuration(AppConfiguration configuration) {
+    std::lock_guard lock(g_app_configuration_lock);
+    g_app_configuration = std::move(configuration);
 }
 
 void native_window_resized(uint64_t handle, int32_t width, int32_t height) {

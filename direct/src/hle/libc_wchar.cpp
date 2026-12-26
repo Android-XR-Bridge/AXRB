@@ -158,7 +158,9 @@ wc* wmemchr_(const wc* s, wc c, size_t n) {
 // --- UTF-8 ---------------------------------------------------------------------
 
 // Decodes one character; returns its length, 0 for NUL, -1 invalid, -2 incomplete.
-int64_t decode(const uint8_t* s, size_t n, wc& out) {
+// Invalid is, as in bionic, also what is longer than it needs to be, a surrogate or
+// above U+10FFFF; `lenient` lets those pass.
+int64_t decode(const uint8_t* s, size_t n, wc& out, bool lenient = false) {
     if (!n) return -2;
     const uint8_t b = s[0];
     if (b < 0x80) {
@@ -176,6 +178,7 @@ int64_t decode(const uint8_t* s, size_t n, wc& out) {
         if ((s[i] & 0xc0) != 0x80) return -1;
         c = (c << 6) | (s[i] & 0x3f);
     }
+    if (!lenient && (c < (len == 2 ? 0x80u : len == 3 ? 0x800u : 0x10000u) || (c >= 0xd800 && c <= 0xdfff) || c > 0x10ffff)) return -1;
     out = c;
     return len;
 }
@@ -215,33 +218,27 @@ struct MultibyteState {
 size_t mbrtowc_(wc* out, const char* s, size_t n, MultibyteState* state) {
     static MultibyteState own;
     if (!state) state = &own;
-    if (!s) {
-        const bool incomplete = state->count() != 0;
+    if (state->bytes[3]) {  // no state of ours
         *state = {};
-        if (!incomplete) return 0;
-        set_errno(EILSEQ_);
+        set_errno(EINVAL_);
         return static_cast<size_t>(-1);
     }
+    if (!s) s = "", n = 1, out = nullptr;
     wc c = 0;
-    int64_t r;
-    if (const size_t before = state->count()) {
-        uint8_t all[4] = {state->bytes[0], state->bytes[1], state->bytes[2], 0};
-        const size_t more = std::min(n, sizeof all - before);
-        std::memcpy(all + before, s, more);
-        r = decode(all, before + more, c);
-        if (r == -2) {
-            std::memcpy(state->bytes, all, before + more);
-            return static_cast<size_t>(-2);
+    int64_t r = -2;
+    if (size_t have = state->count()) {
+        size_t used = 0;
+        while (r == -2 && used < n) {
+            state->bytes[have++] = static_cast<uint8_t>(s[used++]);
+            r = decode(state->bytes, have, c);
         }
-        *state = {};
-        if (r > 0) r -= static_cast<int64_t>(before);
+        if (r > 0) r = static_cast<int64_t>(used);
     } else {
         r = decode(reinterpret_cast<const uint8_t*>(s), n, c);
-        if (r == -2) {
-            std::memcpy(state->bytes, s, n);
-            return static_cast<size_t>(-2);
-        }
+        if (r == -2) std::memcpy(state->bytes, s, n);
     }
+    if (r == -2) return static_cast<size_t>(-2);
+    *state = {};
     if (r == -1) {
         set_errno(EILSEQ_);
         return static_cast<size_t>(-1);
@@ -276,37 +273,43 @@ int wctomb_(char* out, wc c) {
     if (!out) return 0;
     return static_cast<int>(wcrtomb_(out, c, 0));
 }
-size_t mbsnrtowcs_(wc* out, const char** src, size_t nms, size_t len, u64) {
-    const char* s = *src;
-    size_t count = 0;
-    const char* end = s + nms;
-    while ((!out || count < len) && s < end) {
-        wc c;
-        const int64_t r = decode(reinterpret_cast<const uint8_t*>(s), static_cast<size_t>(end - s), c);
-        if (r == -1) {
-            set_errno(EILSEQ_);
-            *src = s;
-            return static_cast<size_t>(-1);
-        }
-        if (r == -2) break;
-        if (r == 0) {
-            if (out) {
-                out[count] = 0;
-                *src = nullptr;
-            }
+size_t mbsnrtowcs_(wc* out, const char** src, size_t nms, size_t len, MultibyteState* state) {
+    static MultibyteState own;
+    if (!state) state = &own;
+    const char* const s = *src;
+    size_t count = 0, used = 0;
+    const auto fail = [&](size_t at) {
+        *state = {};
+        set_errno(EILSEQ_);
+        if (out) *src = s + at;
+        return static_cast<size_t>(-1);
+    };
+    // The state may hold the beginning of the first character.
+    bool begun = state->count() != 0;
+    if (begun && nms && static_cast<uint8_t>(*s) < 0x80) return fail(0);
+    for (; used < nms && (!out || count < len); begun = false) {
+        wc c = static_cast<uint8_t>(s[used]);
+        int64_t r = c != 0;
+        if (begun) r = static_cast<int64_t>(mbrtowc_(&c, s + used, nms - used, state));
+        else if (c >= 0x80) r = decode(reinterpret_cast<const uint8_t*>(s + used), nms - used, c);
+        if (r == -1) return fail(used);
+        if (r == -2) return fail(nms);  // cut off
+        if (out) out[count] = c;
+        if (!r) {
+            if (out) *src = nullptr;
             return count;
         }
-        if (out) out[count] = c;
         ++count;
-        s += r;
+        used += static_cast<size_t>(r);
     }
-    if (out) *src = s;
+    *state = {};
+    if (out) *src = s + used;
     return count;
 }
-size_t mbsrtowcs_(wc* out, const char** src, size_t len, u64 state) { return mbsnrtowcs_(out, src, SIZE_MAX / 2, len, state); }
+size_t mbsrtowcs_(wc* out, const char** src, size_t len, MultibyteState* state) { return mbsnrtowcs_(out, src, SIZE_MAX, len, state); }
 size_t mbstowcs_(wc* out, const char* s, size_t len) {
-    const char* p = s;
-    return mbsrtowcs_(out, &p, len, 0);
+    MultibyteState state{};
+    return mbsrtowcs_(out, &s, len, &state);
 }
 size_t wcsnrtombs_(char* out, const wc** src, size_t nwc, size_t len, u64) {
     const wc* s = *src;
@@ -361,18 +364,14 @@ template <class F>
 auto parse_wide(const wc* s, wc** end, F parse) {
     const std::string text = narrow32(s);
     char* text_end = nullptr;
+    errno = 0;
     auto value = parse(text.c_str(), &text_end);
+    if (errno == ERANGE) set_errno(ERANGE_);
     if (end) {
         // Each parsed character is ASCII, so byte count == character count.
         *end = const_cast<wc*>(s + (text_end - text.c_str()));
     }
     return value;
-}
-int64_t wcstol_(const wc* s, wc** end, int base) {
-    return parse_wide(s, end, [&](const char* t, char** e) { return static_cast<int64_t>(std::strtoll(t, e, base)); });
-}
-uint64_t wcstoul_(const wc* s, wc** end, int base) {
-    return parse_wide(s, end, [&](const char* t, char** e) { return static_cast<uint64_t>(std::strtoull(t, e, base)); });
 }
 double wcstod_(const wc* s, wc** end) { return parse_wide(s, end, [](const char* t, char** e) { return std::strtod(t, e); }); }
 float wcstof_(const wc* s, wc** end) { return parse_wide(s, end, [](const char* t, char** e) { return std::strtof(t, e); }); }
@@ -445,17 +444,20 @@ int wcwidth_(wc c) {
 
 // --- wide stdio (formatting into wide buffers) -----------------------------------
 
+// The characters of `text`, of which `out` gets as many as it has room for; SIZE_MAX
+// if one is none, as the halves of a UTF-16 pair are.
 size_t widen_into(wc* out, size_t size, const std::string& text) {
     size_t count = 0;
     const auto* s = reinterpret_cast<const uint8_t*>(text.data());
     size_t i = 0;
     while (i < text.size()) {
         wc c;
-        int64_t r = decode(s + i, text.size() - i, c);
+        int64_t r = decode(s + i, text.size() - i, c, true);
         if (r <= 0) {
             c = s[i];
             r = 1;
         }
+        if ((c >= 0xd800 && c <= 0xdfff) || c > 0x10ffff) return SIZE_MAX;
         if (count + 1 < size) out[count] = c;
         ++count;
         i += static_cast<size_t>(r);
@@ -463,18 +465,24 @@ size_t widen_into(wc* out, size_t size, const std::string& text) {
     if (size) out[count < size ? count : size - 1] = 0;
     return count;
 }
-int swprintf_(wc* out, size_t size, const wc* fmt, VarArgs& args) {
-    const std::string format_text = narrow32(fmt, 4096);
-    const std::string text = format(format_text.c_str(), args);
-    const size_t n = widen_into(out, size, text);
-    return n >= size ? -1 : static_cast<int>(n);
+int print_wide(wc* out, size_t size, const wc* fmt, ArgSource& args) {
+    if (!size) {
+        set_errno(EINVAL_);
+        return -1;
+    }
+    const size_t length = wcsrtombs_(nullptr, &fmt, 0, 0);
+    if (length == SIZE_MAX) return -1;
+    std::string format_text(length, '\0');
+    wcsrtombs_(format_text.data(), &fmt, length, 0);
+    const size_t n = widen_into(out, size, format(format_text.c_str(), args));
+    if (n < size) return static_cast<int>(n);
+    set_errno(n == SIZE_MAX ? EILSEQ_ : EOVERFLOW_);
+    return -1;
 }
+int swprintf_(wc* out, size_t size, const wc* fmt, VarArgs& args) { return print_wide(out, size, fmt, args); }
 int vswprintf_(wc* out, size_t size, const wc* fmt, va_list_arg list) {
     GuestVaList args(list.address);
-    const std::string format_text = narrow32(fmt, 4096);
-    const std::string text = format(format_text.c_str(), args);
-    const size_t n = widen_into(out, size, text);
-    return n >= size ? -1 : static_cast<int>(n);
+    return print_wide(out, size, fmt, args);
 }
 size_t wcsftime_(wc* out, size_t max, const wc* fmt, u64 tm) {
     // strftime through the narrow implementation.
@@ -487,6 +495,9 @@ size_t wcsftime_(wc* out, size_t max, const wc* fmt, u64 tm) {
 }
 
 }  // namespace
+
+int64_t decode_utf8(const uint8_t* s, size_t n, uint32_t& out) { return decode(s, n, out); }
+bool is_wide_space(uint32_t c) { return iswspace_(c) != 0; }
 
 void register_libc_wchar(HostLibrary& lib) {
     lib.fn<&wcslen_>("wcslen");

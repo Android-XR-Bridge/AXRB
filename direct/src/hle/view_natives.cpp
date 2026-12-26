@@ -41,6 +41,7 @@ void JNICALL set_icon(JNIEnv* env, jclass, jintArray pixels, jint width, jint he
 }
 void JNICALL present(JNIEnv*, jclass, jlong) { display_present(); }
 void JNICALL close_window(JNIEnv*, jclass, jlong) { display_close(); }
+jboolean JNICALL draws_slowly(JNIEnv*, jclass) { return display_draws_slowly(); }
 
 // --- Surface --------------------------------------------------------------------------
 
@@ -53,13 +54,13 @@ void JNICALL surface_resized(JNIEnv*, jclass, jlong handle, jint width, jint hei
     native_window_resized(static_cast<uint64_t>(handle), width, height);
 }
 void JNICALL surface_post_bitmap(JNIEnv*, jclass, jlong handle, jlong bitmap) {
+    display_prepare_canvas(bitmap);  // for the next frame
     std::string error;
+    display_minimized_turn(static_cast<uint64_t>(handle));
     arun::fw::Graphics* g = arun::fw::Graphics::Get(&error);
     arun::fw::NativeBitmap* b = g ? g->Validate(bitmap) : nullptr;
     if (!b) return;
-    std::vector<uint32_t> pixels;
-    g->CopyPixels(b, &pixels);
-    surface_post(static_cast<uint64_t>(handle), pixels.data(), g->Width(b), g->Height(b), g->Width(b));
+    surface_post(static_cast<uint64_t>(handle), g->Width(b), g->Height(b), [&](std::vector<uint32_t>& pixels) { g->CopyPixels(b, &pixels); });
 }
 // Frames of video surfaces: nothing produces any here yet.
 jlong JNICALL surface_read_frame(JNIEnv*, jclass, jlong, jlong, jint, jint, jlong serial) { return serial; }
@@ -108,7 +109,7 @@ void dispatch_input(JNIEnv* env) {
     if (!cls) {
         jclass c = env->FindClass("android/view/ViewRootImpl");
         if (!c) return;
-        pointer = env->GetStaticMethodID(c, "dispatchPointer", "(IFFJ)V");
+        pointer = env->GetStaticMethodID(c, "dispatchPointer", "(IFFJ[F[J)V");
         key = env->GetStaticMethodID(c, "dispatchKey", "(IIIIIJ)V");
         scroll = env->GetStaticMethodID(c, "dispatchScroll", "(FFFJ)V");
         resize = env->GetStaticMethodID(c, "dispatchResize", "(II)V");
@@ -124,9 +125,25 @@ void dispatch_input(JNIEnv* env) {
     DisplayEvent e;
     while (!env->ExceptionCheck() && display_next_event(e)) {
         switch (e.kind) {
-            case DisplayEvent::kPointer:
-                env->CallStaticVoidMethod(cls, pointer, e.action, static_cast<jdouble>(e.x), static_cast<jdouble>(e.y), static_cast<jlong>(e.time));
+            case DisplayEvent::kPointer: {
+                jfloatArray moves = nullptr;
+                jlongArray times = nullptr;
+                if (const jsize n = static_cast<jsize>(e.history.size())) {
+                    moves = env->NewFloatArray(n * 2);
+                    times = env->NewLongArray(n);
+                    if (!moves || !times) break;
+                    for (jsize i = 0; i < n; ++i) {
+                        const jfloat xy[] = {e.history[i].x, e.history[i].y};
+                        const jlong time = e.history[i].time;
+                        env->SetFloatArrayRegion(moves, i * 2, 2, xy);
+                        env->SetLongArrayRegion(times, i, 1, &time);
+                    }
+                }
+                env->CallStaticVoidMethod(cls, pointer, e.action, static_cast<jdouble>(e.x), static_cast<jdouble>(e.y), static_cast<jlong>(e.time), moves, times);
+                env->DeleteLocalRef(moves);
+                env->DeleteLocalRef(times);
                 break;
+            }
             case DisplayEvent::kKey:
                 env->CallStaticVoidMethod(cls, key, e.action, e.key_code, e.unicode, e.meta, e.repeat, static_cast<jlong>(e.time));
                 break;
@@ -188,6 +205,7 @@ bool register_view_natives(JNIEnv* env) {
         {kRoot, "nativeSetTitle", "(JLjava/lang/String;)V", (void*)&set_title},
         {kRoot, "nativeSetIcon", "([III)V", (void*)&set_icon},
         {kRoot, "nativePresent", "(J)V", (void*)&present},
+        {kRoot, "nativeDrawsSlowly", "()Z", (void*)&draws_slowly},
         {kRoot, "nativeCloseWindow", "(J)V", (void*)&close_window},
         {kSurface, "nativeSetGeometry", "(JIIIIZZ)V", (void*)&surface_geometry},
         {kSurface, "nativeSetSize", "(JII)V", (void*)&surface_resized},

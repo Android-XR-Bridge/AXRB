@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="language">zh-TW</string>
+    <string-array name="languages">
+        <item>zh-TW</item>
+    </string-array>
+</resources>

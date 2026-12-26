@@ -8,6 +8,7 @@ import android.os.Binder;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.inputmethod.InputMethodManager;
@@ -120,13 +121,38 @@ public final class ViewRootImpl implements ViewParent {
         return isVisibleWindow() && (mWindowAttributes.flags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0;
     }
 
-    /** Hidden while its activity is stopped (AOSP: the app token's visibility). */
-    public void setWindowStopped(boolean stopped) {
-        if (mStopped != stopped) {
-            mStopped = stopped;
-            WindowManagerGlobal.getInstance().onWindowVisibilityChanged(this);
-            scheduleTraversals();
+    /** The activity's token, also for a window of one of its windows. */
+    Object getAppToken() {
+        ViewRootImpl root = this;
+        while (root.mParentWindow != null) root = root.mParentWindow;
+        return root.mWindowAttributes.token;
+    }
+
+    /** Hidden while its activity is stopped (AOSP: the app token's visibility): at once, but shown again with the next frame. */
+    void setWindowStopped(boolean stopped) {
+        if (mStopped == stopped || mRemoved) return;
+        mStopped = stopped;
+        if (stopped && !mFirst) {
+            if (mPointerDown) deliverPointerEvent(MotionEvent.ACTION_CANCEL, 0, 0, SystemClock.uptimeMillis(), null, null);
+            updateVisibility();
         }
+        WindowManagerGlobal.getInstance().scheduleFrame();
+    }
+
+    boolean isStopped() {
+        return mStopped;
+    }
+
+    private void updateVisibility() {
+        final int visibility = mStopped ? View.GONE : mView.getVisibility();
+        if (visibility == mViewVisibility) return;
+        if (!mFirst) {
+            mAttachInfo.mWindowVisibility = visibility;
+            mView.dispatchWindowVisibilityChanged(visibility);
+            if (visibility != View.VISIBLE) mView.cancelPendingInputEventsRecursive();
+        }
+        mViewVisibility = visibility;
+        WindowManagerGlobal.getInstance().onWindowVisibilityChanged(this);
     }
 
     Rect getFrame() {
@@ -432,7 +458,8 @@ public final class ViewRootImpl implements ViewParent {
 
     /** Frames are composed for all windows at once (WindowManagerGlobal.performFrame). */
     void scheduleTraversals() {
-        if (!mRemoved) WindowManagerGlobal.getInstance().scheduleFrame();
+        if (mRemoved || (mStopped && !mFirst)) return;  // what is new shows when the window does
+        WindowManagerGlobal.getInstance().scheduleFrame();
     }
 
     /**
@@ -451,15 +478,8 @@ public final class ViewRootImpl implements ViewParent {
             host.dispatchApplyWindowInsets(WindowInsets.none());
             mLayoutRequested = true;
         }
-        final int viewVisibility = mStopped ? View.GONE : host.getVisibility();
-        if (!mFirst && viewVisibility != mViewVisibility) {
-            mAttachInfo.mWindowVisibility = viewVisibility;
-            host.dispatchWindowVisibilityChanged(viewVisibility);
-            if (viewVisibility != View.VISIBLE) host.cancelPendingInputEventsRecursive();
-        }
-        final boolean visibilityChanged = viewVisibility != mViewVisibility;
-        mViewVisibility = viewVisibility;
-        if (visibilityChanged) WindowManagerGlobal.getInstance().onWindowVisibilityChanged(this);
+        updateVisibility();
+        final int viewVisibility = mViewVisibility;
 
         final boolean displayChanged = displayWidth != mLastDisplayWidth || displayHeight != mLastDisplayHeight;
         mLastDisplayWidth = displayWidth;
@@ -547,23 +567,16 @@ public final class ViewRootImpl implements ViewParent {
         Gravity.applyDisplay(gravity, display, outFrame);
     }
 
-    /** Draws the window's views; the canvas is already translated to the window frame. */
-    void draw(Canvas canvas, long drawingTime) {
+    /** Draws the window's views, `over` those of others; the canvas is already translated to the window frame. */
+    void draw(Canvas canvas, long drawingTime, boolean over) {
         final View host = mView;
         if (host == null || !isVisibleWindow()) return;
         mAttachInfo.mDrawingTime = drawingTime;
         final int save = canvas.save();
         canvas.clipRect(0, 0, mWinFrame.width(), mWinFrame.height());
-        if (lpAlpha() < 1f) {
-            canvas.saveLayerAlpha(0, 0, mWinFrame.width(), mWinFrame.height(), (int) (lpAlpha() * 255));
-        }
+        host.clipToOutline(canvas);
         canvas.translate(-host.getScrollX(), -host.getScrollY());
-        host.computeScroll();
-        if (host.skipsDraw()) {
-            host.dispatchDraw(canvas);
-        } else {
-            host.draw(canvas);
-        }
+        host.draw(canvas, lpAlpha(), over);
         canvas.restoreToCount(save);
         mAttachInfo.mTreeObserver.dispatchOnDraw();
     }
@@ -597,14 +610,21 @@ public final class ViewRootImpl implements ViewParent {
         return mHasWindowFocus;
     }
 
-    /** Delivers a pointer event in display coordinates. */
-    boolean deliverPointerEvent(int action, float displayX, float displayY, long eventTime) {
+    /** Delivers a pointer event in display coordinates, with the x and y and the times of the moves before it that nobody has seen (or null). */
+    boolean deliverPointerEvent(int action, float displayX, float displayY, long eventTime, float[] history, long[] historyTimes) {
         if (mView == null || mView.mAttachInfo == null) return false;
         if (action == MotionEvent.ACTION_DOWN) {
             mDownTime = eventTime;
             mPointerDown = true;
         }
-        MotionEvent ev = MotionEvent.obtain(mDownTime, eventTime, action, displayX, displayY, 0);
+        final MotionEvent ev;
+        if (history == null) {
+            ev = MotionEvent.obtain(mDownTime, eventTime, action, displayX, displayY, 0);
+        } else {
+            ev = MotionEvent.obtain(mDownTime, historyTimes[0], action, history[0], history[1], 0);
+            for (int i = 1; i < historyTimes.length; i++) ev.addBatch(historyTimes[i], history[i * 2], history[i * 2 + 1], 1, 0, 0);
+            ev.addBatch(eventTime, displayX, displayY, 1, 0, 0);
+        }
         ev.setSource(InputDevice.SOURCE_TOUCHSCREEN);
         ev.offsetLocation(-mWinFrame.left, -mWinFrame.top);
         boolean handled = true;
@@ -725,8 +745,8 @@ public final class ViewRootImpl implements ViewParent {
 
     // --- host callbacks (invoked by the main looper's native poll) ---------------------------------
 
-    static void dispatchPointer(int action, float x, float y, long eventTime) {
-        WindowManagerGlobal.getInstance().dispatchPointer(action, x, y, eventTime);
+    static void dispatchPointer(int action, float x, float y, long eventTime, float[] history, long[] historyTimes) {
+        WindowManagerGlobal.getInstance().dispatchPointer(action, x, y, eventTime, history, historyTimes);
     }
 
     static void dispatchResize(int width, int height) {
@@ -765,4 +785,7 @@ public final class ViewRootImpl implements ViewParent {
     static native void nativePresent(long surface);
 
     static native void nativeCloseWindow(long surface);
+
+    /** Whether frames of the calling thread are to come slowly: nobody sees the window (hle/display.h, display_draws_slowly). */
+    static native boolean nativeDrawsSlowly();
 }

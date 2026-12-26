@@ -5,6 +5,7 @@
 #include "sockets.h"
 
 #include "../linux.h"
+#include "../linux_sockets.h"
 #include "../log.h"
 #include "os.h"
 
@@ -113,6 +114,20 @@ int64_t socket_accept(Socket listener, Socket& out, sockaddr_storage& from, Addr
 
 void socket_close(Socket socket) { ::close(socket); }
 
+int64_t socket_disconnect(Socket socket, int) {
+    sockaddr nobody{};
+    nobody.sa_family = AF_UNSPEC;
+    // (macOS does it, and complains.)
+    return ::connect(socket, &nobody, sizeof nobody) == 0 || errno == EAFNOSUPPORT ? 0 : socket_errno();
+}
+void socket_connect_failed([[maybe_unused]] Socket socket) {
+#ifndef __APPLE__
+    sockaddr nobody{};
+    nobody.sa_family = AF_UNSPEC;
+    ::connect(socket, &nobody, sizeof nobody);
+#endif
+}
+
 int64_t socket_connect(Socket socket, const sockaddr* to, AddressLength length) {
     if (::connect(socket, to, length) == 0) return 0;
     return errno == EINTR ? -EINPROGRESS_ : socket_errno();  // interrupted: it goes on by itself
@@ -171,7 +186,9 @@ SocketState socket_state(Socket socket) {
     state.writable = (p.revents & POLLOUT) != 0;
     state.hung_up = (p.revents & POLLHUP) != 0;
     state.failed = (p.revents & (POLLERR | POLLNVAL)) != 0;
-#ifdef __APPLE__
+#ifndef __APPLE__
+    state.peer_finished = linux_sockets && (p.revents & POLLRDHUP) != 0;
+#else
     // Darwin reports a refused connect as POLLHUP without POLLERR. SO_ERROR is
     // left unread here: reading it would clear the pending error.
     if (!state.failed && state.hung_up && !state.writable) state.failed = true;
@@ -182,6 +199,8 @@ SocketState socket_state(Socket socket) {
 int64_t socket_shutdown(Socket socket, bool receiving, bool sending) {
     return ::shutdown(socket, receiving && sending ? SHUT_RDWR : receiving ? SHUT_RD : SHUT_WR) != 0 ? socket_errno() : 0;
 }
+
+bool socket_await_room(Socket) { return false; }  // the watch tells anyway
 
 void set_address_family(sockaddr_storage& address, int family) {
     address.ss_family = static_cast<sa_family_t>(family);
@@ -211,7 +230,7 @@ namespace {
 struct Watcher {
     int queue = -1;
     std::mutex lock;  // held during the calls, so none is running once an entry is gone
-    std::map<uint64_t, const std::function<void(int)>*> watched;
+    std::map<uint64_t, const std::function<void(int, uint32_t)>*> watched;
     uint64_t next = 1;
 
     Watcher() {
@@ -223,11 +242,11 @@ struct Watcher {
         thread_close(thread_start([](void* self) { static_cast<Watcher*>(self)->run(); }, this, 256 << 10, false, nullptr));
     }
 
-    void changed(uint64_t id, int error) {
+    void changed(uint64_t id, int error, uint32_t ready) {
         std::lock_guard<std::mutex> held(lock);
         // A failed connect shows in socket_state and SO_ERROR. Darwin also
         // reports that error in a kqueue EV_EOF event's fflags.
-        if (auto it = watched.find(id); it != watched.end()) (*it->second)(error);
+        if (auto it = watched.find(id); it != watched.end()) (*it->second)(error, ready);
     }
 
     [[noreturn]] void run() {
@@ -240,12 +259,17 @@ struct Watcher {
                 int error = 0;
                 if (events[i].flags & EV_ERROR) error = static_cast<int>(events[i].data);
                 else if (events[i].flags & EV_EOF) error = static_cast<int>(events[i].fflags);
-                changed(reinterpret_cast<uint64_t>(events[i].udata), error);
+                const uint32_t ready = events[i].flags & (EV_ERROR | EV_EOF) ? ~0u : events[i].filter == EVFILT_READ ? POLLIN_ : POLLOUT_;
+                changed(reinterpret_cast<uint64_t>(events[i].udata), error, ready);
             }
 #else
             epoll_event events[32];
             const int n = epoll_wait(queue, events, 32, -1);
-            for (int i = 0; i < n; ++i) changed(events[i].data.u64, 0);
+            for (int i = 0; i < n; ++i) {
+                const uint32_t bits = events[i].events;
+                const uint32_t ready = bits & ~(EPOLLIN | EPOLLOUT) ? ~0u : (bits & EPOLLIN ? POLLIN_ : 0) | (bits & EPOLLOUT ? POLLOUT_ : 0);
+                changed(events[i].data.u64, 0, ready);
+            }
 #endif
         }
     }
@@ -258,11 +282,11 @@ Watcher& watcher() {
 
 }  // namespace
 
-SocketWatch::SocketWatch(Socket socket, std::function<void(int)> changed) : socket_(socket), changed_(std::move(changed)) {
+SocketWatch::SocketWatch(Socket socket, std::function<void(int, uint32_t)> changed) : socket_(socket), changed_{std::move(changed)} {
     Watcher& w = watcher();
     std::lock_guard<std::mutex> held(w.lock);
     id_ = w.next++;
-    w.watched[id_] = &changed_;
+    w.watched[id_] = &changed_.call;
 #ifdef __APPLE__
     struct kevent changes[2];
     EV_SET(&changes[0], socket_, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, reinterpret_cast<void*>(id_));
@@ -290,5 +314,8 @@ SocketWatch::~SocketWatch() {
     std::lock_guard<std::mutex> held(w.lock);
     w.watched.erase(id_);
 }
+
+int64_t SocketWatch::connect(const sockaddr* to, AddressLength length) { return socket_connect(socket_, to, length); }
+bool SocketWatch::stop_connecting() { return false; }
 
 }  // namespace axrb::os

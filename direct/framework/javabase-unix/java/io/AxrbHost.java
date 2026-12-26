@@ -13,8 +13,23 @@ final class AxrbHost {
 
     private AxrbHost() {}
 
+    /** The guest's number, if the framework made the descriptor: it is in the field that the JDK does not use here. */
+    static int guestDescriptor(jdk.internal.access.JavaIOFileDescriptorAccess access, FileDescriptor fd) {
+        return (int) access.getHandle(fd);
+    }
+
+    /** Whether the JDK can use the descriptor. */
+    static boolean hasHandle(jdk.internal.access.JavaIOFileDescriptorAccess access, FileDescriptor fd) {
+        return access.get(fd) != -1;
+    }
+
     static FileSystem fileSystem() {
         return UNIX;
+    }
+
+    /** Whatever rename(2) refuses, Android refuses as well. */
+    static boolean replace(File from, File to) {
+        return false;
     }
 
     /** A path of the JDK, the runtime or a mounted directory; every path until the guest's are mapped. */
@@ -36,5 +51,10 @@ final class AxrbHost {
 
     static String fromURIPath(String path) {
         return UNIX.fromURIPath(path);
+    }
+
+    /** The host has Android's devices (/dev/urandom, /dev/null...) under the same names. */
+    static String deviceFile(String path) {
+        return path;
     }
 }

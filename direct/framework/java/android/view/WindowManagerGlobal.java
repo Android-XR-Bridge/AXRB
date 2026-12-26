@@ -1,5 +1,6 @@
 package android.view;
 
+import android.content.res.Configuration;
 import android.graphics.Canvas;
 import android.graphics.Rect;
 import android.os.IBinder;
@@ -28,6 +29,14 @@ public final class WindowManagerGlobal {
 
     private final ArrayList<ViewRootImpl> mRoots = new ArrayList<ViewRootImpl>();
     private final HashSet<IBinder> mAppTokens = new HashSet<IBinder>();
+    /** Those of stopped activities, whose windows are hidden. */
+    private final HashSet<IBinder> mStoppedTokens = new HashSet<IBinder>();
+    /** AXRB_DIRECT_STOPPED_WINDOWS=0: windows of stopped activities show and draw like all others, as they once did. */
+    private static final boolean HIDES_STOPPED = !"0".equals(System.getenv("AXRB_DIRECT_STOPPED_WINDOWS"));
+    /** Longest wait for a window that holds back its first picture (ViewTreeObserver.OnPreDrawListener). */
+    private static final long PICTURE_PATIENCE_MS = 1000;
+    private Runnable mAfterPicture;
+    private long mPictureWantedAt;
     private SessionCallbacks mSessionCallbacks;
     /** The bitmap views are drawn into; 0 where nothing is drawn. */
     private long mSurface;
@@ -73,6 +82,43 @@ public final class WindowManagerGlobal {
 
     public void removeAppToken(IBinder token) {
         mAppTokens.remove(token);
+        mStoppedTokens.remove(token);
+    }
+
+    /**
+     * Whether an activity's windows are hidden while it is stopped. Not where
+     * nothing is drawn (headset apps): nothing is to be gained there.
+     */
+    public boolean hidesStopped() {
+        return HIDES_STOPPED && mSurface != 0;
+    }
+
+    /** Hides the windows of an activity, those it adds later as well, or shows them again (AOSP). */
+    public void setStoppedState(IBinder token, boolean stopped) {
+        if (stopped && !hidesStopped()) return;
+        if (!(stopped ? mStoppedTokens.add(token) : mStoppedTokens.remove(token))) return;
+        for (ViewRootImpl root : new ArrayList<ViewRootImpl>(mRoots)) {
+            if (root.getAppToken() == token) root.setWindowStopped(stopped);
+        }
+    }
+
+    /** The place of a window among those above and below it. */
+    public int getPlace(View view) {
+        return findRoot(view).mSeq;
+    }
+
+    /** Puts a window where one was that is gone. */
+    public void setPlace(View view, int place) {
+        findRoot(view).mSeq = place;
+        sortWindows();
+        updateFocusedWindow();
+    }
+
+    /** Runs once the display shows all windows there are now, new ones too. */
+    public void runAfterPicture(Runnable action) {
+        mAfterPicture = action;
+        mPictureWantedAt = SystemClock.uptimeMillis();
+        scheduleFrame();
     }
 
     /** Removes the windows left behind by a destroyed activity, as Android does for leaked windows. */
@@ -141,6 +187,7 @@ public final class WindowManagerGlobal {
         sortWindows();
         ensureSurface(wparams.getTitle());
         root.setView(view, wparams);
+        if (mStoppedTokens.contains(root.getAppToken())) root.setWindowStopped(true);
         scheduleFrame();
     }
 
@@ -348,14 +395,16 @@ public final class WindowManagerGlobal {
     void performFrame() {
         final int dw = mDisplayWidth;
         final int dh = mDisplayHeight;
+        boolean complete = true;
         for (ViewRootImpl root : new ArrayList<ViewRootImpl>(mRoots)) {
-            if (root.isAdded()) root.performTraversals(dw, dh);
+            if (root.isAdded()) complete &= root.performTraversals(dw, dh);
         }
         updateFocusedWindow();
         if (mSurface == 0) return;
         final long drawingTime = SystemClock.uptimeMillis();
         Canvas canvas = new Canvas(mSurface, dw, dh);
         canvas.drawColor(0xFF000000);
+        boolean over = false;
         for (ViewRootImpl root : new ArrayList<ViewRootImpl>(mRoots)) {
             if (!root.isVisibleWindow()) continue;
             final WindowManager.LayoutParams lp = root.mWindowAttributes;
@@ -366,10 +415,16 @@ public final class WindowManagerGlobal {
             final Rect frame = root.getFrame();
             final int save = canvas.save();
             canvas.translate(frame.left, frame.top);
-            root.draw(canvas, drawingTime);
+            root.draw(canvas, drawingTime, over);
+            over = true;
             canvas.restoreToCount(save);
         }
         ViewRootImpl.nativePresent(mSurface);
+        final Runnable action = mAfterPicture;
+        if (action != null && (complete || drawingTime - mPictureWantedAt > PICTURE_PATIENCE_MS)) {
+            mAfterPicture = null;
+            action.run();
+        }
     }
 
     // --- focus and touch mode ------------------------------------------------------------------------------
@@ -403,10 +458,10 @@ public final class WindowManagerGlobal {
 
     // --- input from the host -------------------------------------------------------------------------------
 
-    void dispatchPointer(int action, float x, float y, long eventTime) {
+    void dispatchPointer(int action, float x, float y, long eventTime, float[] history, long[] historyTimes) {
         if (action == MotionEvent.ACTION_DOWN) {
             if (mPointerTarget != null) {
-                mPointerTarget.deliverPointerEvent(MotionEvent.ACTION_CANCEL, x, y, eventTime);
+                mPointerTarget.deliverPointerEvent(MotionEvent.ACTION_CANCEL, x, y, eventTime, null, null);
                 mPointerTarget = null;
             }
             setTouchMode(true);
@@ -414,7 +469,7 @@ public final class WindowManagerGlobal {
         }
         ViewRootImpl target = mPointerTarget;
         if (target == null || !mRoots.contains(target)) return;
-        target.deliverPointerEvent(action, x, y, eventTime);
+        target.deliverPointerEvent(action, x, y, eventTime, history, historyTimes);
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) mPointerTarget = null;
     }
 
@@ -500,9 +555,18 @@ public final class WindowManagerGlobal {
         }
         mDisplayWidth = width;
         mDisplayHeight = height;
-        android.content.res.Resources.onDisplaySizeChanged(width, height);
+        final int changed = android.content.res.Resources.onDisplaySizeChanged();
+        android.app.ActivityThread.currentActivityThread().configurationChanged(changed);
         for (ViewRootImpl root : mRoots) root.requestLayout();
         scheduleFrame();
+    }
+
+    /** The views of all windows learn of a new configuration; hidden. */
+    public void dispatchConfigurationChanged() {
+        for (ViewRootImpl root : new ArrayList<ViewRootImpl>(mRoots)) {
+            final View view = root.mView;
+            if (view != null) view.dispatchConfigurationChanged(new Configuration(view.getResources().getConfiguration()));
+        }
     }
 
     void dispatchCloseRequest() {

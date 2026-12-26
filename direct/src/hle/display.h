@@ -25,8 +25,14 @@
 #include "../platform/os.h"
 
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <string>
 #include <vector>
+
+namespace axrb::media {
+struct Picture;  // ../media_picture.h
+}
 
 namespace axrb::hle {
 
@@ -35,6 +41,7 @@ struct DisplayOptions {
     int width = 1280, height = 800, density = 160;
     bool sized = false;  // take the size as it is, whatever the monitor's scale and size
     float refresh_rate = 60;
+    bool slow_when_minimized = false;  // display_draws_slowly
     std::vector<std::string> script;  // input_script.h
     std::wstring screenshot_dir;      // relative screenshot paths of the script start here
 };
@@ -59,6 +66,9 @@ void display_wait_for_thread(os::Thread thread);
 // the bitmap views are drawn into (an arun::fw::Graphics handle), or 0 where
 // nothing is drawn (kind none; `error` stays empty).
 int64_t display_open(const std::string& title, int size[2], std::string& error);
+// For a bitmap that is drawn into for every frame: drawing does not copy all of it
+// whatever its size is (Graphics::KeepEven). Not with AXRB_DIRECT_EVEN_CANVAS=0.
+void display_prepare_canvas(int64_t bitmap);
 void display_set_title(const std::string& title);
 // Premultiplied 0xAARRGGBB, top-down.
 void display_set_icon(const std::vector<uint32_t>& pixels, int width, int height);
@@ -73,6 +83,11 @@ struct DisplayEvent {
     enum Kind { kPointer, kKey, kScroll, kResize, kBack, kUnhandledKey, kAnswer } kind = kPointer;
     int action = 0;  // MotionEvent / KeyEvent actions: 0 down, 1 up, 2 move, 3 cancel
     float x = 0, y = 0;
+    struct Move {
+        float x, y;
+        int64_t time;
+    };
+    std::vector<Move> history;  // kPointer: moves before this one that the app has not seen
     float scroll = 0;  // lines, positive away from the user
     int key_code = 0, unicode = 0, meta = 0, repeat = 0;
     int width = 0, height = 0;
@@ -128,12 +143,31 @@ void surface_release(uint64_t surface);
 // A window for swapchains on the surface, made on first use: an HWND, a
 // CAMetalLayer* on macOS. Null where native surfaces cannot be shown.
 void* surface_window(uint64_t surface, int width, int height);
+// Whether the calling thread's drawing is to slow down to ten frames a second:
+// the app's window is minimised, so nobody sees it. Everything else goes on as
+// ever: timers, sound, network, the activity's state and video, which has its
+// own times. Not for drawing that keeps time with something that is heard or
+// recorded; the two calls below say so and hold for a second.
+bool display_draws_slowly();
+void display_keep_thread_pace();  // this thread hands over sound
+void display_keep_pace();         // pictures go through a queue (media/surface_queue.h): any thread may be the one that takes them
+// If so, waits until a tenth of a second after `producer`'s last frame. For
+// what an app draws, before the frame takes its turn.
+void display_minimized_turn(uint64_t producer);
 // Waits until the display takes another frame from `producer` (a surface or
 // swapchain): one per refresh, of which two may be ahead, as in Android's
 // queue of buffers. A loop that only draws thus runs at the display's rate.
 void display_frame_turn(uint64_t producer);
-// A software frame, opaque 0xAARRGGBB pixels. Takes its turn.
-void surface_post(uint64_t surface, const uint32_t* pixels, int width, int height, int stride);
+// A software frame. `draw` makes its width * height pixels, 0xAARRGGBB with any
+// alpha, in a buffer that comes back frame after frame. Takes its turn.
+void surface_post(uint64_t surface, int width, int height, const std::function<void(std::vector<uint32_t>& pixels)>& draw);
+// A codec's picture for a surface without a queue (media/surface_queue.h),
+// converted when and where it shows. Takes its turn.
+void surface_show(uint64_t surface, std::shared_ptr<const media::Picture> picture);
+// Whether it does. With AXRB_DIRECT_VIDEO_WINDOW=0 it converts them at once, all of them, for surface_post.
+bool surfaces_keep_pictures();
+// Whether pictures for the surface had best stay on the GPU (media::Picture::gpu).
+bool surface_shows_gpu_pictures(uint64_t surface);
 // Writes what the display shows as a PNG; an error text or "".
 std::string display_screenshot(const std::wstring& path);
 

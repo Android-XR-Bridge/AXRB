@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <jni.h>
 #include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -83,6 +84,25 @@ static jstring JNICALL native_host_path(JNIEnv* env, jclass cls, jstring text) {
     }
     (*env)->ReleaseStringUTFChars(env, text, path);
     return out;
+}
+
+// AxrbPaths.query: attributes, length or time of the last change.
+static jlong JNICALL native_query(JNIEnv* env, jclass cls, jstring text, jint what) {
+    (void)cls;
+    char host[kHostPath], guest[PATH_MAX];
+    struct stat st;
+    const char* path = (*env)->GetStringUTFChars(env, text, NULL);
+    const int known = resolve(path, host, guest), found = known && stat(host, &st) == 0;
+    (*env)->ReleaseStringUTFChars(env, text, path);
+    if (!known || (found && !S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))) return INT64_MIN;
+    if (!found) return 0;
+    if (what == 0) return S_ISDIR(st.st_mode) ? 5 : 3;
+#ifdef __APPLE__
+    const struct timespec modified = st.st_mtimespec;
+#else
+    const struct timespec modified = st.st_mtim;
+#endif
+    return what == 1 ? (jlong)st.st_size : (jlong)modified.tv_sec * 1000 + modified.tv_nsec / 1000000;
 }
 
 static jstring JNICALL native_canonical_path(JNIEnv* env, jclass cls, jstring text) {
@@ -221,6 +241,7 @@ int main(int argc, char** argv) {
     const JNINativeMethod paths[] = {
         {"hostPath", "(Ljava/lang/String;)Ljava/lang/String;", (void*)native_host_path},
         {"canonicalPath", "(Ljava/lang/String;)Ljava/lang/String;", (void*)native_canonical_path},
+        {"queryPath", "(Ljava/lang/String;I)J", (void*)native_query},
         {"isHostPath", "(Ljava/lang/String;)Z", (void*)native_is_host_path},
     };
     const JNINativeMethod files[] = {{"nativeHostPath", "(Ljava/lang/String;)Ljava/lang/String;", (void*)native_host_path}};
@@ -231,7 +252,7 @@ int main(int argc, char** argv) {
         {"getDescriptor", "(Ljava/io/FileDescriptor;)I", (void*)test_get_descriptor},
         {"setDescriptor", "(Ljava/io/FileDescriptor;I)V", (void*)test_set_descriptor},
     };
-    if (!register_all(env, "java/io/AxrbPaths", paths, 3) || !register_all(env, "com/axrb/runtime/GuestFiles", files, 1) ||
+    if (!register_all(env, "java/io/AxrbPaths", paths, 4) || !register_all(env, "com/axrb/runtime/GuestFiles", files, 1) ||
         !register_all(env, "com/axrb/runtime/FileDescriptors", descriptors, 1) ||
         !register_all(env, "android/os/ParcelFileDescriptor", parcel, 2) || !register_all(env, "FrameworkUnixTest", test, 3))
         return failed(env, "a native has no method");

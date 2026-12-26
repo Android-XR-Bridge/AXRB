@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<animated-vector xmlns:android="http://schemas.android.com/apk/res/android" android:drawable="@drawable/moving">
+    <target android:name="box" android:animation="@animator/move_box" />
+    <target android:name="line" android:animation="@animator/move_line" />
+    <target android:name="area" android:animation="@animator/move_area" />
+    <target android:name="nobody" android:animation="@animator/move_box" />
+</animated-vector>

@@ -37,7 +37,9 @@ public class PhoneWindow extends Window {
     private CharSequence mTitle;
     private Drawable mBackground;
     private boolean mBackgroundSet;
+    private boolean mTranslucent;
     private boolean mFloating;
+    private boolean mClipToOutline;
     private boolean mCloseOnTouchOutside;
     private SurfaceView mTakenSurface;
     private android.view.InputQueue.Callback mTakenInputQueue;
@@ -62,8 +64,10 @@ public class PhoneWindow extends Window {
             requestFeature(FEATURE_ACTION_BAR);
         }
         if (!mBackgroundSet) mBackground = a.getDrawable(android.R.styleable.Window_windowBackground);
+        mTranslucent = a.getBoolean(android.R.styleable.Window_windowIsTranslucent, false);
         mCloseOnTouchOutside = a.getBoolean(android.R.styleable.Window_windowCloseOnTouchOutside, false);
         mFloating = a.getBoolean(android.R.styleable.Window_windowIsFloating, false);
+        mClipToOutline = a.getBoolean(android.R.styleable.Window_windowClipToOutline, false);
         if (mFloating) {
             final WindowManager.LayoutParams p = getAttributes();
             if (p.width == ViewGroup.LayoutParams.MATCH_PARENT) p.width = ViewGroup.LayoutParams.WRAP_CONTENT;
@@ -86,6 +90,12 @@ public class PhoneWindow extends Window {
     public boolean isFloating() {
         getDecorView();
         return mFloating;
+    }
+
+    /** Whether the theme lets the windows below show through this one or beside it. */
+    public boolean showsWhatIsBelow() {
+        getDecorView();
+        return mFloating || mTranslucent;
     }
 
     private void installDecor() {
@@ -123,6 +133,7 @@ public class PhoneWindow extends Window {
             mDecor.addView(content, new FrameLayout.LayoutParams(fill, fill));
         }
         if (mBackground != null) mDecor.setBackground(mBackground);
+        mDecor.setClipToOutline(mClipToOutline);
         mContentParent = content;
     }
 

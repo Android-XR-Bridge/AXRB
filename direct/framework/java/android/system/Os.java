@@ -32,6 +32,24 @@ public final class Os {
         return check(name, OsHost.call(number, arguments));
     }
 
+    /** A call that moves the descriptor's position, which Java's streams move too. */
+    private static long moving(FileDescriptor fd, String name, int number, Object... arguments) throws ErrnoException {
+        FileDescriptors.sync(fd);
+        final long result = call(name, number, arguments);
+        FileDescriptors.sync(fd);
+        return result;
+    }
+
+    /** A read or write, which may wait until another thread closes the descriptor. */
+    private static int waiting(FileDescriptor fd, String name, int number, byte[] bytes) throws ErrnoException, InterruptedIOException {
+        try {
+            return (int) moving(fd, name, number, number(fd), bytes, (long) bytes.length);
+        } catch (ErrnoException e) {
+            if (e.errno != OsConstants.ECANCELED) throw e;
+            throw new InterruptedIOException(name + " interrupted by close() on another thread");
+        }
+    }
+
     private static long number(FileDescriptor fd) {
         return FileDescriptors.get(fd);
     }
@@ -57,16 +75,16 @@ public final class Os {
     }
 
     public static void close(FileDescriptor fd) throws ErrnoException {
-        final long number = number(fd);
-        FileDescriptors.set(fd, -1);
-        call("close", 57, number);
+        call("close", 57, (long) FileDescriptors.release(fd));
     }
 
     public static FileDescriptor dup(FileDescriptor oldFd) throws ErrnoException {
+        FileDescriptors.sync(oldFd);
         return descriptor(call("dup", 23, number(oldFd)));
     }
 
     public static FileDescriptor dup2(FileDescriptor oldFd, int newFd) throws ErrnoException {
+        FileDescriptors.sync(oldFd);
         if (number(oldFd) == newFd) return descriptor(newFd);
         return descriptor(call("dup2", 24, number(oldFd), (long) newFd, 0L));
     }
@@ -78,13 +96,15 @@ public final class Os {
     }
 
     public static int fcntlInt(FileDescriptor fd, int cmd, int arg) throws ErrnoException {
-        return (int) call("fcntl", 25, number(fd), (long) cmd, (long) arg);
+        final int result = (int) call("fcntl", 25, number(fd), (long) cmd, (long) arg);
+        if (cmd == OsConstants.F_SETFL) FileDescriptors.sync(fd);
+        return result;
     }
 
     public static int read(FileDescriptor fd, byte[] bytes, int byteOffset, int byteCount) throws ErrnoException, InterruptedIOException {
         java.util.Objects.checkFromIndexSize(byteOffset, byteCount, bytes.length);
         final byte[] part = new byte[byteCount];
-        final int count = (int) call("read", 63, number(fd), part, (long) byteCount);
+        final int count = waiting(fd, "read", 63, part);
         System.arraycopy(part, 0, bytes, byteOffset, count);
         return count;
     }
@@ -132,7 +152,7 @@ public final class Os {
 
     public static int write(FileDescriptor fd, byte[] bytes, int byteOffset, int byteCount) throws ErrnoException, InterruptedIOException {
         java.util.Objects.checkFromIndexSize(byteOffset, byteCount, bytes.length);
-        return (int) call("write", 64, number(fd), Arrays.copyOfRange(bytes, byteOffset, byteOffset + byteCount), (long) byteCount);
+        return waiting(fd, "write", 64, Arrays.copyOfRange(bytes, byteOffset, byteOffset + byteCount));
     }
 
     public static int write(FileDescriptor fd, ByteBuffer buffer) throws ErrnoException, InterruptedIOException {
@@ -180,7 +200,7 @@ public final class Os {
     }
 
     public static long lseek(FileDescriptor fd, long offset, int whence) throws ErrnoException {
-        return call("lseek", 62, number(fd), offset, (long) whence);
+        return moving(fd, "lseek", 62, number(fd), offset, (long) whence);
     }
 
     public static void ftruncate(FileDescriptor fd, long length) throws ErrnoException {
@@ -200,9 +220,15 @@ public final class Os {
     }
 
     public static long sendfile(FileDescriptor outFd, FileDescriptor inFd, Int64Ref offset, long byteCount) throws ErrnoException {
-        if (offset == null) return call("sendfile", 71, number(outFd), number(inFd), 0L, byteCount);
+        FileDescriptors.sync(outFd);
+        if (offset == null) {
+            final long sent = moving(inFd, "sendfile", 71, number(outFd), number(inFd), 0L, byteCount);
+            FileDescriptors.sync(outFd);
+            return sent;
+        }
         final ByteBuffer at = struct(8).putLong(0, offset.value);
         final long sent = call("sendfile", 71, number(outFd), number(inFd), at.array(), byteCount);
+        FileDescriptors.sync(outFd);
         offset.value = at.getLong(0);
         return sent;
     }

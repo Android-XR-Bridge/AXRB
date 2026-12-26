@@ -179,7 +179,16 @@ int processor_count() {
 uint32_t current_processor() { return GetCurrentProcessorNumber(); }
 void barrier_all_threads() { FlushProcessWriteBuffers(); }
 
+bool keep_timer_resolution_when_hidden() {
+    PROCESS_POWER_THROTTLING_STATE state{};
+    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    state.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;  // not left to the system,
+    state.StateMask = 0;                                                    // but off
+    return SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof state) != 0;
+}
+
 void exit_process(int code) {
+    before_exit();
     TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
     std::abort();  // not reached
 }
@@ -210,6 +219,14 @@ int compare_text(const char16_t* a, size_t a_length, const char16_t* b, size_t b
 }
 
 uint32_t process_id() { return GetCurrentProcessId(); }
+
+bool process_running(uint32_t id) {
+    const HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, id);
+    if (!process) return GetLastError() != ERROR_INVALID_PARAMETER;
+    const bool running = WaitForSingleObject(process, 0) != WAIT_OBJECT_0;
+    CloseHandle(process);
+    return running;
+}
 
 ZoneOffsets zone_offsets() {
     TIME_ZONE_INFORMATION info{};
@@ -277,6 +294,18 @@ std::string locales() {
         if (!list.empty()) list += ',';
         list += narrow(name);
     }
+    return list;
+}
+
+std::string user_languages() {
+    // "Preferred languages" of the Windows settings.
+    std::wstring names(4096, L'\0');
+    DWORD size = static_cast<DWORD>((names.size() - 2) * sizeof(wchar_t));
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Control Panel\\International\\User Profile", L"Languages", RRF_RT_REG_MULTI_SZ, nullptr,
+                     names.data(), &size) != ERROR_SUCCESS || !names[0])
+        return locales();
+    std::string list;
+    for (const wchar_t* name = names.c_str(); *name; name += wcslen(name) + 1) list += (list.empty() ? "" : ",") + narrow(name);
     return list;
 }
 

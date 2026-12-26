@@ -4,7 +4,6 @@
 
 #include <chrono>
 #include <map>
-#include <vector>
 
 namespace axrb::hle {
 
@@ -17,6 +16,7 @@ std::map<uint64_t, std::shared_ptr<PictureQueue>>& queues() {
 }  // namespace
 
 void PictureQueue::push(media::PicturePtr picture) {
+    display_keep_pace();
     {
         std::unique_lock<std::mutex> held(lock_);
         room_.wait_for(held, std::chrono::milliseconds(100), [&] { return closed_ || pictures_.size() < capacity_; });
@@ -108,11 +108,11 @@ void surface_free(JNIEnv* env, jobject surface) {
 }
 
 void surface_present(uint64_t surface, media::PicturePtr picture) {
-    if (!surface || !picture || !picture->valid()) return;
-    if (const auto queue = surface_queue(surface)) return queue->push(std::move(picture));
-    std::vector<uint32_t> argb(size_t{picture->crop_width} * picture->crop_height);
-    media::picture_to_rgba(*picture, reinterpret_cast<uint8_t*>(argb.data()), size_t{picture->crop_width} * 4, true);
-    surface_post(surface, argb.data(), static_cast<int>(picture->crop_width), static_cast<int>(picture->crop_height), static_cast<int>(picture->crop_width));
+    if (!surface || !picture) return;
+    const auto queue = surface_queue(surface);
+    if (!queue) return surface_show(surface, std::move(picture));
+    if (!queue->takes_gpu_pictures) picture = media::picture_in_memory(std::move(picture));
+    if (picture && (picture->gpu || picture->valid())) queue->push(std::move(picture));
 }
 
 }  // namespace axrb::hle

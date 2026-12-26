@@ -61,10 +61,11 @@ axrb_guest(lib64/libaxrb_libc.so KIND lib SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/l
 
 # Rarely used functions of libc, libm and libz (libaxrb_extra.so): the NDK's
 # static bionic and zlib objects that stand alone, and extra.c for the rest.
-# The objects' other needs resolve to the runtime's libraries.
+# The objects' other needs resolve to the runtime's libraries. extra.c comes
+# first and wins where an object has the function too (setitimer, getitimer).
 set(_bionic_libc
     __set_errno _def_time _rand48 arpa_inet base64 bionic_time_conversions c16rtomb c32rtomb
-    fpclassify ftok fts ftw get_device_api_level getdomainname getloadavg getopt_long getpgrp gets
+    fnmatch fpclassify ftok fts ftw get_device_api_level getdomainname getloadavg getopt_long getpgrp gets
     getsubopt glob hcreate hcreate_r hdestroy_r hsearch_r htonl htons iconv inet_lnaof inet_makeaddr
     inet_netof inotify_init insque langinfo lcong48 lfs64_support lsearch mbrtoc16 mbrtoc32 mkfifo
     mktemp mntent netdb netinet_ether netinet_in nl_types ns_name ns_netint ns_parse ns_print
@@ -103,8 +104,24 @@ set(_extra_c "${CMAKE_CURRENT_SOURCE_DIR}/libc/extra.c")
 set(_extra_map "${CMAKE_CURRENT_SOURCE_DIR}/libc/extra.map")
 add_custom_command(OUTPUT "${_extra}" ${_extract}
   COMMAND "${GUEST_CLANG}" --target=aarch64-linux-android35 -O2 -Wall -fPIC -shared -Wl,-soname,libaxrb_extra.so
-    -Wl,--no-undefined "-Wl,--version-script=${_extra_map}" "${_extra_c}" "@${_objects}/extra.rsp" -lm -lz -llog -o "${_extra}"
+    -Wl,--no-undefined -Wl,--allow-multiple-definition "-Wl,--version-script=${_extra_map}" "${_extra_c}" "@${_objects}/extra.rsp" -lm -lz -llog -o "${_extra}"
   DEPENDS "${_extra_c}" "${_extra_map}" "${CMAKE_CURRENT_LIST_FILE}" VERBATIM)
 list(APPEND _guest_outputs "${_extra}")
 
 add_custom_target(axrb_guest ALL DEPENDS ${_guest_outputs})
+
+# Android's own scanf family, which tests/hle/scanf_test.cpp compares the
+# runtime's with: bionic's stdio, its parsing of numbers, its UTF-8 and what those need.
+set(_stdio
+    c32rtomb dmisc dtoa gdtoa gdtoa_support gethex gmisc hd_init hexnan makebuf mblen mbrlen mbrtoc32
+    mbstowcs mbtowc misc parsefloat refill rget setvbuf smisc stdio strtod strtodg strtof strtol strtold
+    strtorQ strtord sum ulp ungetc vfscanf vsscanf wchar wctob wsetup)
+list(TRANSFORM _stdio APPEND .o OUTPUT_VARIABLE _members)
+list(TRANSFORM _members PREPEND "${_objects}/stdio/" OUTPUT_VARIABLE _files)
+file(MAKE_DIRECTORY "${_objects}/stdio")
+set(_bionic_stdio "${_objects}/libbionic_stdio.a")
+add_custom_command(OUTPUT "${_bionic_stdio}"
+  COMMAND "${NDK_BIN}/llvm-ar${NDK_EXE}" x --output "${_objects}/stdio" "${_ndk_static}/libc.a" ${_members}
+  COMMAND "${NDK_BIN}/llvm-ar${NDK_EXE}" rcs "${_bionic_stdio}" ${_files}
+  DEPENDS "${CMAKE_CURRENT_LIST_FILE}" VERBATIM)
+add_custom_target(axrb_bionic_stdio ALL DEPENDS "${_bionic_stdio}")

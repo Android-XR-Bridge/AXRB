@@ -3,7 +3,7 @@ import { ChevronDown, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { activeStatuses, bytes, call, EmulatorStatus } from './common';
-import { FrameFacts, HleFacts, WaydroidFacts, WaydroidResourceWarning } from './setup';
+import { AngleChoice, FrameFacts, HleFacts, WaydroidFacts, WaydroidResourceWarning } from './setup';
 
 // Steam Frame: Lepton, Steam and the bundled Java, the Steam account that
 // gets the shortcuts, and a Steam restart to show new shortcuts.
@@ -55,28 +55,35 @@ function WaydroidSettings({ state, run, pending, notify }) {
   </div>;
 }
 
-// macOS: what the HLE runtime needs and where it was found, checked again on request.
+// macOS and Windows: what the HLE runtime needs and where it was found, checked
+// again on request. Windows can add OpenGL ES support here when setup left it out.
 function HleSettings({ state, run, pending }) {
-  const hle = state.setup?.hle;
-  return <div className="space-y-3 border-b pb-4" data-hle-settings>
+  const [accepted, setAccepted] = useState(false);
+  const hle = state.setup?.hle, windows = state.platform === 'windows';
+  return <div className={windows ? 'space-y-3' : 'space-y-3 border-b pb-4'} data-hle-settings>
     <div className="flex items-center justify-between gap-4">
       <div>HLE runtime</div>
       <Button type="button" variant="outline" size="sm" disabled={pending.has('hle-check')} onClick={() => run('hle-check', () => call('setupCheck'))}><RefreshCw className={pending.has('hle-check') ? 'animate-spin' : ''} />Check again</Button>
     </div>
     <HleFacts hle={hle} />
-    <p className="text-xs text-muted-foreground">Games are installed into containers in {hle?.containers || '~/Library/Application Support/AXRB/containers'} and keep their saves there. VR games stream to your headset through RinCast's streamer on this Mac.</p>
+    {windows && hle?.checks.some(check => check.id === 'angle' && !check.ok) && <div className="space-y-2">
+      <AngleChoice accepted={accepted} setAccepted={setAccepted} />
+      <Button type="button" variant="outline" size="sm" disabled={!accepted || pending.has('hle-angle') || state.busy || Boolean(state.running)}
+        onClick={() => run('hle-angle', () => call('setupStart', { accepted: true }))}>Download</Button>
+    </div>}
+    {windows ? <p className="break-words text-xs text-muted-foreground" data-hle-containers>Installed games and their saves are in {hle?.containers || 'the runtime data folder'}. VR games use the PC's active OpenXR runtime.</p> : <><p className="text-xs text-muted-foreground">Games are installed into containers in {hle?.containers || '~/Library/Application Support/AXRB/containers'} and keep their saves there. VR games stream to your headset through RinCast's streamer on this Mac.</p>
     <label className="flex items-center justify-between gap-4" htmlFor="gameplay-window">
       <span>Gameplay window<span className="block text-xs text-muted-foreground">Shows what the headset shows in a window on this Mac. Closing it ends the game. Applies on the next game launch.</span></span>
       <input id="gameplay-window" type="checkbox" role="switch" checked={state.settings.gameplayWindow !== false} disabled={pending.has('gameplayWindow')}
         className="size-4 accent-primary" onChange={e => { const enabled = e.target.checked; run('gameplayWindow', () => call('gameplayWindow', enabled)); }} />
-    </label>
+    </label></>}
   </div>;
 }
 
 export function Settings({ state, run, pending, notify }) {
   // The Linux build runs games in Waydroid: the direct-mode options below do not apply.
-  // macOS runs games in the HLE runtime: the direct-mode options do not apply there either.
-  const linux = ['linux', 'frame', 'macos'].includes(state.platform);
+  // macOS and Windows run games in the HLE runtime: the direct-mode options do not apply there either.
+  const windows = state.platform === 'windows', linux = windows || ['linux', 'frame', 'macos'].includes(state.platform);
   const [draft, setDraft] = useState({ ...state.settings });
   const [dirty, setDirty] = useState(false);
   const [report, setReport] = useState(null);
@@ -144,13 +151,14 @@ export function Settings({ state, run, pending, notify }) {
       </select>
       <p className="text-xs text-muted-foreground">Used for direct mode on the next game launch. Try Digitalis if a game encounters unsupported ARM instructions.</p>
     </div>}
-    {field('ovrportCli', 'ovrport CLI', { placeholder: 'Optional .exe or .jar' })}
-    {state.portable && <p className="text-sm text-muted-foreground">Portable mode keeps downloads, imported files and patch output inside its folder. Put the complete optional ovrport CLI distribution inside that folder before selecting it. Java, when required by the CLI, remains a system prerequisite.</p>}
+    {!windows && field('ovrportCli', 'ovrport CLI', { placeholder: 'Optional .exe or .jar' })}
+    {state.portable && windows && <p className="text-sm text-muted-foreground">Portable mode keeps downloads, imported files, installed games and their saves inside its folder.</p>}
+    {state.portable && !windows && <p className="text-sm text-muted-foreground">Portable mode keeps downloads, imported files and patch output inside its folder. Put the complete optional ovrport CLI distribution inside that folder before selecting it. Java, when required by the CLI, remains a system prerequisite.</p>}
     <div className="flex items-center justify-between border-y py-4"><span>Meta{state.signedIn && <span className="ml-3 text-muted-foreground">Connected</span>}</span>
       <Button type="button" variant="outline" disabled={pending.has('account')} onClick={() => run('account', () => call(state.signedIn ? 'logout' : 'login'))}>{state.signedIn ? 'Sign out' : 'Connect'}</Button>
     </div>
     {state.portable && <p className="text-sm text-muted-foreground">This portable install stores your Meta session unencrypted in data/meta-session.txt inside its folder. Anyone with a copy can use your Meta session for the store and downloads until it expires. Sign out before sharing or discarding the folder. Signing out does not revoke earlier copies; revoke the session in Meta account settings if the folder or drive is lost.</p>}
-    {state.platform === 'frame' ? <FrameSettings state={state} run={run} pending={pending} notify={notify} /> : state.platform === 'macos' ? <HleSettings state={state} run={run} pending={pending} /> : linux ? <WaydroidSettings state={state} run={run} pending={pending} notify={notify} /> : state.build?.emulatorEnabled === false ? <div className="space-y-2 border-b pb-4" data-emulatorless><div>Direct Android storage</div><p className="break-all text-sm text-muted-foreground">{state.setup?.directory || state.settings.managedDirectory}</p><p className="text-sm text-muted-foreground">Game files and saves are stored directly on Windows. The Android Emulator backend is disabled in this build.</p></div> : state.setup?.directOnly ? <div className="flex items-center justify-between gap-4 border-b pb-4" data-direct-only>
+    {state.platform === 'frame' ? <FrameSettings state={state} run={run} pending={pending} notify={notify} /> : ['macos', 'windows'].includes(state.platform) ? <HleSettings state={state} run={run} pending={pending} /> : linux ? <WaydroidSettings state={state} run={run} pending={pending} notify={notify} /> : state.build?.emulatorEnabled === false ? <div className="space-y-2 border-b pb-4" data-emulatorless><div>Direct Android storage</div><p className="break-all text-sm text-muted-foreground">{state.setup?.directory || state.settings.managedDirectory}</p><p className="text-sm text-muted-foreground">Game files and saves are stored directly on Windows. The Android Emulator backend is disabled in this build.</p></div> : state.setup?.directOnly ? <div className="flex items-center justify-between gap-4 border-b pb-4" data-direct-only>
       <div className="space-y-1"><div>Android emulator</div><p className="text-sm text-muted-foreground">Not set up. Games play in direct mode, without the emulator.</p></div>
       <Button type="button" variant="outline" disabled={pending.has('setup-resume') || state.busy || Boolean(state.running)}
         onClick={() => run('setup-resume', () => call('setupResume'))}>Set up Android emulator</Button>
@@ -300,7 +308,7 @@ export function Settings({ state, run, pending, notify }) {
       <div className="flex items-center justify-between gap-4">
         <div>
           <div>Diagnostics</div>
-          <p className="text-xs text-muted-foreground">Android, emulator, OpenXR host and launcher logs. Preview before sharing: known credentials and Windows identity are redacted, but game output may still contain personal information. Uploads are public and expire after 30 days.</p>
+          <p className="text-xs text-muted-foreground">{windows ? 'Game, runtime' : 'Android, emulator, OpenXR host'} and launcher logs. Preview before sharing: known credentials and Windows identity are redacted, but game output may still contain personal information. Uploads are public and expire after 30 days.</p>
         </div>
         <div className="flex shrink-0 gap-2">
           <Button type="button" variant="outline" disabled={pending.has('diagnostics')}

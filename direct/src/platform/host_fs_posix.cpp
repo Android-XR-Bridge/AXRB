@@ -11,6 +11,7 @@
 #include <limits.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <stdio.h>  // renamex_np
@@ -80,6 +81,18 @@ FileInfo info_of(const struct stat& st) {
 // A chunk of a transfer: macOS refuses more than INT_MAX bytes in one call.
 constexpr uint64_t kChunk = 64ull << 20;
 
+ssize_t write_at(int fd, const void* data, size_t bytes, uint64_t offset) {
+    if (offset != kFileEnd) return pwrite(fd, data, bytes, static_cast<off_t>(offset));
+#ifdef RWF_APPEND
+    const iovec part{const_cast<void*>(data), bytes};
+    const ssize_t n = pwritev2(fd, &part, 1, 0, RWF_APPEND);
+    if (n >= 0 || (errno != EOPNOTSUPP && errno != ENOSYS)) return n;
+#endif
+    // Without such a call another writer can still come in between.
+    struct stat st{};
+    return fstat(fd, &st) == 0 ? pwrite(fd, data, bytes, st.st_size) : -1;
+}
+
 }  // namespace
 
 std::string native_path(const std::wstring& path) {
@@ -89,6 +102,8 @@ std::string native_path(const std::wstring& path) {
 }
 
 int64_t last_errno() { return linux_errno(errno); }
+
+void set_file_read_ahead(bool) {}
 
 int64_t file_open(const std::wstring& path, const OpenHow& how, File& out) {
     int flags = O_CLOEXEC | (how.write ? (how.read ? O_RDWR : O_WRONLY) : O_RDONLY);
@@ -119,8 +134,8 @@ int64_t file_read(File file, void* buffer, uint64_t bytes, uint64_t offset) {
 int64_t file_write(File file, const void* buffer, uint64_t bytes, uint64_t offset) {
     uint64_t done = 0;
     while (done < bytes) {
-        const ssize_t n = pwrite(descriptor(file), static_cast<const uint8_t*>(buffer) + done, std::min(bytes - done, kChunk),
-                                 static_cast<off_t>(offset + done));
+        const ssize_t n = write_at(descriptor(file), static_cast<const uint8_t*>(buffer) + done, std::min(bytes - done, kChunk),
+                                   offset == kFileEnd ? offset : offset + done);
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) return done ? static_cast<int64_t>(done) : last_errno();
         if (n == 0) break;
@@ -144,6 +159,13 @@ int64_t file_info(File file, FileInfo& out) {
     return 0;
 }
 
+bool file_id(File file, FileId& out) {
+    struct stat st{};
+    if (fstat(descriptor(file), &st) != 0) return false;
+    out = {static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino)};
+    return true;
+}
+
 int64_t file_temporary(File& out, std::wstring& path) {
     std::string name = native_path(temporary_directory()) + "axrb-memfd-XXXXXX";
     const int fd = mkstemp(name.data());
@@ -153,6 +175,10 @@ int64_t file_temporary(File& out, std::wstring& path) {
     out = file_of(fd);
     path = widen(name);
     return 0;
+}
+
+int64_t file_until_exit(const std::wstring& path, File& out) {
+    return file_open(path, {.read = true, .write = true, .create = true, .truncate = true}, out);
 }
 
 int64_t path_info(const std::wstring& path, FileInfo& out) {
@@ -168,6 +194,18 @@ bool path_exists(const std::wstring& path, bool* directory) {
     if (directory) *directory = info.directory;
     return true;
 }
+
+// stat() is the quick way.
+int64_t quick_path_info(const std::wstring& path, FileInfo& out, bool* certain) {
+    struct stat st{};
+    const bool found = stat(native_path(path).c_str(), &st) == 0;
+    const int64_t error = found ? 0 : last_errno();
+    if (certain) *certain = found ? S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) : error == -ENOENT_;
+    if (found) out = info_of(st);
+    return error;
+}
+
+bool quick_path_exists(const std::wstring& path, bool* directory) { return path_exists(path, directory); }
 
 int64_t remove_file(const std::wstring& path) { return unlink(native_path(path).c_str()) == 0 ? 0 : last_errno(); }
 int64_t remove_empty_directory(const std::wstring& path) { return rmdir(native_path(path).c_str()) == 0 ? 0 : last_errno(); }

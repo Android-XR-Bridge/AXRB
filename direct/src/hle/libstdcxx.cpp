@@ -17,14 +17,14 @@ namespace axrb::hle {
 namespace {
 using namespace libc;
 
-[[noreturn]] void out_of_memory(size_t n) {
-    LOGE("libstdc++", "operator new(%zu): out of memory", n);
-    process_exit(134);
-}
-
-void* new_(size_t n) {
+// Android's library does not throw: a failed allocation ends in abort().
+void* new_(CallArg call, size_t n) {
     void* p = gmalloc(n ? n : 1);
-    if (!p) out_of_memory(n);
+    if (!p) {
+        if (host_call_in_jit()) throw RetryInRunLoop{};  // where abort_app can be called
+        LOGE("libstdc++", "operator new(%zu): out of memory", n);
+        abort_app(call->thread(), "operator new");
+    }
     return p;
 }
 void* new_nothrow_(size_t n, const void*) { return gmalloc(n ? n : 1); }
@@ -63,10 +63,9 @@ void cxa_guard_abort_(uint64_t* guard) {
         sys_raw(98, reinterpret_cast<u64>(guard), kFutexWakePrivate, INT32_MAX);
 }
 
-[[noreturn]] void cxa_pure_virtual_(CallArg call) {
+void cxa_pure_virtual_(CallArg call) {
     LOGE("libstdc++", "pure virtual function called from %s", describe_guest_address(call->lr()).c_str());
-    dump_thread_state(call->thread(), "pure virtual call");
-    process_exit(134);
+    abort_app(call->thread(), "pure virtual call");
 }
 
 }  // namespace

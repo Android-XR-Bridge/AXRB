@@ -95,7 +95,8 @@ final class AxrbFileSystem extends FileSystem {
 
     @Override
     public int getBooleanAttributes(File f) {
-        int attributes = host.getBooleanAttributes(hostFile(f));
+        long known = AxrbPaths.query(f.getPath(), AxrbPaths.ATTRIBUTES);
+        int attributes = known != AxrbPaths.UNANSWERED ? (int) known : host.getBooleanAttributes(hostFile(f));
         // Hidden is a Windows notion; Android hides dot files.
         attributes &= ~BA_HIDDEN;
         String name = f.getName();
@@ -115,12 +116,14 @@ final class AxrbFileSystem extends FileSystem {
 
     @Override
     public long getLastModifiedTime(File f) {
-        return host.getLastModifiedTime(hostFile(f));
+        long known = AxrbPaths.query(f.getPath(), AxrbPaths.MODIFIED);
+        return known != AxrbPaths.UNANSWERED ? known : host.getLastModifiedTime(hostFile(f));
     }
 
     @Override
     public long getLength(File f) {
-        return host.getLength(hostFile(f));
+        long known = AxrbPaths.query(f.getPath(), AxrbPaths.LENGTH);
+        return known != AxrbPaths.UNANSWERED ? known : host.getLength(hostFile(f));
     }
 
     @Override
@@ -145,7 +148,8 @@ final class AxrbFileSystem extends FileSystem {
 
     @Override
     public boolean rename(File f1, File f2) {
-        return host.rename(hostFile(f1), hostFile(f2));
+        File from = hostFile(f1), to = hostFile(f2);
+        return host.rename(from, to) || AxrbHost.replace(from, to);
     }
 
     @Override

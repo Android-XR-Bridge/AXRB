@@ -112,9 +112,11 @@ public class MainActivity extends Activity {
         final ByteBuffer pixel = ByteBuffer.allocate(4);  // on the heap
         GLES20.glReadPixels(3, 3, 1, 1, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixel);
         report("offscreen", (pixel.get(0) & 255) + "," + (pixel.get(1) & 255) + "," + (pixel.get(2) & 255) + "," + (pixel.get(3) & 255));
+        if (System.getenv("AXRB_DIRECT_QUICK_PIXELS") != null) report("bitmap_textures", BitmapTextures.result());
         EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
         EGL14.eglDestroySurface(display, surface);
         EGL14.eglDestroyContext(display, context);
+        report("config_textures", ConfigTextures.result(display));
         report("egl", version[0] + "/" + (EGL14.eglGetError() == EGL14.EGL_SUCCESS));
     }
 
@@ -124,7 +126,7 @@ public class MainActivity extends Activity {
         private int mFrames;
         private final FloatBuffer mCorners = floats(-1, -1, 1, -1, -1, 1, 1, 1);
 
-        private static int shader(int type, String source) {
+        static int shader(int type, String source) {
             final int shader = GLES20.glCreateShader(type);
             GLES20.glShaderSource(shader, source);
             GLES20.glCompileShader(shader);

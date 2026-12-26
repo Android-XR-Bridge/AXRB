@@ -6,11 +6,13 @@
 #include "libc.h"
 
 #include "../cpu.h"
+#include "../linux_sockets.h"
 #include "../log.h"
 #include "../memory.h"
 #include "../platform/os.h"
 
 #include <atomic>
+#include <cstdlib>
 #include <mutex>
 #include <vector>
 
@@ -39,6 +41,7 @@ struct ThreadInfo {
     uint64_t retval = 0;
     uint64_t stack_base = 0, stack_size = 0, guard_size = 0;
     bool own_stack = false;
+    bool adopted = false;  // a host thread's (adopt_current_thread), not of pthread_create
     uint64_t area = 0;  // TLS area mapping
     uint64_t start_routine = 0, start_arg = 0;
     std::vector<std::pair<uint64_t, uint64_t>> thread_atexit;  // (dtor, obj)
@@ -530,6 +533,7 @@ int sem_wait_impl(Semaphore* s, const int64_t* abstime, bool realtime, bool once
         s->waiters.fetch_add(1, std::memory_order_seq_cst);
         const int r = futex_wait(&s->count, 0, abstime, realtime);
         s->waiters.fetch_sub(1, std::memory_order_relaxed);
+        if (r == -EINTR_ && !abstime && restarts_after_signal(self(), 98, 0, FUTEX_WAIT_, 0)) throw RetryInRunLoop{};
         if (wait_failed(r) || r == -EINTR_) {
             set_errno(-r);
             return -1;
@@ -761,12 +765,20 @@ void release_thread(ThreadInfo* info) {
     delete info;
 }
 
+// The end of a guest thread, on its host thread, after its last guest code. Its
+// record stays: whoever holds it may still ask for the result.
+void end_thread(GuestThread& t, uint64_t routine) {
+    tls_thread_exited(t.tpidr);
+    finish_thread(t);
+    end_guest_thread(t, routine);
+}
+
 void thread_main(void* param) {
     auto* info = static_cast<ThreadInfo*>(param);
     GuestThread& t = *info->thread;
     const os::Event done = info->done_signal;
     set_current_thread(&t);
-    attach_cpu(t);
+    attach_guest_thread(t);
     CpuContext start{};
     start.pc = info->start_routine;
     start.x[0] = info->start_arg;
@@ -777,17 +789,7 @@ void thread_main(void* param) {
         run_guest(t, false);
     } catch (const ThreadExit&) {
     }
-    tls_thread_exited(t.tpidr);
-    {
-        // Others reach the thread through its pthread_t only under this lock.
-        std::lock_guard<std::mutex> held(process().threads_lock);
-        info->thread = nullptr;
-    }
-    finish_thread(t);
-    detach_cpu(t);
-    if (t.host_thread) os::thread_close(t.host_thread);
-    t.host_thread = nullptr;
-    delete &t;
+    end_thread(t, info->start_routine);
     // The record belongs to the joiner or the detacher from here on, unless
     // the thread was detached before: they may release it at once, so the
     // thread signals through its own handle.
@@ -800,6 +802,12 @@ int pthread_create_(uint64_t* out, const Attr* attr, uint64_t routine, uint64_t 
     Attr defaults;
     pthread_attr_init_(&defaults);
     if (!attr) attr = &defaults;
+    auto* t = new_guest_thread(routine);
+    if (!reserve_cpu(*t)) {
+        LOGW("thread", "pthread_create: too many threads");
+        end_guest_thread(*t, routine);
+        return EAGAIN_;
+    }
     auto* info = new ThreadInfo();
     if (attr->flags & 1) info->lifecycle.store(kDetached);
     info->guard_size = page_up(attr->guard_size);
@@ -811,6 +819,7 @@ int pthread_create_(uint64_t* out, const Attr* attr, uint64_t routine, uint64_t 
         const int64_t at = address_space().mmap(0, info->stack_size + info->guard_size, PROT_READ_ | PROT_WRITE_,
                                                 MAP_PRIVATE_ | MAP_ANONYMOUS_ | MAP_STACK_, nullptr, 0, "[anon:thread stack]");
         if (at < 0) {
+            end_guest_thread(*t, routine);
             delete info;
             return EAGAIN_;
         }
@@ -823,7 +832,6 @@ int pthread_create_(uint64_t* out, const Attr* attr, uint64_t routine, uint64_t 
     info->done = os::event_create(true);
     info->done_signal = os::event_duplicate(info->done);
 
-    auto* t = new GuestThread();
     t->tid = process().next_tid.fetch_add(1);
     t->name = self().name;
     t->sigmask = self().sigmask;
@@ -838,7 +846,7 @@ int pthread_create_(uint64_t* out, const Attr* attr, uint64_t routine, uint64_t 
     // A large reserved host stack: nested host -> guest calls recurse on it.
     const os::Thread h = info->done_signal ? os::thread_start(thread_main, info, 16ull << 20, true, &t->host_tid) : nullptr;
     if (!h) {
-        delete t;
+        end_guest_thread(*t, routine);
         info->thread = nullptr;
         if (info->done_signal) os::event_close(info->done_signal);
         release_thread(info);
@@ -893,22 +901,27 @@ int pthread_detach_(uint64_t thread) {
 
 uint64_t pthread_self_() { return reinterpret_cast<uint64_t>(self_object()); }
 int pthread_equal_(uint64_t a, uint64_t b) { return a == b; }
-int pthread_gettid_np_(uint64_t thread) {
-    auto* object = reinterpret_cast<PthreadObject*>(untag(thread));
-    return object ? object->tid : -1;
-}
 
 // Calls `use` with the thread behind a pthread_t while it cannot finish (a
-// thread clears the link under the same lock before it goes): what `use`
-// returns, or ESRCH.
+// thread leaves the table under the same lock before it goes): what `use`
+// returns, or ESRCH. The pthread_t may be of a thread that is gone, so it is
+// looked up and not followed, as bionic does.
 template <class Use>
 int with_live_thread(uint64_t thread, Use&& use) {
-    ThreadInfo* info = info_of(thread);
-    if (!info) return ESRCH_;
     std::lock_guard<std::mutex> held(process().threads_lock);
-    return info->thread ? use(*info->thread) : ESRCH_;
+    for (auto& [tid, t] : process().threads) {
+        uint64_t object = 0;
+        if (t->tpidr && guest_read(t->tpidr + 8, &object, 8) && object == untag(thread)) return use(*t);
+    }
+    return ESRCH_;
 }
 
+int pthread_gettid_np_(uint64_t thread) {
+    if (untag(thread) == pthread_self_()) return self().tid;
+    int tid = -1;
+    with_live_thread(thread, [&](GuestThread& t) { return tid = t.tid; });
+    return tid;
+}
 int pthread_setname_np_(uint64_t thread, const char* name) {
     if (std::strlen(name) > 15) return ERANGE_;
     GuestThread* me = &self();
@@ -987,6 +1000,32 @@ int cxa_thread_atexit_impl_(uint64_t dtor, uint64_t obj, uint64_t) {
     return 0;
 }
 
+// Whether native code of the app wants to run when the thread ends.
+bool has_destructors(const ThreadInfo& info) {
+    if (!info.thread_atexit.empty() || !info.cleanup.empty()) return true;
+    for (int key = 0; key < kKeys; ++key)
+        if (info.object->key_values[key] && g_keys[key].destructor.load()) return true;
+    return false;
+}
+
+void end_adopted_thread(GuestThread& t) {
+    ThreadInfo* info = thread_info(t);
+    end_thread(t, info->start_routine);
+    os::event_set(info->done);
+    release_thread(info);
+}
+
+// The host thread that runs an adopted thread's destructors.
+void run_adopted_exit(void* param) {
+    GuestThread& t = *static_cast<GuestThread*>(param);
+    set_current_thread(&t);
+    try {
+        run_thread_exit(t, *thread_info(t));
+    } catch (const ThreadExit&) {  // pthread_exit in a destructor
+    }
+    end_adopted_thread(t);
+}
+
 // Called when a thread's start routine returns (its return value in x0).
 void thread_return_(CallArg call, uint64_t retval) { pthread_exit_(call, retval); }
 
@@ -1024,24 +1063,76 @@ void init_main_thread(GuestThread& t, u64 stack_base, u64 stack_size) {
     *reinterpret_cast<uint64_t*>(t.tpidr + 8) = reinterpret_cast<uint64_t>(info->object);
 }
 
-GuestThread* adopt_current_thread() {
-    auto* t = new GuestThread();
+u64 first_sigmask() { return linux_sockets ? 1ull << (SIGPIPE_ - 1) : 0; }
+
+GuestThread* adopt_current_thread(bool for_java) {
+    auto* t = new_guest_thread(0);
+    if (for_java && !reserve_cpu(*t, true)) {
+        end_guest_thread(*t, 0);
+        return nullptr;
+    }
     t->tid = process().next_tid.fetch_add(1);
     t->name = "java";
+    t->sigmask = first_sigmask();
     t->host_thread = os::thread_self();
     t->host_tid = os::thread_id();
     register_main_thread(t);
     set_current_thread(t);
-    attach_cpu(*t);
+    attach_guest_thread(*t);
     constexpr uint64_t kStack = 1024 * 1024;
     const int64_t stack = address_space().mmap(0, kStack, PROT_READ_ | PROT_WRITE_, MAP_PRIVATE_ | MAP_ANONYMOUS_ | MAP_STACK_,
                                                nullptr, 0, "[anon:java thread stack]");
     if (stack < 0) fatal("cannot map a stack for a Java thread");
     init_main_thread(*t, static_cast<uint64_t>(stack), kStack);
+    ThreadInfo* info = thread_info(*t);
+    info->own_stack = info->adopted = true;
+    info->lifecycle.store(kDetached);  // as Android's Java threads: nobody can join them
     CpuContext context{};
     context.sp = static_cast<uint64_t>(stack) + kStack - 64;
     load_context(*t, context);
     return t;
+}
+
+void release_adopted_thread() {
+    // AXRB_DIRECT_RELEASE_THREADS=0: such threads stay for ever.
+    static const bool wanted = [] {
+        const char* v = std::getenv("AXRB_DIRECT_RELEASE_THREADS");
+        return !(v && v[0] == '0');
+    }();
+    GuestThread* t = current_thread();
+    ThreadInfo* info = t ? thread_info(*t) : nullptr;
+    if (!wanted || !info || !info->adopted || t->call_depth) return;
+    if (!has_destructors(*info)) {
+        end_adopted_thread(*t);
+        return;
+    }
+    // On Android the destructors run after Java has let go of the thread and
+    // woken whoever waits in Thread.join (Thread::Destroy in art/runtime/
+    // thread.cc, then bionic's pthread_exit): they may need a lock that the
+    // waiting thread holds. HotSpot gives no such moment. So the guest thread
+    // moves to a host thread of its own for them, one Java knows nothing of.
+    // They are mostly over at once, and then also before the join returns: an
+    // app that forgot about them may free what they use right after it.
+    constexpr int64_t kWait = 50'000'000;  // ns
+    const os::Event done = os::event_duplicate(info->done);
+    os::ThreadId id = 0;
+    const os::Thread host = done ? os::thread_start(run_adopted_exit, t, 16ull << 20, true, &id) : nullptr;
+    if (!host) {
+        if (done) os::event_close(done);
+        LOGW("thread", "no host thread to end thread %d on: it stays", t->tid);
+        return;
+    }
+    os::Thread ended = host;
+    {
+        std::lock_guard<std::mutex> held(process().threads_lock);
+        std::swap(t->host_thread, ended);
+        t->host_tid = id;
+    }
+    if (ended) os::thread_close(ended);
+    set_current_thread(nullptr);
+    os::thread_resume(host);
+    os::event_wait(done, kWait);
+    os::event_close(done);
 }
 
 void register_libc_pthread(HostLibrary& lib) {

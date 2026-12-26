@@ -4,12 +4,15 @@ set(AXRB_HLE_SOURCES
   src/log.cpp
   src/memory.cpp
   src/cpu.cpp
+  src/code_areas.cpp
   src/cpu_engine.cpp
+  src/code_store.cpp
   src/jit_warm.cpp
   src/fallback.cpp
   src/kernel.cpp
   src/vfs.cpp
   src/files.cpp
+  src/file_watch.cpp
   src/binder.cpp
   src/threads.cpp
   src/signals.cpp
@@ -19,12 +22,14 @@ set(AXRB_HLE_SOURCES
   src/session.cpp
   src/audio.cpp
   src/vk_host.cpp
+  src/vk_pipelines.cpp
   src/vk_texture.cpp
   src/hle/hle.cpp
   src/hle/loader.cpp
   src/hle/entry.cpp
   src/hle/runtime.cpp
   src/hle/native_libs.cpp
+  src/hle/asset_stream.cpp
   src/hle/libc.cpp
   src/hle/libc_format.cpp
   src/hle/libc_memory.cpp
@@ -47,6 +52,7 @@ set(AXRB_HLE_SOURCES
   src/hle/libvulkan.cpp
   src/hle/module_libraries.cpp
   src/hle/display.cpp
+  src/hle/ui_frame.cpp
   src/hle/jvm.cpp
   src/hle/jni_guest.cpp
   src/hle/framework_natives.cpp
@@ -97,7 +103,7 @@ macro(axrb_add_bundled_libraries)
   set(MI_OVERRIDE OFF CACHE BOOL "" FORCE)
   set(MI_WIN_REDIRECT OFF CACHE BOOL "" FORCE)
   add_subdirectory("${AXRB_ROOT}/third_party/mimalloc" mimalloc EXCLUDE_FROM_ALL)
-  # libz.so of the HLE runtime.
+  # libz.so of the HLE runtime, and what it unpacks APKs with (vm/package).
   set(_zlib "${AXRB_ROOT}/third_party/zlib")
   add_library(axrb_zlib STATIC ${_zlib}/adler32.c ${_zlib}/compress.c ${_zlib}/crc32.c ${_zlib}/deflate.c ${_zlib}/infback.c
     ${_zlib}/inffast.c ${_zlib}/inflate.c ${_zlib}/inftrees.c ${_zlib}/trees.c ${_zlib}/uncompr.c ${_zlib}/zutil.c)

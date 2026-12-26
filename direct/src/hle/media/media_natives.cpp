@@ -6,13 +6,16 @@
 // are under way.
 
 #include "codec_session.h"
+#include "decoder_list.h"
 #include "java_stream.h"
 #include "pcm_recorder.h"
 #include "pcm_track.h"
 #include "surface_queue.h"
 
+#include "../display.h"
 #include "../jni_bridge.h"
 #include "../jni_util.h"
+#include "../video_texture.h"
 
 #include "../../files.h"
 #include "../../kernel.h"
@@ -22,6 +25,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <map>
 
 namespace axrb::hle {
@@ -77,8 +81,9 @@ std::vector<uint8_t> bytes_of(JNIEnv* env, jbyteArray array) {
 
 jobjectArray JNICALL codec_types(JNIEnv* env, jclass) {
     std::vector<const char*> names;
-    for (const Mime& m : kMimes)
-        if (std::none_of(names.begin(), names.end(), [&](const char* n) { return !std::strcmp(n, m.mime); }) && decoder_exists(m)) names.push_back(m.mime);
+    const std::vector<bool> exists = existing_decoders();
+    for (size_t i = 0; i < exists.size(); ++i)
+        if (exists[i] && std::none_of(names.begin(), names.end(), [&](const char* n) { return !std::strcmp(n, kMimes[i].mime); })) names.push_back(kMimes[i].mime);
     jobjectArray out = env->NewObjectArray(static_cast<jsize>(names.size()), env->FindClass("java/lang/String"), nullptr);
     for (size_t i = 0; i < names.size(); ++i) env->SetObjectArrayElement(out, static_cast<jsize>(i), env->NewStringUTF(names[i]));
     return out;
@@ -216,8 +221,9 @@ void JNICALL picture_release(JNIEnv*, jclass, jlong id) { handles<HeldPicture>()
 
 // --- queues ------------------------------------------------------------------------------
 
-jlong JNICALL queue_create(JNIEnv*, jclass, jlong surface, jint capacity) {
+jlong JNICALL queue_create(JNIEnv*, jclass, jlong surface, jint capacity, jboolean textures) {
     auto queue = std::make_shared<PictureQueue>(static_cast<size_t>(std::max<jint>(capacity, 1)));
+    queue->takes_gpu_pictures = textures;  // for textureShow (libgles.cpp)
     surface_set_queue(static_cast<uint64_t>(surface), queue);
     return handles<PictureQueue>().add(std::move(queue));
 }
@@ -244,6 +250,7 @@ void JNICALL queue_close(JNIEnv*, jclass, jlong surface, jlong id) {
     if (surface_queue(static_cast<uint64_t>(surface)) == queue) surface_set_queue(static_cast<uint64_t>(surface), nullptr);
     queue->close();
     queue->set_listener({});
+    video_textures_trim();
 }
 
 // --- demuxer -----------------------------------------------------------------------------
@@ -389,15 +396,18 @@ jlong JNICALL record_position(JNIEnv* env, jclass, jlong id, jlongArray time) {
     return frames;
 }
 jlong JNICALL track_create(JNIEnv*, jclass, jint rate, jint channels, jint encoding, jint bytes, jboolean fixed) {
-    auto track = std::make_shared<PcmTrack>(rate, channels, encoding, static_cast<size_t>(std::max<jint>(bytes, 0)), fixed != 0);
-    return track->valid() ? handles<PcmTrack>().add(std::move(track)) : 0;
+    // AXRB_DIRECT_TRACK_THREAD=0: the app's thread opens, starts and closes the stream, as before.
+    static const char* const setting = std::getenv("AXRB_DIRECT_TRACK_THREAD");
+    auto track = PcmTrack::make(rate, channels, encoding, static_cast<size_t>(std::max<jint>(bytes, 0)), fixed != 0, !setting || setting[0] != '0');
+    return track ? handles<PcmTrack>().add(std::move(track)) : 0;
 }
 void JNICALL track_release(JNIEnv*, jclass, jlong id) {
-    if (const auto track = handles<PcmTrack>().take(id)) track->pause();  // ends a blocked write
+    if (const auto track = handles<PcmTrack>().take(id)) track->release();
 }
 jint JNICALL track_write(JNIEnv* env, jclass, jlong id, jobject buffer, jobject array, jint offset, jint size, jboolean blocking) {
     const auto track = handles<PcmTrack>().get(id);
     if (!track || offset < 0 || size < 0) return -3;
+    display_keep_thread_pace();
     if (!array) {
         const auto* data = static_cast<const uint8_t*>(env->GetDirectBufferAddress(buffer));
         return data ? static_cast<jint>(track->write(data + offset, static_cast<size_t>(size), blocking != 0)) : -2;
@@ -479,7 +489,7 @@ bool register_media_natives(JNIEnv* env) {
         {kHost, "pictureInfo", "(J[J)V", (void*)&picture_info},
         {kHost, "pictureBytes", "(JZ)Ljava/nio/ByteBuffer;", (void*)&picture_bytes},
         {kHost, "pictureRelease", "(J)V", (void*)&picture_release},
-        {kHost, "queueCreate", "(JI)J", (void*)&queue_create},
+        {kHost, "queueCreate", "(JIZ)J", (void*)&queue_create},
         {kHost, "queueListen", "(JZ)V", (void*)&queue_listen},
         {kHost, "queueNext", "(JZ)J", (void*)&queue_next},
         {kHost, "queueClose", "(JJ)V", (void*)&queue_close},

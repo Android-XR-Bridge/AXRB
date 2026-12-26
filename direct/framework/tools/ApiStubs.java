@@ -166,10 +166,11 @@ public final class ApiStubs {
     static int complete(ClassNode mine, ClassNode full, Map<String, ClassNode> made) {
         int added = 0;
         final boolean isInterface = (mine.access & Opcodes.ACC_INTERFACE) != 0;
+        final boolean isAbstract = (mine.access & Opcodes.ACC_ABSTRACT) != 0;
         if ((mine.access & (Opcodes.ACC_ENUM | Opcodes.ACC_ANNOTATION)) != 0) return 0;
         for (String i : full.interfaces) {
             if (isA(mine.name, i) || find(i) == null) continue;
-            // Only interfaces whose methods the class has or gets here.
+            // Its methods come below: Android's class declares or inherits them.
             mine.interfaces.add(i);
             added++;
         }
@@ -186,15 +187,14 @@ public final class ApiStubs {
             if (constructor) {
                 if (mine.methods.stream().anyMatch(x -> x.name.equals("<init>") && x.desc.equals(m.desc))) continue;
             } else if (mine.methods.stream().anyMatch(x -> x.name.equals(m.name) && x.desc.equals(m.desc))
-                    || resolve(mine, m.name, m.desc, true, owner) != null && !stillAbstract(mine, m, owner[0])) {
+                    || resolve(mine, m.name, m.desc, true, owner) != null && !lacksBody(mine, m)) {
                 continue;
             }
             final MethodNode stub = new MethodNode(m.access & ~(Opcodes.ACC_ABSTRACT | Opcodes.ACC_FINAL | Opcodes.ACC_NATIVE | Opcodes.ACC_SYNCHRONIZED),
                     m.name, m.desc, m.signature, m.exceptions.toArray(new String[0]));
-            // The same method under another return type (a covariant one): call it.
+            // The same method under another return type (a covariant one): call it, unless nothing would answer.
             final MethodNode same = constructor ? null : resolve(mine, m.name, m.desc, false, owner);
-            if (same != null && same.desc.equals(m.desc)) continue;
-            if (same != null && (same.access & Opcodes.ACC_STATIC) == (m.access & Opcodes.ACC_STATIC)
+            if (same != null && !same.desc.equals(m.desc) && (isAbstract || (same.access & Opcodes.ACC_ABSTRACT) == 0) && (same.access & Opcodes.ACC_STATIC) == (m.access & Opcodes.ACC_STATIC)
                     && Type.getReturnType(m.desc).getSort() >= Type.ARRAY && Type.getReturnType(same.desc).getSort() >= Type.ARRAY) {
                 forward(stub, owner[0], same);
             } else if (constructor) {
@@ -208,12 +208,30 @@ public final class ApiStubs {
         return added;
     }
 
-    /** The one found is an interface's without a body, and the class is concrete. */
-    static boolean stillAbstract(ClassNode mine, MethodNode m, ClassNode owner) {
-        if ((mine.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_INTERFACE)) != 0) return false;
-        final ClassNode[] at = {null};
-        final MethodNode found = resolve(mine, m.name, m.desc, true, at);
-        return found != null && (found.access & Opcodes.ACC_ABSTRACT) != 0;
+    /**
+     * Android's class answers `m`, and ours has it only as an interface's (or an
+     * abstract class's) method without a body: calling it would be an error.
+     */
+    static boolean lacksBody(ClassNode mine, MethodNode m) {
+        final boolean isAbstract = (mine.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_INTERFACE)) != 0;
+        if (isAbstract && (m.access & Opcodes.ACC_ABSTRACT) != 0) return false;
+        for (ClassNode c = mine; c != null; c = find(c.superName)) {
+            for (MethodNode x : c.methods) {
+                if (x.name.equals(m.name) && x.desc.equals(m.desc) && visible(x.access)) return (x.access & Opcodes.ACC_ABSTRACT) != 0;
+            }
+        }
+        return !hasDefault(mine, m);
+    }
+
+    /** An interface of the class or of those above it has a body for the method. */
+    static boolean hasDefault(ClassNode c, MethodNode m) {
+        if (c == null) return false;
+        for (String name : c.interfaces) {
+            final ClassNode i = find(name);
+            if (i != null && i.methods.stream().anyMatch(x -> x.name.equals(m.name) && x.desc.equals(m.desc) && (x.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_STATIC)) == 0)) return true;
+            if (hasDefault(i, m)) return true;
+        }
+        return hasDefault(find(c.superName), m);
     }
 
     static ClassNode generate(ClassNode full, Map<String, ClassNode> made) {
@@ -233,6 +251,7 @@ public final class ApiStubs {
             if (!visible(m.access) || m.name.equals("<clinit>")) continue;
             if (isEnum && (m.name.equals("<init>") || m.name.equals("values") || m.name.equals("valueOf"))) continue;
             final boolean isAbstract = (m.access & Opcodes.ACC_ABSTRACT) != 0;
+            if (!isInterface && isObjects(m)) continue;  // also where Android's class makes its subclasses write them
             final MethodNode stub = new MethodNode(m.access & ~(Opcodes.ACC_FINAL | Opcodes.ACC_NATIVE | Opcodes.ACC_SYNCHRONIZED), m.name, m.desc,
                     m.signature, m.exceptions.toArray(new String[0]));
             stub.annotationDefault = m.annotationDefault;
@@ -241,8 +260,6 @@ public final class ApiStubs {
                     if (!construct(stub, c.superName, c.name + ".<init>" + m.desc)) continue;
                 } else {
                     final ClassNode[] owner = {null};
-                    if (m.desc.equals("()Ljava/lang/String;") && m.name.equals("toString") || m.name.equals("hashCode") && m.desc.equals("()I")
-                            || m.name.equals("equals") && m.desc.equals("(Ljava/lang/Object;)Z")) continue;  // Object's do
                     // What a class of ours above it does is better than nothing.
                     final MethodNode above = (m.access & Opcodes.ACC_STATIC) != 0 ? null : resolve(find(c.superName), m.name, m.desc, true, owner);
                     if (above != null && (above.access & Opcodes.ACC_ABSTRACT) == 0 && !made.containsKey(owner[0].name)) continue;
@@ -256,6 +273,12 @@ public final class ApiStubs {
             if (construct(marked, c.superName, null)) c.methods.add(marked);
         }
         return c;
+    }
+
+    /** One that java.lang.Object answers well enough. */
+    static boolean isObjects(MethodNode m) {
+        return m.name.equals("toString") && m.desc.equals("()Ljava/lang/String;") || m.name.equals("hashCode") && m.desc.equals("()I")
+                || m.name.equals("equals") && m.desc.equals("(Ljava/lang/Object;)Z");
     }
 
     static void enumeration(ClassNode c, ClassNode full) {

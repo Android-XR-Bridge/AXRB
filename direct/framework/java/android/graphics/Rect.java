@@ -1,6 +1,9 @@
 package android.graphics;
 
-public final class Rect {
+import android.os.Parcel;
+import android.os.Parcelable;
+
+public final class Rect implements Parcelable {
     public int left;
     public int top;
     public int right;
@@ -123,8 +126,17 @@ public final class Rect {
         bottom -= dy;
     }
 
+    public void inset(Insets insets) {
+        inset(insets.left, insets.top, insets.right, insets.bottom);
+    }
+
     public boolean contains(int x, int y) {
         return left < right && top < bottom && x >= left && x < right && y >= top && y < bottom;
+    }
+
+    public boolean contains(int left, int top, int right, int bottom) {
+        return this.left < this.right && this.top < this.bottom && this.left <= left && this.top <= top
+                && this.right >= right && this.bottom >= bottom;
     }
 
     public boolean contains(Rect r) {
@@ -148,6 +160,18 @@ public final class Rect {
 
     public boolean intersects(int l, int t, int r, int b) {
         return left < r && l < right && top < b && t < bottom;
+    }
+
+    public static boolean intersects(Rect a, Rect b) {
+        return a.intersects(b.left, b.top, b.right, b.bottom);
+    }
+
+    /** Makes the rectangle just large enough for the point. */
+    public void union(int x, int y) {
+        if (x < left) left = x;
+        else if (x > right) right = x;
+        if (y < top) top = y;
+        else if (y > bottom) bottom = y;
     }
 
     public void union(int l, int t, int r, int b) {
@@ -185,5 +209,51 @@ public final class Rect {
 
     public String toShortString() {
         return "[" + left + "," + top + "][" + right + "," + bottom + "]";
+    }
+
+    /** "left top right bottom", for unflattenFromString. */
+    public String flattenToString() {
+        return left + " " + top + " " + right + " " + bottom;
+    }
+
+    /** Null when str is not what flattenToString makes. */
+    public static Rect unflattenFromString(String str) {
+        if (str == null || !str.matches("-?\\d+ -?\\d+ -?\\d+ -?\\d+")) return null;
+        final String[] n = str.split(" ");
+        return new Rect(Integer.parseInt(n[0]), Integer.parseInt(n[1]), Integer.parseInt(n[2]), Integer.parseInt(n[3]));
+    }
+
+    public static final Parcelable.Creator<Rect> CREATOR = new Parcelable.Creator<Rect>() {
+        @Override
+        public Rect createFromParcel(Parcel in) {
+            final Rect r = new Rect();
+            r.readFromParcel(in);
+            return r;
+        }
+
+        @Override
+        public Rect[] newArray(int size) {
+            return new Rect[size];
+        }
+    };
+
+    @Override
+    public int describeContents() {
+        return 0;
+    }
+
+    @Override
+    public void writeToParcel(Parcel out, int flags) {
+        out.writeInt(left);
+        out.writeInt(top);
+        out.writeInt(right);
+        out.writeInt(bottom);
+    }
+
+    public void readFromParcel(Parcel in) {
+        left = in.readInt();
+        top = in.readInt();
+        right = in.readInt();
+        bottom = in.readInt();
     }
 }

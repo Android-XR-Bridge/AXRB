@@ -47,7 +47,10 @@ pipeline retains BC7. ETC2/EAC conversion is available in both modes.
 
 For direct runtime testing, set `debug.axrb.astc_gpu` to `1` (GPU/BC3) or `0`
 (BC7) before starting the process. `debug.axrb.astc_to_bc7=0` disables compressed
-texture substitution entirely. `debug.axrb.async_export=0` and
+texture substitution entirely. In the HLE runtime and on a discrete GPU, the
+compute path takes any number of uploads up to 4224 at a time;
+`AXRB_DIRECT_ASTC_BLOCKS=0` leaves those past 128 to the CPU, as in the other
+runtimes and on integrated GPUs. `debug.axrb.async_export=0` and
 `debug.axrb.frame_sync=0` independently disable asynchronous delivery and pose pacing.
 `-AllHostCores` on the emulator script disables P-core selection.
 `debug.axrb.image_transport=adb` retains the previous adb-reverse image connection;

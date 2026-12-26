@@ -5,6 +5,7 @@
 // Linux (os_linux.cpp), where the port is tested. Files are in host_fs.h, the
 // pages of the guest's memory in pages.h, faults in faults.h.
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -156,8 +157,22 @@ void barrier_all_threads();
 // --- process ------------------------------------------------------------------
 
 uint32_t process_id();
+// Timed waits stay exact when nobody sees the process's windows. Windows 11 ignores
+// timeBeginPeriod from the time they are minimised, covered or closed: a wait of
+// 1 ms then takes up to 15.6. False where the system does not know the setting
+// (Windows 10, which does not do that either). Nothing to do on macOS, where
+// display_macos.mm keeps App Nap away, and on Linux.
+bool keep_timer_resolution_when_hidden();
+bool process_running(uint32_t id);  // or it cannot be told
 // Ends the process at once: no destructors, no atexit.
 [[noreturn]] void exit_process(int code);
+// What exit_process does first: set by a runtime that can have something left to
+// save. It runs on any thread in any state, a signal handler included, so it may
+// only look, sleep and log, for a limited time.
+inline std::atomic<void (*)()> g_before_exit{nullptr};
+inline void before_exit() {
+    if (void (*const save)() = g_before_exit.load()) save();
+}
 void random_bytes(void* out, size_t size);
 struct MemoryStatus {
     uint64_t total = 0, available = 0;
@@ -174,6 +189,8 @@ struct ZoneOffsets {
 ZoneOffsets zone_offsets();
 // The user's display languages in preference order ("de-DE,en-US").
 std::string locales();
+// The languages the user can read, in preference order: also those that the PC itself is not shown in.
+std::string user_languages();
 // The order of two UTF-16 texts for the user's language: negative, 0, positive.
 int compare_text(const char16_t* a, size_t a_length, const char16_t* b, size_t b_length);
 std::wstring environment(const wchar_t* name);  // empty when it is not set

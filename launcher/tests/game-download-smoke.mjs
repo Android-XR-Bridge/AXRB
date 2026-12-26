@@ -28,7 +28,10 @@ export async function gameDownloadSmoke(window, { state, persist, publicState },
   const game = { id: '777777', name: 'Download dialog fixture', source: 'meta' };
   state.put(game); await persist();
   try {
-    await check(`Boolean(document.querySelector('[data-nav="library"]'))`, 'Library did not load');
+    // A fresh page: the tests before this one leave a filter in the library.
+    wc.reload();
+    await new Promise(resolve => wc.once('did-finish-load', resolve));
+    await check(`Boolean(document.querySelector('#library-search'))`, 'Library did not load');
     wc.send('axrb:changed', { ...publicState(), signedIn: true, busy: false });
     await js(`document.querySelector('[data-nav="library"]').click()`);
     await check(`Boolean(document.querySelector('[data-game="777777"]'))`, 'Download fixture missing from library');

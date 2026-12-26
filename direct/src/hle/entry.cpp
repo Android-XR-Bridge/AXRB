@@ -1,15 +1,23 @@
+#include "../platform/sockets.h"  // before windows.h
+
 #include "entry.h"
 
 #include "native_libs.h"
+#include "render.h"
 #include "system_fonts.h"
 
+#include "../code_store.h"
+#include "../files.h"
+#include "../file_watch.h"
 #include "../jit_warm.h"
 #include "../log.h"
 #include "../platform/host_fs.h"
 #include "../sysroot.h"
 #include "../vfs.h"
 
+#include "arun/zip_reader.h"
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 
@@ -19,7 +27,9 @@ const char kOptionsUsage[] =
     "  --profile NAME      the device it sees (auto, desktop, phone, or a module's)\n"
     "  --module NAMES      optional parts of the runtime: auto (by what the APK contains), none, xr\n"
     "  --display KIND      auto, window, headless or none\n"
+    "  --textures KIND     ETC2 textures of OpenGL ES: exact, small (less memory, a little loss) or off (by ANGLE)\n"
     "  --size WxH, --density DPI, --audio auto|device|none, --time-limit SECONDS\n"
+    "  --code-cache on|off experimental, off by default: keeps translated code between starts\n"
     "  --input-script FILE input for the display, one command per line; screenshots go beside it\n"
     "  --hle-jit-warm (or AXRB_DIRECT_HLE_JIT_WARM=1) translates ahead of execution in the HLE\n"
     "  runtime, with a profile per version of the game's native libraries.\n";
@@ -58,14 +68,24 @@ Parsed parse_option(const std::wstring& a, const std::function<std::wstring()>& 
     else if (a == L"--profile") h.container.profile = narrow(next());
     else if (a == L"--module") h.container.module = narrow(next());
     else if (a == L"--display") return parse_display_kind(narrow(next()).c_str(), h.container.display) ? Parsed::Taken : Parsed::Invalid;
+    else if (a == L"--textures") return parse_etc2_textures(narrow(next()), h.container.textures) ? Parsed::Taken : Parsed::Invalid;
     else if (a == L"--size") return parse_size(narrow(next()), h.container.width, h.container.height) ? Parsed::Taken : Parsed::Invalid;
     else if (a == L"--density") return number(h.container.density);
     else if (a == L"--audio") h.container.audio = narrow(next());
+    else if (a == L"--code-cache") {
+        h.container.code_cache = narrow(next());
+        return h.container.code_cache == "on" || h.container.code_cache == "off" ? Parsed::Taken : Parsed::Invalid;
+    }
     else if (a == L"--input-script") o.input_script = next();
     else if (a == L"--time-limit") return number(h.time_limit);
     else if (a == L"--hle-jit-warm") o.jit_warm = true;
     else return Parsed::Unknown;
     return Parsed::Taken;
+}
+
+bool share_files_wanted() {
+    const char* setting = std::getenv("AXRB_DIRECT_SHARED_FILES");
+    return !setting || setting[0] != '0';
 }
 
 std::vector<std::string> default_environment() {
@@ -148,18 +168,40 @@ void warm_start_profile(const LaunchOptions& options, const std::wstring& data) 
     warm_start(data + L"\\jit-profiles\\" + widen(name) + L".hle.axrbjit", warm);
 }
 
+// Translated code kept between starts (code_store.h), if the app has that on: a
+// folder per app, outside of what is mounted for the app, with one file for its
+// version. Called while the library's path is still the host's.
+void code_store_start_for(const LaunchOptions& options, const std::wstring& data) {
+    std::string name;
+    if (!code_store_wanted(options.hle.container.code_cache == "on") || !profile_name(options.hle, name)) return;
+    const size_t fingerprint = name.rfind('-');
+    code_store_start(data + L"\\code-cache", name.substr(0, fingerprint), name.substr(fingerprint + 1));
+}
+
 }  // namespace
 
 int launch(LaunchOptions& options) {
+    arun::pkg::UseFastZipReading(true);
+    os::set_file_read_ahead(true);  // before the first file
+    os::keep_timer_resolution_when_hidden();
+    const char* pipe_blocks = std::getenv("AXRB_DIRECT_PIPE_BLOCKS");
+    use_pipe_blocks(!(pipe_blocks && pipe_blocks[0] == '0'));
     std::wstring data = options.data.empty() ? data_root() : options.data;
     os::make_directories(data + L"\\hle-root");
     os::make_directories(data + L"\\data\\local\\tmp");
+    os::make_directories(data + L"\\data\\cache");  // Environment.getDownloadCacheDirectory()
     os::make_directories(data + L"\\sdcard");
+    // AXRB_DIRECT_QUICK_PATHS=0 asks the host as the ART-based mode does.
+    const char* quick = std::getenv("AXRB_DIRECT_QUICK_PATHS");
+    vfs().set_quick(!(quick && quick[0] == '0'));
     vfs().add_mount("/", data + L"\\hle-root", true);
     vfs().add_mount("/data", data + L"\\data", false);
     vfs().add_mount("/storage/emulated/0", data + L"\\sdcard", false);
     vfs().add_symlink("/sdcard", "/storage/emulated/0");
     mount_system_fonts();
+    // AXRB_DIRECT_LINUX_LOOPBACK=0: local connects as in the ART-based mode.
+    const char* loopback = std::getenv("AXRB_DIRECT_LINUX_LOOPBACK");
+    if (!loopback || loopback[0] != '0') os::use_linux_loopback();
     for (const auto& [guest, host] : options.read_only_mounts) {
         bool directory = false;
         if (!os::path_exists(host, &directory)) {
@@ -169,6 +211,10 @@ int launch(LaunchOptions& options) {
         vfs().add_mount(guest, host, true, !directory);
     }
     proc_init();
+    // Pictures are loaded and saved beside the drawing. AXRB_DIRECT_PARALLEL_IMAGES=0: with the canvas's one lock.
+    const char* images = std::getenv("AXRB_DIRECT_PARALLEL_IMAGES");
+    arun::fw::Graphics::parallel_images = !(images && images[0] == '0');
+    arun::fw::Graphics::on_retry = [](const char* why) { LOGW("graphics", "%s; it is made again with the lock", why); };
     HleOptions& h = options.hle;
     // A host library file is mounted read-only with its directory.
     auto mount_host = [&](std::string& path, const char* at) {
@@ -194,6 +240,7 @@ int launch(LaunchOptions& options) {
         h.screenshot_dir = std::filesystem::absolute(os::fs_path(options.input_script)).parent_path().wstring();
     }
     h.data_root = data;
+    code_store_start_for(options, data);
     warm_start_profile(options, data);
     if (h.apk.empty()) {
         mount_host(h.library, "/data/local/tmp/axrb-host");
@@ -206,7 +253,12 @@ int launch(LaunchOptions& options) {
     h.env = default_environment();
     for (auto& e : options.env) h.env.push_back(e);
     h.props = options.props;
+    // inotify and android.os.FileObserver. 0: they never report anything.
+    const char* watches = std::getenv("AXRB_DIRECT_FILE_WATCHES");
+    if (!watches || std::strcmp(watches, "0") != 0) use_file_watches();
     const int code = hle_main(h);
+    code_store_report();
+    if (code == 0) code_store_ended();
     LOGI("main", "HLE runtime exited (%d)", code);
     log_flush();
     return code;

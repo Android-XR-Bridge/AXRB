@@ -2,10 +2,17 @@
 // android.media.AudioTrack: a buffer the app fills and a thread that plays it
 // through audio.h, with volume, playback rate and a position that counts the
 // app's frames.
+//
+// Opening a stream takes 10 to 60 ms, closing one half of that, and an app makes
+// a track for a click of a button on the thread that draws. So the thread that
+// plays the buffer also opens, starts and closes the stream; what the app does
+// in the meantime counts as soon as it is open.
 
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <future>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -19,9 +26,12 @@ public:
     static int sample_bytes(int encoding);
 
     // `fixed`: AudioTrack.MODE_STATIC, one buffer played from its start.
-    PcmTrack(int rate, int channels, int encoding, size_t buffer_bytes, bool fixed);
-    ~PcmTrack();
-    bool valid() const { return stream_ > 0; }
+    // Null: no stream of this rate and these channels. To know that, the first
+    // one of a kind opens before this returns, and so does each without
+    // `in_background`, which then also starts and closes on the caller's thread.
+    static std::shared_ptr<PcmTrack> make(int rate, int channels, int encoding, size_t buffer_bytes, bool fixed, bool in_background);
+    // Plays no more samples; needed once for each track.
+    void release();
 
     // Bytes taken. A blocking write returns early when the track is paused,
     // stopped, flushed or released.
@@ -39,20 +49,26 @@ public:
     size_t buffer_frames() const { return capacity_ / frame_bytes_; }
 
 private:
+    PcmTrack(int rate, int channels, int encoding, size_t buffer_bytes, bool fixed, bool in_background);
+    void open_later();
+    void close();
+    void start();  // lock_ held
     void pump();
     size_t take(std::vector<float>& out, size_t frames);  // lock_ held
 
     const int rate_, channels_, encoding_;
     const size_t frame_bytes_;
     const size_t capacity_;
-    const bool fixed_;
-    int64_t stream_ = 0;
+    const bool fixed_, in_background_;
     std::thread thread_;
 
     std::mutex lock_;  // everything below
     std::condition_variable changed_;
+    int64_t stream_ = 0;     // 0: not open yet
+    bool starting_ = false;  // the stream starts once its buffer has the first samples
     enum class State { kStopped, kPlaying, kPaused, kDraining } state_ = State::kStopped;
     bool quit_ = false;
+    std::shared_future<void> close_after_;
     uint32_t interruptions_ = 0;  // ends blocking writes
     std::vector<uint8_t> ring_;
     size_t read_ = 0, filled_ = 0;

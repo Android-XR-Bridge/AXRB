@@ -12,7 +12,12 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <mutex>
+
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 
 namespace axrb::hle::libc {
 using namespace linux_abi;
@@ -167,7 +172,11 @@ void* reallocf_(void* p, size_t n) {
     return r;
 }
 
-// struct mallinfo: ten size_t fields on 64-bit bionic.
+// struct mallinfo: ten size_t fields on 64-bit bionic. Android's allocator gives
+// the memory it holds in hblkhd and usmblks (Debug.getNativeHeapSize), what of
+// it is allocated in uordblks. The heap keeps no such count: they are the
+// process's memory, committed or resident, whichever is less (a translator
+// commits tables most of which are never touched).
 struct GuestMallinfo {
     uint64_t arena, ordblks, smblks, hblks, hblkhd, usmblks, fsmblks, uordblks, fordblks, keepcost;
 };
@@ -175,8 +184,17 @@ GuestMallinfo mallinfo_() {
     GuestMallinfo info{};
     size_t elapsed, user, sys, current_rss, peak_rss, current_commit, peak_commit, faults;
     mi_process_info(&elapsed, &user, &sys, &current_rss, &peak_rss, &current_commit, &peak_commit, &faults);
-    info.arena = current_commit;
-    info.uordblks = current_commit;
+    size_t used = std::min(current_commit, current_rss);
+#if defined(__APPLE__)  // elsewhere than on Windows `current_commit` is what mimalloc got from the system itself
+    used = current_rss;
+#elif defined(__linux__)  // and both numbers are that one
+    if (FILE* file = std::fopen("/proc/self/statm", "re")) {
+        size_t pages = 0;
+        if (std::fscanf(file, "%*u %zu", &pages) == 1) used = pages * static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+        std::fclose(file);
+    }
+#endif
+    info.arena = info.hblkhd = info.usmblks = info.uordblks = used;
     return info;
 }
 static_assert(sizeof(GuestMallinfo) == 80);
@@ -204,6 +222,13 @@ void* mmap_(u64 addr, u64 length, int prot, int flags, int fd, int64_t offset) {
 void* mremap_(u64 old_addr, u64 old_size, u64 new_size, int flags, VarArgs& rest) {
     const u64 new_addr = (flags & MREMAP_FIXED_) ? rest.next_int() : 0;
     return reinterpret_cast<void*>(sys(216, old_addr, old_size, new_size, static_cast<u64>(flags), new_addr));
+}
+int mincore_(u64 addr, u64 length, u64 present) {
+    if (addr % kPageSize) {
+        set_errno(EINVAL_);
+        return -1;
+    }
+    return static_cast<int>(sys(232, addr, length, present));
 }
 
 }  // namespace
@@ -237,7 +262,7 @@ void register_libc_memory(HostLibrary& lib) {
     syscall_export<229, int, u64, u64>(lib, "munlock");
     syscall_export<230, int, int>(lib, "mlockall");
     syscall_export<231, int>(lib, "munlockall");
-    syscall_export<232, int, u64, u64, u64>(lib, "mincore");
+    lib.fn<&mincore_>("mincore");
     syscall_export<233, int, u64, u64, int>(lib, "madvise");
     syscall_export<233, int, u64, u64, int>(lib, "posix_madvise");
     syscall_export<214, int, u64>(lib, "brk");

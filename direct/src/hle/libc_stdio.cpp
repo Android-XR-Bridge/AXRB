@@ -23,7 +23,8 @@ constexpr uint32_t kMagic = 0x41585246;  // "AXRF"
 struct Stream {
     std::recursive_mutex lock;
     int fd = -1;
-    bool readable = false, writable = false, append = false;
+    bool readable = false, writable = false;
+    bool append = false;  // writes go to the end of the file, wherever the position is
     bool eof = false, error = false;
     int buffering = 0;  // 0 full, 1 line, 2 none
     // Read buffer: [read_pos, read_end) of `buffer` is unread input.
@@ -63,6 +64,19 @@ GuestFile* new_file(Stream* stream, GuestFile* at = nullptr) {
     return f;
 }
 
+// read or write for a stream. Interrupted by a signal whose handler has
+// SA_RESTART it is made again behind the handler: the stream's function cannot
+// be, part of its work is done.
+int64_t stream_call(u64 nr, const Stream& s, u64 data, size_t n) {
+    const u64 fd = static_cast<u64>(static_cast<i64>(s.fd));
+    i64 r;
+    while ((r = sys_raw(nr, fd, data, n)) == -EINTR_ && !host_call_in_jit() && restarts_after_signal(self(), nr, fd, 0, 0))
+        deliver_signals_now(self());
+    if (r >= 0) return r;
+    set_errno(static_cast<int>(-r));
+    return -1;
+}
+
 int64_t raw_write(Stream& s, const uint8_t* data, size_t n) {
     size_t done = 0;
     while (done < n) {
@@ -71,7 +85,7 @@ int64_t raw_write(Stream& s, const uint8_t* data, size_t n) {
             if (!s.write_fn) return -1;
             r = static_cast<int32_t>(call_guest(self(), s.write_fn, {s.cookie, reinterpret_cast<u64>(data + done), n - done}));
         } else {
-            r = sys(64, static_cast<u64>(static_cast<i64>(s.fd)), reinterpret_cast<u64>(data + done), n - done);
+            r = stream_call(64, s, reinterpret_cast<u64>(data + done), n - done);
         }
         if (r <= 0) {
             s.error = true;
@@ -87,7 +101,7 @@ int64_t raw_read(Stream& s, uint8_t* data, size_t n) {
         if (!s.read_fn) return -1;
         return static_cast<int32_t>(call_guest(self(), s.read_fn, {s.cookie, reinterpret_cast<u64>(data), n}));
     }
-    return sys(63, static_cast<u64>(static_cast<i64>(s.fd)), reinterpret_cast<u64>(data), n);
+    return stream_call(63, s, reinterpret_cast<u64>(data), n);
 }
 
 bool flush_locked(Stream& s) {
@@ -211,11 +225,19 @@ uint64_t fdopen_(int fd, const char* mode) {
         set_errno(EINVAL_);
         return 0;
     }
+    const i64 has = sys(25, static_cast<u64>(static_cast<i64>(fd)), F_GETFL_);
+    if (has < 0) return 0;
+    if ((has & O_ACCMODE_) != O_RDWR_ && (has & O_ACCMODE_) != (flags & O_ACCMODE_)) {
+        set_errno(EINVAL_);
+        return 0;
+    }
+    // "a" makes the descriptor append. Its position stays, so "a+" reads from there.
+    if (a && !(has & O_APPEND_) && sys(25, static_cast<u64>(static_cast<i64>(fd)), F_SETFL_, static_cast<u64>(has | O_APPEND_)) < 0) return 0;
     auto* s = new Stream();
     s->fd = fd;
     s->readable = r;
     s->writable = w;
-    s->append = a;
+    s->append = a || (has & O_APPEND_);
     return reinterpret_cast<uint64_t>(new_file(s));
 }
 
@@ -228,6 +250,7 @@ uint64_t fopen_(const char* path, const char* mode) {
     }
     const i64 fd = sys(56, static_cast<u64>(static_cast<i64>(AT_FDCWD_)), reinterpret_cast<u64>(path), static_cast<u64>(flags | O_LARGEFILE_), 0666);
     if (fd < 0) return 0;
+    if (a) sys(62, static_cast<u64>(fd), 0, 2);  // "a+" reads from the end, too, and ftell says where that is
     return fdopen_(static_cast<int>(fd), mode);
 }
 
@@ -275,9 +298,12 @@ uint64_t freopen_(const char* path, const char* mode, uint64_t file) {
     }
     std::lock_guard<std::recursive_mutex> held(s->lock);
     flush_locked(*s);
-    if (!path) return file;  // mode change only
-    const i64 fd = sys(56, static_cast<u64>(static_cast<i64>(AT_FDCWD_)), reinterpret_cast<u64>(path), static_cast<u64>(flags | O_LARGEFILE_), 0666);
-    if (fd < 0) return 0;
+    // No path: the same file in another mode. What cannot be opened again (the console, a pipe) stays as it is.
+    const std::string same = "/proc/self/fd/" + std::to_string(s->fd);
+    if (!path) flags &= ~O_CREAT_;
+    const i64 fd = sys(56, static_cast<u64>(static_cast<i64>(AT_FDCWD_)), reinterpret_cast<u64>(path ? path : same.c_str()), static_cast<u64>(flags | O_LARGEFILE_), 0666);
+    if (fd < 0) return path ? 0 : file;
+    if (a) sys(62, static_cast<u64>(fd), 0, 2);
     if (s->fd >= 0) {
         sys(24, static_cast<u64>(fd), static_cast<u64>(static_cast<i64>(s->fd)), 0);
         sys(57, static_cast<u64>(fd));
@@ -409,6 +435,7 @@ int64_t ftello_(uint64_t file) {
         const int64_t at = static_cast<int64_t>(call_guest(self(), s->seek_fn, {s->cookie, 0, 1}));
         return at - static_cast<int64_t>(s->read_end - s->read_pos + s->unread.size());
     }
+    if (s->append) flush_locked(*s);
     const i64 at = sys(62, static_cast<u64>(static_cast<i64>(s->fd)), 0, 1);
     if (at < 0) return -1;
     return at + static_cast<int64_t>(s->pending.size()) - static_cast<int64_t>(s->read_end - s->read_pos + s->unread.size());
@@ -606,12 +633,53 @@ int vsscanf_(const char* input, const char* fmt, va_list_arg list) {
     GuestVaList args(list.address);
     return scan(input, fmt, args);
 }
-// Streams are scanned one line at a time, which covers the formats games use
-// (configuration lines, /proc files).
+// The characters of a locked stream, for scan(). The stream itself moves on
+// when the piece that was lent to scan() is settled.
+class LockedStream final : public ScanInput {
+public:
+    explicit LockedStream(Stream& s) : s_(s) {}
+    ~LockedStream() { settle(); }
+    void give_back(std::string_view text) override {
+        settle();
+        for (size_t i = text.size(); i; --i) s_.unread.push_back(static_cast<uint8_t>(text[i - 1]));
+        s_.eof = false;  // as ungetc
+    }
+    void fail() override { s_.error = true; }
+
+private:
+    bool more() override {
+        settle();
+        if (!s_.unread.empty()) {
+            last_ = s_.unread.back();
+            at_ = &last_, end_ = at_ + 1;
+            return true;
+        }
+        if (!s_.readable) s_.error = true;
+        if (!s_.readable || !fill_locked(s_)) return false;
+        at_ = s_.buffer.data() + s_.read_pos, end_ = s_.buffer.data() + s_.read_end;
+        return true;
+    }
+    void settle() {
+        if (end_ == &last_ + 1) {
+            if (at_ == end_) s_.unread.pop_back();
+        } else if (end_) {
+            s_.read_pos = static_cast<size_t>(at_ - s_.buffer.data());
+        }
+        at_ = end_ = nullptr;
+    }
+
+    Stream& s_;
+    uint8_t last_ = 0;  // the piece, where it is a character given back
+};
 int scan_stream(uint64_t file, const char* fmt, ArgSource& args) {
     Stream* s = stream_of(file);
     if (!s) return -1;
     std::lock_guard<std::recursive_mutex> held(s->lock);
+    if (!old_scanf()) {
+        LockedStream stream(*s);
+        return scan(stream, fmt, args);
+    }
+    // One line at a time: numbers in the lines after it are not found.
     std::string line;
     for (;;) {
         const int c = getc_locked(*s);

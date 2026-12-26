@@ -26,25 +26,54 @@ public class FragmentTransaction {
             public void run() {
                 if (mManager.mAdded.contains(fragment)) return;
                 fragment.mTag = tag;
-                fragment.mContainerId = containerViewId;
-                fragment.mFragmentManager = mManager;
-                mManager.mAdded.add(fragment);
-                fragment.performAttachAndCreate(mManager.mActivity);
+                fragment.mFragmentId = fragment.mContainerId = containerViewId;
+                mManager.addFragment(fragment);
             }
         });
         return this;
     }
 
-    public FragmentTransaction replace(int containerViewId, Fragment fragment, String tag) {
-        Fragment old = mManager.findFragmentById(containerViewId);
-        if (old != null) remove(old);
+    public FragmentTransaction replace(int containerViewId, Fragment fragment) {
+        return replace(containerViewId, fragment, null);
+    }
+
+    public FragmentTransaction replace(final int containerViewId, final Fragment fragment, String tag) {
+        mOps.add(new Runnable() {
+            public void run() {
+                // Those that are there when it is this transaction's turn, not when it was put together.
+                for (Fragment old : mManager.getFragments()) {
+                    if (old != fragment && old.mContainerId == containerViewId) removeNow(old);
+                }
+            }
+        });
         return add(containerViewId, fragment, tag);
+    }
+
+    private void removeNow(Fragment fragment) {
+        if (mManager.mAdded.remove(fragment)) fragment.performRemove();
     }
 
     public FragmentTransaction remove(final Fragment fragment) {
         mOps.add(new Runnable() {
             public void run() {
-                if (mManager.mAdded.remove(fragment)) fragment.performRemove();
+                removeNow(fragment);
+            }
+        });
+        return this;
+    }
+
+    public FragmentTransaction hide(final Fragment fragment) {
+        return setHidden(fragment, true);
+    }
+
+    public FragmentTransaction show(final Fragment fragment) {
+        return setHidden(fragment, false);
+    }
+
+    private FragmentTransaction setHidden(final Fragment fragment, final boolean hidden) {
+        mOps.add(new Runnable() {
+            public void run() {
+                fragment.setHidden(hidden);
             }
         });
         return this;

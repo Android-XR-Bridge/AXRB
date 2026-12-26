@@ -99,10 +99,10 @@ void gles_upload(uint32_t* texture, uint32_t width, uint32_t height, const uint8
     const int w = static_cast<int>(width), h = static_cast<int>(height);
     int bound = 0;
     glGetIntegerv(0x8069, &bound);
-    if (*texture) {
+    if (*texture && rgba) {
         glBindTexture(kTexture2d, *texture);
         glTexSubImage2D(kTexture2d, 0, 0, 0, w, h, kRgba, kBytes, rgba);
-    } else {
+    } else if (!*texture) {
         glGenTextures(1, texture);
         glBindTexture(kTexture2d, *texture);
         glTexParameteri(kTexture2d, 0x2801, 0x2601);  // linear, no mipmaps
@@ -112,6 +112,86 @@ void gles_upload(uint32_t* texture, uint32_t width, uint32_t height, const uint8
         glTexImage2D(kTexture2d, 0, kRgba, w, h, 0, kRgba, kBytes, rgba);
     }
     glBindTexture(kTexture2d, static_cast<uint32_t>(bound));
+}
+
+namespace {
+
+// Reads from a texture as a framebuffer until the end of the scope.
+class ReadFrom {
+public:
+    explicit ReadFrom(uint32_t texture) : target_(version_3() ? 0x8CA8 : 0x8D40) {  // GL_READ_FRAMEBUFFER, GL_FRAMEBUFFER
+        GL(glGetIntegerv, void, uint32_t, int*);
+        GL(glGenFramebuffers, void, int, uint32_t*);
+        GL(glBindFramebuffer, void, uint32_t, uint32_t);
+        GL(glFramebufferTexture2D, void, uint32_t, uint32_t, uint32_t, uint32_t, int);
+        GL(glCheckFramebufferStatus, uint32_t, uint32_t);
+        glGetIntegerv(target_ == 0x8CA8 ? 0x8CAA : 0x8CA6, &bound_);
+        glGenFramebuffers(1, &made_);
+        glBindFramebuffer(target_, made_);
+        glFramebufferTexture2D(target_, 0x8CE0 /* GL_COLOR_ATTACHMENT0 */, kTexture2d, texture, 0);
+        works = glCheckFramebufferStatus(target_) == 0x8CD5;
+    }
+    ~ReadFrom() {
+        GL(glBindFramebuffer, void, uint32_t, uint32_t);
+        GL(glDeleteFramebuffers, void, int, const uint32_t*);
+        glBindFramebuffer(target_, static_cast<uint32_t>(bound_));
+        glDeleteFramebuffers(1, &made_);
+    }
+    ReadFrom(const ReadFrom&) = delete;
+    ReadFrom& operator=(const ReadFrom&) = delete;
+
+    bool works;
+
+private:
+    const uint32_t target_;
+    int bound_ = 0;
+    uint32_t made_ = 0;
+};
+
+}  // namespace
+
+bool gles_can_copy() {
+    GL(glGetString, const char*, uint32_t);
+    const char* version = glGetString(0x1F02);
+    return version && std::strncmp(version, "OpenGL ES-CM", 12) != 0;
+}
+
+bool gles_copy_image(uint64_t image, uint32_t* layout, uint32_t texture, uint32_t width, uint32_t height) {
+    GL(glGetIntegerv, void, uint32_t, int*);
+    GL(glGenTextures, void, int, uint32_t*);
+    GL(glBindTexture, void, uint32_t, uint32_t);
+    GL(glDeleteTextures, void, int, const uint32_t*);
+    GL(glEGLImageTargetTexture2DOES, void, uint32_t, uint64_t);
+    GL(glAcquireTexturesANGLE, void, uint32_t, const uint32_t*, const uint32_t*);
+    GL(glReleaseTexturesANGLE, void, uint32_t, const uint32_t*, uint32_t*);
+    GL(glCopyTexSubImage2D, void, uint32_t, int, int, int, int, int, int, int);
+    int bound = 0;
+    uint32_t from = 0;
+    glGetIntegerv(0x8069, &bound);
+    glGenTextures(1, &from);
+    glBindTexture(kTexture2d, from);
+    glEGLImageTargetTexture2DOES(kTexture2d, image);
+    glAcquireTexturesANGLE(1, &from, layout);
+    bool done;
+    {
+        const ReadFrom source(from);
+        done = source.works;
+        glBindTexture(kTexture2d, texture);
+        if (done) glCopyTexSubImage2D(kTexture2d, 0, 0, 0, 0, 0, static_cast<int>(width), static_cast<int>(height));
+    }
+    glReleaseTexturesANGLE(1, &from, layout);
+    glBindTexture(kTexture2d, static_cast<uint32_t>(bound));
+    glDeleteTextures(1, &from);
+    return done;
+}
+
+bool gles_read_texture(uint32_t texture, uint32_t width, uint32_t height, uint8_t* rgba) {
+    GL(glReadPixels, void, int, int, int, int, uint32_t, uint32_t, void*);
+    const ReadFrom source(texture);
+    if (!source.works) return false;
+    const PixelState state(PixelState::kPack);
+    glReadPixels(0, 0, static_cast<int>(width), static_cast<int>(height), kRgba, kBytes, rgba);
+    return true;
 }
 
 uint64_t gles_buffer_image(uint64_t display, uint64_t address) {

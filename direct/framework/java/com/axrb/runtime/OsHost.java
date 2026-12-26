@@ -11,6 +11,12 @@ public final class OsHost {
      */
     public static native long call(int number, Object... arguments);
 
+    /**
+     * Ends the reads and writes (63 and 64) that wait in the descriptor on other threads: with -EINTR, or with
+     * -ECANCELED if it is about to be closed.
+     */
+    public static native void wake(int fd, boolean closed);
+
     public static native String getenv(String name);
 
     /** Removes the variable without a value. 0 or -errno. */

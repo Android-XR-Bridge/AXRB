@@ -572,6 +572,12 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     }
 
     @Override
+    public void dispatchConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.dispatchConfigurationChanged(newConfig);
+        for (int i = 0; i < mChildren.size(); i++) mChildren.get(i).dispatchConfigurationChanged(newConfig);
+    }
+
+    @Override
     public void dispatchWindowVisibilityChanged(int visibility) {
         super.dispatchWindowVisibilityChanged(visibility);
         for (int i = 0; i < mChildren.size(); i++) mChildren.get(i).dispatchWindowVisibilityChanged(visibility);
@@ -784,9 +790,11 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         if (mParent == null || (mParent instanceof ViewGroup && ((ViewGroup) mParent).getClipChildren())) {
             rectIsVisible = rect.intersect(0, 0, width, height);
         }
-        if (rectIsVisible && mClipToPadding) {
+        if (rectIsVisible && clipsToPadding()) {
             rectIsVisible = rect.intersect(mPaddingLeft, mPaddingTop, width - mPaddingRight, height - mPaddingBottom);
         }
+        final Rect clip = getClipBounds();
+        if (rectIsVisible && clip != null) rectIsVisible = rect.intersect(clip.left, clip.top, clip.right, clip.bottom);
         r.set((int) Math.floor(rect.left), (int) Math.floor(rect.top), (int) Math.ceil(rect.right),
                 (int) Math.ceil(rect.bottom));
         if (rectIsVisible && mParent != null) rectIsVisible = mParent.getChildVisibleRect(this, r, offset);
@@ -1514,6 +1522,11 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         return mClipToPadding;
     }
 
+    /** AOSP's CLIP_TO_PADDING_MASK: a group without padding never cuts what sticks out, only clipChildren of its parent does. */
+    private boolean clipsToPadding() {
+        return mClipToPadding && (mPaddingLeft | mPaddingTop | mPaddingRight | mPaddingBottom) != 0;
+    }
+
     public int getPersistentDrawingCache() {
         return mPersistentDrawingCache;
     }
@@ -1539,8 +1552,9 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     @Override
     protected void dispatchDraw(Canvas canvas) {
         final int count = mChildren.size();
+        final boolean clipToPadding = clipsToPadding();
         int clipSaveCount = 0;
-        if (mClipToPadding) {
+        if (clipToPadding) {
             clipSaveCount = canvas.save();
             canvas.clipRect(mScrollX + mPaddingLeft, mScrollY + mPaddingTop,
                     mScrollX + mRight - mLeft - mPaddingRight, mScrollY + mBottom - mTop - mPaddingBottom);
@@ -1551,7 +1565,7 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
             final View child = ordered.get(i);
             if (child.getVisibility() == VISIBLE || child.getAnimation() != null) drawChild(canvas, child, drawingTime);
         }
-        if (mClipToPadding) canvas.restoreToCount(clipSaveCount);
+        if (clipToPadding) canvas.restoreToCount(clipSaveCount);
     }
 
     /**
@@ -1585,17 +1599,9 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         if (mClipChildren) canvas.clipRect(0, 0, width, height);
         Rect clipBounds = new Rect();
         if (child.getClipBounds(clipBounds)) canvas.clipRect(clipBounds);
+        child.clipToOutline(canvas);
         canvas.translate(-child.mScrollX, -child.mScrollY);
-        if (alpha < 1f) {
-            canvas.saveLayerAlpha(child.mScrollX, child.mScrollY, child.mScrollX + width, child.mScrollY + height,
-                    (int) (alpha * 255));
-        }
-        child.computeScroll();
-        if (child.skipsDraw()) {
-            child.dispatchDraw(canvas);
-        } else {
-            child.draw(canvas);
-        }
+        child.draw(canvas, alpha, false);
         canvas.restoreToCount(save);
         return more;
     }

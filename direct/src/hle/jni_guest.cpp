@@ -18,6 +18,7 @@
 #include "../platform/os.h"
 
 #include <jni.h>
+#include <jvmti.h>
 
 #include <mutex>
 #include <set>
@@ -270,9 +271,8 @@ jfieldID jni_GetStaticFieldID(JNIEnv*, jclass cls, const char* name, const char*
     return id;
 }
 void jni_FatalError(CallArg call, JNIEnv*, const char* message) {
-    LOGE("jni", "FatalError: %s (from %s)", message ? message : "", describe_guest_address(call->lr()).c_str());
-    dump_thread_state(call->thread(), "JNI FatalError");
-    libc::process_exit(134);
+    LOGE("jni", "JNI FatalError called: %s (from %s)", message ? message : "", describe_guest_address(call->lr()).c_str());
+    libc::abort_app(call->thread(), "JNI FatalError");
 }
 
 jobject jni_NewObjectA(JNIEnv*, jclass cls, jmethodID id, const jvalue* args) { return env()->NewObjectA(cls, id, args); }
@@ -429,6 +429,25 @@ jint vm_GetEnv(uint64_t, uint64_t* out, jint version) {
     return r;
 }
 
+// HotSpot's notice that the calling thread ends: a Java thread returned from
+// run() (its uncaught exception is handled, Thread.join still waits) or a
+// native thread detaches. No lock is held here. A thread that calls System.exit
+// is reported too, but it has not returned: it stays, as on Android.
+void JNICALL thread_ended(jvmtiEnv* tools, JNIEnv*, jthread thread) {
+    jint frames = 0;
+    if (tools->GetFrameCount(thread, &frames) == JVMTI_ERROR_NONE && frames > 0) return;
+    libc::release_adopted_thread();
+}
+void watch_thread_ends(JavaVM* vm) {
+    jvmtiEnv* tools = nullptr;
+    jvmtiEventCallbacks callbacks{};
+    callbacks.ThreadEnd = &thread_ended;
+    if (vm->GetEnv(reinterpret_cast<void**>(&tools), JVMTI_VERSION_1_2) != JNI_OK ||
+        tools->SetEventCallbacks(&callbacks, sizeof callbacks) != JVMTI_ERROR_NONE ||
+        tools->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_THREAD_END, nullptr) != JVMTI_ERROR_NONE)
+        LOGW("jni", "the JVM does not tell when threads end: those that called native code are never released");
+}
+
 // --- natives called by Java -------------------------------------------------------
 
 struct NativeStub {
@@ -509,8 +528,9 @@ extern "C" uint64_t axrb_native_dispatch(axrb::hle::jni::NativeStub* stub, const
 #endif
     using namespace axrb;
     using namespace axrb::hle;
-    GuestThread* thread = current_thread();
-    if (!thread) thread = libc::adopt_current_thread();
+    auto* env = reinterpret_cast<JNIEnv*>(from.take('L'));  // HotSpot's own
+    GuestThread* thread = jni::java_guest_thread(env);
+    if (!thread) return 0;
     GuestArgs args;
     auto push_int = [&](uint64_t v) {
         if (args.ints.size() < 8) args.ints.push_back(v);
@@ -522,7 +542,6 @@ extern "C" uint64_t axrb_native_dispatch(axrb::hle::jni::NativeStub* stub, const
     };
     TRACE("jni", "native method -> %s", describe_guest_address(stub->guest_function).c_str());
     push_int(jni::guest_env(*thread));
-    from.take('L');            // HotSpot's own JNIEnv
     push_int(from.take('L'));  // jobject or jclass
     const std::string& params = stub->signature.params;
     for (const char kind : params) {
@@ -595,6 +614,15 @@ void* native_stub(uint64_t guest_function, const char* signature, bool) {
     return at;
 }
 
+GuestThread* java_guest_thread(JNIEnv* env) {
+    GuestThread* thread = current_thread();
+    if (!thread) thread = libc::adopt_current_thread(true);
+    if (!thread)
+        if (jclass error = env->FindClass("java/lang/OutOfMemoryError"))
+            env->ThrowNew(error, "pthread_create (1040KB stack) failed: Try again");
+    return thread;
+}
+
 uint64_t guest_env(GuestThread& thread) {
     if (!thread.jni_env) {
         auto* object = static_cast<uint64_t*>(libc::gcalloc(1, 16));
@@ -628,6 +656,7 @@ void register_libnativehelper() { host_library("libnativehelper.so").fn<&get_cre
 
 void install(JavaVM* vm) {
     g_vm = vm;
+    watch_thread_ends(vm);
     const std::vector<JniSlot> slots = jni_slots();
     g_guest_table = guest_static(slots.size() * 8, 16);
     auto* table = reinterpret_cast<uint64_t*>(g_guest_table);

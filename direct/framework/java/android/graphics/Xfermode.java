@@ -1,5 +1,5 @@
 package android.graphics;
 
 public class Xfermode {
-    PorterDuff.Mode mode = PorterDuff.Mode.SRC_OVER;
+    int mode = PorterDuff.Mode.SRC_OVER.ordinal();
 }

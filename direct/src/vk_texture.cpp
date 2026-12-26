@@ -6,12 +6,15 @@
 
 #include "log.h"
 #include "vk_cache.h"
+#include "vk_host.h"
 #include "props.h"
 
 #include "texture/astc_substitution.h"
+#include "texture/hle_textures.h"
 
 #include <atomic>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <algorithm>
@@ -571,7 +574,7 @@ uint64_t QueueSubmit(const uint64_t* a) {
         const VkCommandBuffer* buffers = submits[i].pCommandBuffers;
         for (uint32_t j = 0; j < submits[i].commandBufferCount; ++j) {
             extra.clear();
-            images().gpu_commands(buffers[j], extra);
+            images().gpu_commands(buffers[j], extra, queue);
             if (!list) {
                 if (extra.empty()) continue;
                 if (lists.empty()) lists.resize(count);
@@ -623,7 +626,7 @@ uint64_t queue_submit2(const uint64_t* a, const char* name) {
         for (uint32_t j = 0; j < submits[i].commandBufferInfoCount; ++j) {
             const auto& original = infos[j];
             extra.clear();
-            images().gpu_commands(original.commandBuffer, extra);
+            images().gpu_commands(original.commandBuffer, extra, queue);
             if (!list) {
                 if (extra.empty()) continue;
                 if (lists.empty()) lists.resize(count);
@@ -656,6 +659,13 @@ uint64_t QueueSubmit2KHR(const uint64_t* a) { return queue_submit2(a, "vkQueueSu
 void init(Lookup lookup) { g_lookup = lookup; }
 
 bool enabled() { return texture::astc_to_bc7_enabled(); }
+
+void compile_astc_shader_on_a_thread() {
+    texture::GpuAstc::on_a_thread = [](bool compiled, double milliseconds) {
+        if (compiled) LOGI("vulkan", "ASTC shader ready after %.0f ms in the background", milliseconds);
+        else LOGW("vulkan", "the ASTC shader could not be made; the CPU transcodes these textures");
+    };
+}
 
 std::vector<std::pair<const char*, Override>> overrides() {
     if (!enabled()) return {};
@@ -745,6 +755,8 @@ void finish_device(VkInstance instance, VkPhysicalDevice physical, const VkDevic
     calls.device = device;
     calls.gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(gipa("vkGetDeviceProcAddr"));
     calls.loader = set_loader_data;
+    calls.astc = !state.etc2_only;
+    calls.etc2Pixels = state.etc2_pixels;
     if (property_get("debug.axrb.astc_gpu") != "0") {
         auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
             gipa("vkGetPhysicalDeviceQueueFamilyProperties"));
@@ -757,6 +769,12 @@ void finish_device(VkInstance instance, VkPhysicalDevice physical, const VkDevic
         VkPhysicalDeviceProperties props{};
         reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(gipa("vkGetPhysicalDeviceProperties"))(physical, &props);
         calls.maxStorageRange = props.limits.maxStorageBufferRange;
+        // With an integrated GPU the last of many textures is ready sooner if
+        // the CPU does its share.
+        if (texture::hle_textures() && props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+            const char* setting = std::getenv("AXRB_DIRECT_ASTC_BLOCKS");
+            calls.astcBlocks = !setting || std::strcmp(setting, "0");
+        }
     }
     reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(gipa("vkGetPhysicalDeviceMemoryProperties"))(physical,
                                                                                                           &calls.memory);
@@ -800,4 +818,25 @@ void finish_device(VkInstance instance, VkPhysicalDevice physical, const VkDevic
     images().add_device(calls);
 }
 
+bool add_etc2_device(VkInstance instance, VkPhysicalDevice physical, VkDevice device, uint32_t family, bool pixels) {
+    if (!enabled()) return false;
+    DeviceFeatures state;
+    state.active = state.etc2_only = true;
+    state.etc2_pixels = pixels;
+    finish_device(instance, physical, {}, state, VK_SUCCESS, device);
+    VkQueue queue = VK_NULL_HANDLE;
+    host<PFN_vkGetDeviceQueue>("vkGetDeviceQueue")(device, family, 0, &queue);
+    return images().etc2_at_once(device, queue, family);
+}
+VkFormat pixel_format(VkFormat format) {
+    int bw = 0, bh = 0;
+    bool srgb = false;
+    texture::Codec codec = texture::Codec::None;
+    VkFormat target;
+    return texture::compressed_format(format, bw, bh, srgb, codec, target) && codec != texture::Codec::Astc ? texture::pixel_format(codec, srgb) : format;
+}
+bool substituted(VkImage image) { return images().substituted(image); }
+
 }  // namespace axrb::vktex
+
+void axrb::configure_hle_textures() { texture::configure_hle_textures(); }

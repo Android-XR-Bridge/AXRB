@@ -7,6 +7,7 @@
 #include "display.h"
 #include "hle.h"
 #include "libc.h"
+#include "libgles.h"
 #include "loader.h"
 #include "native_libs.h"
 #include "jni_bridge.h"
@@ -15,12 +16,15 @@
 #include "../audio.h"
 #include "../cpu.h"
 #include "../files.h"
+#include "../linux_sockets.h"
 #include "../log.h"
 #include "../memory.h"
 #include "../platform/host_fs.h"
 #include "../platform/os.h"
 #include "../vfs.h"
+#include "../vk_host.h"
 
+#include <cstring>
 #include <thread>
 
 namespace axrb::hle {
@@ -39,11 +43,21 @@ struct Start {
     int result = 0;
 };
 
-// argv/envp as guest arrays (constructors and getauxval see them).
-uint64_t guest_strings(const std::vector<std::string>& items) {
-    auto** array = static_cast<char**>(libc::gcalloc(items.size() + 1, sizeof(char*)));
-    for (size_t i = 0; i < items.size(); ++i) array[i] = libc::gstrdup(items[i].c_str());
-    return reinterpret_cast<uint64_t>(array);
+// argv for guest code (constructors, the entry point), with what the kernel
+// puts behind it on a program's first stack: envp and the auxiliary vector.
+// Go's runtime finds the last by walking over the others (sysargs in its
+// os_linux.go), or else in /proc/self/auxv.
+uint64_t startup_vectors(const std::vector<std::string>& args) {
+    std::vector<uint64_t> v;
+    for (const std::string& arg : args) v.push_back(reinterpret_cast<uint64_t>(libc::gstrdup(arg.c_str())));
+    v.push_back(0);
+    for (auto* env = reinterpret_cast<const uint64_t*>(libc::environ_address()); env && *env; ++env) v.push_back(*env);
+    v.push_back(0);
+    process().auxv = libc::auxiliary_vector();
+    v.insert(v.end(), process().auxv.begin(), process().auxv.end());
+    void* at = libc::gcalloc(v.size(), sizeof(uint64_t));
+    std::memcpy(at, v.data(), v.size() * sizeof(uint64_t));
+    return reinterpret_cast<uint64_t>(at);
 }
 
 void main_thread(void* param) {
@@ -61,23 +75,25 @@ void main_thread(void* param) {
     load_context(thread, context);
 
     libc::env_init(o.env);
-    const uint64_t argv = guest_strings(o.args);
+    const uint64_t argv = startup_vectors(o.args);
     loader_set_startup(o.args.size(), argv, libc::environ_address(),
                        libc::getauxval_hwcap(), libc::getauxval_hwcap2());
     for (const std::string& dir : o.library_paths) loader_add_search_path(dir);
 
     try {
-        // The global group, as app_process has it: the libc companion first
-        // (its functions override the host's), then the system libraries.
+        // Opened with RTLD_GLOBAL, as what app_process needs: the libc companion
+        // first (its functions override the host's), then the system libraries.
+        Library* companion = nullptr;
         if (!o.companion.empty()) {
             std::string error;
-            if (!load_library(thread, o.companion, kRtldNow | kRtldGlobal, error))
-                LOGW("hle", "libc companion not loaded: %s", error.c_str());
+            companion = load_library(thread, o.companion, kRtldNow | kRtldGlobal, error);
+            if (!companion) LOGW("hle", "libc companion not loaded: %s", error.c_str());
         }
-        for (const char* name : {"libc.so", "libm.so", "libdl.so", "liblog.so", "libnativehelper.so"}) {
+        for (const char* name : {"libc.so", "libm.so", "libdl.so", "liblog.so", "libnativehelper.so", "libsigchain.so"}) {
             std::string error;
             load_library(thread, name, kRtldNow | kRtldGlobal, error);
         }
+        if (companion) set_companion(companion);
         // Beside the companion: guest versions of what those libraries lack.
         if (!o.companion.empty()) {
             std::string error;
@@ -94,6 +110,7 @@ void main_thread(void* param) {
             jvm.options = framework_options(start->plan->profile);
             for (const Module* module : start->plan->modules)
                 jvm.options.insert(jvm.options.end(), module->jvm_options.begin(), module->jvm_options.end());
+            jvm.temporary_directory = "/data/data/" + o.package + "/cache";
             if (!start_jvm(jvm)) {
                 start->result = 126;
                 return;
@@ -167,6 +184,9 @@ void start_dump_thread() {
 
 int hle_main(const HleOptions& input) {
     HleOptions o = input;
+    // AXRB_DIRECT_LINUX_SHUTDOWN=0: the ART-based mode's shutdown(2), which wakes nobody.
+    const char* linux_shutdown_setting = std::getenv("AXRB_DIRECT_LINUX_SHUTDOWN");
+    if (!linux_shutdown_setting || linux_shutdown_setting[0] != '0') use_linux_shutdown();
     // The HLE runtime's CPU defaults (strict exclusive stores, guest call
     // stack). Nothing here tags pointers (the heap is the runtime's own), so
     // translated code need not clear address tags. AXRB_DIRECT_TBI=1 keeps the
@@ -174,7 +194,15 @@ int hle_main(const HleOptions& input) {
     {
         const char* tbi = std::getenv("AXRB_DIRECT_TBI");
         configure_hle_cpu(tbi && tbi[0] == '1');
+        // AXRB_DIRECT_JOIN_MAPPINGS=0: mappings stay split, as in the ART-based mode.
+        const char* join = std::getenv("AXRB_DIRECT_JOIN_MAPPINGS");
+        address_space().set_join_mappings(!(join && join[0] == '0'));
+        address_space().set_linux_ranges(true);
     }
+    configure_hle_textures();
+    // AXRB_DIRECT_LINUX_EPOLL=0: the ART-based mode's epoll, without EPOLLET.
+    const char* linux_epoll_setting = std::getenv("AXRB_DIRECT_LINUX_EPOLL");
+    if (!linux_epoll_setting || linux_epoll_setting[0] != '0') use_linux_epoll();
     AppTraits traits;
     ContainerPlan plan;
     if (!o.apk.empty()) {
@@ -215,6 +243,8 @@ int hle_main(const HleOptions& input) {
         display.density = plan.profile.density;
         display.refresh_rate = plan.profile.refresh_rate;
         display.sized = plan.sized;
+        // Headset apps draw for the headset, whatever becomes of a window here.
+        display.slow_when_minimized = plan.modules.empty() && os::environment(L"AXRB_DIRECT_SLOW_WHEN_MINIMIZED") != L"0";
         display.script = o.input_script;
         display.screenshot_dir = o.screenshot_dir;
         display_init(display);
@@ -229,6 +259,7 @@ int hle_main(const HleOptions& input) {
             return 2;
         }
     }
+    process().measured_memory = true;
     if (!o.apk.empty()) {
         // The app's file system: /data/app/<pkg>/{base.apk,lib/arm64},
         // /data/data/<pkg>, and the OBB folder on shared storage.
@@ -264,7 +295,7 @@ int hle_main(const HleOptions& input) {
                 LOGI("hle", "expansion file %s as %s.%lld%s", name.c_str(), kind.c_str(), static_cast<long long>(version), suffix.c_str());
             });
         }
-        os::make_directories(o.data_root + L"\\data\\data\\" + widen(o.package));
+        os::make_directories(o.data_root + L"\\data\\data\\" + widen(o.package) + L"\\cache");
         o.library_paths.insert(o.library_paths.begin(), app_dir + "/lib/arm64");
         AppEnvironment app;
         app.package = o.package;
@@ -287,24 +318,38 @@ int hle_main(const HleOptions& input) {
 
 int run(const HleOptions& o, const ContainerPlan& plan) {
     Process& proc = process();
+    proc.cap_resident = true;
     proc.pid = 4242;
     proc.next_tid = proc.pid + 1;
     proc.cwd = "/";
+    const char* sockets = std::getenv("AXRB_DIRECT_LINUX_SOCKETS");
+    linux_sockets = !sockets || sockets[0] != '0';
 
-    fds().install_at(0, std::make_shared<ConsoleFile>(0), false);
-    fds().install_at(1, std::make_shared<ConsoleFile>(1), false);
-    fds().install_at(2, std::make_shared<ConsoleFile>(2), false);
+    for (int fd = 0; fd < 3; ++fd) {
+        auto console = std::make_shared<ConsoleFile>(fd);
+        console->status_flags = O_RDWR_;  // as an app's /dev/null there on Android
+        fds().install_at(fd, std::move(console), false);
+    }
 
+    angle_etc2_textures(plan.textures);
     audio_init(plan.audio ? AudioOutput::kDevice : AudioOutput::kSilent);
     register_host_libraries(plan.modules);
+    // AXRB_DIRECT_LINUX_SENDFILE=0: the ART-based mode's sendfile.
+    const char* sendfile_setting = std::getenv("AXRB_DIRECT_LINUX_SENDFILE");
+    if (!sendfile_setting || sendfile_setting[0] != '0') use_linux_sendfile();
     start_dump_thread();
     set_address_describer([](uint64_t address) { return describe_guest_address(address); });
     for (const auto& [name, value] : system_properties(plan.profile)) libc::set_property(name, value);
     for (const auto& [name, value] : o.props) libc::set_property(name, value);
 
+    // AXRB_DIRECT_LINUX_APPEND=0: the ART-based mode's O_APPEND, for system calls.
+    const char* append_setting = std::getenv("AXRB_DIRECT_LINUX_APPEND");
+    if (!append_setting || append_setting[0] != '0') use_linux_append();
+
     auto* thread = new GuestThread();
     thread->tid = proc.pid;
     thread->name = o.thread_name;
+    thread->sigmask = libc::first_sigmask();
     register_main_thread(thread);
     if (o.time_limit > 0)
         std::thread([seconds = o.time_limit] {

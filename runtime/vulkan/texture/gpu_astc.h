@@ -2,8 +2,12 @@
 // Refract's ASTC -> BC3 compute kernel, with AXRB-owned staging and lifetimes.
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
+#include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
+#include <system_error>
+#include <thread>
 #include <vector>
 #include <type_traits>
 #include "astc_bc3_spirv.h"
@@ -13,32 +17,66 @@ public:
     struct Push {
         uint32_t sourceOffset, destinationOffset, rowBlocks, sliceBlocks, blocksX, blocksY, outBlocksX, outBlocksY, width, height, format;
     };
+    // kMaxSets more jobs of one queue family; see blockFor.
+    struct Block {
+        VkDescriptorPool sets = VK_NULL_HANDLE;
+        VkCommandPool commands = VK_NULL_HANDLE;
+        uint32_t family = 0, used = 0;
+    };
     struct Job {
         GpuAstc* owner;
+        Block* block = nullptr; // has the set and the command buffer, if not descriptorPool_ and pool
         VkCommandPool pool = VK_NULL_HANDLE;
         VkCommandBuffer command = VK_NULL_HANDLE;
         VkDescriptorSet set = VK_NULL_HANDLE;
         ~Job() { owner->release(*this); }
     };
     GpuAstc(VkDevice device, PFN_vkGetDeviceProcAddr gdpa, PFN_vkSetDeviceLoaderData loader)
-        : device_(device), loader_(loader) { ready_ = loader && createGpu(gdpa); }
+        : device_(device), loader_(loader) { ready_ = loader && (compileOnThread(gdpa) || compile(gdpa)); }
     ~GpuAstc() {
+        if (compiler_.joinable()) { compiler_.join(); ready_ = compiled_; }
         if (!ready_) return;
         destroyDescriptorPool_(device_, descriptorPool_, nullptr);
         destroyPipeline_(device_, pipeline_, nullptr);
         destroyPipelineLayout_(device_, pipelineLayout_, nullptr);
         destroySetLayout_(device_, setLayout_, nullptr);
     }
+    // The driver takes about a second to compile the shader when it does not have
+    // it: at the first start and after every driver update. With a function here,
+    // set before the first device, that happens on a thread instead of in the
+    // constructor, where it holds up vkCreateDevice. The function hears how it
+    // went, on that thread. Only the HLE runtime sets it.
+    using Report = void (*)(bool compiled, double milliseconds);
+    static inline std::atomic<Report> on_a_thread{nullptr};
+    // The same for the device's whole life. While the shader is being compiled, or if that fails on the
+    // thread, record() has nothing to give and the CPU makes the same BC3.
     bool ready() const { return ready_; }
+    // For more than kMaxSets jobs at a time; without this the CPU has to
+    // transcode what is past them. Called before the first record(). The function
+    // hears once that there is a block, and once that there cannot be one.
+    using Note = void (*)(bool warning, const char* what);
+    void allow_blocks(PFN_vkGetDeviceProcAddr gdpa, Note note) {
+        note_ = note;
+        createDescriptorPool_ = reinterpret_cast<PFN_vkCreateDescriptorPool>(gdpa(device_, "vkCreateDescriptorPool"));
+        freeCommands_ = reinterpret_cast<PFN_vkFreeCommandBuffers>(gdpa(device_, "vkFreeCommandBuffers"));
+        blocksAllowed_ = ready_ && createDescriptorPool_ && freeCommands_;
+    }
     std::shared_ptr<Job> record(uint32_t family, VkBuffer buffer, VkDeviceSize bytes,
                                const std::vector<Push>& regions, const std::vector<uint32_t>& slices) {
+        if (!compiled_.load(std::memory_order_acquire)) return {};
         auto job = std::make_shared<Job>(); job->owner = this;
         // Descriptor pools are externally synchronized. Each job owns a separate
         // command pool, so reset/free of different application buffers is safe.
+        // Those of a block share one, which only the holder of this lock uses.
         std::unique_lock lock(mutex_);
         VkDescriptorSetAllocateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         setInfo.descriptorPool = descriptorPool_; setInfo.descriptorSetCount = 1; setInfo.pSetLayouts = &setLayout_;
-        if (allocateSets_(device_, &setInfo, &job->set) != VK_SUCCESS) return {};
+        if (allocateSets_(device_, &setInfo, &job->set) != VK_SUCCESS) {
+            if (!blocksAllowed_ || !(job->block = blockFor(family))) return {};
+            ++job->block->used;
+            setInfo.descriptorPool = job->block->sets;
+            if (allocateSets_(device_, &setInfo, &job->set) != VK_SUCCESS) return {};
+        }
         VkDescriptorBufferInfo binding{buffer, 0, bytes};
         VkWriteDescriptorSet writes[2]{};
         for (uint32_t i=0;i<2;++i) {
@@ -48,9 +86,9 @@ public:
         }
         updateSets_(device_,2,writes,0,nullptr);
         VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; pool.queueFamilyIndex=family;
-        if (createCommandPool_(device_,&pool,nullptr,&job->pool)!=VK_SUCCESS) return {};
+        if (!job->block && createCommandPool_(device_,&pool,nullptr,&job->pool)!=VK_SUCCESS) return {};
         VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        alloc.commandPool=job->pool; alloc.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY; alloc.commandBufferCount=1;
+        alloc.commandPool=job->block?job->block->commands:job->pool; alloc.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY; alloc.commandBufferCount=1;
         if (allocateCommands_(device_,&alloc,&job->command)!=VK_SUCCESS || loader_(device_,job->command)!=VK_SUCCESS) return {};
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         if (beginCommands_(job->command,&begin)!=VK_SUCCESS) return {};
@@ -70,13 +108,82 @@ public:
 private:
     void release(Job& job) {
         std::lock_guard lock(mutex_);
+        if (Block* block = job.block) {
+            if (job.command) freeCommands_(device_,block->commands,1,&job.command);
+            if (job.set) freeSets_(device_,block->sets,1,&job.set);
+            if (!--block->used) destroyBlock(*block);
+            return;
+        }
         if (job.pool) destroyCommandPool_(device_,job.pool,nullptr);
         if (job.set) freeSets_(device_,descriptorPool_,1,&job.set);
+    }
+    // A place for a job when descriptorPool_ is full: a loading screen can have
+    // hundreds of uploads recorded before the first of them is done. A block's
+    // jobs share a command pool, since one for each job takes the driver up to
+    // 2 MB. The block goes with its last job. Null, for the CPU to do it: out
+    // of memory, or a game that never resets or frees its command buffers has
+    // filled kMaxBlocks. Called with mutex_ held.
+    Block* blockFor(uint32_t family) {
+        Block* unused = nullptr;
+        for (Block& block : blocks_) {
+            if (!block.used) { if (!unused) unused = &block; }
+            else if (block.family == family && block.used < kMaxSets) return &block;
+        }
+        Block block; block.family = family;
+        if (!unused || !createPools(block)) {
+            noteOnce(true, failed_, "ASTC: no GPU resources for more uploads at a time; the CPU transcodes the rest");
+            return nullptr;
+        }
+        noteOnce(false, used_, "ASTC: more than 128 uploads at a time on the GPU (AXRB_DIRECT_ASTC_BLOCKS=0 leaves those to the CPU)");
+        *unused = block;
+        return unused;
+    }
+    bool createPools(Block& block) {
+        VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * kMaxSets};
+        VkDescriptorPoolCreateInfo sets{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        sets.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT; sets.maxSets = kMaxSets;
+        sets.poolSizeCount = 1; sets.pPoolSizes = &poolSize;
+        if (createDescriptorPool_(device_, &sets, nullptr, &block.sets) != VK_SUCCESS) return false;
+        VkCommandPoolCreateInfo commands{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; commands.queueFamilyIndex = block.family;
+        if (createCommandPool_(device_, &commands, nullptr, &block.commands) == VK_SUCCESS) return true;
+        destroyDescriptorPool_(device_, block.sets, nullptr);
+        return false;
+    }
+    void destroyBlock(Block& block) {
+        destroyCommandPool_(device_, block.commands, nullptr);
+        destroyDescriptorPool_(device_, block.sets, nullptr);
+        block = {};
+    }
+    void noteOnce(bool warning, bool& noted, const char* what) {
+        if (!noted) note_(warning, what);
+        noted = true;
     }
     VkDevice device_;
     PFN_vkSetDeviceLoaderData loader_;
     bool ready_=false;
+    std::atomic<bool> compiled_{false};
+    std::thread compiler_;
     std::mutex mutex_;
+    bool compile(PFN_vkGetDeviceProcAddr gdpa) {
+        const bool ok = createGpu(gdpa);
+        compiled_.store(ok, std::memory_order_release);
+        return ok;
+    }
+    // False: not wanted, or there is no thread to be had.
+    bool compileOnThread(PFN_vkGetDeviceProcAddr gdpa) {
+        const Report report = on_a_thread;
+        if (!report) return false;
+        try {
+            compiler_ = std::thread([this, gdpa, report] {
+                const auto start = std::chrono::steady_clock::now();
+                const bool ok = compile(gdpa);
+                report(ok, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+            });
+        } catch (const std::system_error&) {
+            return false;
+        }
+        return true;
+    }
     bool createGpu(PFN_vkGetDeviceProcAddr gdpa) {
         auto load = [&](auto& fn, const char* name) {
             fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(gdpa(device_, name)); return fn != nullptr; };
@@ -126,11 +233,16 @@ private:
         return ok;
     }
 
-    static constexpr uint32_t kMaxSets = 128;
+    static constexpr uint32_t kMaxSets = 128, kMaxBlocks = 32;
     VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
     VkDescriptorPool descriptorPool_ = VK_NULL_HANDLE;
+    bool blocksAllowed_ = false, used_ = false, failed_ = false;
+    Note note_ = nullptr;
+    Block blocks_[kMaxBlocks]; // those with used = 0 have no pools
+    PFN_vkCreateDescriptorPool createDescriptorPool_ = nullptr;
+    PFN_vkFreeCommandBuffers freeCommands_ = nullptr;
     PFN_vkDestroyDescriptorSetLayout destroySetLayout_ = nullptr;
     PFN_vkDestroyPipelineLayout destroyPipelineLayout_ = nullptr;
     PFN_vkDestroyPipeline destroyPipeline_ = nullptr;

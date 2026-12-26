@@ -1,7 +1,10 @@
 #include "cpu.h"
+#include "code_areas.h"
+#include "code_ranges.h"
 #include "cpu_engine.h"
 #include "kernel.h"
 
+#include "code_store.h"
 #include "jit_warm.h"
 #include "log.h"
 #include "memory.h"
@@ -59,6 +62,16 @@ std::unordered_map<uint64_t, uint32_t> g_named_by_address;  // stub string addre
 
 std::mutex g_cpus_lock;
 std::set<GuestCpu*> g_cpus;
+// The translators of ended threads, the latest last (g_cpus_lock). They hear of
+// changed code like those of threads that sleep. (Never destroyed: at the end
+// of the process other threads may still run.)
+struct KeptCpu {
+    GuestCpu* cpu = nullptr;
+    void* memory = nullptr;  // of the GuestThread, destroyed
+    uint64_t routine = 0;    // where the thread started
+    bool taken = false;      // a new GuestThread is there, and will attach
+};
+std::vector<KeptCpu>& g_kept = *new std::vector<KeptCpu>();
 
 std::function<std::string(uint64_t)> g_describer;
 
@@ -67,23 +80,42 @@ std::atomic<uint64_t> g_compiled{0}, g_compile_ns{0}, g_precompiled{0}, g_cache_
 // so it never causes the cache to be discarded.
 constexpr size_t kCodeCacheSize = 1024ull << 20;
 constexpr size_t kPrecompileReserve = 512ull << 20;
+// A thread that translated more than this takes its translator with it.
+constexpr size_t kMaxKeptCode = 2ull << 20;
 // Set on the translator thread while it compiles: the highest address it could not read.
 thread_local bool t_precompiling = false;
 thread_local uint64_t t_unreadable = 0;
 
+// Whether this is the HLE runtime (configure_hle_cpu).
+std::atomic<bool> g_hle_cpu{false};
+
 std::mutex g_processor_lock;
 std::vector<bool> g_processor_used;
 constexpr size_t kProcessors = 512;
+// The HLE runtime has a few more: the first half of them for Java threads that
+// call native code, all of them for its own threads that call the app.
+constexpr size_t kExtraProcessors = 32;
+size_t processor_count() { return kProcessors + (g_hle_cpu.load() ? kExtraProcessors : 0); }
+// How many threads the HLE runtime lets the app start. AXRB_DIRECT_THREAD_LIMIT
+// lowers it, to test what happens at the limit without the memory of 512.
+size_t thread_limit() {
+    static const size_t limit = [] {
+        const char* text = std::getenv("AXRB_DIRECT_THREAD_LIMIT");
+        return text ? std::clamp<size_t>(std::strtoull(text, nullptr, 10), 1, kProcessors) : kProcessors;
+    }();
+    return limit;
+}
 
-int allocate_processor() {
+// The first free one below `limit`, or -1.
+int allocate_processor(size_t limit) {
     std::lock_guard<std::mutex> held(g_processor_lock);
-    if (g_processor_used.empty()) g_processor_used.resize(kProcessors);
-    for (size_t i = 0; i < kProcessors; ++i)
+    if (g_processor_used.empty()) g_processor_used.resize(processor_count());
+    for (size_t i = 0; i < limit; ++i)
         if (!g_processor_used[i]) {
             g_processor_used[i] = true;
             return static_cast<int>(i);
         }
-    fatal("more than %zu guest threads", kProcessors);
+    return -1;
 }
 
 void release_processor(int id) {
@@ -92,7 +124,7 @@ void release_processor(int id) {
 }
 
 Dynarmic::ExclusiveMonitor& monitor() {
-    static Dynarmic::ExclusiveMonitor instance(kProcessors);
+    static Dynarmic::ExclusiveMonitor instance(processor_count());
     return instance;
 }
 
@@ -191,15 +223,32 @@ static const bool g_call_stats = [] {
 static std::atomic<uint64_t>* g_call_counts = new std::atomic<uint64_t>[1 << 17]();
 
 static std::atomic<bool> g_top_byte_ignore{true};
-// The HLE runtime's defaults for the settings below that differ from the
-// ART-based mode's (configure_hle_cpu). Independent of Top Byte Ignore.
-static std::atomic<bool> g_hle_cpu{false};
+static std::atomic<bool> g_join_flushes{false};  // code_ranges.h
 void set_top_byte_ignore(bool enabled) { g_top_byte_ignore.store(enabled); }
 void configure_hle_cpu(bool top_byte_ignore) {
     g_hle_cpu.store(true);
     g_top_byte_ignore.store(top_byte_ignore);
+    // Translations of an app's generated code that did not change are kept
+    // (code_areas.h). AXRB_DIRECT_CODE_AREAS=0: discard them at every mprotect.
+    // Digitalis does not read guest code through MemoryReadCode.
+    const char* keep = std::getenv("AXRB_DIRECT_CODE_AREAS");
+    const char* translator = std::getenv("AXRB_DIRECT_TRANSLATOR");
+    keep_code_areas(!(keep && keep[0] == '0') && (!translator || !*translator || !std::strcmp(translator, "dynarmic")));
+    // AXRB_DIRECT_JOIN_FLUSHES=0: every flushed line stays an entry of its own.
+    const char* join = std::getenv("AXRB_DIRECT_JOIN_FLUSHES");
+    g_join_flushes.store(!(join && join[0] == '0'));
 }
 bool host_call_in_jit() { return t_current && t_current->in_jit_call; }
+
+// Translators that are kept for new threads (AXRB_DIRECT_KEEP_TRANSLATORS).
+static size_t max_kept_cpus() {
+    static const size_t count = [] {
+        const char* v = std::getenv("AXRB_DIRECT_KEEP_TRANSLATORS");
+        return static_cast<size_t>(v && *v ? std::clamp(std::atoi(v), 0, 64) : 8);
+    }();
+    return g_hle_cpu.load(std::memory_order_relaxed) ? count : 0;
+}
+bool keeps_translators() { return max_kept_cpus() != 0; }
 
 // AXRB_DIRECT_TRACE=hle: every host function call, with the caller.
 static void trace_host_call(uint32_t id) {
@@ -240,7 +289,7 @@ static void trace_host_call(uint32_t id) {
 
 class GuestCpu final : public Dynarmic::A64::UserCallbacks {
 public:
-    explicit GuestCpu(GuestThread& thread) : thread_(thread) {
+    explicit GuestCpu(GuestThread& thread) : processor_id(thread.processor_id), thread_(thread) {
         Dynarmic::A64::UserConfig config;
         config.callbacks = this;
         config.processor_id = static_cast<size_t>(thread.processor_id);
@@ -253,6 +302,8 @@ public:
         config.fastmem_address_space_bits = 64;
         config.silently_mirror_fastmem = false;
         config.recompile_on_fastmem_failure = true;
+        // A load whose result nobody uses can be a null check: it is made.
+        config.keep_unused_loads = g_hle_cpu.load();
         config.fastmem_exclusive_access = true;
         config.top_byte_ignore = g_top_byte_ignore.load();
         // Blocks continue behind conditional branches forwards (side exits):
@@ -293,6 +344,24 @@ public:
             return v && v[0] == '1';
         }();
         config.omit_dead_flags = g_hle_cpu.load() && !store_dead_flags;
+        // What the translator notes about its code in tables an eighth as large
+        // (see UserConfig::compact_tables). AXRB_DIRECT_COMPACT_TABLES=0: in
+        // hash maps, as in the ART-based mode; =check: in both, compared at
+        // every use, and the program ends at the first difference.
+        static const char compact_tables = [] {
+            const char* v = std::getenv("AXRB_DIRECT_COMPACT_TABLES");
+            return v ? v[0] : '1';
+        }();
+        config.compact_tables = g_hle_cpu.load() && compact_tables != '0';
+        config.check_compact_tables = compact_tables == 'c';
+        // What code that was changed leaves in those tables is forgotten, or
+        // every further change takes longer (see UserConfig::forget_dead_links).
+        // AXRB_DIRECT_DEAD_LINKS=1: kept, as in the ART-based mode.
+        static const bool keep_dead_links = [] {
+            const char* v = std::getenv("AXRB_DIRECT_DEAD_LINKS");
+            return v && v[0] == '1';
+        }();
+        config.forget_dead_links = g_hle_cpu.load() && !keep_dead_links;
         // LDXR/STXR loops that are one atomic operation become one (see
         // UserConfig::exclusive_loops_as_atomics). IL2CPP's write barrier and
         // reference counts are such loops. AXRB_DIRECT_ATOMIC_LOOPS=0: off.
@@ -301,6 +370,35 @@ public:
             return !(v && v[0] == '0');
         }();
         config.exclusive_loops_as_atomics = g_hle_cpu.load() && atomic_loops;
+        // A thread's translator makes the routines for accesses that fault when
+        // a block needs them, not all at its start (see
+        // UserConfig::memory_fallbacks_on_demand), and the first thread's builds
+        // the decoder's table the fast way. AXRB_DIRECT_FAST_THREAD_START=0: off.
+        static const bool fast_thread_start = [] {
+            const char* v = std::getenv("AXRB_DIRECT_FAST_THREAD_START");
+            return !(v && v[0] == '0');
+        }();
+        config.memory_fallbacks_on_demand = g_hle_cpu.load() && fast_thread_start;
+        if (config.memory_fallbacks_on_demand) Dynarmic::A64::PrepareDecoder();
+        // Rounding, narrowing and estimate instructions that were a C++ call
+        // per value (see UserConfig::inline_slow_forms). Native image, audio
+        // and video code uses them. AXRB_DIRECT_INLINE_FORMS=0: off.
+        static const bool inline_forms = [] {
+            const char* v = std::getenv("AXRB_DIRECT_INLINE_FORMS");
+            return !(v && v[0] == '0');
+        }();
+        config.inline_slow_forms = g_hle_cpu.load() && inline_forms;
+        // LD2 to LD4, ST2 and ST4 access memory in whole vectors (see
+        // UserConfig::whole_structure_accesses); where that faults, the
+        // callbacks below get the elements one by one, as without it.
+        // AXRB_DIRECT_STRUCTURES=0: off.
+        static const bool structures = [] {
+            const char* v = std::getenv("AXRB_DIRECT_STRUCTURES");
+            return !(v && v[0] == '0');
+        }();
+        config.whole_structure_accesses = g_hle_cpu.load() && structures;
+        // SQDMLAL, SQRSHL and others that would be an illegal instruction.
+        config.all_saturating_instructions = g_hle_cpu.load();
         config.block_side_exits = side_exits;
         config.block_instruction_limit = block_size;
         config.recompile_on_exclusive_fastmem_failure = true;
@@ -380,7 +478,19 @@ public:
                                     Dynarmic::OptimizationFlag::Unsafe_IgnoreStandardFPCRValue;
         }
         if (fast_fp >= 2) config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_ReducedErrorFP;
+        // For tests: which of this processor's features translated code may use,
+        // by the bits of Dynarmic's HostFeature (hexadecimal).
+        if (g_hle_cpu.load()) {
+            static const uint64_t features = [] {
+                const char* v = std::getenv("AXRB_DIRECT_HOST_FEATURES");
+                return v && *v ? std::strtoull(v, nullptr, 16) : ~0ull;
+            }();
+            config.host_features = features;
+        }
+        // Blocks of earlier starts, if the runtime opened a store (HLE only).
+        block_store_ = code_store_attach(config);
         jit_ = std::make_unique<CpuEngine>(config, thread);
+        empty_ = jit_->CodeCacheUsed();
         registers_ = {jit_->register_file(), jit_->stack_pointer(), jit_->vector_file()};
         std::lock_guard<std::mutex> held(g_cpus_lock);
         g_cpus.insert(this);
@@ -395,6 +505,7 @@ public:
         visit_lock_.unlock();
     }
 
+    const int processor_id;  // the code has it too
     CpuEngine& jit() { return *jit_; }
     const HostCall::Registers& registers() const { return registers_; }
 
@@ -434,16 +545,35 @@ public:
 
     void queue_invalidation(uint64_t addr, uint64_t len) {
         std::lock_guard<std::mutex> held(invalidate_lock_);
-        invalidations_.push_back({addr, len});
+        invalidations_.add(addr, len, g_join_flushes.load(std::memory_order_relaxed));
         jit_->HaltExecution(kHaltInvalidate);
     }
+
+    // --- Between two threads (g_kept) -----------------------------------------
+    // What must not outlast the thread, beyond the state Recycle clears: blocks
+    // that raise a fault where no code could be read (code may be mapped there
+    // later), and whatever a signal handler that never returned left undone.
+    void do_not_keep() { keep_ = false; }
+    bool can_be_kept() const { return keep_ && jit_->Recyclable() && code_size() <= kMaxKeptCode; }
+    // Of the guest code it translated, without what every translator starts with.
+    size_t code_size() const { return jit_->CodeCacheUsed() - std::min(jit_->CodeCacheUsed(), empty_); }
+    void recycle() {
+        std::lock_guard<std::mutex> held(invalidate_lock_);
+        jit_->Recycle();
+        if (!invalidations_.ranges.empty()) jit_->HaltExecution(kHaltInvalidate);
+        svc_imm = 0;
+        exception = {};
+        tpidrro_ = 0;
+    }
+    void lock_visit() { visit_lock_.lock(); }
+
     void apply_invalidations() {
-        std::vector<std::pair<uint64_t, uint64_t>> ranges;
+        std::vector<CodeRanges::Range> ranges;
         {
             std::lock_guard<std::mutex> held(invalidate_lock_);
-            ranges.swap(invalidations_);
+            ranges.swap(invalidations_.ranges);
         }
-        for (auto& [addr, len] : ranges) jit_->InvalidateCacheRange(addr, len);
+        for (const auto& range : ranges) jit_->InvalidateCacheRange(range.first, range.length());
     }
 
     // --- Dynarmic callbacks ---------------------------------------------------
@@ -451,8 +581,10 @@ public:
         uint32_t word = 0;
         // File-backed pages become committed before their contents have been
         // copied. Synchronize with the loader instead of decoding transient zeros.
-        if (!address_space().populate(vaddr, 4) || !guest_read(vaddr, &word, 4)) {
+        if (!address_space().populate(vaddr, 4) ||
+            !(code_areas_in_use() ? read_area_code(vaddr, word) : guest_read(vaddr, &word, 4))) {
             if (t_precompiling) t_unreadable = std::max(t_unreadable, vaddr);
+            else do_not_keep();
             return std::nullopt;
         }
         return word;
@@ -522,6 +654,9 @@ public:
 
     void InterpreterFallback(Dynarmic::A64::VAddr pc, size_t num_instructions) override {
         for (size_t i = 0; i < num_instructions; ++i) {
+            // Only the first one is part of the block's range (code_areas.h):
+            // one behind it may have changed. It gets a block of its own.
+            if (i && code_areas_in_use()) return;
             uint32_t instruction = 0;
             if (!guest_read(pc, &instruction, 4)) {
                 raise(SIGSEGV_, SEGV_MAPERR_, pc, pc);
@@ -574,6 +709,14 @@ public:
             return;
         }
         thread_.in_jit_call = false;
+        // The function may have unblocked a signal that was pending before it
+        // (sigprocmask, sigsuspend, siglongjmp). The sender's kick ended a run
+        // that found it blocked, and none follows: without a halt here, guest
+        // code goes on before the handler has run. As the kernel does at the
+        // end of a system call, look once more. (Only the thread itself
+        // changes its mask; whoever sends a signal from now on kicks.)
+        if (const uint64_t pending = thread_.pending.load(std::memory_order_relaxed); pending & ~thread_.sigmask)
+            jit_->HaltExecution(kHaltKick);
     }
 
     void CallSVC(uint32_t swi) override {
@@ -642,9 +785,13 @@ public:
     }
     void InstructionCacheOperationRaised(Dynarmic::A64::InstructionCacheOperation op,
                                          Dynarmic::A64::VAddr value) override {
-        if (op == Dynarmic::A64::InstructionCacheOperation::InvalidateByVAToPoU)
+        if (op == Dynarmic::A64::InstructionCacheOperation::InvalidateByVAToPoU) {
             invalidate_code(value & ~63ull, 64);
-        else {
+            // CTR_EL0 above says that the cache goes by physical addresses:
+            // code written through another view may be flushed there.
+            if (address_space().has_executable_views())
+                address_space().executable_views(untag(value) & ~63ull, 64, [](uint64_t at, uint64_t bytes) { invalidate_code(at, bytes); });
+        } else {
             invalidate_code(address_space().arena_base(), address_space().arena_end() - address_space().arena_base());
             if (address_space().overlaps_guest(0, 0x100000000ull)) invalidate_code(0, 0x100000000ull);
         }
@@ -655,6 +802,7 @@ public:
         g_compile_ns.fetch_add(nanoseconds, std::memory_order_relaxed);
         warm_block_compiled(thread_, pc, fpcr, nanoseconds);
     }
+    void BlockLoaded(Dynarmic::A64::VAddr, uint32_t, uint64_t nanoseconds) override { code_store_count_loaded(nanoseconds); }
     void PrecompiledBlockUsed(Dynarmic::A64::VAddr pc, uint32_t fpcr) override { warm_block_used(thread_, pc, fpcr); }
     void CodeCacheCleared() override {
         g_cache_clears.fetch_add(1, std::memory_order_relaxed);
@@ -666,6 +814,7 @@ public:
     uint64_t GetCNTPCT() override { return cntpct(); }
 
     void raise(int signal, int code, uint64_t address, uint64_t pc) {
+        do_not_keep();
         exception.signal = signal;
         exception.code = code;
         exception.address = address;
@@ -707,12 +856,15 @@ private:
     }
 
     GuestThread& thread_;
+    std::unique_ptr<Dynarmic::A64::BlockStore> block_store_;
     std::unique_ptr<CpuEngine> jit_;
     uint64_t tpidrro_ = 0;
     HostCall::Registers registers_{};  // jit_'s
     std::mutex invalidate_lock_;
-    std::vector<std::pair<uint64_t, uint64_t>> invalidations_;
+    CodeRanges invalidations_;
     os::SharedLock visit_lock_;
+    bool keep_ = true;
+    size_t empty_ = 0;  // CodeCacheUsed of a new translator
 };
 
 namespace {
@@ -800,8 +952,21 @@ void install_translator_fault_handler() {
 }
 #endif
 
+bool reserve_cpu(GuestThread& thread, bool for_java) {
+    // (One that takes over a translator has its processor.)
+    if (!g_hle_cpu.load() || thread.processor_id >= 0) return true;
+    thread.processor_id = allocate_processor(thread_limit() + (for_java ? kExtraProcessors / 2 : 0));
+    return thread.processor_id >= 0;
+}
+
+void unreserve_cpu(GuestThread& thread) {
+    release_processor(thread.processor_id);
+    thread.processor_id = -1;
+}
+
 void attach_cpu(GuestThread& thread) {
-    thread.processor_id = allocate_processor();
+    if (thread.processor_id < 0) thread.processor_id = allocate_processor(processor_count());
+    if (thread.processor_id < 0) fatal("more than %zu guest threads", processor_count());
     // A thread is in the thread table before it attaches (clone registers the
     // child, then resumes it), and whoever signals it reads `cpu` with the
     // table locked (kick_thread). So the pointer changes under that lock only;
@@ -825,6 +990,110 @@ void detach_cpu(GuestThread& thread) {
     cpu.reset();
     release_processor(thread.processor_id);
     if (t_current == &thread) t_current = nullptr;
+}
+
+GuestThread* new_guest_thread(uint64_t routine) {
+    void* memory = nullptr;
+    int processor = 0;
+    if (max_kept_cpus()) {
+        // The last one that started with the same function, or else the oldest.
+        // (As any will do, those kept take no processor ids from new threads.)
+        std::lock_guard<std::mutex> held(g_cpus_lock);
+        KeptCpu* chosen = nullptr;
+        for (KeptCpu& kept : g_kept)
+            if (!kept.taken && (!chosen || kept.routine == routine)) chosen = &kept;
+        if (chosen) {
+            chosen->taken = true;
+            memory = chosen->memory;
+            processor = chosen->cpu->processor_id;
+            TRACE("threads", "a new thread takes over a translator (%zu KiB of code, %s)",
+                  chosen->cpu->code_size() >> 10, chosen->routine == routine ? "same function" : "another function");
+        }
+    }
+    if (!memory) return new GuestThread();
+    static std::once_flag logged;
+    std::call_once(logged, [] { LOGI("cpu", "new threads take over the translators of ended ones (AXRB_DIRECT_KEEP_TRANSLATORS=0: off)"); });
+    auto* thread = new (memory) GuestThread();
+    thread->processor_id = processor;
+    return thread;
+}
+
+void attach_guest_thread(GuestThread& thread) {
+    GuestCpu* cpu = nullptr;
+    if (max_kept_cpus()) {
+        // In one step: no change of code passes it by.
+        std::lock_guard<std::mutex> held(g_cpus_lock);
+        const auto kept = std::find_if(g_kept.begin(), g_kept.end(), [&](const KeptCpu& k) { return k.memory == &thread; });
+        if (kept != g_kept.end()) {
+            cpu = kept->cpu;
+            g_kept.erase(kept);
+            cpu->recycle();
+            g_cpus.insert(cpu);
+        }
+    }
+    if (!cpu) return attach_cpu(thread);
+    {
+        std::lock_guard<std::mutex> held(process().threads_lock);  // as attach_cpu
+        thread.cpu.reset(cpu);
+    }
+    t_current = &thread;
+}
+
+void end_guest_thread(GuestThread& thread, uint64_t routine) {
+    const auto close_host_thread = [&] {
+        if (thread.host_thread) os::thread_close(thread.host_thread);
+        thread.host_thread = nullptr;
+    };
+    GuestCpu* const cpu = thread.cpu.get();
+    const bool keep = cpu && max_kept_cpus() && !thread.call_depth && cpu->can_be_kept();
+    TRACE("threads", "thread %d (%s) ended, translator %s (%zu KiB of code)", thread.tid, thread.name.c_str(),
+          keep ? "kept" : "not kept", cpu ? cpu->code_size() >> 10 : 0);
+    if (!keep) {
+        if (cpu) detach_cpu(thread);
+        close_host_thread();
+        if (!cpu) {  // never ran
+            std::lock_guard<std::mutex> held(g_cpus_lock);
+            for (KeptCpu& kept : g_kept) {
+                if (kept.memory != &thread) continue;
+                thread.~GuestThread();
+                kept.taken = false;
+                return;
+            }
+            release_processor(thread.processor_id);  // reserve_cpu's
+        }
+        delete &thread;
+        return;
+    }
+    monitor().ClearProcessor(static_cast<size_t>(thread.processor_id));
+    {
+        std::lock_guard<std::mutex> held(process().threads_lock);  // as detach_cpu
+        thread.cpu.release();
+    }
+    if (t_current == &thread) t_current = nullptr;
+    KeptCpu dropped;
+    // The translator threads (visit_cpu) may still be compiling for this thread.
+    cpu->lock_visit();
+    {
+        // In one step: no change of code passes it by.
+        std::lock_guard<std::mutex> held(g_cpus_lock);
+        g_cpus.erase(cpu);
+        cpu->unlock_visit();
+        close_host_thread();
+        thread.~GuestThread();
+        g_kept.push_back({cpu, &thread, routine});
+        const auto free = [](const KeptCpu& kept) { return !kept.taken; };
+        if (static_cast<size_t>(std::count_if(g_kept.begin(), g_kept.end(), free)) > max_kept_cpus()) {
+            const auto oldest = std::find_if(g_kept.begin(), g_kept.end(), free);
+            dropped = *oldest;
+            g_kept.erase(oldest);
+        }
+    }
+    if (dropped.cpu) {
+        const int processor = dropped.cpu->processor_id;
+        delete dropped.cpu;
+        release_processor(processor);
+        ::operator delete(dropped.memory);
+    }
 }
 
 void load_context(GuestThread& thread, const CpuContext& c) {
@@ -1035,10 +1304,12 @@ void kick_thread(GuestThread& thread) {
 }
 
 void invalidate_code(uint64_t addr, uint64_t len) {
+    if (g_hle_cpu.load(std::memory_order_relaxed)) code_store_code_changed();
     g_syscall_counts[503].fetch_add(1, std::memory_order_relaxed);
     g_syscall_counts[504].fetch_add((len + 4095) >> 12, std::memory_order_relaxed);
     std::lock_guard<std::mutex> held(g_cpus_lock);
     for (GuestCpu* cpu : g_cpus) cpu->queue_invalidation(addr, len);
+    for (const KeptCpu& kept : g_kept) kept.cpu->queue_invalidation(addr, len);
 }
 
 // ---------------------------------------------------------------------------
@@ -1075,7 +1346,12 @@ static void handle_host_call(GuestThread& thread, uint32_t id) {
         return;
     }
     HostCall call(thread, thread.cpu->registers(), id);
-    (*fn)(call);
+    try {
+        (*fn)(call);
+    } catch (const RetryInRunLoop&) {
+        // No register was written: the supervisor call again.
+        set_pc(thread, get_pc(thread) - 4);
+    }
 }
 
 #ifdef AXRB_ARM_SERVICE_EMBEDDED
@@ -1090,7 +1366,7 @@ void run_guest(GuestThread& thread, bool nested) {
     GuestCpu& cpu = *thread.cpu;
     auto& jit = cpu.jit();
     for (;;) {
-        if (thread.pending.load(std::memory_order_relaxed)) deliver_signals(thread);
+        if (thread.pending.load(std::memory_order_relaxed) && deliver_signals(thread)) cpu.do_not_keep();
         HaltReason reason = jit.Run();
         if (Dynarmic::Has(reason, kHaltInvalidate)) cpu.apply_invalidations();
         if (Dynarmic::Has(reason, kHaltException)) {
@@ -1120,6 +1396,11 @@ void run_guest(GuestThread& thread, bool nested) {
                 }
                 int64_t result = do_syscall(thread, nr, jit.GetRegister(0), jit.GetRegister(1), jit.GetRegister(2),
                                             jit.GetRegister(3), jit.GetRegister(4), jit.GetRegister(5));
+                if (result == -EINTR_ && g_hle_cpu.load(std::memory_order_relaxed) &&
+                    restarts_after_signal(thread, nr, jit.GetRegister(0), jit.GetRegister(1), jit.GetRegister(3))) {
+                    jit.SetPC(jit.GetPC() - 4);
+                    continue;
+                }
                 // rt_sigreturn replaced the whole state; everything else returns in x0.
                 if (nr != 139) jit.SetRegister(0, static_cast<uint64_t>(result));
             } else if (imm == kSvcHostCall) {
@@ -1174,12 +1455,12 @@ bool deliver_signals_now(GuestThread& thread) {
     CpuContext saved;
     save_context(thread, saved);
     // The handler's frame returns to the trap, ending the nested run.
-    thread.restart_pc = 0;
     thread.cpu->jit().SetPC(return_trap_address());
     if (!deliver_signals(thread)) {
         load_context(thread, saved);
         return false;
     }
+    thread.cpu->do_not_keep();
     ++thread.call_depth;
     run_guest(thread, true);
     --thread.call_depth;

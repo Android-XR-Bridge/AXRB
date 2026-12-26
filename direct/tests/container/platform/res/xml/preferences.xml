@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android" android:key="screen">
+  <PreferenceCategory android:title="Sound" android:key="category">
+    <CheckBoxPreference android:key="sound" android:defaultValue="@bool/sound_default" />
+    <SwitchPreference android:key="music" android:defaultValue="false" />
+    <axrb.test.platform.OwnSwitch android:key="own" android:defaultValue="true" />
+  </PreferenceCategory>
+  <ListPreference android:key="quality" android:defaultValue="@string/quality_default" />
+  <EditTextPreference android:key="frames" android:defaultValue="72" />
+  <MultiSelectListPreference android:key="hands" android:defaultValue="@array/hands_default" />
+  <EditTextPreference android:key="stored" android:defaultValue="default" />
+  <EditTextPreference android:key="passing" android:defaultValue="default" android:persistent="false" />
+  <CheckBoxPreference android:key="without" />
+  <Preference android:title="no key" android:defaultValue="1" />
+  <Preference android:key="about">
+    <intent android:action="android.intent.action.VIEW" />
+  </Preference>
+</PreferenceScreen>

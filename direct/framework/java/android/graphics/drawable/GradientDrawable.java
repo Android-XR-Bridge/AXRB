@@ -6,6 +6,7 @@ import android.content.res.TypedArray;
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
 import android.graphics.LinearGradient;
+import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
@@ -13,6 +14,7 @@ import android.graphics.RadialGradient;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
+import android.graphics.SweepGradient;
 import android.util.AttributeSet;
 import android.util.TypedValue;
 import java.io.IOException;
@@ -392,6 +394,7 @@ public class GradientDrawable extends Drawable {
             float radius = mGradientRadiusFraction ? mGradientRadius * Math.min(b.width(), b.height()) : mGradientRadius;
             return new RadialGradient(x0, y0, Math.max(radius, 0.001f), colors, mPositions, Shader.TileMode.CLAMP);
         }
+        if (mGradient == SWEEP_GRADIENT && Canvas.canSweep()) return makeSweep();
         float x0, y0, x1, y1;
         RectF r = new RectF(b);
         switch (mOrientation) {
@@ -405,6 +408,21 @@ public class GradientDrawable extends Drawable {
             default: x0 = r.left; y0 = r.top; x1 = r.right; y1 = r.bottom; break;
         }
         return new LinearGradient(x0, y0, x1, y1, colors, mPositions, Shader.TileMode.CLAMP);
+    }
+
+    /** As ensureValidRect() of Android's GradientDrawable: evenly spaced, and with useLevel in that part of the circle. */
+    private Shader makeSweep() {
+        int[] colors = mGradientColors;
+        float[] positions = null;
+        if (mUseLevel) {
+            final int n = colors.length;
+            colors = java.util.Arrays.copyOf(colors, n + 1);
+            colors[n] = colors[n - 1];
+            positions = new float[n + 1];
+            for (int i = 0; i < n; i++) positions[i] = i / (n - 1f) * getLevel() / 10000;
+            positions[n] = 1;
+        }
+        return new SweepGradient(mRect.left + mRect.width() * mCenterX, mRect.top + mRect.height() * mCenterY, colors, positions);
     }
 
     // --- XML ---------------------------------------------------------------------------------
@@ -552,6 +570,33 @@ public class GradientDrawable extends Drawable {
         TypedValue tv = a.peekValue(index);
         if (tv == null) return defaultValue;
         return tv.type == TypedValue.TYPE_FRACTION ? tv.getFraction(1.0f, 1.0f) : tv.getFloat();
+    }
+
+    @Override
+    public void getOutline(Outline outline) {
+        final Rect b = getBounds();
+        outline.setAlpha(getOpacity() == PixelFormat.OPAQUE ? mAlpha / 255.0f : 0);
+        switch (mShape) {
+            case RECTANGLE:
+                if (mRadiusArray != null) {
+                    final Path path = new Path();
+                    path.addRoundRect(new RectF(b), mRadiusArray, Path.Direction.CW);
+                    outline.setPath(path);
+                } else {
+                    outline.setRoundRect(b, Math.min(mRadius, Math.min(b.width(), b.height()) * 0.5f));
+                }
+                break;
+            case OVAL:
+                outline.setOval(b);
+                break;
+            case LINE: {
+                final float half = Math.max(mStrokeWidth * 0.5f, 0.0001f), y = b.centerY();
+                outline.setRect(b.left, (int) Math.floor(y - half), b.right, (int) Math.ceil(y + half));
+                break;
+            }
+            default:
+                break;
+        }
     }
 
     @Override

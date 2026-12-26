@@ -8,6 +8,7 @@ import android.content.res.Configuration;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.AttributeSet;
 import android.util.SuperNotCalledException;
 import android.view.ContextThemeWrapper;
 import android.view.MotionEvent;
@@ -17,7 +18,8 @@ import android.view.Window;
 import com.android.internal.policy.PhoneWindow;
 
 public class Activity extends ContextThemeWrapper
-        implements Window.Callback, android.view.KeyEvent.Callback, android.content.ComponentCallbacks2 {
+        implements android.view.LayoutInflater.Factory2, Window.Callback, android.view.KeyEvent.Callback,
+                android.content.ComponentCallbacks2 {
     public static final int RESULT_CANCELED = 0;
     public static final int RESULT_OK = -1;
     public static final int RESULT_FIRST_USER = 1;
@@ -64,6 +66,8 @@ public class Activity extends ContextThemeWrapper
     }
 
     final android.os.Binder mToken = new android.os.Binder();
+    /** android:configChanges of the manifest: changes that the activity handles itself. */
+    int mHandledChanges;
     private android.view.WindowManager mWindowManager;
 
     public android.view.WindowManager getWindowManager() {
@@ -76,6 +80,7 @@ public class Activity extends ContextThemeWrapper
         if (LAYOUT_INFLATER_SERVICE.equals(name)) {
             if (mInflater == null) {
                 mInflater = ((android.view.LayoutInflater) super.getSystemService(name)).cloneInContext(this);
+                mInflater.setPrivateFactory(this);
             }
             return mInflater;
         }
@@ -83,12 +88,14 @@ public class Activity extends ContextThemeWrapper
     }
 
     private android.view.LayoutInflater mInflater;
-    private FragmentManager mFragments;
+    private final FragmentManager mFragments = new FragmentManager(this);
 
     public FragmentManager getFragmentManager() {
-        if (mFragments == null) mFragments = new FragmentManager(this);
         return mFragments;
     }
+
+    /** Told of every fragment that is attached, before its onCreate. */
+    public void onAttachFragment(Fragment fragment) {}
 
     public boolean isInMultiWindowMode() {
         return false;
@@ -214,12 +221,14 @@ public class Activity extends ContextThemeWrapper
         mCalled = false;
         onCreate(icicle);
         checkCalled("onCreate");
+        mFragments.dispatchActivityCreated();
     }
 
     final void performStart() {
         mCalled = false;
         onStart();
         checkCalled("onStart");
+        mFragments.dispatchStart();
         mStopped = false;
         mCalled = false;
         onPostCreate(null);
@@ -231,7 +240,7 @@ public class Activity extends ContextThemeWrapper
         onResume();
         checkCalled("onResume");
         mResumed = true;
-        if (mFragments != null) mFragments.dispatchResume();
+        mFragments.dispatchResume();
         mCalled = false;
         onPostResume();
         checkCalled("onPostResume");
@@ -239,29 +248,34 @@ public class Activity extends ContextThemeWrapper
 
     final void performPause() {
         mCalled = false;
-        if (mFragments != null) mFragments.dispatchPause();
+        mFragments.dispatchPause();
         onPause();
         checkCalled("onPause");
         mResumed = false;
+        QueuedWork.waitToFinish();
     }
 
     final void performRestart() {
+        android.view.WindowManagerGlobal.getInstance().setStoppedState(mToken, false);
         mCalled = false;
         onRestart();
         checkCalled("onRestart");
     }
 
     final void performStop() {
+        android.view.WindowManagerGlobal.getInstance().setStoppedState(mToken, true);
         mCalled = false;
+        mFragments.dispatchStop();
         onStop();
         checkCalled("onStop");
         mStopped = true;
+        QueuedWork.waitToFinish();
     }
 
     final void performDestroy() {
         mDestroyed = true;
         android.view.WindowManagerGlobal.getInstance().removeAppToken(mToken);
-        if (mFragments != null) mFragments.dispatchDestroy();
+        mFragments.dispatchDestroy();
         mCalled = false;
         onDestroy();
         checkCalled("onDestroy");
@@ -360,6 +374,23 @@ public class Activity extends ContextThemeWrapper
 
     public boolean hasWindowFocus() {
         return mResumed && !mFinished;
+    }
+
+    // --- LayoutInflater.Factory2 ----------------------------------------------------
+
+    /**
+     * Asked for every tag of the layouts this activity inflates that no factory
+     * of the application makes a view for; null leaves the tag to the inflater.
+     */
+    @Override
+    public View onCreateView(View parent, String name, Context context, AttributeSet attrs) {
+        if (name.equals("fragment")) return getFragmentManager().onCreateView(parent, context, attrs);
+        return onCreateView(name, context, attrs);
+    }
+
+    @Override
+    public View onCreateView(String name, Context context, AttributeSet attrs) {
+        return null;
     }
 
     // --- window and content ---------------------------------------------------------

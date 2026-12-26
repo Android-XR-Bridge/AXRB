@@ -13,7 +13,8 @@ const quote = value => '"' + value.replaceAll('$', '$$').replaceAll('"', '$\\"')
 module.exports = async context => {
   if (process.platform !== 'win32') throw new Error('NSIS payload verification requires a Windows build host.');
   const config = context.packager.config;
-  const libraries = path.join(context.appOutDir, 'resources/runtime/out/direct');
+  const { windowsUsesHle } = await import('./core/build-profile.mjs');
+  const libraries = path.join(context.appOutDir, windowsUsesHle() ? 'resources/hle' : 'resources/runtime/out/direct');
   const parent = path.resolve(__dirname, '../out/distribution');
   const work = await fs.mkdtemp(path.join(parent, 'nsis-extraction-'));
   const payload = path.join(work, 'guest.7z');
@@ -45,8 +46,8 @@ module.exports = async context => {
     const expected = await fs.readFile(path.join(libraries, name));
     const actual = await fs.readFile(path.join(extracted, name)).catch(() => null);
     if (!expected.length || !actual?.equals(expected)) {
-      throw new Error(`NSIS failed to extract Direct runtime file ${name}. Diagnostic files: ${work}`);
+      throw new Error(`NSIS failed to extract runtime file ${name}. Diagnostic files: ${work}`);
     }
   }
-  console.log('NSIS extraction verified: the Direct runner, AOSP bridges, bootstrap and guest libraries match the packaged payload.');
+  console.log('NSIS extraction verified: the game runtime and its guest libraries match the packaged payload.');
 };

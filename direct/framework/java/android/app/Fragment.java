@@ -4,19 +4,38 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Bundle;
+import android.util.AttributeSet;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
 
-/** Headless (non-UI) fragments: what applications attach for permission requests and retained state. */
+/**
+ * A part of an activity with a life of its own: without a view (what applications
+ * attach for permission requests and retained state), or with one, out of a
+ * layout's &lt;fragment&gt; or put into a container by a FragmentTransaction.
+ * There is no back stack, there are no fragments in fragments, and a recreated
+ * activity does not get its fragments back.
+ */
 public class Fragment {
+    /** How far a fragment has come up; each step includes the ones before it. */
+    static final int NONE = 0;
+    static final int CREATED = 1;
+    static final int ACTIVITY_CREATED = 2;
+    static final int STARTED = 3;
+    static final int RESUMED = 4;
+
+    int mState = NONE;
     Activity mActivity;
     FragmentManager mFragmentManager;
     String mTag;
+    int mFragmentId;
     int mContainerId;
+    ViewGroup mContainer;
+    View mView;
+    boolean mFromLayout;
+    boolean mHidden;
     boolean mAdded;
     boolean mRemoving;
-    boolean mResumed;
     boolean mCalled;
     private Bundle mArguments;
     private boolean mRetainInstance;
@@ -50,7 +69,19 @@ public class Fragment {
     }
 
     public final int getId() {
-        return mContainerId;
+        return mFragmentId;
+    }
+
+    public View getView() {
+        return mView;
+    }
+
+    public final boolean isInLayout() {
+        return mFromLayout;
+    }
+
+    public final boolean isHidden() {
+        return mHidden;
     }
 
     public final boolean isAdded() {
@@ -62,7 +93,7 @@ public class Fragment {
     }
 
     public final boolean isResumed() {
-        return mResumed;
+        return mState >= RESUMED;
     }
 
     public final boolean isDetached() {
@@ -70,7 +101,8 @@ public class Fragment {
     }
 
     public final boolean isVisible() {
-        return isAdded();
+        return isAdded() && !mHidden && mView != null && mView.getWindowToken() != null
+                && mView.getVisibility() == View.VISIBLE;
     }
 
     public void setArguments(Bundle args) {
@@ -97,6 +129,41 @@ public class Fragment {
         return mActivity.getString(resId);
     }
 
+    public final String getString(int resId, Object... formatArgs) {
+        return mActivity.getString(resId, formatArgs);
+    }
+
+    public final CharSequence getText(int resId) {
+        return mActivity.getText(resId);
+    }
+
+    /** The inflater that onCreateView gets. */
+    public LayoutInflater onGetLayoutInflater(Bundle savedInstanceState) {
+        if (mActivity == null) {
+            throw new IllegalStateException("onGetLayoutInflater() cannot be executed until the Fragment is attached");
+        }
+        return mActivity.getLayoutInflater();
+    }
+
+    public final LayoutInflater getLayoutInflater() {
+        return onGetLayoutInflater(null);
+    }
+
+    /** For a fragment out of a layout, before everything else: the attributes of its tag. */
+    public void onInflate(Context context, AttributeSet attrs, Bundle savedInstanceState) {
+        onInflate(attrs, savedInstanceState);
+        mCalled = true;
+        if (mActivity != null) onInflate(mActivity, attrs, savedInstanceState);
+    }
+
+    public void onInflate(Activity activity, AttributeSet attrs, Bundle savedInstanceState) {
+        mCalled = true;
+    }
+
+    public void onInflate(AttributeSet attrs, Bundle savedInstanceState) {
+        mCalled = true;
+    }
+
     public void onAttach(Context context) {
         mCalled = true;
     }
@@ -113,7 +180,13 @@ public class Fragment {
         return null;
     }
 
+    public void onViewCreated(View view, Bundle savedInstanceState) {}
+
     public void onActivityCreated(Bundle savedInstanceState) {
+        mCalled = true;
+    }
+
+    public void onViewStateRestored(Bundle savedInstanceState) {
         mCalled = true;
     }
 
@@ -133,9 +206,15 @@ public class Fragment {
         mCalled = true;
     }
 
+    public void onDestroyView() {
+        mCalled = true;
+    }
+
     public void onDestroy() {
         mCalled = true;
     }
+
+    public void onHiddenChanged(boolean hidden) {}
 
     public void onDetach() {
         mCalled = true;
@@ -169,31 +248,97 @@ public class Fragment {
         mActivity.startActivityForResult(intent, requestCode);
     }
 
-    void performAttachAndCreate(Activity activity) {
-        mActivity = activity;
-        mAdded = true;
-        onAttach((Context) activity);
-        onAttach(activity);
-        onCreate(null);
-        onActivityCreated(null);
-        if (activity.mResumed) {
-            onStart();
-            onResume();
-            mResumed = true;
+    /** Brings the fragment up to a state, through the ones in between. */
+    void moveUpTo(int state) {
+        if (!isAdded()) return; // removed meanwhile
+        if (mState < CREATED && state >= CREATED) {
+            mState = CREATED;
+            onAttach((Context) mActivity);
+            onAttach(mActivity);
+            mActivity.onAttachFragment(this);
+            onCreate(null);
+            // The layout that is being inflated waits for this view; it goes
+            // where the tag is, so there is no container to name.
+            if (mFromLayout) createView();
         }
+        if (mState < ACTIVITY_CREATED && state >= ACTIVITY_CREATED && isAdded()) {
+            mState = ACTIVITY_CREATED;
+            if (!mFromLayout) {
+                if (mContainerId != 0) mContainer = findContainer();
+                createView();
+            }
+            onActivityCreated(null);
+            if (mView != null) onViewStateRestored(null);
+        }
+        if (mState < STARTED && state >= STARTED && isAdded()) {
+            mState = STARTED;
+            onStart();
+        }
+        if (mState < RESUMED && state >= RESUMED && isAdded()) {
+            mState = RESUMED;
+            onResume();
+        }
+    }
+
+    private ViewGroup findContainer() {
+        if (mContainerId == View.NO_ID) {
+            throw new IllegalArgumentException("Cannot create fragment " + this + " for a container view with no id");
+        }
+        final View container = mActivity.findViewById(mContainerId);
+        if (container != null) return (ViewGroup) container;
+        String name;
+        try {
+            name = getResources().getResourceName(mContainerId);
+        } catch (android.content.res.Resources.NotFoundException e) {
+            name = "unknown";
+        }
+        throw new IllegalArgumentException("No view found for id 0x" + Integer.toHexString(mContainerId)
+                + " (" + name + ") for fragment " + this);
+    }
+
+    private void createView() {
+        mView = onCreateView(onGetLayoutInflater(null), mContainer, null);
+        if (mView == null) return;
+        if (mContainer != null) mContainer.addView(mView);
+        if (mHidden) mView.setVisibility(View.GONE);
+        onViewCreated(mView, null);
+    }
+
+    void performPause() {
+        if (mState < RESUMED) return;
+        mState = STARTED;
+        onPause();
+    }
+
+    void performStop() {
+        if (mState < STARTED) return;
+        mState = ACTIVITY_CREATED;
+        onStop();
     }
 
     void performRemove() {
         mRemoving = true;
-        if (mResumed) {
-            onPause();
-            onStop();
-            mResumed = false;
+        performPause();
+        performStop();
+        if (mState != NONE) {
+            onDestroyView();
+            if (mView != null && mContainer != null) mContainer.removeView(mView);
+            mContainer = null;
+            mView = null;
+            onDestroy();
+            onDetach();
         }
-        onDestroy();
-        onDetach();
+        mState = NONE;
+        mFromLayout = false;
         mAdded = false;
         mActivity = null;
+    }
+
+    void setHidden(boolean hidden) {
+        if (mHidden == hidden) return;
+        mHidden = hidden;
+        if (mView != null) mView.setVisibility(hidden ? View.GONE : View.VISIBLE);
+        onHiddenChanged(hidden);
     }
 
     public String toString() {

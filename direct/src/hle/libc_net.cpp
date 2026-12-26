@@ -5,7 +5,11 @@
 
 #include "libc.h"
 
+#include "../linux_sockets.h"
 #include "../log.h"
+#include "../platform/text.h"
+
+#include <algorithm>
 
 #ifndef _WIN32
 #include <arpa/inet.h>
@@ -69,28 +73,89 @@ uint64_t guest_sockaddr(const sockaddr* sa, size_t len) {
     return reinterpret_cast<uint64_t>(copy);
 }
 
+// Android's numbers for the flags, which are Windows' as well, and the host's.
+int host_flags(int guest) {
+    static constexpr int kFlags[][2] = {{0x1, AI_PASSIVE}, {0x2, AI_CANONNAME}, {0x4, AI_NUMERICHOST}, {0x8, AI_NUMERICSERV},
+                                        {0x100, AI_ALL}, {0x400, AI_ADDRCONFIG}, {0x800, AI_V4MAPPED}};
+    int host = 0;
+    for (const auto& [android, here] : kFlags)
+        if (guest & android) host |= here;
+    return host;
+}
+
+bool is_number(const char* node) {
+    uint8_t address[16];
+    return node && (inet_pton(AF_INET, node, address) == 1 || inet_pton(AF_INET6, node, address) == 1);
+}
+
+struct Entry {
+    const addrinfo* from;
+    int type, protocol;
+};
+
+// Android gives an entry for each kind of socket an address can be used with,
+// datagrams first, unless the hints say which, and always with the protocol
+// (bionic's explore[] and android_getaddrinfofornetcontext()). Windows leaves
+// open what the hints do; Linux has another order and adds raw sockets. The
+// order of the addresses stays, so the first one is the same.
+std::vector<Entry> as_on_android(const std::vector<addrinfo*>& found, const char* node, int type, int protocol) {
+    std::vector<Entry> kinds, entries;
+    for (const Entry& kind : {Entry{nullptr, SOCK_DGRAM, IPPROTO_UDP}, Entry{nullptr, SOCK_STREAM, IPPROTO_TCP}}) {
+        // A service may exist for one of them only: then the host says so.
+        const auto has = [&](const addrinfo* a) { return !a->ai_socktype || a->ai_socktype == kind.type; };
+        if (linux_sockets && (!type || type == kind.type) && (!protocol || protocol == kind.protocol) && std::any_of(found.begin(), found.end(), has))
+            kinds.push_back(kind);
+    }
+    if (kinds.empty()) {
+        for (const addrinfo* a : found) entries.push_back({a, a->ai_socktype, a->ai_protocol});
+        return entries;
+    }
+    std::vector<const addrinfo*> addresses;
+    for (const addrinfo* a : found)
+        if (a->ai_socktype == found.front()->ai_socktype) addresses.push_back(a);  // (Linux has each once per kind)
+    // Without a name, one address after the other; for a name, one kind after the other.
+    const size_t count = addresses.size() * kinds.size();
+    for (size_t i = 0; i < count; ++i) {
+        const Entry& kind = node ? kinds[i / addresses.size()] : kinds[i % kinds.size()];
+        entries.push_back({node ? addresses[i % addresses.size()] : addresses[i / kinds.size()], kind.type, kind.protocol});
+    }
+    return entries;
+}
+
 int getaddrinfo_(const char* node, const char* service, const GuestAddrinfo* hints, uint64_t* result) {
     addrinfo host_hints{}, *list = nullptr;
     if (hints) {
-        host_hints.ai_flags = hints->flags & (AI_PASSIVE | AI_CANONNAME | AI_NUMERICHOST | AI_NUMERICSERV | AI_ADDRCONFIG | AI_V4MAPPED | AI_ALL);
+        host_hints.ai_flags = host_flags(hints->flags);
         host_hints.ai_family = host_family(hints->family);
         host_hints.ai_socktype = hints->socktype;
         host_hints.ai_protocol = hints->protocol;
     }
+    // Android's hosts file gives "localhost" 127.0.0.1 alone, and servers on it
+    // listen there; Windows puts ::1 first. (It stays, as the second choice.)
+    // The file does not depend on the network, where Windows leaves out what
+    // AI_ADDRCONFIG finds no address for, and the canonical name is its own.
+    const bool localhost = os::g_linux_loopback && node && compare_no_case(node, "localhost") == 0;
+    const bool names = localhost && (host_hints.ai_flags & AI_CANONNAME);
+    if (localhost) host_hints.ai_flags &= ~(AI_ADDRCONFIG | AI_CANONNAME);
     const int r = ::getaddrinfo(node, service, hints ? &host_hints : nullptr, &list);
     if (r != 0) return gai_error(r);
     GuestAddrinfo* first = nullptr;
     GuestAddrinfo** tail = &first;
-    for (addrinfo* a = list; a; a = a->ai_next) {
+    std::vector<addrinfo*> found;
+    for (addrinfo* a = list; a; a = a->ai_next) found.push_back(a);
+    if (localhost) std::stable_partition(found.begin(), found.end(), [](const addrinfo* a) { return a->ai_family == AF_INET; });
+    for (const auto& [a, type, protocol] : as_on_android(found, node, host_hints.ai_socktype, host_hints.ai_protocol)) {
         if (a->ai_family != AF_INET && a->ai_family != AF_INET6) continue;
         auto* g = static_cast<GuestAddrinfo*>(gcalloc(1, sizeof(GuestAddrinfo)));
         g->flags = a->ai_flags;
         g->family = guest_family(a->ai_family);
-        g->socktype = a->ai_socktype;
-        g->protocol = a->ai_protocol;
+        g->socktype = type;
+        g->protocol = protocol;
         g->addrlen = static_cast<uint32_t>(a->ai_addrlen);
         g->addr = guest_sockaddr(a->ai_addr, a->ai_addrlen);
-        if (a->ai_canonname) g->canonname = reinterpret_cast<uint64_t>(gstrdup(a->ai_canonname));
+        const char* name = names && a == found.front() ? "localhost" : a->ai_canonname;
+        if (name && linux_sockets && is_number(node)) name = node;  // (Windows adds the port)
+        if (name) g->canonname = reinterpret_cast<uint64_t>(gstrdup(name));
         *tail = g;
         tail = reinterpret_cast<GuestAddrinfo**>(&g->next);
     }
@@ -307,9 +372,29 @@ void freeifaddrs_(GuestIfaddrs* list) {
 
 // --- socket calls ----------------------------------------------------------------
 
-i64 send_(int fd, u64 buf, u64 len, int flags) { return sys(206, static_cast<u64>(static_cast<i64>(fd)), buf, len, static_cast<u64>(flags), 0, 0); }
-i64 recv_(int fd, u64 buf, u64 len, int flags) { return sys(207, static_cast<u64>(static_cast<i64>(fd)), buf, len, static_cast<u64>(flags), 0, 0); }
-int accept_(int fd, u64 addr, u64 len) { return static_cast<int>(sys(242, static_cast<u64>(static_cast<i64>(fd)), addr, len, 0)); }
+i64 send_(int fd, u64 buf, u64 len, int flags) { return sys_restarting(206, static_cast<u64>(static_cast<i64>(fd)), buf, len, static_cast<u64>(flags), 0, 0); }
+i64 recv_(int fd, u64 buf, u64 len, int flags) { return sys_restarting(207, static_cast<u64>(static_cast<i64>(fd)), buf, len, static_cast<u64>(flags), 0, 0); }
+int accept_(int fd, u64 addr, u64 len) { return static_cast<int>(sys_restarting(242, static_cast<u64>(static_cast<i64>(fd)), addr, len, 0)); }
+
+// Interrupted by a signal whose handler has SA_RESTART it goes on waiting. Made
+// again, the call would find the socket busy connecting, so this waits for the
+// outcome, which SO_ERROR has. SO_SNDTIMEO counts for it as for sending.
+int connect_(int fd, u64 addr, unsigned len) {
+    const u64 file = static_cast<u64>(static_cast<i64>(fd));
+    i64 r = sys_raw(203, file, addr, len);
+    while (r == -EINTR_ && restarts_after_signal(self(), 206, file, 0, 0)) {
+        deliver_signals_now(self());
+        kpollfd wait{fd, POLLOUT_, 0};
+        r = sys_raw(73, reinterpret_cast<u64>(&wait), 1, 0, 0, 8);
+        if (r <= 0) continue;
+        int32_t error = 0;
+        uint32_t size = sizeof error;
+        r = sys_raw(209, file, SOL_SOCKET_, SO_ERROR_, reinterpret_cast<u64>(&error), reinterpret_cast<u64>(&size));
+        if (!r) r = -error;
+    }
+    if (r < 0) set_errno(static_cast<int>(-r));
+    return r < 0 ? -1 : 0;
+}
 
 int poll_(u64 fds, u64 count, int timeout) {
     int64_t ts[2];
@@ -322,7 +407,20 @@ int poll_(u64 fds, u64 count, int timeout) {
     return static_cast<int>(sys(73, fds, count, tsp, 0, 8));
 }
 int poll_chk_(u64 fds, u64 count, int timeout, u64) { return poll_(fds, count, timeout); }
-int ppoll_(u64 fds, u64 count, u64 ts, u64 mask) { return static_cast<int>(sys(73, fds, count, ts, mask, 8)); }
+// The timeout of ppoll and pselect. With no time to wait and nothing ready,
+// Linux still runs the handler of a pending signal that `mask` unblocks, and
+// reports EINTR. The system-call layer looks for signals only where it waits,
+// so such a call waits, for a nanosecond.
+u64 timeout_for_signals(u64 ts, u64 mask) {
+    static const int64_t shortest[2] = {0, 1};
+    const auto* time = reinterpret_cast<const int64_t*>(ts);
+    if (!time || !mask || time[0] || time[1]) return ts;
+    const bool ready = self().pending.load() & ~*reinterpret_cast<const uint64_t*>(mask);
+    return ready ? reinterpret_cast<u64>(shortest) : ts;
+}
+int ppoll_(u64 fds, u64 count, u64 ts, u64 mask) {
+    return static_cast<int>(sys(73, fds, count, timeout_for_signals(ts, mask), mask, 8));
+}
 int select_(int n, u64 r, u64 w, u64 e, const int64_t* tv) {
     int64_t ts[2];
     u64 tsp = 0;
@@ -335,7 +433,7 @@ int select_(int n, u64 r, u64 w, u64 e, const int64_t* tv) {
 }
 int pselect_(int n, u64 r, u64 w, u64 e, u64 ts, u64 mask) {
     uint64_t data[2] = {mask, 8};
-    return static_cast<int>(sys(72, static_cast<u64>(n), r, w, e, ts, mask ? reinterpret_cast<u64>(data) : 0));
+    return static_cast<int>(sys(72, static_cast<u64>(n), r, w, e, timeout_for_signals(ts, mask), mask ? reinterpret_cast<u64>(data) : 0));
 }
 int epoll_create_(int size) {
     if (size <= 0) {
@@ -352,10 +450,10 @@ int epoll_pwait_(int fd, u64 events, int max, int timeout, u64 mask) {
 }
 int eventfd_(unsigned value, int flags) { return static_cast<int>(sys(19, value, static_cast<u64>(flags))); }
 int eventfd_read_(int fd, uint64_t* value) {
-    return sys(63, static_cast<u64>(static_cast<i64>(fd)), reinterpret_cast<u64>(value), 8) == 8 ? 0 : -1;
+    return sys_restarting(63, static_cast<u64>(static_cast<i64>(fd)), reinterpret_cast<u64>(value), 8) == 8 ? 0 : -1;
 }
 int eventfd_write_(int fd, uint64_t value) {
-    return sys(64, static_cast<u64>(static_cast<i64>(fd)), reinterpret_cast<u64>(&value), 8) == 8 ? 0 : -1;
+    return sys_restarting(64, static_cast<u64>(static_cast<i64>(fd)), reinterpret_cast<u64>(&value), 8) == 8 ? 0 : -1;
 }
 uint64_t cmsg_nxthdr_(const uint64_t* msg, const uint64_t* cmsg) {
     // struct msghdr (LP64): name, namelen, iov, iovlen, control, controllen, flags.
@@ -400,7 +498,7 @@ void register_libc_net(HostLibrary& lib) {
     syscall_export<201, int, int, int>(lib, "listen");
     lib.fn<&accept_>("accept");
     syscall_export<242, int, int, u64, u64, int>(lib, "accept4");
-    syscall_export<203, int, int, u64, unsigned>(lib, "connect");
+    lib.fn<&connect_>("connect", HostCallMode::RunLoop);
     syscall_export<204, int, int, u64, u64>(lib, "getsockname");
     syscall_export<205, int, int, u64, u64>(lib, "getpeername");
     syscall_export<206, i64, int, u64, u64, int, u64, unsigned>(lib, "sendto");

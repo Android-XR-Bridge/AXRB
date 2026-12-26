@@ -1,12 +1,12 @@
 name: Direct mode
-# Builds AXRB Direct (the emulator-free runner) whenever it or what it embeds
-# changes; releases build it as part of the launcher setup (release.yml).
+# Builds and tests the ART-based direct mode whenever it or what it embeds
+# changes. Releases do not contain it: windows-setup.yml builds what they do.
 on:
   push:
-    paths: ['direct/**', 'runtime/**', 'protocol/**', 'scripts/build/build_direct.ps1', 'scripts/build/direct_deps.ps1',
+    paths: ['direct/**', 'runtime/**', 'protocol/**', 'scripts/build/build_direct.ps1', 'scripts/build/direct_deps.ps1', 'scripts/build/native_tools.ps1',
             'scripts/run/run_direct_game.ps1', '.github/workflows/direct.yml']
   pull_request:
-    paths: ['direct/**', 'runtime/**', 'protocol/**', 'scripts/build/build_direct.ps1', 'scripts/build/direct_deps.ps1',
+    paths: ['direct/**', 'runtime/**', 'protocol/**', 'scripts/build/build_direct.ps1', 'scripts/build/direct_deps.ps1', 'scripts/build/native_tools.ps1',
             'scripts/run/run_direct_game.ps1', '.github/workflows/direct.yml']
   workflow_dispatch:
 permissions:
@@ -28,7 +28,7 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools'
@@ -57,7 +57,8 @@ jobs:
         run: |
           cmake --build out/distribution/build-direct --config Release --target axrb-time-math-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ctest --test-dir out/distribution/build-direct -C Release --output-on-failure
+          # The other tests of this folder are not built here, and many need a graphics card.
+          ctest --test-dir out/distribution/build-direct -C Release -R '^(time-math|axrb_digitalis_.*)$' --no-tests=error --output-on-failure
           exit $LASTEXITCODE
       - name: Check the system root builder
         run: python -m unittest discover -s direct/tests -p test_art_session.py

@@ -18,6 +18,12 @@ public final class AxrbPaths {
         return host != null ? host : path;
     }
 
+    /** The same for a stream, which can be one of a device as well. */
+    static String hostOrDevice(String path) {
+        String host = host(path);
+        return host == path && enabled && path != null ? AxrbHost.deviceFile(path) : host;
+    }
+
     /** The canonical guest path (symbolic links of the guest file system resolved). */
     static String canonical(String path) {
         if (!enabled || AxrbHost.isHost(path)) return path;
@@ -25,7 +31,25 @@ public final class AxrbPaths {
         return c != null ? c : path;
     }
 
+    /** What query() answers, as FileSystem's methods return it: 0 without the file. */
+    static final int ATTRIBUTES = 0, LENGTH = 1, MODIFIED = 2;
+
+    /** The JDK has to ask, by the host path. */
+    static final long UNANSWERED = Long.MIN_VALUE;
+
+    /**
+     * One fact about the file of a guest path, for one call instead of the
+     * mapping and the JDK's own query. UNANSWERED for the host's paths and for
+     * what the JDK looks at more closely: links, very long paths, /proc...
+     */
+    static long query(String path, int what) {
+        if (!enabled || AxrbHost.isHost(path)) return UNANSWERED;
+        return queryPath(path.startsWith("/") ? path : "/" + path, what);
+    }
+
     private static native String hostPath(String guestPath);
+
+    private static native long queryPath(String guestPath, int what);
 
     private static native String canonicalPath(String guestPath);
 

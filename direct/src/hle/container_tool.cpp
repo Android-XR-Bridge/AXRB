@@ -14,6 +14,8 @@
 #include <windows.h>
 #endif
 
+#include "arun/zip_reader.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -38,10 +40,31 @@ int fail(const std::string& message) {
     return kFailed;
 }
 
+// Every setting with its values, in lines of the help's width.
+std::string settings_help() {
+    std::string out = "SETTINGS:";
+    size_t begin = 0;
+    for (const LaunchSetting& s : launch_settings()) {
+        std::string values = s.values;
+        if (&s != launch_settings().data()) out += ",";
+        // The sound device by the name it has on this system.
+        if (const size_t at = values.find("device"); at != std::string::npos) values.replace(at, 6, host::kAudioDevice);
+        if (out.size() - begin + std::string(s.option).size() + values.size() > 110) {
+            out += "\n ";
+            begin = out.size() - 1;
+        }
+        out += std::string(" ") + s.option + " " + values;
+    }
+    return out;
+}
+
 int usage() {
     std::fprintf(stderr,
         "usage: axrb-container [--root DIR] COMMAND\n"
-        "  install APK [--name NAME] [--obb DIR] [SETTINGS]   installs or updates an app; its data stays\n"
+        "  install APK [--name NAME] [--obb DIR | --move-obb DIR] [SETTINGS]\n"
+        "                                                     installs or updates an app; its data stays.\n"
+        "                                                     --obb copies the expansion files in DIR, --move-obb takes\n"
+        "                                                     DIR itself: at once, and uninstall deletes it\n"
         "  list [--json]\n"
         "  info NAME|APK [--json]                             what an app is and how it would run\n"
         "  set NAME SETTINGS                                  changes how it runs; \"\" goes back to automatic\n"
@@ -51,10 +74,9 @@ int usage() {
         "  clear NAME                                         deletes what the app saved\n"
         "  uninstall NAME                                     deletes the app and what it saved\n"
         "NAME is the container's, the app's package unless --name gave another.\n"
-        "SETTINGS: --profile auto|desktop|phone|..., --module auto|none|..., --display auto|window|headless|none,\n"
-        "  --size WIDTHxHEIGHT, --density DPI, --audio auto|%s|none, --launch ACTIVITY\n"
+        "%s\n"
         "Containers are in --root, AXRB_CONTAINERS or %s.\n",
-        host::kAudioDevice, host::kDefaultRoot);
+        settings_help().c_str(), host::kDefaultRoot);
     return kUsage;
 }
 
@@ -93,13 +115,14 @@ std::optional<fs::path> find_jdk(const std::wstring& asked) {
     return std::nullopt;
 }
 
-// Another converter makes other code from the same APK.
+// Another converter makes other code from the same APK, and so does this switch (LockedMethods.java).
 std::string converter_version(const Runtime& r) {
     std::error_code ec;
     const fs::path jar = r.framework / "axrb-converter.jar";
     const auto size = fs::file_size(jar, ec);
     const auto time = static_cast<int64_t>(fs::last_write_time(jar, ec).time_since_epoch().count());  // 128 bits in libc++
-    return ec ? std::string() : std::to_string(size) + "-" + std::to_string(time);
+    const char* const locks = host::environment(L"AXRB_DIRECT_DEX_LOCKS") == L"0" ? "-locks=0" : "";
+    return ec ? std::string() : std::to_string(size) + "-" + std::to_string(time) + locks;
 }
 
 // --- sessions -------------------------------------------------------------------------------------
@@ -115,20 +138,15 @@ struct Arguments {
     std::vector<std::string> words;     // the command and what it is about
     LaunchSettings settings;
     std::vector<std::string> cleared;   // options given as ""
-    std::wstring root, obb, jdk;
+    std::wstring root, obb, move_obb, jdk;
     std::string name;
     bool json = false, detach = false;
     std::vector<std::wstring> passed;   // after "--"
 };
 
 std::string* setting(LaunchSettings& s, const std::string& option) {
-    if (option == "--profile") return &s.profile;
-    if (option == "--module") return &s.module;
-    if (option == "--display") return &s.display;
-    if (option == "--size") return &s.size;
-    if (option == "--density") return &s.density;
-    if (option == "--audio") return &s.audio;
-    if (option == "--launch") return &s.activity;
+    for (const LaunchSetting& known : launch_settings())
+        if (option == known.option) return &(s.*known.text);
     return nullptr;
 }
 
@@ -147,6 +165,7 @@ bool parse(const std::vector<std::wstring>& given, Arguments& a) {
             const std::wstring value = given[++i];
             if (word == "--root") a.root = value;
             else if (word == "--obb") a.obb = value;
+            else if (word == "--move-obb") a.move_obb = value;
             else if (word == "--jdk") a.jdk = value;
             else if (word == "--name") a.name = narrow(value);
             else if (std::string* s = setting(a.settings, word)) {
@@ -173,15 +192,40 @@ bool convert(const Runtime& runtime, const fs::path& jdk, const fs::path& apk, c
     const std::wstring classpath = (runtime.framework / "axrb-converter.jar").wstring() + host::kPathSeparator + (runtime.framework / "lib" / "*").wstring();
     std::printf("converting its code ...\n");
     std::fflush(stdout);
+    // It ends before code from the slower compiler (C2) would pay off.
     const int code = host::run_program(
-        {host::java_program(jdk).wstring(), L"-Xmx4g", L"-cp", classpath, L"com.axrb.converter.Main", apk.wstring(), jar.wstring()}, log);
+        {host::java_program(jdk).wstring(), L"-Xmx4g", L"-XX:TieredStopAtLevel=1", L"-cp", classpath, L"com.axrb.converter.Main",
+         apk.wstring(), jar.wstring()}, log);
     std::error_code ec;
     if (code == 0 && fs::exists(jar, ec)) return true;
     fail("cannot convert the app's code, see " + show(log));
     return false;
 }
 
+// Whether `folder` can become the container's by renaming it. An app may write
+// to its expansion files, so none of them may also be a file somewhere else.
+bool can_move(const fs::path& folder, const ContainerStore& store, const std::string& name) {
+    const auto no = [](const fs::path& what, const std::string& why) {
+        return fail("cannot move " + show(what) + ": " + why), false;
+    };
+    std::error_code ec;
+    if (!fs::is_directory(fs::symlink_status(folder, ec))) return no(folder, "it is no folder");
+    if (!host::same_volume(folder, store.directory(name))) return no(folder, "the containers are on another volume; --obb copies it");
+    fs::recursive_directory_iterator it(folder, ec);
+    for (; !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        const fs::file_status status = it->symlink_status(ec);
+        if (ec) break;
+        const bool link = fs::is_regular_file(status) ? it->hard_link_count(ec) > 1 : !fs::is_directory(status);
+        if (link) return no(it->path(), ec ? ec.message() : "it is a link; --obb copies it");
+#ifdef _WIN32
+        if ((store.obb(name) / it->path().lexically_relative(folder)).native().size() >= MAX_PATH) return no(it->path(), "its path would be too long");
+#endif
+    }
+    return ec ? no(folder, ec.message()) : true;
+}
+
 int install(const ContainerStore& store, const Arguments& a, const std::string& file) {
+    if (!a.obb.empty() && !a.move_obb.empty()) return fail("--obb or --move-obb, not both");
     const fs::path apk = fs::absolute(widen(file));
     AppTraits traits;
     std::string error;
@@ -220,6 +264,12 @@ int install(const ContainerStore& store, const Arguments& a, const std::string& 
     const Held held = hold(store, name);
     if (!held) return in_use(name);
 
+    fs::path obb;  // to be moved
+    if (!a.move_obb.empty()) {
+        obb = fs::absolute(a.move_obb).lexically_normal();
+        if (!obb.has_filename()) obb = obb.parent_path();
+        if (!can_move(obb, store, name)) return kFailed;
+    }
     const fs::path next = store.staging(name);
     fs::remove_all(next, ec);
     fs::create_directories(next, ec);
@@ -227,18 +277,18 @@ int install(const ContainerStore& store, const Arguments& a, const std::string& 
     fs::copy_file(apk, next / "base.apk", ec);
     if (ec) return fail("cannot copy the APK: " + ec.message());
     if (!a.obb.empty()) {
+        std::printf("copying %s (--move-obb takes it without a copy) ...\n", narrow(a.obb).c_str());
+        std::fflush(stdout);
         fs::copy(a.obb, next / "obb", fs::copy_options::recursive, ec);
         if (ec) return fail("cannot copy " + narrow(a.obb) + ": " + ec.message());
-    } else if (update && fs::exists(store.obb(name), ec)) {
-        fs::rename(store.obb(name), next / "obb", ec);  // an update without them keeps the expansion files
     }
     c.converter = converter_version(runtime);
     const bool converted = convert(runtime, *jdk, next / "base.apk", next / "app.jar", store.directory(name) / "convert.log");
-    if (!converted || !store.commit(c, error)) {
-        if (update && a.obb.empty() && !fs::exists(store.obb(name), ec) && fs::exists(next / "obb", ec)) fs::rename(next / "obb", store.obb(name), ec);
+    if (!converted || !store.commit(c, error, obb)) {
         fs::remove_all(next, ec);
         return converted ? fail(error) : kFailed;
     }
+    if (!plan.code_cache) fs::remove_all(store.code_cache(name), ec);
     std::printf("installed %s (%s %s)\n", name.c_str(), c.label.empty() ? c.package.c_str() : c.label.c_str(), c.version_name.c_str());
     return 0;
 }
@@ -321,9 +371,11 @@ int info(const ContainerStore& store, const Arguments& a, const std::string& wha
     rows.emplace_back("modules", json(modules));
     text("modulesReason", plan.reason);
     text("display", display_kind_name(plan.display));
+    text("textures", etc2_textures_name(plan.textures));
     text("size", size);
     rows.emplace_back("density", std::to_string(plan.profile.density));
     text("audio", plan.audio ? host::kAudioDevice : "none");
+    text("codeCache", plan.code_cache ? "on" : "off");
     if (a.json) {
         std::string out = "{";
         for (const auto& [key, value] : rows) out += std::string(out.size() > 1 ? ",\n " : "") + json(key) + ": " + value;
@@ -343,7 +395,14 @@ int set(const ContainerStore& store, const Arguments& a, Container c) {
     std::string error;
     if (!read_app_traits(store.apk(c.name).wstring(), traits, error)) return fail(error);
     if (!checked_plan(c.settings, traits, plan)) return kFailed;
-    return store.save(c, error) ? 0 : fail(error);
+    if (!store.save(c, error)) return fail(error);
+    // What starts with the code cache have left is of no use without it, and large.
+    std::error_code ec;
+    if (const fs::path kept = store.code_cache(c.name); !plan.code_cache && fs::exists(kept, ec)) {
+        if (const Held held = hold(store, c.name); held) fs::remove_all(kept, ec);
+        if (fs::exists(kept, ec)) return fail("the setting is stored, but " + show(kept) + " is in use; set it again when " + c.name + " has ended");
+    }
+    return 0;
 }
 
 int run(const ContainerStore& store, const Arguments& a, Container c) {
@@ -366,6 +425,8 @@ int run(const ContainerStore& store, const Arguments& a, Container c) {
         if (!convert(runtime, *jdk, store.apk(c.name), jar, store.directory(c.name) / "convert.log")) return kFailed;
         fs::rename(jar, store.jar(c.name), ec);
         c.converter = now;
+        std::error_code ignored;  // Code that the app loaded later (jvm.cpp) came from the old converter too.
+        fs::remove_all(store.jar(c.name).wstring() + L".loaded", ignored);
         if (ec || !store.save(c, error)) return fail(ec ? ec.message() : error);
     }
 
@@ -401,6 +462,7 @@ int tool(const std::vector<std::wstring>& given) {
     Arguments a;
     if (!parse(given, a)) return kUsage;
     if (a.words.empty()) return usage();
+    arun::pkg::UseFastZipReading(true);  // as the runtime it starts
     fs::path root = a.root;
     if (root.empty()) root = host::environment(L"AXRB_CONTAINERS");
     if (root.empty()) root = host::default_root();

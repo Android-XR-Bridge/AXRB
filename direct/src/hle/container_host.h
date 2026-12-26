@@ -28,6 +28,9 @@ std::vector<std::filesystem::path> installed_jdks();  // the best last
 // Runs a program and waits for it: its exit code, or -1 if it did not start.
 int run_program(const std::vector<std::wstring>& command, const std::filesystem::path& output);
 
+// Whether two directories are on one volume, so that renaming moves files.
+bool same_volume(const std::filesystem::path& a, const std::filesystem::path& b);
+
 // Held while a container is in use. A session's process holds it as well, so
 // it is free again when that process is gone, however it ended.
 class Lock {

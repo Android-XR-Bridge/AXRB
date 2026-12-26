@@ -192,4 +192,9 @@ public class TextUtils {
         }
         return out;
     }
+
+    /** View.LAYOUT_DIRECTION_RTL for a language that is written from right to left, else View.LAYOUT_DIRECTION_LTR. */
+    public static int getLayoutDirectionFromLocale(java.util.Locale locale) {
+        return locale != null && com.axrb.runtime.Scripts.isRightToLeft(locale) ? 1 : 0;
+    }
 }

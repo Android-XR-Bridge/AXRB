@@ -1,10 +1,28 @@
 package android.os;
 
+import java.lang.reflect.Array;
+import java.util.ArrayList;
 import java.util.Set;
 
 /** The methods Bundle and PersistableBundle share, as declared by Android. */
 public abstract class BaseBundle {
     BaseBundle() {}
+
+    /** For deepCopy(): containers are copied, all other values (Parcelables too) are shared. */
+    static Object deepCopyValue(Object value) {
+        if (value instanceof Bundle) return ((Bundle) value).deepCopy();
+        if (value instanceof PersistableBundle) return ((PersistableBundle) value).deepCopy();
+        if (value instanceof ArrayList) {
+            final ArrayList<Object> copy = new ArrayList<>(((ArrayList<?>) value).size());
+            for (Object o : (ArrayList<?>) value) copy.add(deepCopyValue(o));
+            return copy;
+        }
+        if (value == null || !value.getClass().isArray()) return value;
+        final int length = Array.getLength(value);
+        final Object copy = Array.newInstance(value.getClass().getComponentType(), length);
+        System.arraycopy(value, 0, copy, 0, length);
+        return copy;
+    }
 
     public abstract int size();
 

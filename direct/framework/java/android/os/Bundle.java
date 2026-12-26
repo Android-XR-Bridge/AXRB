@@ -4,6 +4,7 @@ import android.util.Size;
 import android.util.SizeF;
 import android.util.SparseArray;
 import java.io.Serializable;
+import java.lang.reflect.Array;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
@@ -17,9 +18,16 @@ import java.util.Set;
 public final class Bundle extends BaseBundle implements Cloneable, Parcelable {
     public static final Bundle EMPTY = new Bundle();
 
-    public static final Parcelable.Creator<Bundle> CREATOR = new Parcelable.Creator<Bundle>() {
+    public static final Parcelable.Creator<Bundle> CREATOR = new Parcelable.ClassLoaderCreator<Bundle>() {
         public Bundle createFromParcel(Parcel in) {
-            return in.readBundle();
+            return createFromParcel(in, null);
+        }
+
+        /** Reads what writeToParcel wrote; Parcel.readBundle expects a mark of Parcel.writeBundle before that. */
+        public Bundle createFromParcel(Parcel in, ClassLoader loader) {
+            final Bundle b = new Bundle(loader);
+            b.readFromParcel(in);
+            return b;
         }
 
         public Bundle[] newArray(int size) {
@@ -65,12 +73,8 @@ public final class Bundle extends BaseBundle implements Cloneable, Parcelable {
     }
 
     public Bundle deepCopy() {
-        Parcel p = Parcel.obtain();
-        writeToParcel(p, 0);
-        p.setDataPosition(0);
-        Bundle b = new Bundle(classLoader);
-        b.readFromParcel(p);
-        p.recycle();
+        final Bundle b = new Bundle(classLoader);
+        for (Map.Entry<String, Object> e : map.entrySet()) b.map.put(e.getKey(), deepCopyValue(e.getValue()));
         return b;
     }
 
@@ -365,6 +369,37 @@ public final class Bundle extends BaseBundle implements Cloneable, Parcelable {
     public Parcelable[] getParcelableArray(String key) {
         Object o = map.get(key);
         return o instanceof Parcelable[] ? (Parcelable[]) o : null;
+    }
+
+    /** An array of `clazz`, which one that comes from a parcel is not by itself. */
+    @SuppressWarnings("unchecked")
+    public <T> T[] getParcelableArray(String key, Class<T> clazz) {
+        final Object[] array = getParcelableArray(key);
+        if (array == null || clazz.isAssignableFrom(array.getClass().getComponentType())) return (T[]) array;
+        final T[] typed = (T[]) Array.newInstance(clazz, array.length);
+        for (int i = 0; i < array.length; i++) {
+            if (array[i] != null && !clazz.isInstance(array[i])) return null;
+            typed[i] = (T) array[i];
+        }
+        if (typed instanceof Parcelable[]) map.put(key, typed);
+        return typed;
+    }
+
+    @SuppressWarnings("unchecked")
+    public <T> ArrayList<T> getParcelableArrayList(String key, Class<? extends T> clazz) {
+        final Object o = map.get(key);
+        if (!(o instanceof ArrayList)) return null;
+        for (Object item : (ArrayList<?>) o) if (item != null && !clazz.isInstance(item)) return null;
+        return (ArrayList<T>) o;
+    }
+
+    @SuppressWarnings("unchecked")
+    public <T> SparseArray<T> getSparseParcelableArray(String key, Class<? extends T> clazz) {
+        final Object o = map.get(key);
+        if (!(o instanceof SparseArray)) return null;
+        final SparseArray<T> items = (SparseArray<T>) o;
+        for (int i = 0; i < items.size(); i++) if (items.valueAt(i) != null && !clazz.isInstance(items.valueAt(i))) return null;
+        return items;
     }
 
     @SuppressWarnings("unchecked")

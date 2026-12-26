@@ -20,6 +20,10 @@ public class Process {
         return APP_UID;
     }
 
+    public static String myProcessName() {
+        return android.app.ActivityThread.currentProcessName();
+    }
+
     public static UserHandle myUserHandle() {
         return UserHandle.OWNER;
     }
@@ -43,7 +47,10 @@ public class Process {
     }
 
     public static void killProcess(int pid) {
-        if (pid == myPid()) Runtime.getRuntime().halt(9);
+        if (pid != myPid()) return;
+        // Android would lose these writes. Apps end themselves this way (Unity does), so keep them.
+        android.app.QueuedWork.waitToFinish();
+        Runtime.getRuntime().halt(9);
     }
 
     private static native int nativeMyPid();

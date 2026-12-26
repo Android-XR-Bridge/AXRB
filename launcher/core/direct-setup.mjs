@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { buildProfile } from './build-profile.mjs';
-import { portableOutput } from './portable.mjs';
+import { checkedFolders, useFolders } from './setup-folders.mjs';
 
 // No emulator hardware/vendor probe, SDK installation, AVD discovery or ADB calls.
 export class DirectSetup {
@@ -27,34 +27,13 @@ export class DirectSetup {
     this.changed();
     return this.status;
   }
-  async start({ directory, runtimeDirectory, downloadDirectory, accepted } = {}) {
+  async start({ accepted, ...folders } = {}) {
     if (this.totalMemory() < buildProfile.minimumMemoryGB * 1024 ** 3)
       throw new Error(`AXRB-Emulatorless requires at least ${buildProfile.minimumMemoryGB} GB of system RAM.`);
-    let selected = this.directory;
-    if (directory) {
-      if (typeof directory !== 'string' || !path.isAbsolute(directory) || /[\r\n]/.test(directory)) throw new Error('Choose an absolute data folder.');
-      selected = path.join(directory, buildProfile.runtimeDirectory);
-    }
-    if (runtimeDirectory !== undefined) selected = runtimeDirectory;
-    const downloads = downloadDirectory ?? this.status.downloadDirectory;
-    for (const [label, value] of [['runtime data', selected], ['game downloads', downloads]]) {
-      if (value === undefined && label === 'game downloads') continue;
-      if (typeof value !== 'string' || !path.isAbsolute(value) || /[\r\n\0]/.test(value))
-        throw new Error(`Choose an absolute ${label} folder.`);
-      portableOutput(this.portableRoot, value);
-    }
+    const chosen = checkedFolders(this, folders);
     if (accepted !== true) throw new Error('Accept the Android SDK license to use the Android system libraries.');
-    if (downloads) await fs.mkdir(downloads, { recursive: true });
-    await this.select(selected);
-    await fs.mkdir(selected, { recursive: true });
-    await fs.writeFile(path.join(selected, 'license-acceptance.json'), JSON.stringify({ license: 'android-sdk-license', acceptedAt: new Date().toISOString() }));
-    this.directory = selected;
-    this.environment();
-    const previousDownloads = this.runtime?.settings?.downloadDir;
-    if (downloads) this.runtime.settings.downloadDir = downloads;
-    try { await this.save(selected, new Set()); }
-    catch (error) { if (downloads) this.runtime.settings.downloadDir = previousDownloads; throw error; }
-    this.status.downloadDirectory = downloads;
+    await useFolders(this, chosen, selected => fs.writeFile(path.join(selected, 'license-acceptance.json'),
+      JSON.stringify({ license: 'android-sdk-license', acceptedAt: new Date().toISOString() })));
     return this.check();
   }
   skipEmulator(options) { return this.start(options); }

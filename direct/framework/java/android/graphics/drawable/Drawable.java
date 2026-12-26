@@ -8,6 +8,7 @@ import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
 import android.graphics.Insets;
+import android.graphics.Outline;
 import android.graphics.PixelFormat;
 import android.graphics.PorterDuff;
 import android.graphics.PorterDuffColorFilter;
@@ -323,6 +324,11 @@ public abstract class Drawable {
         return this;
     }
 
+    public void getOutline(Outline outline) {
+        outline.setRect(getBounds());
+        outline.setAlpha(0);
+    }
+
     public ConstantState getConstantState() {
         return null;
     }
@@ -430,8 +436,10 @@ public abstract class Drawable {
                 drawable = new GradientDrawable();
                 break;
             case "vector":
-            case "animated-vector":
                 drawable = new VectorDrawable();
+                break;
+            case "animated-vector":
+                drawable = new AnimatedVectorDrawable();
                 break;
             case "scale":
                 drawable = new ScaleDrawable();

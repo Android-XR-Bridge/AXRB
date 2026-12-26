@@ -93,7 +93,12 @@ public class Matrix {
 
     public void setRotate(float degrees, float px, float py) {
         double rad = Math.toRadians(degrees);
-        setSinCos((float) Math.sin(rad), (float) Math.cos(rad), px, py);
+        setSinCos(orZero(Math.sin(rad)), orZero(Math.cos(rad)), px, py);
+    }
+
+    /** A quarter turn has exact zeros, as in Skia (SkScalarSinSnapToZero): rectStaysRect() asks for them. */
+    private static float orZero(double value) {
+        return Math.abs(value) <= 1.0 / (1 << 16) ? 0 : (float) value;
     }
 
     public void setRotate(float degrees) {

@@ -1,8 +1,8 @@
 // com.axrb.runtime.SQLiteHost: the database behind android.database.sqlite,
 // the SQLite library that is part of the system (winsqlite3.dll on Windows).
 //
-// Java serialises the calls of one database (SQLiteDatabase's lock), so a
-// statement is never used by two threads. A failed call throws the exception
+// Java serialises the calls of one connection (SQLiteDatabase), so a statement
+// is never used by two threads. A failed call throws the exception
 // Android's reference lists for SQLite's result code.
 
 #include "jni_util.h"
@@ -17,6 +17,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <winsqlite/winsqlite3.h>
+
+#include "sqlite_mapping.h"
 #define AXRB_SQLITE_CALL SQLITE_APICALL
 #else
 #include <sqlite3.h>
@@ -100,6 +102,9 @@ const Library& sqlite() {
             g_vfs.zName = "axrb";
             g_full_pathname = host->xFullPathname;
             g_vfs.xFullPathname = &full_pathname;
+#ifdef _WIN32
+            map_scattered_reads(g_vfs, *host);
+#endif
             l.ok = l.vfs_register(&g_vfs, 0) == SQLITE_OK;
         }
         return l;

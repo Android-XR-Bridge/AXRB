@@ -78,6 +78,13 @@ run loop, in two ways (`cpu.h`):
   to the run loop as it is; the host function has not started. A gate must be
   cheap, must not throw and decides on the registers alone.
 
+`statfs`, `statvfs` and the two for a descriptor answer with the free space of the
+drive that holds the app's data, but only for what is there: a missing path is
+`ENOENT`, a closed descriptor `EBADF`, as on Android. Paths on parts of a device
+that every app sees there and the runtime does not have (`/vendor`, `/system/bin`,
+`/mnt`, ...; the list is in `statfs_error`, `hle/libc_sys.cpp`) still get an answer.
+Java's `Os.statvfs` and `Os.fstatvfs` go by the same rule.
+
 `syscall` has a gate (`syscall_gate`, `hle/libc_sys.cpp`). From `x0` (the
 number) and `x2` (for `futex`, the operation) it keeps in translated code the
 calls that never block and never deliver signals: `futex` with `FUTEX_WAKE` or
@@ -131,6 +138,21 @@ that shows in Pinball. This is by difference only. The runs did not set
 in the two builds is known to change the number of calls. The differences are
 inside `compare.py`'s tolerance of 10 %, so the comparisons stand.
 
+### Questions about files
+
+`stat`, `access`, `open`, `java.io.File` and the like first turn the guest's
+path into the host's (`vfs.cpp`) and then ask Windows about it. The HLE runtime
+asks once: the mapping needs an answer only for directories that may exist just
+because something is mounted below them (`/storage`), and the question goes to
+`GetFileInformationByName`, which does not open the file (Windows 11 24H2 and
+later; `GetFileAttributesEx` elsewhere, for links and on file systems without
+it). `File.exists`, `isDirectory`, `length` and `lastModified` are one native
+call each (`AxrbPaths.query`); links, paths over 260 characters and the length
+of a directory, for which the two calls give different numbers, still go to the
+JDK. Nothing is remembered between two questions. An app's `stat` takes 7.5
+instead of 46 microseconds. `AXRB_DIRECT_QUICK_PATHS=0` asks as before, which is
+what the ART-based mode does (`Vfs::set_quick`).
+
 ### The libc companion
 
 Small functions that games call all the time run as guest code
@@ -151,6 +173,65 @@ host calls per frame for the same work (North Star's main thread 926 against
 1512 with the new companion), which `compare.py` reports as different work.
 Compare two runtimes with the same companion beside both.
 
+## Connecting to the same PC
+
+Windows takes two seconds to refuse a TCP client where nobody listens, except
+that AXRB asks for a quick answer on 127.0.0.1. `SocketWatch::connect`
+(`platform/sockets_windows.cpp`) asks for it on every loopback address. Windows
+gives the same answer when the listener's queue is full, where Linux lets the
+client wait. The watch then finds the port in the system's list of listeners and
+connects again, after 10 to 320 ms at first and once a second later, for as long
+as Linux does (127 s). The guest sees one connect in progress, which a signal
+interrupts, `SO_SNDTIMEO` limits, and `shutdown()` and `close()` end. A port
+without a listener refuses at the next attempt.
+
+`getaddrinfo("localhost")` returns 127.0.0.1 first, whatever the hints say, also
+without a network. Android's hosts file has only that address for the name;
+Windows puts `::1` first, where an app's server on 127.0.0.1 is not found.
+
+The ART-based mode keeps the plain connect and the plain list, and
+`AXRB_DIRECT_LINUX_LOOPBACK=0` gives both in the HLE runtime.
+`tests/hle/local_connect_test.cpp` compares generated cases with what Linux does;
+it runs there, too.
+
+## Mappings
+
+`mprotect` on a part of a mapping splits it. Afterwards neighbours that differ in
+nothing are joined again, as Linux does, so that an app that changes a large area
+page by page does not leave thousands of mappings behind (they are also what
+`/proc/self/maps` shows). On Windows a change of up to 1 MiB goes straight to
+`VirtualProtect`; only if a page of it was never touched are the pages asked for
+one run at a time, because `VirtualQuery` looks at all committed pages behind the
+address, however few are wanted. `AXRB_DIRECT_JOIN_MAPPINGS=0` turns this off.
+Test: `address-space`, random calls against a model page by page.
+
+### `scanf`
+
+The scanf family is on the host (`hle/libc_format.cpp`) and reads what Android's
+reads: `tests/hle/scanf_test.cpp` runs bionic's own, taken from the NDK, beside
+it on made-up texts and files and compares results, values and the position in
+the stream. Two differences remain: a `long double` gets the precision of a
+`double`, and a number in a text in memory may be longer than bionic's 512
+characters. Streams used to be read a line at a time, so numbers on the next
+line were not found. `AXRB_DIRECT_SCANF=0` brings that back, together with
+copying the rest of the text for each number.
+
+`%lc`, `%ls` and `%l[` read UTF-8 and store `wchar_t`; `%mc`, `%ms` and `%m[` give
+the app new memory with the text, to be freed by the app. Where a set matches
+nothing, bionic's `%m[` stores the address of memory without a text in it, here
+the app's pointer stays as it was. `%b`, `%w32d` and Android's names of old (`%D`
+is `%ld`, `%O` is `%lo`, any other letter `%d`) work as there; only what ends the
+app there, `%md` and `%w24d`, does not here.
+
+The same test compares `mbrtowc`, `mbrlen`, `mbsnrtowcs`, `mbsrtowcs` and `mbstowcs`
+(`hle/libc_wchar.cpp`). As on Android they refuse UTF-8 that is longer than it needs
+to be, surrogates and what is above U+10FFFF, so also the emojis and zero characters
+in the text of JNI's `GetStringUTFChars`. `swprintf` returns -1 for those that its
+format or `%ls` holds.
+
+It compares `strtol`, `wcstol` and their relatives as well, which are one parser
+(`hle/libc_string.cpp`): since Android 16 the bases 0 and 2 take the prefix `0b`.
+
 ## Loader: `dlopen(NULL)`
 
 `dlopen(NULL)` returns the handle of the main program (`hle/dl_api.h`): not
@@ -170,18 +251,144 @@ itself (below). The SDK's telemetry still fails to
 start (`com/oculus/os/UnifiedTelemetryLogger`), which it logs and survives.
 Test: `dl-api` (`direct/tests/hle/dl_api_test.cpp`, over a fake loader).
 
+## Loader: which library's function is found
+
+The search order is that of bionic's linker (`hle/library_scope.h`):
+
+| Asked for | Searched, in this order |
+|---|---|
+| `dlsym` on a library's handle | The library, then what it needs (`DT_NEEDED`), breadth first |
+| An import | The library itself if it is `DT_SYMBOLIC`; Android's signal functions; the library whose `dlopen` loaded it and what that needs, breadth first |
+| `dlsym(RTLD_DEFAULT)` | The libraries opened with `RTLD_GLOBAL` in load order, libc and libm first; then as for an import of the caller |
+| `dlsym(RTLD_NEXT)` | The same, but only what follows the caller |
+
+So a library sees the functions of the one that brought it along, and an app's
+own `strlcpy` hides libc's in the app's libraries, where libc stands behind the
+libraries that need it. The signal functions of Android's `libsigchain.so`
+(`sigaction`, `sigaction64`, `signal`, `sigprocmask`, `sigprocmask64`) are the
+exception: that library is linked with `-z global`, so imports find them before
+the app's own. An app's library linked with `-z global` gets no such place here:
+the known ones are hooks for a linker namespace of their own, and the runtime has
+one for all.
+
+Where Android finds nothing the runtime goes on: imports also see libraries
+opened with `RTLD_GLOBAL`, `RTLD_DEFAULT` and `RTLD_NEXT` all loaded ones.
+
+Before, the global group (the runtime's libc, libm, libdl, liblog and
+libnativehelper) always came first, `dlsym` on a handle included, a library saw
+only what it needs itself, and `RTLD_NEXT` from an app's library did not find
+libc. `AXRB_DIRECT_LIBRARY_ORDER=0` brings that order back.
+
+Each library is visited once, also where libraries need each other in a circle.
+The loader used to follow every path from library to library: with 23 libraries
+that need 8 others each, one `dlsym` took 0.1 s, with 50 it did not end, and
+neither did loading two that need each other. `AXRB_DIRECT_QUICK_LIBRARIES=0`
+brings that walk back, for the old order. Tests: `dl-api` compares the walks on
+generated graphs, and `library-graph` (`direct/tests/hle/library_graph_test.cpp`)
+loads generated libraries; Android's own linker passes the same test.
+
 Arguments follow AAPCS64: `hle/abi.h` turns a C++ signature into reads of
 x0-x7, v0-v7 and stack slots, including variadic calls (`printf`) and `va_list`.
 `long double` is IEEE binary128 on AArch64 and is converted at the boundary.
+
+## Local sockets and shutdown(2)
+
+Local sockets are the runtime's own (`PipeFile`). They carry descriptors
+(`SCM_RIGHTS`), too: `PipeBuffer` keeps the open files with their message until it
+is received or the receiving socket is closed. Linux also finds a receiving socket
+that was sent to itself and closed; here it stays open. Test:
+`descriptor-passing`.
+
+Winsock's `shutdown` wakes nobody, so the socket files remember which direction
+was shut (`SocketFile::shutdown`, `net.cpp`; `PipeFile` for local sockets) and
+wake the threads that wait on them. `poll`, `recv`, `send` and `accept` then give
+what Linux gives. The host's receiving side is shut only when nothing is left to
+read, because Winsock would throw the unread data away and reset the connection.
+One difference remains: after the shutdown of a listener Linux refuses new
+clients, here they enter its queue until it is closed. The ART-based mode keeps
+the host's behaviour; `AXRB_DIRECT_LINUX_SHUTDOWN=0` gives the same in the HLE
+runtime. Test: `socket-shutdown` (`direct/tests/hle/socket_shutdown_test.cpp`,
+which passes on Linux, too).
 
 ## Threads and TLS
 
 A guest thread is a host thread with its own Dynarmic Jit (unchanged).
 `pthread_*` is host code; mutexes, condition variables and `pthread_once` are
 futex words in the guest's own objects, so statically initialised objects work.
+
+A library's constructor may start a thread and wait for it. The loader's lock is
+held while constructors run, so the list of threads and TLS blocks, which every
+new and ending thread needs, has a lock of its own (`Loader::tls_lock` in
+`hle/loader.cpp`), as in bionic (`tls_modules.rwlock` beside `g_dl_mutex`). With
+one lock for both, such a library hung in `dlopen`. If the thread itself calls
+`dlopen`, `dlsym` or `dladdr` or throws a C++ exception while the constructor
+waits, it hangs on Android too. Test: `loader-threads`
+(`direct/tests/hle/loader_threads_test.cpp`; Android's own linker passes it too).
+
 TPIDR_EL0 points at a bionic-compatible TLS slot array (slot 1 = thread, slot 5 =
 stack guard) followed by static ELF TLS of the loaded libraries. JVM threads
-that call native code become guest threads on first use.
+that call native code become guest threads on first use, and stop being ones
+when they end (HotSpot's ThreadEnd event): the destructors of their pthread keys
+and `thread_local` objects run, then the Jit, the guest stack and the TLS are
+freed. If there are destructors, that happens on a host thread of the runtime,
+which the JVM does not know, as on Android. `Thread.join` returns when they are
+done, or 50 ms later when they are not: they may wait for whoever joins.
+`AXRB_DIRECT_RELEASE_THREADS=0` keeps all of it instead, for every thread that
+ends.
+
+`epoll` is Linux's here: an entry with `EPOLLET` is reported once for each edge
+(`LinuxEpollFile`, `files.cpp`), so that event loops such as Boost.Asio's sleep.
+A file that another thread closes is closed at once, also while a thread waits for
+it in `epoll_wait`; `poll` and `select` keep it open until they return, as on Linux.
+Edges of sockets come from the host's signals. Should one be missing, the wait
+finds the event by looking, 100 ms after the last one and then less often; if
+that goes on, the log says "a socket's signals are missing". An epoll with more
+than 64 entries has a list of those that may be ready, and a wait asks only them;
+the same look asks all, and "epoll events are missing" is the line then. A smaller
+one without any `EPOLLET` or epoll among its entries polls them all instead, and
+so does the ART-based mode, which ignores `EPOLLET`; `AXRB_DIRECT_LINUX_EPOLL=0`
+does the same in the HLE runtime.
+`tests/hle/epoll_random_test.cpp` compares it with a model of Linux's, which
+the same program checks on Linux.
+
+## Shared memory
+
+Mappings with `MAP_SHARED` of the same file, memfd or `ASharedMemory` show each
+other's writes, and so do `read` and `write` on a descriptor: JIT compilers map
+their code once writable and once executable, ring buffers map the same pages
+twice in a row, LMDB reads through a mapping and writes with `pwrite`.
+
+The first touch of a shared mapping maps a view of the file itself
+(`AddressSpace::view_locked`). On Windows the guest's arena is reserved through a
+placeholder for this (Windows 10 1803 or later). Shortening a file takes its
+views away for a moment, because Windows refuses it otherwise. This goes for the
+guest's calls; Java code that shortens a file which native code has mapped gets an
+`IOException`.
+
+On Windows other threads can use a page the moment it is there, so it must
+appear with its content. A private mapping that is only read is a view of the
+file too. One that is written gets memory that was filled elsewhere and then
+takes the place of the absent pages (`pages::publish`); so does what `mremap`
+moves to addresses in use. Mappings of up to 64 MiB that `mmap` reads itself, at
+addresses nobody knows yet, are filled in place.
+
+`IC IVAU` on a writable view also discards the translations of the executable
+view of the same bytes: `CTR_EL0` tells the guest that the instruction cache is
+physically tagged and indexed, and there one address is enough.
+
+What is not there: `mremap` with an old size of 0 on memory without a file gives
+new memory; descriptors do not go through sockets (`SCM_RIGHTS`); a
+process-shared mutex, condition or semaphore of `pthread.h` that is used through
+two mappings of the same bytes wakes only waiters at the same address (the
+`futex` system call goes by the place in the file, `AddressSpace::futex_key`);
+and where the host's pages are larger than 4 KiB (Apple Silicon) shared mappings
+remain copies.
+`AXRB_DIRECT_SHARED_FILES=0` makes them copies everywhere, and a page can then be
+seen before its content.
+
+Tests: `shared-files` (the memory layer against a model), `first-touch` (threads
+that touch the same new pages) and `shared-memory` (arm64 code; the same source is
+a Linux program).
 
 ## OpenXR extensions the runtime answers itself
 
@@ -228,6 +435,18 @@ Groups can be withheld to see what a game does without them:
   otherwise the answer is "no recommendation", which leaves the game's
   resolution as it is.
 
+## Sockets as on Linux
+
+Where Windows' sockets, or the local ones the runtime makes itself, did something
+else than Linux, the correction depends on `linux_sockets` (`src/linux_sockets.h`).
+The HLE runtime sets it, the ART-based mode keeps what it has always done, and
+`AXRB_DIRECT_LINUX_SOCKETS=0` gives the same in the HLE runtime, to compare. The
+tests also run on Linux itself, where they have to pass, too.
+
+Writing to a socket or pipe that the other side has closed gives `EPIPE`. The
+`SIGPIPE` that comes with it does not end an app: the main thread and Java's start
+with it blocked, as ART does it, and other threads take that over.
+
 ## Meta's libraries without OVRPort
 
 What OVRPort is used for, and what does it here:
@@ -271,6 +490,23 @@ supported), encoders, HLS and DASH in `MediaPlayer` (players that parse them
 themselves, as ExoPlayer does, only need `MediaCodec`), metadata tags, and the
 rotation a file asks for. A changed playback speed changes the pitch. Formats
 depend on the codecs Windows has installed (HEVC and AV1 come from the Store).
+Windows is asked for all its decoders at once (`hle/media/decoder_list.h`);
+`AXRB_DIRECT_CODEC_LIST=0` asks for each type, which takes 0.3 s.
+
+### Textures with Vulkan
+
+PC GPUs read neither ASTC nor ETC2 and EAC. Such textures become BC ones
+(`vk_texture.cpp`, `runtime/vulkan/texture`). For ETC2 and EAC a compute shader
+does it, in front of the app's command buffer (`gpu_etc2.h`). It is compiled in
+the background at the first such texture, and then has to make the CPU's blocks
+out of a small picture in every format. Until it has, and where it cannot be
+used, the CPU does it and the app waits at the submit.
+
+- The log says "ETC2/EAC mode: GPU (CPU fallback)", or "ETC2/EAC mode: CPU" and
+  why.
+- `AXRB_DIRECT_GPU_ETC2=0` leaves ETC2 and EAC to the CPU.
+- As on a headset, the GPU reads the app's upload buffer some time after the
+  submit. An app that overwrites it without waiting gets a mixed texture.
 
 ### OpenGL ES
 
@@ -279,6 +515,34 @@ swapchain's images are imported into it (`hle/angle_vulkan.cpp`,
 `hle/xr/gles_session.cpp`). AXRB does not ship ANGLE (`windows_container.md`,
 "OpenGL ES"): **without its two DLLs, games on OpenGL ES do not start.** Depth
 layers are not passed on, and multiview rendering is not multisampled.
+
+PC GPUs do not read ETC2 and EAC. In every app on OpenGL ES, headset or not,
+such textures (ETC1 too) go to a compute shader: ANGLE is told that the GPU
+reads them, and its images and uploads go through `vk_texture.cpp`. The app is
+not kept waiting while they are decoded. How they are stored is a setting of the
+container (`--textures`, also an option of `axrb-direct`):
+
+- `exact` (the default): uncompressed, without loss, in as much memory as ANGLE
+  takes.
+- `small`: as BC, as with Vulkan. A texture takes a quarter to an eighth of the
+  memory, and its colours differ a little. For apps that fill the graphics
+  memory.
+- `off`: ANGLE decodes them, on the app's thread.
+
+On macOS, where ANGLE draws with Metal, the setting has no effect.
+
+For tests, `AXRB_DIRECT_GLES_ETC2` with one of these values (or `0` for `off`)
+goes before the setting, and `AXRB_DIRECT_GPU_ETC2=0` is `off` too.
+
+The log says "ETC2 and EAC textures are decoded by the GPU" or "stored as BC".
+"Decoded by ANGLE in this run" means that the driver has not built the shader
+yet, as after an update, or that the GPU got a test picture wrong. The shader is
+built five seconds after the start, for the next one. NVIDIA's driver keeps
+shaders for each of several apps that run at once, so a second one may be
+without it the first time.
+
+A GPU that reads the formats itself does so. ASTC textures are always decoded by
+ANGLE.
 
 ### VrApi
 
@@ -295,6 +559,17 @@ haptics, boundary and performance calls. Differences from a headset:
 - The hand skeleton and mesh are AXRB's own.
 - Functions of later SDKs without a public reference return 0. The log names
   them.
+
+### ASTC textures with Vulkan
+
+PC GPUs do not read ASTC. A compute shader turns such textures into BC3
+(`runtime/vulkan/texture/gpu_astc.h`). A driver that does not have this shader
+in its cache compiles it for about a second, so the HLE runtime has that done
+on a thread instead of in the app's `vkCreateDevice`. Until it is ready, or if
+it cannot be made, the CPU does the same work. The log says `ASTC shader ready
+after ... ms in the background`. `AXRB_DIRECT_BACKGROUND_ASTC_SHADER=0` has it
+compiled in `vkCreateDevice`, as in the ART-based mode, in the emulator and on
+macOS.
 
 ### Mixed reality
 
@@ -314,6 +589,37 @@ things a game hangs on a wall.
 Not there: environment depth and raycasts, furniture, the boundary's
 visibility, sharing anchors with other people, and body, face and eye tracking
 beyond what the PC's runtime has.
+
+### Graphics pipelines compiled in the background
+
+At a game's first start, and again after every update of the graphics driver,
+the driver has none of its shaders. Unreal then creates its pipelines on the
+render thread, one after the other: the game crawls for a minute or more where
+all it needs is a few of them. `vk_pipelines.h` keeps that off the game's
+threads:
+
+- `vkCreateGraphicsPipelines` first asks the driver with
+  `VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT`. What the driver
+  has goes to the game as it is, so a later start is as before.
+- For what it does not have, the game gets a stand-in handle at once. The
+  description is copied and compiled on a thread of the runtime.
+- `vkCmdBindPipeline` with a stand-in takes the finished pipeline; it waits
+  for one that is being compiled, and compiles one that no thread has begun
+  with. Nothing is drawn differently or left out.
+
+It needs `pipelineCreationCacheControl`, which is turned on at
+`vkCreateDevice` without the game seeing it; a device without it compiles as
+before. A pipeline with a flag, a structure or a dynamic state that is not
+known to the copy is compiled in the game's own call, and the log names the
+first few reasons. Shader modules, layouts, render passes, samplers and caches
+the game destroys meanwhile live until the pipelines that need them are done.
+The first compile error on a thread of the runtime ends it for that device:
+the log says so, and later pipelines are made in the game's own call.
+
+Half of the processors compile, six at most. `AXRB_DIRECT_BACKGROUND_PIPELINES=<n>`
+sets another number, `0` turns it off. The log line `... pipelines compiled in
+the background` has the counts and how long the game waited. Compute pipelines
+are made as before. The ART-based mode does not have it.
 
 ### Text and dialogs
 
@@ -336,16 +642,94 @@ except that a matching pair of `setX` and `getX` keeps its value. The first use
 of each is logged as `not implemented, did nothing`: **look for this line first
 when a game misses something.**
 
+A database with write-ahead logging has up to three more connections, as on
+Android, so that a read does not wait for another thread's transaction: it sees
+what was committed last. They are opened when two threads want the database at
+the same time. If one of them fails, or the app does what belongs to a single
+connection (SQL functions of its own, attached files, `SAVEPOINT` outside a
+transaction, a PRAGMA that changes what queries return), that database goes back
+to one connection for good and the log says `One connection for all threads that
+use <path>` and why. `AXRB_DIRECT_SQLITE_READERS=0` does so for all databases.
+
+What the runtime makes up when it is read (`/proc`, `/sys`) Java reads from
+files of the host, `axrb-<process>_proc_...` in its temporary directory. Windows
+deletes them when the process ends, in whatever way; elsewhere the next session
+does. `File.createTempFile()` uses the app's cache directory, as on Android.
+
+HotSpot compiles methods of any size here (`-XX:-DontCompileHugeMethods`, set in
+`hle/jvm.cpp`). By default it leaves those over 8,000 bytes to its interpreter
+for good, and conversion makes some methods longer than javac does. Java options
+in `_JAVA_OPTIONS` override the runtime's:
+`_JAVA_OPTIONS=-XX:+DontCompileHugeMethods` brings the limit back.
+
 `WebView` exists, but every page fails to load as without a network. Services
 that ask for a process of their own run in the app's. Android's other apps and
 Google Play services do not exist.
+
+`Runtime.maxMemory()` says what it would on Android, the app's memory class:
+512 MB, or 1024 MB with `android:largeHeap`. Apps size their caches by it. It is
+not a limit here: the heap may grow to a quarter of the PC's memory, and once it
+is larger than the memory class, `maxMemory()` says how large it is.
+
+HotSpot compiles a method that holds a lock only if the exception table proves
+that the lock is released whatever happens. Any other stays in its interpreter
+for good, 10 to 400 times slower. `LockedMethods.java` in `direct/converter`
+corrects what dex2jar leaves open there, and with it array accesses and `%`
+whose exceptions the app catches. `AXRB_DIRECT_DEX_LOCKS=0` converts without it;
+`axrb-container` converts an app again when this or the converter changes. To
+see what HotSpot refuses and why, set
+`_JAVA_OPTIONS="-XX:+PrintCompilation -Xlog:monitormismatch=info"` and look for
+`COMPILE SKIPPED`. `direct/tests/converter/test_locks.py` compares random
+programs with javac's code (`--seeds 20` for more of them), and
+`locks/Handlers.java` beside it compares the exception handlers of any converted
+app with those of its DEX file.
 
 Tools: `direct/converter/tools/FrameworkGaps.java` lists what a converted app
 refers to and the framework lacks; `direct/framework/tools/VerifyClasses.java`
 loads every class of `framework.jar`.
 
+Several threads convert the classes of an app. If they cannot, dex2jar does it
+alone, one DEX file after another, and the converter says so in one line (for a
+container in its `convert.log`). `AXRB_DIRECT_PARALLEL_DEX=0` leaves it to
+dex2jar at once. The converter's `--check <app.apk>...` does both and compares
+every class: do this after a change to `DexConverter.java` or a new dex2jar.
+
 The microphone is the PC's default one for apps with the permission;
 `AXRB_MICROPHONE=0` is silence and `tone` a test tone.
+
+`SharedPreferences.apply()` changes the values at once and leaves the file to a
+background thread, which begins without delay. An app or AXRB ending the process
+waits for it, also with native `exit()`, `abort()` and fatal signals (there
+until no file gets finished for 5 s). `Runtime.halt()`, a crash in the Java VM
+or in one of the runtime's own functions and a kill from outside do not wait.
+`AXRB_DIRECT_ASYNC_PREFERENCES=0` writes the file before `apply()` returns.
+
+### Files that are watched
+
+`inotify` and `android.os.FileObserver` report changes (`src/file_watch.cpp`).
+What the app does with system calls is told at once and with the events Linux
+has for it, in Linux's order. Everything else that changes the files - Java's
+file classes, SQLite, another process, the user in Explorer - comes from Windows
+(`src/platform/dir_watch_windows.cpp`), which knows less:
+
+- Nothing about files that are only opened, read or closed unchanged.
+- Written data is reported when the file is closed or flushed, not with each
+  write. `IN_CLOSE_WRITE` follows as soon as nobody has the file open any more,
+  readers included.
+- A file that a program elsewhere moves in from outside the app's storage and
+  that is empty counts as a new one.
+
+A file that is renamed while the app has it open is reported under both names.
+Without a watch none of this runs, and no thread exists for it.
+`AXRB_DIRECT_FILE_WATCHES=0` turns it off: the calls succeed and never report
+anything, as they do on macOS and Linux hosts and in the other runtimes.
+
+An `AudioTrack` opens, starts and closes its sound stream on its own thread
+(`src/hle/media/pcm_track.cpp`), because that takes 40 ms or more in all. Only
+the first track of each rate and channel count opens before the constructor
+returns, so that the app is told what the device refuses. If a later one cannot
+open, it plays silently, the log says so, and the next one is told again.
+`AXRB_DIRECT_TRACK_THREAD=0` makes the app's thread wait for all of it.
 
 ### What is missing
 
@@ -355,10 +739,10 @@ The microphone is the PC's default one for apps with the permission;
 - The Java Platform SDK (`com.meta.horizon.platform`).
 - Split APKs, cameras, MIDI, OpenMAX AL, mounting OBB files, starting other
   programs, SQLite functions in Java that aggregate.
-- On Windows the launcher still starts the ART-based direct mode and asks for a
-  patched APK; there the HLE runtime starts through `axrb-container` or
-  `run_game.py`. On macOS the launcher starts the HLE runtime through
-  `axrb-container` (`macos_build.md`, "The launcher").
+
+The launcher plays games with this runtime on Windows (`windows_container.md`,
+"The launcher") and on macOS (`macos_build.md`, "The launcher"), through
+`axrb-container`. Releases for Windows contain it and not the ART-based mode.
 
 Tests: `meta-extensions` and `xr-frame` in ctest, and
 
@@ -372,6 +756,28 @@ kind by its pixels, video, OpenGL ES, VrApi with both graphics interfaces,
 mixed reality, text entry and dialogs, and an app that
 carries its own Khronos loader under another name (skipped without the loader's
 AAR, `AXRB_OPENXR_LOADER_AAR`).
+
+## Loader: `JNI_OnLoad`
+
+`System.loadLibrary` judges what `JNI_OnLoad` returns as ART does
+(`LoadNativeLibrary` in `java_vm_ext.cc`; `bind_library` in `hle/jvm.cpp`): only
+the JNI versions 1.2, 1.4 and 1.6 are good. After any other value it throws
+`UnsatisfiedLinkError`, and again for every later attempt; `JNI_OnLoad` runs only
+once. Before, only a negative value counted, and the second attempt went through.
+`AXRB_DIRECT_ONLOAD_CHECK=0` brings that back for an app that needs it; the log
+names the library when it matters ("JNI_OnLoad failed").
+
+Loads from Java wait for each other, `JNI_OnLoad` included, but the loader's own
+lock is free meanwhile. A `JNI_OnLoad` that starts a thread and waits for it
+used to hang, as every new thread needs that lock.
+
+Two differences from Android are on purpose. An exception that `JNI_OnLoad`
+leaves behind with a good version is logged and ignored; ART throws it from
+`System.loadLibrary`, but here it mostly means that the framework lacks a class or
+method, which the app may do without. And `NativeActivity` runs its library's
+`JNI_OnLoad`, which Android's does not, but ignores its failure. Test:
+`test_failed_jni_onload` of the container tests; the same calls on Android 16's
+own ART give the same texts.
 
 ## Native library cache
 
@@ -391,6 +797,20 @@ removed. A library is written beside the folder and renamed into it, and the
 with it a start reads only that file and the sizes of the libraries. Folders of
 other versions, and the unversioned `lib` folder of earlier builds, are left
 alone: nothing removes them.
+
+## Loader: a `dlopen` that fails
+
+A failed `dlopen` leaves nothing behind (`Linker::undo` in `hle/loader.cpp`), as
+in bionic (`find_library` and `soinfo_unload` in `linker.cpp`): all libraries
+loaded for it are forgotten and unmapped, those from before stay, no constructor
+has run, and the next attempt starts afresh. They used to stay registered, so a
+second `dlopen`, or `System.loadLibrary` of a good library with the same file
+name, returned one that was never linked. A file whose segments are cut off is
+refused; Android also refuses one that lacks only its section headers, which the
+loader does not read. A strong import that nobody has is no failure here: it is
+bound to a stub and logged ("not provided"). Tests: `failed-load`
+(`direct/tests/hle/failed_load_test.cpp`; Android's own linker passes it too)
+and `test_failed_libraries` of the container tests.
 
 ## Translator
 
@@ -474,8 +894,58 @@ sections below.
   slow paths, exits that are not linked yet) goes to a cold region, the second
   half of the code cache. Links between blocks are one plain jump, and a block
   that is translated right after the one that jumps to it follows it without
-  any. The guest state register points 0x80 into the state, so X0 to X30 are
+  any. A block that is only a jump gets a nop in front of it: in the place of the
+  jump of the block before it, both would be at one address, and when what it
+  jumps to went away, the block before it was sent there again, although the
+  guest had changed the second jump since (`dynarmic-zz-lone-jump.patch`; it
+  holds for the ART-based mode too; test: `jit-lone-jump` in the build,
+  `direct/tests/jit_lone_jump.cpp`).
+  The guest state register points 0x80 into the state, so X0 to X30 are
   within a signed byte of it and their loads and stores are 4 bytes long.
+- The routines a block calls when a memory access of its own faults (one per
+  size, direction and pair of host registers, about 6000 in all) are made when
+  a block first needs one (`memory_fallbacks_on_demand`,
+  `A64EmitX64::Fallback`), in the cold region, and made again after the code
+  cache was emptied. Without the option, which only the HLE runtime sets, all
+  are made with the translator: 7 ms and 1.4 MB for every guest thread. With
+  it, the cache (1 GiB) is emptied 4 MiB earlier, so that a block that needs
+  many new ones finds room for them. The HLE runtime also has the decoder's
+  lookup table built without copies (`A64::PrepareDecoder`), about 60 ms less
+  once per process; the table is the same. `AXRB_DIRECT_FAST_THREAD_START=0`
+  turns off both. Tests in the build: `jit-fallbacks`
+  (`direct/tests/jit_fallbacks.cpp`) runs random accesses once on memory and
+  once on addresses without any, where every one of them goes through these
+  routines, and compares the results (`axrb-jit-fallbacks-test PROGRAMS SEED`
+  for more of them); `jit-decoder` compares the two tables entry by entry.
+- A thread that ends leaves its translator, with the code it translated, to a
+  new one (`new_guest_thread`, `end_guest_thread`, `cpu.cpp`): an app that
+  makes a thread per task translates the task once and not in every thread.
+  - Translated code holds the addresses of its translator and of its thread, so
+    the new `GuestThread` is made where the old one was. It is a new object;
+    of the translator, `recycle_jit` (`jit_recycle.h`) clears everything but
+    the code.
+  - While no thread has it, a translator hears of changed code like that of a
+    thread that sleeps (`invalidate_code`), and acts on it before it runs
+    again. More than 64 changed ranges become one around all of them. It also
+    hears of memory that `mremap` puts over code, and it forgets everything
+    when an app flushes the cache at an address where no code can run: that is
+    how a JIT engine with a second, writable view of its code does it.
+  - Not kept: the translator of a thread that met a fault or an address with no
+    code, that ran a signal handler, or that translated more than 2 MiB of
+    code; and any other than Dynarmic's.
+  - A new thread gets the last one kept from a thread with the same start
+    function, or else the oldest. Up to 8 are kept;
+    `AXRB_DIRECT_KEEP_TRANSLATORS=<n>` sets another number, 0 turns it off. One
+    holds 0.3 to 1.2 MB of memory after a small task, and 22 MB of commit charge.
+  - Code that changes without any of this (no cache flush, `munmap`,
+    `mprotect`, `mmap` or `mremap`) is not noticed, as in any thread that ran
+    it before. A new thread used to see it.
+  - `AXRB_DIRECT_TRACE=threads` logs which translators are kept and taken over.
+
+  Tests in the build: `jit-recycle` (`jitfuzz recycle`, "Other tools" below)
+  and `thread-reuse` (`direct/tests/hle/thread_reuse_test.cpp`): threads that
+  come and go while code changes in every way, that leave registers, signals
+  and reservations behind, and that end in a handler or after a fault.
 - Condition flags that every path behind a block sets again before reading them
   are not stored (`omit_dead_flags`, `frontend/A64/nzcv_liveness.cpp`): a
   compare and branch is a compare and a branch. The code behind the block is
@@ -488,6 +958,36 @@ sections below.
   signal handler sees in PSTATE can be older than the last instruction that set
   flags. `AXRB_DIRECT_DEAD_FLAGS=1` stores them all; the ART-based mode always
   does.
+- What a translator notes about its code (its blocks, the links to each block,
+  the memory accesses that may fault) is in compact tables (`compact_tables`,
+  `backend/x64/compact_tables.h`): offsets into the code cache instead of
+  addresses, in chunks of up to 64 KiB, so that a table that grows moves next to
+  nothing and stops nobody. Accesses are kept in the order of their addresses,
+  in which they are emitted, and only looked up after a fault. The hash maps
+  they replace took 900 MB for the main thread of Pinball FX VR after a minute,
+  over three times its translated code, and doubling one of them took up to
+  0.1 s. `AXRB_DIRECT_COMPACT_TABLES=0` uses the hash maps again, as the
+  ART-based mode and the emulator runtime's ARM service always do.
+  `AXRB_DIRECT_COMPACT_TABLES=check` fills both and compares them at every
+  lookup, link and invalidation: it prints how much it has compared (`dynarmic:
+  compact tables and hash maps: ...`) and ends the program at the first
+  difference. Tests: `jit-tables` in the build (`direct/tests/jit_tables.cpp`),
+  and `jitfuzz` with `--new-env FUZZ_TABLES=1` or `=check`.
+- Translated code that is thrown away because the program changed it is
+  forgotten in full (`forget_dead_links`). Its jumps to other blocks used to
+  stay in those tables until the code cache was emptied, and each was rewritten
+  whenever its target was thrown away or translated again. An engine that gets
+  the same memory for its code again and again (PCRE2: compile a pattern, match,
+  free) or patches the same call waited longer each time: after 3,000 patterns
+  5 to 10 times as long as at the start. Now a bit for each byte of thrown away
+  code tells which jumps can be dropped, when their target goes; only programs
+  that change code have these bits. On arm64 a block takes its jumps with it when
+  it goes. The option also corrects a fault: a block that starts in the place of
+  the jump of the block before it, and is a jump itself, had both in the same
+  place. After it was patched, a change of the code it used to jump to sent the
+  block before it there again. `AXRB_DIRECT_DEAD_LINKS=1` keeps the old way, as
+  the ART-based mode does. Test: `jit-dead-links` in the build
+  (`direct/tests/jit_dead_links.cpp`).
 - A 32-bit value is not zero-extended again when the host instruction that made
   it has done so (`IsZeroExtendedInGpr`).
 - Scalar and vector code keeps values in XMM registers: 32- and 64-bit
@@ -496,9 +996,47 @@ sections below.
   overwritten operand is no longer needed, and upper bits that are known to be
   zero, or that nobody reads, are not cleared again. `Identity` nodes left by
   the IR passes are removed first: they hid most of these cases.
+- A load whose result nobody uses, into `XZR` or into a register that is
+  overwritten in the same block, is made all the same (`keep_unused_loads`).
+  Upstream Dynarmic leaves it out, and with it the fault of a null check that is
+  written that way, as .NET's compilers do: `ldr wzr, [x0]`. Fewer than one load
+  in a thousand of the three games is of this kind. The ART-based mode leaves
+  them out. Tests: `jit-unused-loads` and, in guest code, `unused-loads` (both
+  `direct/tests/jit_unused_loads.cpp`). The handler still runs behind the
+  translated block, not at the load.
 - `FRECPE` of single precision (scalar and vector) is computed in place: the
   exact ARM estimate, not the host's. Zeroes, subnormals, infinities, NaNs and
   results that would be subnormal go to the old routine.
+- Instructions that were a C++ call per value or vector are computed in place
+  (`inline_slow_forms`): `FRINTA`, `FCVTAS` and `FCVTAU` (needs AVX2), the
+  estimates `FRECPE` and `FRSQRTE` of vectors in which a lane is zero, infinite
+  or negative (a normalized `(x, y, z, 0)`), `UQXTN`, `UQSHRN` and `UQRSHRN` to
+  8 and 16 bits, and `UMAXV`, `UMINV`, `SMAXV` and `SMINV`. Image, audio and
+  video code uses them. The half of rounding to nearest with ties away from zero
+  is added to the number's bits as an integer, which is exact and sets no status
+  bits; the result is then truncated. Results are the same bits as before.
+  `AXRB_DIRECT_INLINE_FORMS=0` turns it off; the ART-based mode does not use it.
+  Test: `jit-forms` (`direct/tests/jit_forms.cpp`), against a model written from
+  Arm's manual, with every mode of FPCR; `axrb-jit-forms-test.exe all` takes all
+  2^32 inputs of the 32-bit forms, `time` measures.
+- `LD2`, `LD3`, `LD4`, `ST2` and `ST4` of multiple structures (interleaved
+  pixels, sound and vertices) access memory in whole vectors and shuffle,
+  instead of one access per element (`whole_structure_accesses`). If such an
+  access faults, the memory callbacks get its elements one by one, in order, as
+  they did before: the address and code a `SIGSEGV` handler sees, the registers
+  and what was stored are the same. `ST3` still stores element by element.
+  `AXRB_DIRECT_STRUCTURES=0` turns it off; the ART-based mode does not use it.
+  Tests: `jit-structures` (`direct/tests/jit_structures.cpp`: every form at
+  every offset around protected pages; `axrb-jit-structures-test.exe time`
+  measures), `structure-faults` (guest code with a `SIGSEGV` handler) and
+  jitfuzz's class `structures` with `--new-env FUZZ_STRUCTURES=1`.
+- Every instruction of ARMv8.0 that user space may execute is translated.
+  Upstream Dynarmic lacks `SQDMLAL`, `SQDMLSL`, `SQRSHL` and `UQRSHL`, and
+  `SQDMULL`, `SQRSHRN`, `SQRSHRUN` and `UQRSHRN` of scalars, which ended an app
+  with an illegal instruction; compilers emit them for NEON intrinsics of audio
+  and video code. They are translated with `all_saturating_instructions`, which
+  the ART-based mode does not set. Tests: `jit-saturating` and, in guest code,
+  `saturating-instructions` (both `direct/tests/jit_saturating.cpp`).
 - Fused multiply-adds take the fast path with host NaNs too
   (`AXRB_DIRECT_FAST_FP`, above): the sign and payload of a NaN result can
   differ from ARM's, as for the other operations.
@@ -651,6 +1189,16 @@ Limitations of strict:
   it runs again; the guests' loops spin meanwhile, as they would on a lock.
 
 Tests: jitfuzz `exclusive` and `exclusive-stress` ("Other tools" below).
+
+### Flushed code
+
+`IC IVAU` flushes one 64-byte line, for every thread. Each thread has a queue of
+ranges whose translations it discards before it runs guest code again; one that
+sleeps takes nothing from it. Lines that follow one another are joined into one
+range, and a queue of 1024 ranges is shortened to half by joining the ones with
+the smallest gaps (`direct/src/code_ranges.h`): more may be discarded than was
+flushed, never less. `AXRB_DIRECT_JOIN_FLUSHES=0` keeps every line an entry of its
+own. Test: `code-ranges`.
 
 ### Inline LSE atomics
 
@@ -1044,8 +1592,9 @@ Working on the translator:
    tree and the pinned sources with the earlier patches, then checks that the
    pinned sources plus all patches reproduce the tree (exit code 1 if not). It
    looks at files under `src/` only: a change elsewhere in the tree does not get
-   into the patch. Changes to the arm64 backend belong in the other patch:
-   `make_dynarmic_patch.py arm64-host`. `direct/tests/jit_arm64/run.sh` tests that
+   into the patch. The patches that apply after that one stay as they are; to
+   change what they hold, name them: `make_dynarmic_patch.py zz-lone-jump`, and
+   `arm64-host` for the arm64 backend. `direct/tests/jit_arm64/run.sh` tests that
    backend in QEMU.
 4. `scripts/build/direct_deps.ps1 -Strict` passes only if the tree is exactly the
    pinned sources plus `direct/patches`, and records the patch set and its tree
@@ -1053,6 +1602,176 @@ Working on the translator:
 
 `powershell -NoProfile -ExecutionPolicy Bypass -File tests/integration/test_direct_deps.ps1`
 tests these cases against a throwaway repository in the temp directory.
+
+### Translated code kept between starts (experimental)
+
+A game translates the same few hundred thousand blocks at every start (Pinball
+FX VR 850,000 until its first frame). With `direct/src/code_store.cpp` they are
+kept in a file and copied from it at the next start. HLE runtime with Dynarmic
+on x64 Windows only: the arm64 translator, the ART-based direct mode and the
+emulator's ARM service do not have a store, and `UserConfig::block_store` is
+null there.
+
+It is experimental, and off unless it is asked for: `--code-cache on`, stored for
+an app with `axrb-container set com.example.app --code-cache on`
+(`windows_container.md`) or given to `axrb-direct`. Off, there is no file,
+folder or thread of it, a file from before is neither read nor changed,
+libraries lie where the system puts them, and the translator makes the same code
+as without this feature. The rest of this section is about a run that has it on.
+
+- `AXRB_DIRECT_CODE_CACHE` is for tests and wins over the setting: `0` is off,
+  `1` is on, and `check` is on with every block taken from the file translated
+  as well and compared; the first difference ends the process. Empty is as if it
+  were not set, anything else is off. `AXRB_DIRECT_HOST_FEATURES=<mask>`, also
+  for tests, has the translator use only these features of the processor
+  (hexadecimal, the bits of Dynarmic's `HostFeature`).
+- The file is `<data>\code-cache\<package>\<fingerprint>.axrbcode`, beside the
+  folders that are mounted for the app and not in one of them. The fingerprint
+  is made of the names, sizes and CRC-32s of the APK's arm64 libraries. Files
+  of other versions of the app are deleted at the start, and another build of
+  AXRB starts the file anew. The folder goes with the container, when the app's
+  data is cleared, and when `axrb-container set` turns the setting off. After a
+  single run with it (`run --code-cache on`) or with the variable the file stays
+  until then; nothing makes it grow meanwhile.
+- Its size is 380 bytes per block, 340 MiB for Pinball, and at most 512 MiB.
+  Nothing is written when less than 1 GiB is free on the drive. Nine of ten
+  blocks in it are used again at a later start, so there is little to drop. (As
+  a compressed file it takes half the space, but the start is slower.)
+- What a game reads of the file counts as its working set (400 to 500 MiB more
+  while Pinball loads), but Windows can take those pages away without writing
+  them. When a game has hardly needed new blocks for ten seconds, the store
+  gives them back itself (70 to 85 MiB more are left after a minute).
+
+**Writing.** A thread that has translated a block copies it, with notes of every
+address in it, into a queue (at most 64 MiB; what does not fit is not kept).
+One thread below normal priority checks the blocks and appends them in pieces
+of 512 KiB, or after a second. What was written is mapped and used at once, so
+that threads of one run take blocks from each other as well. The end of an app
+does not wait for the thread: what is not written by then is translated and
+written at the next start.
+
+**What an address in a block becomes** (`stored_block.h` in our Dynarmic). The
+emitter notes each when it writes it, by what it is: an offset in the program,
+in the code buffer's fixed part or in its constants; a link to another block; a
+place that is patched when an access faults; a pointer to the translator's own
+objects. A block with something nobody noted is not kept, for instance one that
+calls a host function by a pointer made at run time. The writer decodes the code
+once more and refuses a block with an immediate or displacement that looks like
+an address of the host and has no note.
+
+**Reading.** At the start a thread maps the file and builds the index
+(0.2 s for Pinball's); until it has come to a block, that block is translated.
+A thread that needs a block copies it out of the mapping, and uses the copy if
+
+- the file's header names this very build (a hash of the program's code), and
+  the same processor model, features and translator options
+  (`Jit::BlockStoreKey`, which does not compile when an option is missing in it).
+  `compact_tables` and `memory_fallbacks_on_demand` are not among them: they
+  change what is noted about a block and where it lies, not the block;
+- its checksum is right, and every offset and size in it is within bounds;
+- all instructions the translation was made from are in memory now, in a
+  mapping of a file that is executable, no longer writable and not shared (which
+  another mapping could write to). Code a game generates, or a library it has
+  patched, is translated as before and never written: the writer compares a
+  block's instructions with the library's file.
+
+From there on the block is one the translator made itself: it is linked,
+patched when an access faults, and thrown away by `mprotect`, `munmap`, an
+instruction cache flush or a full code buffer in the same way.
+
+Blocks have guest addresses in them, so the loader puts each library at an
+address that depends on its path alone, in 4 GiB at 253 GiB that are kept free
+for that. If Windows has put something there, as it does in one of about 200
+starts, the run has no store and starts as slowly as without it.
+
+**Protection.** The file holds x64 code that runs as it is. The app's file
+system has no path that leads to it: there is no store if the folder lies in a
+directory mounted for the app, also by another name (`Vfs::reaches`), and the
+test tries the ways around that. The checksums find damage, not intent: a
+program with the user's rights can change the file, as it can change `app.jar`
+or AXRB itself. The same goes for an app that sets out to break AXRB, with or
+without the file (`docs/windows_container.md`: a container is not a sandbox).
+
+**When a block is wrong after all.** It would do its harm at every start, so the
+file is not trusted for longer than it works:
+
+- The file says what became of the run that used it last (`Session` in
+  `code_store_file.h`). It is marked as running before the first block is taken,
+  and as good when the app ends in order or has run for three minutes. A crash
+  marks it as bad, also later than that. If the last run did not end well, the
+  next one starts another file; if two in a row did not, the next goes without,
+  until one ends well. A game that crashes by itself therefore loses its file,
+  and one that is killed in its first minutes too.
+- While the game runs, the store's thread translates blocks of the file again,
+  below normal priority, and compares: 200 per second while the game loads
+  (0.3 % of one processor), then 1,000 (1.5 %) until all were looked at. One
+  difference, and the file is not used any more: all threads discard their
+  translations, the game goes on with fresh ones, and the next start makes
+  another file. If one block in a thousand is wrong, that is found within
+  seconds, and a single one among Pinball's 900,000 within 15 minutes. Shorter
+  sessions find it by chance: each begins at a random place.
+
+Each of these says so in one line of the log (`code cache: ...`).
+
+**Several at once, damage, what is in the way.** One instance of an app has the
+file, for itself; another one started meanwhile goes without. While it is open
+no other program can change, cut or delete it. If something else has it open
+(a virus scanner), the store waits up to a second, and goes without then; so it
+does if the file or its folder cannot be made, read, written or emptied. Pages
+that cannot be read (a disk that is gone) count as blocks that are not there. A
+piece that was not written completely fails its checksum and is overwritten at
+the next start. A file with another header is replaced.
+
+**Threads.** Windows gives each new thread the next processor as its preferred
+one. The store's thread is made with a processor of its own choice, which takes
+no turn: the game's threads have the same processors as without the store.
+(When it took one, the game's main thread moved to a processor whose core was
+taken, and got 30 % of its time instead of 62 % on a busy machine.)
+
+Tests: `direct/tests/code_store_file.cpp` (the format, every bit and every
+length), `direct/tests/hle/test_code_store.py` (a guest program killed while it
+writes, crashing, started several times at once, with damaged files, with wrong
+blocks that have the right checksum, with fewer processor features, with each
+kind of the translator's tables, as a copy of `axrb-direct.exe` that Windows puts
+at another address, with files that others hold or that cannot be read any more,
+with another library of the same name), `run.py --store` and
+`jitfuzz stored-damage` in `direct/tests/jitfuzz`.
+
+Limitations:
+
+- A first start gains only what threads take from each other, and writes the
+  file while the game loads.
+- Code of the Java part of an app is not concerned: that is the JVM's.
+- `compare.py` starts every run without the file, so it measures first starts.
+
+### Code an app generates
+
+A JavaScript engine, LuaJIT or Mono makes its code area writable before every
+new function and executable again behind it. Every translation of the area was
+discarded each time, in every thread. `direct/src/code_areas.cpp` keeps the
+instruction words that translations of such an area were made from, compares
+them with the memory when the area becomes executable again, and discards only
+translations of words that changed. The comparison does not rely on the app's
+cache flushes.
+
+- On in the HLE runtime with Dynarmic. `AXRB_DIRECT_CODE_AREAS=0` discards
+  everything at every change of the protection, as Digitalis and the other two
+  runtimes do. The first area logs `the app generates code` once.
+- Only for private memory without a file that is writable or executable, not
+  both. An area that is mapped writable and executable needs the app's flushes
+  and is discarded as a whole when its protection changes; so is everything
+  that is unmapped, moved or mapped over.
+- Up to 1024 pages with translated code are compared at one change; with more,
+  the area is discarded as a whole. It keeps 4 KiB and a little for each such
+  page, 34 MiB at most.
+- While an area is not executable its old translations stay, so a program that
+  runs code there, which crashes on Android, may see old code.
+
+Tests: `code-areas` (`direct/tests/hle/code_areas_test.cpp`, the bookkeeping
+with simulated translators) and `generated-code`
+(`direct/tests/hle/generated_code_test.cpp`, ARM64 functions that are written,
+patched and removed while other threads call them, against an interpreter; also
+as `generated-code-off` and `generated-code-warm`).
 
 ### Translation ahead of execution (experimental, off)
 
@@ -1349,10 +2068,13 @@ result too, and a single round is reported as not confirmed.
   it after every change to the translator, in each mode
   (`--new-env FUZZ_TBI=0 --new-env FUZZ_CALLS=1 --new-env FUZZ_EXITS=4`).
   `--new-env FUZZ_FLAGS=1` omits dead flags and `--new-env FUZZ_LOOPS=1` turns
-  exclusive loops into atomics, as the HLE runtime does; `--env FUZZ_ONLY=`
+  exclusive loops into atomics, as the HLE runtime does, and `--new-env
+  FUZZ_FALLBACKS=1` makes the memory fallbacks on demand; `--env FUZZ_ONLY=`
   takes a list of classes, of which `flags` and `lanes` (values that go through
-  parts of vector registers) are for those paths. `--orig-build DIR` and
-  `--new-build DIR` name the two build folders.
+  parts of vector registers) are for those paths, and `forms`, with `--new-env
+  FUZZ_FORMS=1`, is for the instructions of `inline_slow_forms` (every mode of
+  FPCR; it compares FPSR, too). `--orig-build DIR` and `--new-build DIR` name
+  the two build folders.
   Upstream does not translate class `lse`: there, and wherever AXRB's tree
   leaves one to the interpreter, a model in `jitfuzz.cpp` executes them, so
   that class compares the translation with the model. A side that exits with 4
@@ -1406,6 +2128,10 @@ result too, and a single round is reported as not confirmed.
   - `BR`, `BLR`, `RET` and a `RET` inside a call, each to ~0: each must end in
     the exception for no code with the pc at ~0, and the translator must run
     ordinary code afterwards.
+- `jitfuzz.exe recycle [THREADS] [SEED]`: random threads of random programs,
+  each run by a new translator and by one that earlier threads used, while the
+  programs are replaced between and during the threads. Registers, flags,
+  vectors and memory must be the same behind every program.
 - `jitfuzz.exe flags-code`: blocks that leave their flags out. The code behind
   them changes so that the flags matter, and back, and is invalidated in three
   ways; and 8000 blocks with a common exit must not take longer each to

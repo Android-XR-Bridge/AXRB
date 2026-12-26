@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Download, ExternalLink, Loader2, MoreHorizontal, Plus } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -13,6 +13,40 @@ const acNexusPatches = {
   patch_ac_nexus_no_appsw_90: { label: 'AC Nexus: disable AppSW, 90 FPS target', detail: 'For build 207706. Requests 90 Hz; requires a 90 Hz headset and host connection. Actual FPS depends on performance.' },
 };
 
+// What the HLE runtime keeps for this game on Windows. A setting that the installed
+// runtime does not know is not shown.
+function GameSettings({ game, state, busy, operate }) {
+  const [values, setValues] = useState({});
+  useEffect(() => {
+    let shown = true;
+    call('gameSettings', game.id).then(found => { if (shown) setValues(found); }, () => {});
+    return () => { shown = false; };
+  }, [game.id]);
+  const change = (name, value) => operate(async () => setValues(await call('gameSettings', game.id, name, value)));
+  const angle = state.setup?.hle?.checks.some(check => check.id === 'angle' && check.ok);
+  const disabled = busy || Boolean(state.running);
+  if (!(values.textures && angle) && !values.codeCache) return null;
+  return <section className="space-y-4 border-t pt-4 text-sm" aria-label="Settings of this game" data-game-settings>
+    {values.textures && angle && <div className="space-y-2">
+      <label htmlFor="game-textures">Textures in OpenGL ES</label>
+      <select id="game-textures" className="w-full rounded-md border bg-background px-3 py-2" value={values.textures} disabled={disabled} aria-describedby="game-textures-help" onChange={e => change('textures', e.target.value)}>
+        <option value="exact">Exact (default)</option>
+        <option value="small">Small, with a little loss</option>
+        <option value="off">Off</option>
+      </select>
+      <p id="game-textures-help" className="text-xs text-muted-foreground">Try Small if this game fills the graphics memory. With Off, loading can stutter. Games on Vulkan ignore this setting.</p>
+    </div>}
+    {values.codeCache && <div className="flex items-start justify-between gap-4">
+      <div>
+        <label htmlFor="game-code-cache">Keep translated code (experimental)</label>
+        <p id="game-code-cache-help" className="text-xs text-muted-foreground">The game starts faster from the second time on. This takes up to 512 MB on your drive; turning it off frees them.</p>
+      </div>
+      <input id="game-code-cache" type="checkbox" role="switch" className="size-4 shrink-0 accent-primary" checked={values.codeCache === 'on'} disabled={disabled} aria-describedby="game-code-cache-help"
+        onChange={e => change('codeCache', e.target.checked ? 'on' : 'off')} />
+    </div>}
+  </section>;
+}
+
 export function GameDetails({ game, state, local, onClose, run, pending, setPage, notify }) {
   const returnFocus = useRef(document.activeElement);
   const [extra, setExtra] = useState(null);
@@ -22,9 +56,9 @@ export function GameDetails({ game, state, local, onClose, run, pending, setPage
   const running = state.running === game.id;
   // The Linux build installs games into Waydroid and plays them there.
   // Linux (Waydroid) and the Steam Frame (Lepton) install games and play them there.
-  // macOS (the HLE runtime) installs each game into a container and plays it there too.
-  const linux = ['linux', 'frame', 'macos'].includes(state.platform);
-  const frame = state.platform === 'frame', mac = state.platform === 'macos';
+  // macOS and Windows (the HLE runtime) install each game into a container and play it there too.
+  const linux = ['linux', 'frame', 'macos', 'windows'].includes(state.platform);
+  const frame = state.platform === 'frame', mac = state.platform === 'macos', windows = state.platform === 'windows';
   // Without the emulator's setup, direct mode is the only way to play.
   const directOnly = !linux && Boolean(state.setup?.directOnly || state.build?.emulatorEnabled === false);
   const installed = game.installed && !directOnly;
@@ -68,6 +102,7 @@ export function GameDetails({ game, state, local, onClose, run, pending, setPage
       {installed && !linux && <p className="mx-6 mt-3 text-xs text-muted-foreground">Play checks the version installed in Android.{game.apk && ' Patching checks the local APK separately.'}</p>}
       {linux && game.apk && <p className="mx-6 mt-3 text-xs text-muted-foreground" data-waydroid-hint>{frame ? (game.framePatched ? 'Installed for Lepton and added to your Steam library. Play installs the current APK first if it changed since the last install.' : 'Install patches the APK with OVRPort for the Steam Frame (with the launcher entry and AXRB’s OpenXR compatibility layer), copies it for Lepton and adds it to your Steam library.')
     : mac ? 'Plays in AXRB’s HLE runtime on this Mac; VR games stream to your headset through RinCast. Play installs the current APK into its container first if it changed since the last install.'
+    : windows ? 'Runs on this PC in AXRB’s own runtime; VR games use the PC’s active OpenXR runtime. Play installs the current APK first if it changed since the last install.'
     : game.patched ? 'Plays in Waydroid. Play installs the current APK first if it changed since the last install.' : 'This APK is not patched with ovrport. Quest games that use VrApi need the patched APK; patch it from the game actions.'}</p>}
       {game.apk && game.compatibility?.status !== 'none' && game.compatibility && <div data-compatibility={game.compatibility.status} className="mx-6 mt-4 rounded-md border p-3 text-xs">
         {game.compatibility.status === 'matched' && <div className="mb-1 font-medium">APK compatibility profile: {game.compatibility.label}</div>}
@@ -105,7 +140,7 @@ export function GameDetails({ game, state, local, onClose, run, pending, setPage
             <DropdownMenuContent align="end">
               {game.apk && !linux && <DropdownMenuItem disabled={busy || Boolean(state.running) || Boolean(activeJob)} onSelect={() => operate(async () => { await call('play', game.id, 'quest-bridge'); notify('Quest Bridge experiment: separate saves; Android-only features do not apply'); onClose(); })}>Test with Quest Bridge (experimental)</DropdownMenuItem>}
               {game.source === 'meta' && <><DropdownMenuItem disabled={busy || !state.signedIn || Boolean(activeJob)} onSelect={() => setChoosingDownload(true)}>Versions and optional files</DropdownMenuItem><DropdownMenuItem disabled={busy || !state.signedIn} onSelect={() => loadExtra('dlc')}>Add-ons</DropdownMenuItem></>}
-              {game.apk && <>{game.source === 'meta' && <DropdownMenuSeparator />}<DropdownMenuItem disabled={busy} onSelect={() => patch()}>Patch with ovrport</DropdownMenuItem><DropdownMenuItem disabled={busy} onSelect={() => operate(async () => { await call('importAssets', game.id); notify('Install to apply content files'); })}>Add content files</DropdownMenuItem><DropdownMenuItem onSelect={() => operate(() => call('openFolder', game.id))}>Open folder</DropdownMenuItem>{installed && <DropdownMenuItem disabled={busy} onSelect={install}>Update installation</DropdownMenuItem>}</>}
+              {game.apk && <>{game.source === 'meta' && <DropdownMenuSeparator />}{!windows && <DropdownMenuItem disabled={busy} onSelect={() => patch()}>Patch with ovrport</DropdownMenuItem>}<DropdownMenuItem disabled={busy} onSelect={() => operate(async () => { await call('importAssets', game.id); notify('Install to apply content files'); })}>Add content files</DropdownMenuItem><DropdownMenuItem onSelect={() => operate(() => call('openFolder', game.id))}>Open folder</DropdownMenuItem>{installed && <DropdownMenuItem disabled={busy} onSelect={install}>Update installation</DropdownMenuItem>}</>}
               {!game.apk && game.source !== 'meta' && <DropdownMenuItem disabled={busy} onSelect={() => run('import', () => call('import'))}>Import APK</DropdownMenuItem>}
               {installed && !linux && <DropdownMenuItem disabled={busy} onSelect={() => loadExtra('permissions')}>Android permissions</DropdownMenuItem>}
               {installed && <><DropdownMenuSeparator /><DropdownMenuItem className="text-destructive" disabled={busy || Boolean(state.running) || Boolean(activeJob)} onSelect={() => operate(() => call('uninstall', game.id))}>Uninstall</DropdownMenuItem></>}
@@ -118,6 +153,7 @@ export function GameDetails({ game, state, local, onClose, run, pending, setPage
         </div>
         {activeJob?.status === 'installing' ? <div role="status"><div className="break-words text-xs text-muted-foreground">{activeJob.stage}</div><InstallProgress job={activeJob} /></div>
           : pending.has(`game-${game.id}`) && <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground"><Loader2 className="size-3 animate-spin" />Working…</div>}
+        {windows && installed && !choosingPatches && <GameSettings game={game} state={state} busy={busy} operate={operate} />}
         {extra?.kind === 'patches' && <section data-patch-options className="space-y-3 border-t pt-4" aria-label="Patch options">
           <div className="text-sm font-medium">Patch options</div>
           <p className="text-xs text-muted-foreground">Recommended CLI patches are selected. Review optional patches before applying. Patching writes a separate APK. Install or update it afterward.</p>

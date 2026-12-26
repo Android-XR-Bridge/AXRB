@@ -62,10 +62,6 @@ struct GuestThread {
     std::deque<linux_abi::ksiginfo> pending_info;
     linux_abi::kstack_t altstack{0, linux_abi::SS_DISABLE_, 0, 0};
     std::atomic<bool> in_handler{false};
-    // A system call interrupted by a signal: restarted after the handler if
-    // the handler has SA_RESTART (pc of the svc and the original x0).
-    uint64_t restart_pc = 0;
-    uint64_t restart_x0 = 0;
     // sigsuspend/ppoll/epoll_pwait run with a temporary mask; the handler's
     // frame must record (and sigreturn restore) the original.
     bool restore_sigmask = false;
@@ -101,7 +97,7 @@ struct GuestThread {
     // Host side.
     os::Thread host_thread = nullptr;
     os::ThreadId host_tid = 0;
-    int processor_id = 0;
+    int processor_id = -1;  // none yet
     int call_depth = 0;  // nested host -> guest calls in progress
     uint64_t host_calls = 0;  // statistics: host functions called (owner thread only)
     // Statistics (owner thread only): futex waits, those that slept, the time
@@ -137,12 +133,20 @@ struct Process {
     uint32_t umask = 022;
     std::string cmdline;  // argv joined with NULs
     std::string exe_path;
+    // /proc/self/status tells of no more resident memory than an app on a
+    // device can have (the HLE runtime). The process has more than that: the
+    // translators, HotSpot and the graphics driver live in it.
+    bool cap_resident = false;
     uint64_t start_stack = 0;  // Initial SP, Linux /proc/<pid>/stat field 28.
     std::vector<uint64_t> auxv;
     std::string package;
     // The most physical memory guest code is told of (engines pick quality
     // tiers by it); 0: all of it. A Quest 3's by default.
     uint64_t memory_cap = 8ull << 30;
+    // What guest code is told about memory in use: what the process has in
+    // physical memory (the HLE runtime). Otherwise a share of what is mapped,
+    // which counts address space that was only reserved.
+    bool measured_memory = false;
 
     // Signal dispositions (index = signal number).
     std::mutex sigaction_lock;
@@ -161,6 +165,15 @@ Process& process();
 // Physical memory as guest code sees it (Process.memory_cap).
 uint64_t guest_total_memory();
 uint64_t guest_free_memory();
+// The numbers behind sysinfo, /proc, sysconf and ActivityManager with
+// Process.measured_memory, in bytes, taken together so that they fit.
+struct GuestMemory {
+    uint64_t total;      // MemTotal
+    uint64_t available;  // MemAvailable, ActivityManager's availMem
+    uint64_t free;       // MemFree, sysinfo's freeram: the rest of the available caches files
+    uint64_t resident;   // the process's own: VmRSS
+};
+GuestMemory guest_memory();
 
 // Interruptible blocking. Returns 0 if `ready` became true, -EINTR when a
 // signal must be handled, -ETIMEDOUT on timeout (deadline in QPC ticks, 0 =
@@ -171,16 +184,50 @@ int64_t block_until(GuestThread& thread, const std::function<bool()>& ready, int
 using os::ticks_now;
 using os::ticks_per_second;
 int64_t ticks_from_timespec_relative(const linux_abi::ktimespec& ts);
-// A list of threads to wake when some object changes.
+// Linux's epoll, with EPOLLET, for the HLE runtime, which calls this before it
+// makes a file or a socket. Without it (the ART-based mode) epoll ignores
+// EPOLLET, and neither the wait queues nor the sockets count anything.
+void use_linux_epoll();
+bool linux_epoll();
+// A list of threads to wake when some object changes. A copy is the same
+// queue: it keeps the queue, but not the object, alive.
 class WaitQueue {
 public:
     void add(GuestThread* thread);
     void remove(GuestThread* thread);
-    void wake_all();
+    // Every thread wakes, whatever changed. `events` is for edges(): what may
+    // have become ready (POLLIN, POLLOUT; POLLERR or POLLHUP for a change of
+    // state, which concerns everybody), 0 for nothing.
+    void wake_all(uint32_t events = ~0u);
+    // Counts the wakes that concern `events`, for LinuxEpollFile. A caller that
+    // reads it before it looks at the object misses nothing: what changes after
+    // the look is counted later.
+    uint64_t edges(uint32_t events) const;
+    bool operator==(const WaitQueue& other) const { return state_ == other.state_; }
+
+    // Is told by wake_all, in the thread that calls it, that `key` changed. It
+    // must take no lock that is held around a wake_all. For LinuxEpollFile, too.
+    class Listener {
+    public:
+        virtual ~Listener() = default;
+        virtual void changed(int key) = 0;
+    };
+    void listen(std::shared_ptr<Listener> who, int key, uint32_t events);
+    void unlisten(const Listener* who, int key);
 
 private:
-    std::mutex lock_;
-    std::vector<GuestThread*> waiters_;
+    struct Listening {
+        std::shared_ptr<Listener> who;
+        int key;
+        uint32_t events;
+    };
+    struct State {
+        std::mutex lock;
+        std::vector<GuestThread*> waiters;
+        std::vector<Listening> listeners;
+        std::atomic<uint64_t> readable{0}, writable{0}, changed{0};
+    };
+    std::shared_ptr<State> state_ = std::make_shared<State>();
 };
 
 // Syscall entry from the run loop (x8 = number, x0..x5 = arguments).
@@ -200,6 +247,8 @@ int64_t sys_misc(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled);
 // Wakes up to `count` guest threads waiting on the futex word at `address`.
 int64_t wake_futex(uint64_t address, int count);
 int64_t wake_futex_bitset(uint64_t address, int count, uint32_t bitset);
+// What the waiters of futex operation `op` on `address` are found by.
+uint64_t futex_key(uint64_t address, int op);
 // Completes a non-blocking syscall (clock reads, futex wakes) for x[8] with
 // arguments in x[0..5] directly from translated code. Returns false, without
 // side effects, for anything that needs the regular syscall path.
@@ -226,9 +275,34 @@ const char* syscall_name(uint64_t nr);
 // Delivers pending, unblocked signals to `thread` (called between guest
 // instructions, i.e. from the run loop). Returns true if a frame was pushed.
 bool deliver_signals(GuestThread& thread);
+// Whether a system call that a signal has just interrupted (-EINTR) is made
+// again once the signal's handler has run. As on Linux (signal(7)): the handler
+// has SA_RESTART, and the call waits for data, room, a connection or a futex,
+// without a timeout of its own or of its socket. The ART-based mode does not
+// ask: there such a call returns EINTR.
+bool restarts_after_signal(GuestThread& thread, uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a3);
 // Queues a signal for one thread and wakes it.
 int64_t send_signal(GuestThread& target, int signal, const linux_abi::ksiginfo& info);
+// Sends the signal `info` tells of to the process, as the kernel does: to a
+// thread that does not block it or waits for it in rt_sigtimedwait, the first
+// thread before others. While there is none it belongs to the process, until
+// a thread unblocks it or waits for it.
+int64_t signal_process(const linux_abi::ksiginfo& info);
+// After `thread`'s signal mask changed: what belongs to the process and the
+// mask lets through now.
+void take_process_signals(GuestThread& thread);
+// Makes the system calls (kill, rt_sigqueueinfo) use signal_process: the HLE
+// runtime only. Without it such a signal stays with the first thread.
+void use_process_signals();
 // A synchronous fault in guest code (bad memory, undefined instruction).
 void raise_fault(GuestThread& thread, int signal, int code, uint64_t address);
+// Gives the process `handler` for the signals of a crash, as Android's linker
+// does before the app starts (debuggerd_handler.cpp): what an app's own crash
+// handler finds as the old one, and passes the signal on to. The HLE runtime
+// only; the ART-based mode runs Android's linker, which installs its own.
+void set_crash_handler(uint64_t handler);
+// What that handler does: ends the process with a report of the crash.
+// `siginfo` and `ucontext` are the arguments it was called with.
+[[noreturn]] void crash_handler(GuestThread& thread, int signal, uint64_t siginfo, uint64_t ucontext);
 
 }  // namespace axrb

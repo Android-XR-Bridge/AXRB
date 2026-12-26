@@ -222,6 +222,16 @@ final class LocalComponents {
         return r;
     }
 
+    void configurationChanged(android.content.res.Configuration config) {
+        final ArrayList<Running> all;
+        synchronized (mServices) {
+            all = new ArrayList<>(mServices.values());
+        }
+        for (Running r : all) {
+            if (r.service != null) r.service.onConfigurationChanged(config);
+        }
+    }
+
     ComponentName start(Intent intent) {
         final ComponentName name = resolve(intent);
         if (name == null) {
@@ -238,6 +248,7 @@ final class LocalComponents {
                     && how != Service.START_STICKY_COMPATIBILITY) {
                 throw new IllegalArgumentException("Unknown service start result: " + how);
             }
+            QueuedWork.waitToFinish();
         });
         return name;
     }
@@ -293,6 +304,7 @@ final class LocalComponents {
         for (Binding b : r.bindings) b.executor.execute(() -> b.connection.onServiceDisconnected(r.name));
         r.bindings.clear();
         if (r.service != null) r.service.onDestroy();
+        QueuedWork.waitToFinish();
     }
 
     boolean bind(Intent intent, ServiceConnection connection, int flags, Executor executor) {

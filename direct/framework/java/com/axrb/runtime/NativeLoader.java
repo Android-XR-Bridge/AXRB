@@ -83,5 +83,11 @@ public final class NativeLoader {
         nativeSetAppClassLoader(loader);
     }
 
+    /** The application's class loader; the framework's own while there is none. */
+    public static ClassLoader appClassLoader() {
+        final ClassLoader loader = sAppLoader;
+        return loader != null ? loader : NativeLoader.class.getClassLoader();
+    }
+
     private static native void nativeSetAppClassLoader(ClassLoader loader);
 }

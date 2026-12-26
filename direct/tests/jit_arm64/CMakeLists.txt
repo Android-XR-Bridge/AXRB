@@ -42,8 +42,9 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ../jitfuzz/jitfuz
 add_executable(jitfuzz "${CMAKE_CURRENT_BINARY_DIR}/jitfuzz.cpp")
 target_include_directories(jitfuzz PRIVATE compat)
 target_compile_definitions(jitfuzz PRIVATE JITFUZZ_HAS_TBI_OPTION JITFUZZ_HAS_CALL_STACK JITFUZZ_HAS_DEAD_FLAGS
-  JITFUZZ_HAS_ATOMIC_LOOPS JITFUZZ_HAS_SIDE_EXITS JITFUZZ_HAS_SITE_DISPATCH JITFUZZ_HAS_LSE)
+  JITFUZZ_HAS_ATOMIC_LOOPS JITFUZZ_HAS_FALLBACKS_ON_DEMAND JITFUZZ_HAS_SIDE_EXITS JITFUZZ_HAS_SITE_DISPATCH JITFUZZ_HAS_LSE JITFUZZ_HAS_INLINE_FORMS JITFUZZ_HAS_STRUCTURES)
 target_link_libraries(jitfuzz PRIVATE dynarmic Threads::Threads)
+target_compile_definitions(jitfuzz PRIVATE JITFUZZ_HAS_COMPACT_TABLES)
 
 # Blocks that follow jumps, and code that rewrites itself.
 add_executable(jit_block_jumps ../jit_block_jumps.cpp)
@@ -51,23 +52,43 @@ target_include_directories(jit_block_jumps PRIVATE compat "${DYNARMIC_SOURCE}/sr
 target_compile_options(jit_block_jumps PRIVATE "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/compat/msvc.h")
 target_link_libraries(jit_block_jumps PRIVATE dynarmic fmt::fmt merry::mcl Threads::Threads)
 
+# Accesses that fault, from every register.
+add_executable(jit_fallbacks ../jit_fallbacks.cpp)
+target_link_libraries(jit_fallbacks PRIVATE dynarmic Threads::Threads)
+
+# Code that is changed again and again.
+add_executable(jit_dead_links ../jit_dead_links.cpp)
+target_link_libraries(jit_dead_links PRIVATE dynarmic Threads::Threads)
+
+# Saturating instructions that upstream does not translate, against a model.
+add_executable(jit_saturating ../jit_saturating.cpp)
+target_link_libraries(jit_saturating PRIVATE dynarmic Threads::Threads)
+
 # Everything else AXRB relies on, and every instruction on its own.
 add_executable(jit_arm64 jit_arm64.cpp)
 target_include_directories(jit_arm64 PRIVATE "${DYNARMIC_SOURCE}/src" "${DYNARMIC_SOURCE}/externals/oaknut/include")
 target_link_libraries(jit_arm64 PRIVATE dynarmic Threads::Threads)
+
+# Loads whose result nobody uses: they can be null checks.
+add_executable(jit_unused_loads ../jit_unused_loads.cpp)
+target_link_libraries(jit_unused_loads PRIVATE dynarmic Threads::Threads)
 
 # Each on its own, so that `ctest -j` runs them side by side.
 foreach(_test registers supervisor interpreter control-registers halt invalidate faults precompile cache large-cache threads)
   add_test(NAME jit_arm64.${_test} COMMAND jit_arm64 ${_test})
 endforeach()
 add_test(NAME jit_arm64.ops COMMAND jit_arm64 ops 1 20)
+add_test(NAME jit_unused_loads COMMAND jit_unused_loads)
 add_test(NAME jitfuzz.exclusive COMMAND jitfuzz exclusive strict)
 add_test(NAME jitfuzz.exclusive-callbacks COMMAND jitfuzz exclusive strict-callbacks)
 add_test(NAME jitfuzz.exclusive-stress COMMAND jitfuzz exclusive-stress strict 4 20000)
 add_test(NAME jitfuzz.exclusive-stress-callbacks COMMAND jitfuzz exclusive-stress strict-callbacks 4 20000)
 add_test(NAME jitfuzz.lse-stress COMMAND jitfuzz lse-stress 4 20000)
 add_test(NAME jitfuzz.indirect COMMAND jitfuzz indirect)
+add_test(NAME jit_fallbacks COMMAND jit_fallbacks)
+add_test(NAME jit_saturating COMMAND jit_saturating)
 add_test(NAME jit_block_jumps COMMAND jit_block_jumps)
+add_test(NAME jit_dead_links COMMAND jit_dead_links 1 300)
 add_test(NAME jit_block_jumps.cycles COMMAND jit_block_jumps)
 # It starts itself again for each configuration.
 string(REPLACE ";" " " _emulator "${CMAKE_CROSSCOMPILING_EMULATOR}")

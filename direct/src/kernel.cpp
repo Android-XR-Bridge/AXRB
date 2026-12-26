@@ -1,5 +1,6 @@
 #include "kernel.h"
 
+#include "code_areas.h"
 #include "cpu.h"
 #include "files.h"
 #include "log.h"
@@ -75,6 +76,7 @@ int64_t sys_memory(GuestThread&, uint64_t nr, const uint64_t* a, bool& handled) 
                     return -EACCES_;
             }
             bool fixed = (flags & MAP_FIXED_) != 0;
+            if (fixed) forget_code_area(a[0], a[1]);
             if (fixed && space.any_exec(a[0], a[1])) invalidate_code(a[0], page_up(a[1]));
             int64_t r = space.mmap(a[0], a[1], prot, flags, std::move(file), a[5]);
             TRACE("mmap", "mmap(%llx, %llx, %x, %x, %d, %llx) = %llx", (unsigned long long)a[0],
@@ -83,6 +85,7 @@ int64_t sys_memory(GuestThread&, uint64_t nr, const uint64_t* a, bool& handled) 
             return r;
         }
         case 215: {  // munmap
+            forget_code_area(a[0], a[1]);
             bool exec = space.any_exec(a[0], a[1]);
             int64_t r = space.munmap(a[0], a[1]);
             if (exec && r == 0) invalidate_code(a[0], page_up(a[1]));
@@ -90,23 +93,37 @@ int64_t sys_memory(GuestThread&, uint64_t nr, const uint64_t* a, bool& handled) 
             return r;
         }
         case 226: {  // mprotect
-            bool exec_before = space.any_exec(a[0], a[1]);
-            int64_t r = space.mprotect(a[0], a[1], static_cast<uint32_t>(a[2]));
-            // Code that was writable may have been rewritten (JITs, relocations).
-            if (r == 0 && (exec_before || (a[2] & PROT_EXEC_))) invalidate_code(a[0], page_up(a[1]));
+            int64_t r;
+            if (code_areas_kept()) {
+                r = mprotect_code(a[0], a[1], static_cast<uint32_t>(a[2]));
+            } else {
+                bool exec_before = space.any_exec(a[0], a[1]);
+                r = space.mprotect(a[0], a[1], static_cast<uint32_t>(a[2]));
+                // Code that was writable may have been rewritten (JITs, relocations).
+                if (r == 0 && (exec_before || (a[2] & PROT_EXEC_))) invalidate_code(a[0], page_up(a[1]));
+            }
             TRACE("mmap", "mprotect(%llx, %llx, %llx) = %lld", (unsigned long long)a[0], (unsigned long long)a[1],
                   (unsigned long long)a[2], (long long)r);
             return r;
         }
         case 216: {  // mremap
+            forget_code_area(a[0], a[1]);
+            if (a[3] & MREMAP_FIXED_) forget_code_area(a[4], a[2]);
             bool exec = space.any_exec(a[0], a[1]);
+            // Code it is moved over is gone as well. (Only where a new thread
+            // may have a translator that knows it: the others start with none.)
+            bool over = keeps_translators() && (a[3] & MREMAP_FIXED_) && space.any_exec(a[4], page_up(a[2]));
             int64_t r = space.mremap(a[0], a[1], a[2], static_cast<uint32_t>(a[3]), a[4]);
             if (exec && r >= 0) invalidate_code(a[0], page_up(a[1]));
+            if (over && r >= 0) invalidate_code(a[4], page_up(a[2]));
             return r;
         }
         case 233:  // madvise
             return space.madvise(a[0], a[1], static_cast<int>(a[2]));
         case 214:  // brk
+            if (code_areas_in_use())
+                if (const uint64_t end = static_cast<uint64_t>(space.brk(0)); a[0] && page_up(a[0]) < end)
+                    forget_code_area(page_up(a[0]), end - page_up(a[0]));
             return space.brk(a[0]);
         case 227:  // msync
             return space.msync(a[0], a[1], static_cast<int>(a[2]));
@@ -192,8 +209,8 @@ bool fast_syscall(uint64_t* x) {
         case 98: {  // futex wakes never block
             const int cmd = static_cast<int>(x[1]) & 127;
             if (!plain(x[0])) return false;
-            if (cmd == FUTEX_WAKE_) result = wake_futex_bitset(x[0], static_cast<int>(x[2]), ~0u);
-            else if (cmd == FUTEX_WAKE_BITSET_ && static_cast<uint32_t>(x[5])) result = wake_futex_bitset(x[0], static_cast<int>(x[2]), static_cast<uint32_t>(x[5]));
+            if (cmd == FUTEX_WAKE_) result = wake_futex_bitset(futex_key(x[0], static_cast<int>(x[1])), static_cast<int>(x[2]), ~0u);
+            else if (cmd == FUTEX_WAKE_BITSET_ && static_cast<uint32_t>(x[5])) result = wake_futex_bitset(futex_key(x[0], static_cast<int>(x[1])), static_cast<int>(x[2]), static_cast<uint32_t>(x[5]));
             else return false;
             if (result < 0) return false;
             break;
@@ -212,7 +229,18 @@ uint64_t guest_total_memory() {
     return cap ? std::min(physical, cap) : physical;
 }
 
+GuestMemory guest_memory() {
+    const os::MemoryStatus status = os::memory_status();
+    const uint64_t total = guest_total_memory();
+    // A quarter is the Android system's own. Beyond that the device has given
+    // what is resident here, and nothing the computer cannot give is available.
+    const uint64_t available =
+        std::min({status.available, total / 4 * 3, total - std::min(total, status.process_resident)});
+    return {total, available, available / 2, status.process_resident};
+}
+
 uint64_t guest_free_memory() {
+    if (process().measured_memory) return guest_memory().available;
     const uint64_t total = guest_total_memory();
     return std::min<uint64_t>(os::memory_status().available, total - std::min(total, address_space().mapped_bytes() / 8));
 }
@@ -247,7 +275,7 @@ int64_t sys_misc(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) 
             ksysinfo s{};
             s.uptime = monotonic_ns() / 1000000000;
             s.totalram = guest_total_memory();
-            s.freeram = guest_free_memory();
+            s.freeram = process().measured_memory ? guest_memory().free : guest_free_memory();
             s.procs = static_cast<uint16_t>(process().threads.size());
             s.mem_unit = 1;
             return guest_write(a[0], &s, sizeof s) ? 0 : -EFAULT_;

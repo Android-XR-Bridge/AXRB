@@ -5,6 +5,7 @@ import android.content.res.Resources;
 import android.content.res.TypedArray;
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
+import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.util.AttributeSet;
@@ -91,6 +92,12 @@ public class ColorDrawable extends Drawable {
         final TypedArray a = obtainAttributes(r, theme, attrs, android.R.styleable.ColorDrawable);
         setColor(a.getColor(android.R.styleable.ColorDrawable_color, mBaseColor));
         a.recycle();
+    }
+
+    @Override
+    public void getOutline(Outline outline) {
+        outline.setRect(getBounds());
+        outline.setAlpha(getAlpha() / 255.0f);
     }
 
     @Override

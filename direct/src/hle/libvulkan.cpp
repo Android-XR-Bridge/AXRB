@@ -69,14 +69,18 @@ struct PresentInfo {  // VkPresentInfoKHR
 };
 void present_turn(uint64_t info) {
     const auto* p = reinterpret_cast<const PresentInfo*>(info);
-    if (p && p->swapchain_count) display_frame_turn(p->swapchains[0]);
+    if (!p || !p->swapchain_count) return;
+    display_minimized_turn(p->swapchains[0]);
+    display_frame_turn(p->swapchains[0]);
 }
 
 }  // namespace
 
 void register_libvulkan() {
+    use_background_pipelines();
     vulkan_init();
     offer_hardware_buffers_in_vulkan();
+    use_background_astc_shader();
     set_android_window_lookup(&window_size);
     HostLibrary& lib = host_library("libvulkan.so");
     const uint32_t count = vulkan_command_count();

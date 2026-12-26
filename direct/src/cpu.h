@@ -75,12 +75,16 @@ using HostFunction = std::function<void(HostCall&)>;
 // function runs from the thread's run loop, so it may call guest code
 // (call_guest), deliver signals or end the thread. InJit: the function runs
 // inside the translated code's supervisor-call callback, without leaving
-// Jit::Run (much cheaper); it must not call guest code or throw.
+// Jit::Run (much cheaper); it must not call guest code or throw. Either way
+// the handlers of signals that are ready when the function returns run before
+// the guest code behind the call.
 enum class HostCallMode : uint8_t { RunLoop, InJit };
 
 // Thrown by an InJit host function that finds it must block uninterruptibly
 // (a contended mutex with a signal pending): the call is undone (no register
 // written) and runs again from the run loop, where signals can be delivered.
+// Also thrown, from either kind, for an interrupted system call that is made
+// again (restarts_after_signal): the signal's handler runs before that.
 struct RetryInRunLoop {};
 // Whether the calling host function runs InJit.
 bool host_call_in_jit();
@@ -129,9 +133,31 @@ void configure_hle_cpu(bool top_byte_ignore);
 // one, so that install_fault_handler comes in front of it.
 void install_translator_fault_handler();
 
+// The HLE runtime: takes the processor a new thread needs before it runs, so
+// that whoever starts it can be told there is none (attach_cpu ends the
+// process then). False if as many threads run as can, or, for a Java thread
+// that calls native code, a few more. In the ART-based mode it does nothing.
+bool reserve_cpu(GuestThread& thread, bool for_java = false);
+// Gives it back when the thread was not started after all.
+void unreserve_cpu(GuestThread& thread);
 // Creates the Jit for a thread (on the host thread that will run it).
 void attach_cpu(GuestThread& thread);
 void detach_cpu(GuestThread& thread);
+// For threads that come and go (the HLE runtime's pthreads): a thread that ends
+// leaves its translator behind, and a new one goes on with the code in it
+// instead of translating the same functions again. A translator is part of its
+// thread (translated code holds the addresses of both), so the new GuestThread
+// is made where the old one was.
+// AXRB_DIRECT_KEEP_TRANSLATORS=<n>: up to n are kept (default 8), 0: none.
+//
+bool keeps_translators();
+// Instead of `new GuestThread`, for a thread that starts at `routine`:
+GuestThread* new_guest_thread(uint64_t routine);
+// Instead of attach_cpu:
+void attach_guest_thread(GuestThread& thread);
+// Instead of detach_cpu and delete, on the thread itself, after its last guest
+// code and finish_thread; or for one that never attached.
+void end_guest_thread(GuestThread& thread, uint64_t routine);
 
 // Register access for the current state of a thread's cpu.
 void load_context(GuestThread& thread, const CpuContext& context);

@@ -2,15 +2,17 @@
 
 #include "hle.h"
 #include "ifunc_arg.h"
+#include "library_scope.h"
 
+#include "../code_store.h"
 #include "../cpu.h"
 #include "../files.h"
 #include "../log.h"
 #include "../memory.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -83,6 +85,7 @@ struct Library {
     std::string soname;
     std::string path;          // guest path
     HostLibrary* host = nullptr;
+    const Library* companion = nullptr;  // of libc.so and libm.so: guest code for some of their functions (set_companion)
     uint64_t path_string = 0;  // guest copy of path
 
     // ELF libraries.
@@ -99,6 +102,8 @@ struct Library {
     bool symbolic = false;
     std::vector<std::string> needed_names;
     std::vector<Library*> needed;
+    uint64_t walk = 0;  // library_scope.h
+    Library* group = nullptr;  // the library whose dlopen loaded this one (bionic's local_group_root_)
     uint64_t init = 0, fini = 0;
     uint64_t init_array = 0, init_array_count = 0, fini_array = 0, fini_array_count = 0;
 
@@ -108,9 +113,11 @@ struct Library {
     uint64_t tls_image = 0, tls_filesz = 0, tls_memsz = 0, tls_align = 1;
 
     bool global = false;
+    bool interposes = false;  // library_scope.h
     bool constructed = false;
     int refs = 0;
 
+    ~Library();
     uint64_t lookup_local(const char* name, uint32_t gnu, uint32_t elf) const;
     std::string symbol_near(uint64_t address, uint64_t& at) const;
     // dladdr's index (made on first use, under the loader's lock): symbols by
@@ -143,6 +150,14 @@ uint32_t elf_hash_of(const char* s) {
 }
 
 struct Loader {
+    // The threads and the libraries whose TLS block each of them has. Their own
+    // lock, as in bionic (tls_modules.rwlock beside g_dl_mutex): `lock` is held
+    // while constructors run, and a constructor may wait for a thread to start or
+    // end. Taken after `lock`, never before it.
+    std::mutex tls_lock;
+    std::set<uint64_t> thread_pointers;
+    std::set<const Library*> tls_libraries;  // relocated, so their images are ready
+
     std::recursive_mutex lock;
     std::vector<std::unique_ptr<Library>> libraries;  // load order
     std::vector<std::string> search_paths;
@@ -150,11 +165,11 @@ struct Loader {
     Library* last_resort = nullptr;  // set_last_resort
     uint64_t ifunc_arg = 0;  // the guest's __ifunc_arg_t (ifunc_arg.h)
     uint64_t adds = 0;
+    uint64_t walks = 0;  // library_scope.h
 
     // TLS
     uint64_t next_tls_module = 1;
     uint64_t next_tls_offset = kFirstTlsOffset;
-    std::set<uint64_t> thread_pointers;
     uint64_t tlsdesc_static = 0;  // guest code: ldr x0, [x0, #8]; ret
 
     Library* by_name(const std::string& name) {
@@ -190,8 +205,16 @@ uint64_t guest_string_copy(const std::string& s) {
 
 }  // namespace
 
+// New threads must not copy the TLS image of a library that is gone.
+Library::~Library() {
+    if (!tls_module) return;
+    std::lock_guard<std::mutex> held(loader().tls_lock);
+    loader().tls_libraries.erase(this);
+}
+
 uint64_t Library::lookup_local(const char* name, uint32_t gnu, uint32_t elf) const {
     if (host) {
+        if (const uint64_t at = companion ? companion->lookup_local(name, gnu, elf) : 0) return at;
         return host->lookup(name);
     }
     auto matches = [&](uint32_t index) -> uint64_t {
@@ -268,27 +291,26 @@ std::string Library::symbol_near(uint64_t address, uint64_t& at) const {
 
 namespace {
 
-// The libraries searched for an import of `library`: the global group, then
-// the library's own dependency tree breadth-first (bionic's order).
-std::vector<Library*> lookup_scope(Library* library) {
-    std::vector<Library*> scope;
-    std::set<Library*> seen;
-    if (library && library->symbolic) {
-        scope.push_back(library);
-        seen.insert(library);
-    }
-    for (auto& candidate : loader().libraries)
-        if (candidate->global && seen.insert(candidate.get()).second) scope.push_back(candidate.get());
-    if (library) {
-        std::deque<Library*> queue{library};
-        while (!queue.empty()) {
-            Library* next = queue.front();
-            queue.pop_front();
-            if (seen.insert(next).second) scope.push_back(next);
-            for (Library* dependency : next->needed) queue.push_back(dependency);
-        }
-    }
-    return scope;
+// The libraries searched for an import of `library` (null: the global group
+// alone) or, with `tree_only`, for dlsym on its handle.
+std::vector<Library*> lookup_scope(Library* library, bool tree_only = false) {
+    Loader& l = loader();
+    // AXRB_DIRECT_QUICK_LIBRARIES=0 follows every path from library to library, as it was once done.
+    static const bool quick = [] {
+        const char* value = std::getenv("AXRB_DIRECT_QUICK_LIBRARIES");
+        return !(value && value[0] == '0');
+    }();
+    return quick ? library_scope(l.libraries, library, tree_only, l.walks) : library_scope_by_paths(l.libraries, library, tree_only);
+}
+
+// Android's search order (library_scope.h); AXRB_DIRECT_LIBRARY_ORDER=0 is the one
+// before, with libc and the runtime's other libraries always first.
+bool android_order() {
+    static const bool on = [] {
+        const char* value = std::getenv("AXRB_DIRECT_LIBRARY_ORDER");
+        return !(value && value[0] == '0');
+    }();
+    return on;
 }
 
 struct Found {
@@ -357,6 +379,25 @@ class Linker {
 public:
     Linker(GuestThread& thread) : thread_(thread) {}
 
+    // After a load that failed: forgets all it loaded, as bionic does (find_library
+    // and soinfo_unload in linker.cpp), so that the next attempt starts afresh. None
+    // of it has run a constructor, no library from before refers to any of it, and
+    // the lock was held all the time, so no other thread has seen it.
+    void undo() {
+        Loader& l = loader();
+        l.libraries.resize(libraries_before_);
+        l.next_tls_module = tls_module_before_;
+        l.next_tls_offset = tls_offset_before_;
+        for (const auto& [start, length] : reserved_) {
+            invalidate_code(start, length);  // IFUNC resolvers may have run
+            // Its place among the libraries (code_store.h) stays closed to other mappings.
+            if (!code_store_library_gone(start) ||
+                address_space().mmap(start, length, PROT_NONE_, MAP_PRIVATE_ | MAP_ANONYMOUS_ | MAP_NORESERVE_ | MAP_FIXED_, nullptr, 0,
+                                     "[anon:libraries]") < 0)
+                address_space().munmap(start, length);
+        }
+    }
+
     Library* load(const std::string& name, int flags, std::string& error, Library* requester) {
         Loader& l = loader();
         if (Library* existing = l.by_name(name)) {
@@ -373,6 +414,7 @@ public:
             library->path = "/system/lib64/" + base;
             library->host = host;
             library->global = (flags & kRtldGlobal) != 0;
+            library->interposes = library->global && base == "libsigchain.so";
             library->constructed = true;
             Library* result = library.get();
             l.libraries.push_back(std::move(library));
@@ -407,6 +449,7 @@ public:
         l.libraries.push_back(std::move(library));
         ++l.adds;
         loaded_.push_back(result);
+        result->group = loaded_.front();
         for (const std::string& dependency : result->needed_names) {
             Library* needed = load(dependency, 0, error, result);
             if (!needed) return nullptr;
@@ -466,11 +509,21 @@ private:
                 align = std::max<uint64_t>(align, p.align);
             }
         if (lo >= hi) return fail("no loadable segments");
+        uint8_t last;  // of each segment: bionic refuses a file that was cut off, too
+        for (const Phdr& p : ph)
+            if (p.type == PT_LOAD && p.filesz && file.pread_host(&last, 1, p.offset + p.filesz - 1) != 1)
+                return fail("load segment past end of file");
         align = std::min<uint64_t>(align, 64 * 1024);
         // Reserve the image (aligned like the largest segment alignment, as
         // libraries built for 16 KiB pages expect), then map segments into it.
-        int64_t at = address_space().mmap(0, hi - lo + align, PROT_NONE_, MAP_PRIVATE_ | MAP_ANONYMOUS_, nullptr, 0);
+        const uint64_t length = hi - lo + align;
+        // With a store of translated code, at the same address in every run.
+        int64_t at = -1;
+        if (const uint64_t place = code_store_library_address(library.path, length))
+            at = address_space().mmap(place, length, PROT_NONE_, MAP_PRIVATE_ | MAP_ANONYMOUS_ | MAP_FIXED_, nullptr, 0);
+        if (at < 0) at = address_space().mmap(0, length, PROT_NONE_, MAP_PRIVATE_ | MAP_ANONYMOUS_, nullptr, 0);
         if (at < 0) return fail("out of address space");
+        reserved_.push_back({static_cast<uint64_t>(at), hi - lo + align});
         uint64_t start = (static_cast<uint64_t>(at) + align - 1) & ~(align - 1);
         library.bias = start - lo;
         library.map_start = start;
@@ -608,7 +661,8 @@ private:
             return tls ? s.value : library.bias + s.value;
         }
         auto& scope = scope_cache_[&library];
-        if (scope.empty()) scope = lookup_scope(&library);
+        if (scope.empty())
+            scope = android_order() ? import_scope(loader().libraries, &library, library.group, loader().walks) : lookup_scope(&library);
         Found found = find_in(scope, name);
         if (found.library) {
             tls_owner = found.library;
@@ -742,9 +796,12 @@ private:
             const uint64_t end = page_down(it->second.first + it->second.second);
             if (end > start) address_space().mprotect(start, end - start, PROT_READ_);
         }
-        // Static TLS of a library loaded after threads exist.
-        if (library.tls_module)
+        // Static TLS: for the threads there are, and from now on for every new one.
+        if (library.tls_module) {
+            std::lock_guard<std::mutex> held(loader().tls_lock);
+            loader().tls_libraries.insert(&library);
             for (uint64_t tp : loader().thread_pointers) init_tls_block(library, tp);
+        }
         return true;
     }
 
@@ -763,6 +820,9 @@ private:
         uint32_t prot;
     };
     GuestThread& thread_;
+    const size_t libraries_before_ = loader().libraries.size();
+    const uint64_t tls_module_before_ = loader().next_tls_module, tls_offset_before_ = loader().next_tls_offset;
+    std::vector<std::pair<uint64_t, uint64_t>> reserved_;  // start and length of each image
     std::vector<Library*> loaded_;
     std::map<Library*, std::vector<Dyn>> dynamic_;
     std::map<Library*, std::vector<Segment>> segments_;
@@ -788,8 +848,6 @@ void loader_set_startup(uint64_t argc, uint64_t argv, uint64_t envp, uint64_t hw
     l.hwcap2 = hwcap2;
 }
 
-std::recursive_mutex& loader_lock() { return loader().lock; }
-
 Library* load_library(GuestThread& thread, const std::string& name, int flags, std::string& error) {
     Loader& l = loader();
     std::lock_guard<std::recursive_mutex> held(l.lock);
@@ -800,40 +858,37 @@ Library* load_library(GuestThread& thread, const std::string& name, int flags, s
     Linker linker(thread);
     const uint64_t before = l.adds;
     Library* library = linker.load(name, flags, error, nullptr);
-    if (!library) return nullptr;
-    if (!linker.relocate_all(error)) return nullptr;
+    if (!library || !linker.relocate_all(error)) {
+        linker.undo();
+        return nullptr;
+    }
     linker.construct(*library);
     ++library->refs;
     if (l.adds != before) LOGI("loader", "loaded %s", library->path.c_str());
     return library;
 }
 
-uint64_t find_symbol(Library* handle, const std::string& name, uint64_t next_after) {
+uint64_t find_symbol(Library* handle, const std::string& name, uint64_t caller_address, bool next) {
     Loader& l = loader();
     std::lock_guard<std::recursive_mutex> held(l.lock);
     std::vector<Library*> scope;
-    if (next_after) {
-        Library* caller = l.containing(next_after);
+    Library* caller = handle ? nullptr : l.containing(caller_address);
+    if (caller && android_order()) {
+        const uint32_t gnu = gnu_hash_of(name.c_str()), elf = elf_hash_of(name.c_str());
+        uint64_t at = 0;
+        search_from(l.libraries, caller, caller->group, next, l.walks,
+                    [&](Library* candidate) { return (at = candidate->lookup_local(name.c_str(), gnu, elf)) != 0; });
+        if (at) return at == ~0ull ? 0 : at;
+        // Only the last resort is left.
+    } else if (next) {
         bool after = !caller;
         for (auto& library : l.libraries) {
             if (after) scope.push_back(library.get());
             if (library.get() == caller) after = true;
         }
     } else if (handle) {
-        scope = lookup_scope(handle);
-        // dlsym(handle) searches the handle's tree only (not the global group first).
-        scope.erase(std::remove_if(scope.begin(), scope.end(), [&](Library* candidate) {
-            std::deque<Library*> queue{handle};
-            std::set<Library*> seen;
-            while (!queue.empty()) {
-                Library* next = queue.front();
-                queue.pop_front();
-                if (next == candidate) return false;
-                if (seen.insert(next).second)
-                    for (Library* d : next->needed) queue.push_back(d);
-            }
-            return true;
-        }), scope.end());
+        // The library, then what it needs (dlsym_handle_lookup in bionic's linker.cpp).
+        scope = android_order() ? library_tree(handle, l.walks) : lookup_scope(handle, true);
     } else {
         for (auto& library : l.libraries) scope.push_back(library.get());
     }
@@ -859,6 +914,13 @@ uint64_t find_global_symbol(const std::string& name) {
 void set_last_resort(Library* library) {
     std::lock_guard<std::recursive_mutex> held(loader().lock);
     loader().last_resort = library;
+}
+
+void set_companion(Library* library) {
+    std::lock_guard<std::recursive_mutex> held(loader().lock);
+    if (!android_order()) return;  // there the companion comes first as a global library
+    for (const char* name : {"libc.so", "libm.so"})
+        if (Library* replaced = loader().by_name(name)) replaced->companion = library;
 }
 
 int close_library(Library* handle) {
@@ -927,15 +989,14 @@ uint64_t phdr_adds() { return loader().adds; }
 
 void tls_thread_created(uint64_t tp) {
     Loader& l = loader();
-    std::lock_guard<std::recursive_mutex> held(l.lock);
+    std::lock_guard<std::mutex> held(l.tls_lock);
     l.thread_pointers.insert(tp);
-    for (auto& library : l.libraries)
-        if (library->tls_module) Linker::init_tls_block(*library, tp);
+    for (const Library* library : l.tls_libraries) Linker::init_tls_block(*library, tp);
 }
 
 void tls_thread_exited(uint64_t tp) {
     Loader& l = loader();
-    std::lock_guard<std::recursive_mutex> held(l.lock);
+    std::lock_guard<std::mutex> held(l.tls_lock);
     l.thread_pointers.erase(tp);
 }
 

@@ -3,7 +3,6 @@ package android.view;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.PixelFormat;
-import android.graphics.PorterDuff;
 import android.graphics.Rect;
 import android.util.AttributeSet;
 import java.util.ArrayList;
@@ -99,6 +98,11 @@ public class SurfaceView extends View {
         super.onWindowVisibilityChanged(visibility);
         if (visibility == VISIBLE) {
             updateSurface();
+            updateGeometry();
+        } else if (getViewRootImpl().isStopped()) {
+            // Android takes the surface as well. Here it stays, out of sight:
+            // a game that comes back need not set up its graphics again.
+            updateGeometry();
         } else {
             destroySurface();
         }
@@ -118,8 +122,8 @@ public class SurfaceView extends View {
     private void updateGeometry() {
         if (!mSurfaceCreated || mSurface.mNativeObject == 0) return;
         getLocationOnScreen(mLocation);
-        Surface.nativeSetGeometry(mSurface.mNativeObject, mLocation[0], mLocation[1], getWidth(), getHeight(), isShown(),
-                mOnTop);
+        Surface.nativeSetGeometry(mSurface.mNativeObject, mLocation[0], mLocation[1], getWidth(), getHeight(),
+                isShown() && getWindowVisibility() == VISIBLE, mOnTop);
     }
 
     @Override
@@ -138,7 +142,7 @@ public class SurfaceView extends View {
     private void punchHole(Canvas canvas) {
         final int save = canvas.save();
         canvas.clipRect(getScrollX(), getScrollY(), getScrollX() + getWidth(), getScrollY() + getHeight());
-        canvas.drawColor(0, PorterDuff.Mode.CLEAR);
+        canvas.punchHole();
         canvas.restoreToCount(save);
     }
 

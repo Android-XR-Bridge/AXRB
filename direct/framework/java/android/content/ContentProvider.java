@@ -93,14 +93,43 @@ public abstract class ContentProvider implements ComponentCallbacks2 {
     public int bulkInsert(Uri uri, ContentValues[] values) {
         int n = 0;
         for (ContentValues v : values) {
-            if (insert(uri, v) != null) ++n;
+            insert(uri, v);
+            ++n;
         }
         return n;
     }
 
     public abstract int delete(Uri uri, String selection, String[] selectionArgs);
 
+    public int delete(Uri uri, Bundle extras) {
+        if (extras == null) return delete(uri, null, null);
+        return delete(uri, extras.getString(ContentResolver.QUERY_ARG_SQL_SELECTION),
+                extras.getStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS));
+    }
+
     public abstract int update(Uri uri, ContentValues values, String selection, String[] selectionArgs);
+
+    public int update(Uri uri, ContentValues values, Bundle extras) {
+        if (extras == null) return update(uri, values, null, null);
+        return update(uri, values, extras.getString(ContentResolver.QUERY_ARG_SQL_SELECTION),
+                extras.getStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS));
+    }
+
+    public Uri canonicalize(Uri url) {
+        return null;
+    }
+
+    public Uri uncanonicalize(Uri url) {
+        return url;
+    }
+
+    public boolean refresh(Uri uri, Bundle extras, CancellationSignal cancellationSignal) {
+        return false;
+    }
+
+    public String[] getStreamTypes(Uri uri, String mimeTypeFilter) {
+        return null;
+    }
 
     public Bundle call(String method, String arg, Bundle extras) {
         return null;
@@ -126,6 +155,21 @@ public abstract class ContentProvider implements ComponentCallbacks2 {
     public AssetFileDescriptor openAssetFile(Uri uri, String mode, CancellationSignal signal)
             throws FileNotFoundException {
         return openAssetFile(uri, mode);
+    }
+
+    public AssetFileDescriptor openTypedAssetFile(Uri uri, String mimeTypeFilter, Bundle opts) throws FileNotFoundException {
+        if (!"*/*".equals(mimeTypeFilter)) {
+            final String type = getType(uri);
+            if (type == null || !ClipDescription.compareMimeTypes(type, mimeTypeFilter)) {
+                throw new FileNotFoundException("Can't open " + uri + " as type " + mimeTypeFilter);
+            }
+        }
+        return openAssetFile(uri, "r");
+    }
+
+    public AssetFileDescriptor openTypedAssetFile(Uri uri, String mimeTypeFilter, Bundle opts, CancellationSignal signal)
+            throws FileNotFoundException {
+        return openTypedAssetFile(uri, mimeTypeFilter, opts);
     }
 
     public void shutdown() {}

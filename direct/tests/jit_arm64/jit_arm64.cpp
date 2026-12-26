@@ -251,6 +251,7 @@ A64::UserConfig make_config(Env& env, size_t processor) {
     if (const char* tbi = std::getenv("JIT_TBI")) config.top_byte_ignore = tbi[0] != '0';
     config.guest_call_stack = true;
     config.omit_dead_flags = true;
+    config.forget_dead_links = true;
     config.exclusive_loops_as_atomics = true;
     config.tpidr_el0 = &tpidr[processor];
     config.tpidrro_el0 = &tpidrro;

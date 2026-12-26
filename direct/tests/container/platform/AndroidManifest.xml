@@ -1,22 +1,34 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="axrb.test.platform">
     <application android:label="Platform">
-        <activity android:name=".MainActivity" android:exported="true" android:theme="@android:style/Theme.NoTitleBar">
+        <activity android:name=".MainActivity" android:exported="true" android:theme="@android:style/Theme.NoTitleBar"
+            android:configChanges="locale|layoutDirection">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <property android:name="axrb.test.WORDS" android:value="the activity's" />
         </activity>
+        <activity android:name=".Fragments" android:exported="false" android:theme="@android:style/Theme.NoTitleBar" />
+        <activity android:name=".Languages" android:exported="false" android:theme="@android:style/Theme.NoTitleBar" />
         <service android:name=".Counter" android:exported="false">
             <intent-filter>
                 <action android:name="axrb.test.COUNT" />
             </intent-filter>
         </service>
-        <service android:name=".Worker" android:process=":work" />
+        <service android:name=".Speaking" android:process=":speaking" />
+        <service android:name=".Worker" android:process=":work">
+            <property android:name="axrb.test.NUMBER" android:value="12" />
+        </service>
+        <provider android:name=".Notes" android:authorities="axrb.test.platform.notes" android:exported="false" />
         <receiver android:name=".Declared" android:exported="false">
             <intent-filter android:priority="5">
                 <action android:name="axrb.test.ORDERED" />
             </intent-filter>
         </receiver>
+        <property android:name="axrb.test.ON" android:value="true" />
+        <property android:name="axrb.test.HALF" android:value="0.5" />
+        <property android:name="axrb.test.WORDS" android:value="the application's" />
+        <property android:name="axrb.test.PICTURE" android:resource="@android:drawable/ic_menu_help" />
     </application>
 </manifest>

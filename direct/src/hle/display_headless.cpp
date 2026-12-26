@@ -22,6 +22,7 @@ bool desktop_open(const std::string&, int*, std::string& error) {
     return false;
 }
 bool desktop_is_open() { return false; }
+bool desktop_is_minimized() { return false; }
 void desktop_show(bool) {}
 void desktop_resize(int, int) {}
 void desktop_set_title(const std::string&) {}

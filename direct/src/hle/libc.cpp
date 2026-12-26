@@ -10,6 +10,8 @@
 #include "../log.h"
 #include "../memory.h"
 
+#include <atomic>
+
 namespace axrb::hle {
 
 namespace libc {
@@ -39,8 +41,8 @@ struct LoaderDl {
         return reinterpret_cast<uint64_t>(library);
     }
     bool is_library(uint64_t handle) const { return is_library_handle(handle); }
-    uint64_t find_default(const char* name) const { return find_symbol(nullptr, name); }
-    uint64_t find_next(const char* name) const { return find_symbol(nullptr, name, call->lr()); }
+    uint64_t find_default(const char* name) const { return find_symbol(nullptr, name, call->lr()); }
+    uint64_t find_next(const char* name) const { return find_symbol(nullptr, name, call->lr(), true); }
     uint64_t find_global(const char* name) const { return find_global_symbol(name); }
     uint64_t find_in(uint64_t handle, const char* name) const { return find_symbol(reinterpret_cast<Library*>(handle), name); }
     int close(uint64_t handle) const { return close_library(reinterpret_cast<Library*>(handle)); }
@@ -172,20 +174,35 @@ int log_vprint_(int priority, const char* tag, const char* fmt, va_list_arg list
     write_log(priority, tag, format(fmt, args));
     return 1;
 }
-[[noreturn]] void log_assert_(CallArg call, const char* condition, const char* tag, const char* fmt, VarArgs& args) {
-    const std::string text = fmt ? format(fmt, args) : std::string("assertion failed: ") + (condition ? condition : "");
+std::atomic<uint64_t> g_aborter{0};  // the app's own (__android_log_set_aborter)
+uint64_t g_after_aborter = 0;        // where __android_log_assert goes on when that one returns
+
+void after_aborter_(CallArg call) { abort_app(call->thread(), "__android_log_assert"); }
+void log_assert_(CallArg call, const char* condition, const char* tag, const char* fmt, VarArgs& args) {
+    GuestThread& t = call->thread();
+    const std::string text = fmt ? format(fmt, args) : condition ? std::string("Assertion failed: ") + condition : "Unspecified assertion failed";
     write_log(7, tag, text);
-    dump_thread_state(call->thread(), "__android_log_assert");
-    flush_all_streams();
-    log_flush();
-    os::exit_process(134);
+    const uint64_t aborter = g_aborter.load();
+    if (!aborter) return after_aborter_(call);
+    LOGE("liblog", "__android_log_assert called from %s: running the app's aborter", describe_guest_address(call->lr()).c_str());
+    set_reg(t, 0, reinterpret_cast<u64>(gstrdup(text.c_str())));
+    set_reg(t, 30, g_after_aborter);
+    set_pc(t, aborter);
 }
+void log_default_aborter_(CallArg call, const char* message) {
+    LOGE("liblog", "abort() for %s: %s", describe_guest_address(call->lr()).c_str(), message ? message : "");
+    abort_app(call->thread(), "abort");
+}
+void log_call_aborter_(CallArg call, const char* message) {
+    if (const uint64_t aborter = g_aborter.load()) set_pc(call->thread(), aborter);  // with the caller's x0 and return address
+    else log_default_aborter_(call, message);
+}
+void log_set_aborter_(u64 aborter) { g_aborter = aborter; }
 int log_is_loggable_(int priority, const char*, int default_priority) { return priority >= (default_priority > 0 ? default_priority : 3); }
 int log_is_loggable_len_(int priority, const char*, size_t, int default_priority) {
     return log_is_loggable_(priority, nullptr, default_priority);
 }
 void log_set_logger_(u64) {}
-void log_set_aborter_(u64) {}
 int log_set_minimum_priority_(int priority) { return priority; }
 int log_get_minimum_priority_() { return 2; }
 void log_set_default_tag_(const char*) {}
@@ -227,9 +244,14 @@ void register_libc() {
     libc::register_libc_net(lib);
     libc::register_libc_wchar(lib);
     // bionic's libc also exports dl_iterate_phdr (and the dl* functions reach
-    // libdl through it).
-    libc::register_libdl(lib);
-    libc::register_libdl(host_library("libdl.so"));
+    // libdl through it): the same addresses, whichever of the two is searched first.
+    HostLibrary& dl = host_library("libdl.so");
+    libc::register_libdl(dl);
+    for (const auto& [name, at] : dl.symbols()) lib.alias(name, at);
+    // Android's libsigchain.so is linked with -z global (art/sigchainlib/Android.bp):
+    // an app's imports find these there, before a function of its own.
+    HostLibrary& signals = host_library("libsigchain.so");
+    for (const char* name : {"sigaction", "sigaction64", "signal", "sigprocmask", "sigprocmask64"}) signals.alias(name, lib.lookup(name));
     // The companion's slow paths reach the host versions under these names.
     for (const char* name : {"memcpy", "memmove", "memset", "memcmp", "strlen", "memchr", "pthread_mutex_lock",
                              "pthread_mutex_unlock", "pthread_mutex_trylock", "pthread_once", "pthread_rwlock_rdlock",
@@ -253,6 +275,9 @@ void register_liblog() {
     lib.fn<&log_is_loggable_len_>("__android_log_is_loggable_len");
     lib.fn<&log_set_logger_>("__android_log_set_logger");
     lib.fn<&log_set_aborter_>("__android_log_set_aborter");
+    lib.fn<&log_call_aborter_>("__android_log_call_aborter", HostCallMode::RunLoop);
+    lib.fn<&log_default_aborter_>("__android_log_default_aborter", HostCallMode::RunLoop);
+    g_after_aborter = host_trampoline("liblog.so:<after the aborter>", bind<&after_aborter_>(), HostCallMode::RunLoop);
     lib.fn<&log_set_minimum_priority_>("__android_log_set_minimum_priority");
     lib.fn<&log_get_minimum_priority_>("__android_log_get_minimum_priority");
     lib.fn<&log_set_default_tag_>("__android_log_set_default_tag");

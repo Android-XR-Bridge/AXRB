@@ -21,6 +21,11 @@ void log_flush();
 
 [[noreturn]] void fatal(const char* format, ...);
 
+// `what` runs when the application or the runtime crashes (HLE runtime: the
+// store of translated code). It must need no lock and no memory.
+void on_crash(void (*what)());
+void crashing();
+
 }  // namespace axrb
 
 #define LOGE(tag, ...) ::axrb::log_write(::axrb::LogLevel::Error, tag, __VA_ARGS__)

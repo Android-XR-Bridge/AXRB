@@ -3,13 +3,19 @@ package android.database;
 import android.content.ContentResolver;
 import android.net.Uri;
 import android.os.Bundle;
+import java.lang.ref.WeakReference;
+import java.util.Collections;
+import java.util.List;
 
 public abstract class AbstractCursor implements CrossProcessCursor {
     protected int mPos = -1;
     protected boolean mClosed;
     private Bundle mExtras = Bundle.EMPTY;
-    private Uri mNotifyUri;
+    private ContentResolver mNotifyResolver;
+    private List<Uri> mNotifyUris;
+    private UriObserver mUriObserver;
     private final DataSetObservable mDataSetObservable = new DataSetObservable();
+    private final ContentObservable mContentObservable = new ContentObservable();
 
     public abstract int getCount();
 
@@ -42,11 +48,15 @@ public abstract class AbstractCursor implements CrossProcessCursor {
     }
 
     public void deactivate() {
+        observeUris(false);
         mDataSetObservable.notifyInvalidated();
     }
 
     public boolean requery() {
-        if (!mClosed) mDataSetObservable.notifyChanged();
+        if (!mClosed) {
+            observeUris(true);
+            mDataSetObservable.notifyChanged();
+        }
         return !mClosed;
     }
 
@@ -55,7 +65,11 @@ public abstract class AbstractCursor implements CrossProcessCursor {
     }
 
     public void close() {
-        if (!mClosed) mDataSetObservable.notifyInvalidated();
+        if (!mClosed) {
+            mContentObservable.unregisterAll();
+            observeUris(false);
+            mDataSetObservable.notifyInvalidated();
+        }
         mClosed = true;
     }
 
@@ -165,9 +179,21 @@ public abstract class AbstractCursor implements CrossProcessCursor {
         return getColumnNames()[columnIndex];
     }
 
-    public void registerContentObserver(ContentObserver observer) {}
+    /** The observer hears of changes at the notification URIs. */
+    public void registerContentObserver(ContentObserver observer) {
+        mContentObservable.registerObserver(observer);
+    }
 
-    public void unregisterContentObserver(ContentObserver observer) {}
+    public void unregisterContentObserver(ContentObserver observer) {
+        if (!mClosed) mContentObservable.unregisterObserver(observer);
+    }
+
+    protected void onChange(boolean selfChange) {
+        mContentObservable.dispatchChange(selfChange, null);
+        if (selfChange && mNotifyUris != null && mNotifyResolver != null) {
+            mNotifyResolver.notifyChange(mNotifyUris, mUriObserver, ContentResolver.NOTIFY_SYNC_TO_NETWORK);
+        }
+    }
 
     public void registerDataSetObserver(DataSetObserver observer) {
         mDataSetObservable.registerObserver(observer);
@@ -177,12 +203,53 @@ public abstract class AbstractCursor implements CrossProcessCursor {
         mDataSetObservable.unregisterObserver(observer);
     }
 
+    /** Watches the notification URIs for the cursor. Does not keep the cursor: an application may forget to close it. */
+    private static final class UriObserver extends ContentObserver {
+        private final ContentResolver mResolver;
+        private final WeakReference<AbstractCursor> mCursor;
+
+        UriObserver(ContentResolver resolver, AbstractCursor cursor) {
+            super(null);
+            mResolver = resolver;
+            mCursor = new WeakReference<>(cursor);
+        }
+
+        @Override
+        public void onChange(boolean selfChange) {
+            final AbstractCursor cursor = mCursor.get();
+            if (cursor != null) cursor.onChange(false);
+            else mResolver.unregisterContentObserver(this);
+        }
+    }
+
+    private synchronized void observeUris(boolean on) {
+        if (on == (mUriObserver != null) || mNotifyUris == null || mNotifyResolver == null) return;
+        if (on) {
+            mUriObserver = new UriObserver(mNotifyResolver, this);
+            for (Uri uri : mNotifyUris) mNotifyResolver.registerContentObserver(uri, true, mUriObserver);
+        } else {
+            mNotifyResolver.unregisterContentObserver(mUriObserver);
+            mUriObserver = null;
+        }
+    }
+
     public void setNotificationUri(ContentResolver cr, Uri notifyUri) {
-        mNotifyUri = notifyUri;
+        setNotificationUris(cr, Collections.singletonList(notifyUri));
+    }
+
+    public void setNotificationUris(ContentResolver cr, List<Uri> uris) {
+        observeUris(false);
+        mNotifyResolver = cr;
+        mNotifyUris = uris;
+        if (!mClosed) observeUris(true);
     }
 
     public Uri getNotificationUri() {
-        return mNotifyUri;
+        return mNotifyUris == null ? null : mNotifyUris.get(0);
+    }
+
+    public List<Uri> getNotificationUris() {
+        return mNotifyUris;
     }
 
     public boolean getWantsAllOnMoveCalls() {
