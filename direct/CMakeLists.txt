@@ -152,6 +152,14 @@ set_tests_properties(jit-block-jumps-cycles PROPERTIES
 add_executable(axrb-profiler-support-test tests/profiler_support.cpp)
 target_include_directories(axrb-profiler-support-test PRIVATE src)
 add_test(NAME profiler-support COMMAND axrb-profiler-support-test)
+# Loads whose result nobody uses, such as null checks (keep_unused_loads), in
+# the translator alone (tests/jit_unused_loads.cpp).
+add_executable(axrb-jit-unused-loads-test tests/jit_unused_loads.cpp)
+target_compile_definitions(axrb-jit-unused-loads-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_options(axrb-jit-unused-loads-test PRIVATE /W3 /utf-8 /EHa)
+target_link_libraries(axrb-jit-unused-loads-test PRIVATE dynarmic)
+add_test(NAME jit-unused-loads COMMAND axrb-jit-unused-loads-test)
+set_tests_properties(jit-unused-loads PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "UNUSED_LOADS_PASS")
 # The cache of an APK's extracted arm64 libraries, against APKs the test makes.
 add_executable(axrb-native-libs-test tests/hle/native_libs_test.cpp src/hle/native_libs.cpp src/log.cpp ${AXRB_PLATFORM_SOURCES})
 target_include_directories(axrb-native-libs-test PRIVATE src)
@@ -323,6 +331,22 @@ add_test(NAME extra-libc COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/e
   --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
   --hle "${_extra_libc_so}" --hle-entry axrb_extra_libc_test)
 set_tests_properties(extra-libc PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "extra libc test: 0 failure")
+
+# The same loads in guest code of the HLE runtime, from a page nobody may read:
+# the app's SIGSEGV handler has to run (tests/jit_unused_loads.cpp).
+set(_unused_loads_so "${CMAKE_BINARY_DIR}/tests/libaxrb_unused_loads_test.so")
+add_custom_command(OUTPUT "${_unused_loads_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -std=c++20 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -DJIT_UNUSED_LOADS_NATIVE -Wl,-soname,libaxrb_unused_loads_test.so
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/jit_unused_loads.cpp" -o "${_unused_loads_so}"
+  DEPENDS tests/jit_unused_loads.cpp VERBATIM)
+add_custom_target(axrb-unused-loads-test ALL DEPENDS "${_unused_loads_so}")
+add_dependencies(axrb-unused-loads-test axrb-direct)
+add_test(NAME unused-loads COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/unused-loads-data"
+  --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --hle "${_unused_loads_so}" --hle-entry axrb_unused_loads_test)
+set_tests_properties(unused-loads PROPERTIES TIMEOUT 120 ENVIRONMENT "AXRB_DIRECT_TRANSLATOR=dynarmic"
+  PASS_REGULAR_EXPRESSION "UNUSED_LOADS_PASS")
 
 # AXRB's OpenXR runtime (arm64, built with the NDK) and the host GPU-share layer,
 # installed beside the runner when they have been built.

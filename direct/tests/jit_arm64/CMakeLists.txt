@@ -56,11 +56,16 @@ add_executable(jit_arm64 jit_arm64.cpp)
 target_include_directories(jit_arm64 PRIVATE "${DYNARMIC_SOURCE}/src" "${DYNARMIC_SOURCE}/externals/oaknut/include")
 target_link_libraries(jit_arm64 PRIVATE dynarmic Threads::Threads)
 
+# Loads whose result nobody uses: they can be null checks.
+add_executable(jit_unused_loads ../jit_unused_loads.cpp)
+target_link_libraries(jit_unused_loads PRIVATE dynarmic Threads::Threads)
+
 # Each on its own, so that `ctest -j` runs them side by side.
 foreach(_test registers supervisor interpreter control-registers halt invalidate faults precompile cache large-cache threads)
   add_test(NAME jit_arm64.${_test} COMMAND jit_arm64 ${_test})
 endforeach()
 add_test(NAME jit_arm64.ops COMMAND jit_arm64 ops 1 20)
+add_test(NAME jit_unused_loads COMMAND jit_unused_loads)
 add_test(NAME jitfuzz.exclusive COMMAND jitfuzz exclusive strict)
 add_test(NAME jitfuzz.exclusive-callbacks COMMAND jitfuzz exclusive strict-callbacks)
 add_test(NAME jitfuzz.exclusive-stress COMMAND jitfuzz exclusive-stress strict 4 20000)

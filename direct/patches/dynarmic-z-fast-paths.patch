@@ -11,6 +11,24 @@ index 6f0813ca..c9556f91 100644
          frontend/A64/decoder/a64.h
          frontend/A64/decoder/a64.inc
          frontend/A64/translate/a64_translate.cpp
+diff --git a/src/dynarmic/backend/arm64/a64_address_space.cpp b/src/dynarmic/backend/arm64/a64_address_space.cpp
+index d4fe9a9c..1a56baf9 100644
+--- a/src/dynarmic/backend/arm64/a64_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a64_address_space.cpp
+@@ -336,11 +336,11 @@ IR::Block A64AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
+     Optimization::NamingPass(ir_block);
+     if (conf.HasOptimization(OptimizationFlag::GetSetElimination) && !conf.check_halt_on_memory_access) {
+         Optimization::A64GetSetElimination(ir_block);
+-        Optimization::DeadCodeElimination(ir_block);
++        Optimization::DeadCodeElimination(ir_block, conf.keep_unused_loads);
+     }
+     if (conf.HasOptimization(OptimizationFlag::ConstProp)) {
+         Optimization::ConstantPropagation(ir_block);
+-        Optimization::DeadCodeElimination(ir_block);
++        Optimization::DeadCodeElimination(ir_block, conf.keep_unused_loads);
+     }
+     if (conf.HasOptimization(OptimizationFlag::MiscIROpt)) {
+         Optimization::A64MergeInterpretBlocksPass(ir_block, conf.callbacks);
 diff --git a/src/dynarmic/backend/arm64/exclusive_monitor.cpp b/src/dynarmic/backend/arm64/exclusive_monitor.cpp
 index d57a29cd..3faeb263 100644
 --- a/src/dynarmic/backend/arm64/exclusive_monitor.cpp
@@ -2323,7 +2341,7 @@ index 450b16d0..6c652edc 100644
      code.L(skip);
  }
 diff --git a/src/dynarmic/backend/x64/a64_interface.cpp b/src/dynarmic/backend/x64/a64_interface.cpp
-index db6af199..301d3f6b 100644
+index db6af199..273c086b 100644
 --- a/src/dynarmic/backend/x64/a64_interface.cpp
 +++ b/src/dynarmic/backend/x64/a64_interface.cpp
 @@ -3,10 +3,12 @@
@@ -2428,7 +2446,7 @@ index db6af199..301d3f6b 100644
      }
  
      // With compile_mutex held.
-@@ -348,8 +373,10 @@ private:
+@@ -348,27 +373,40 @@ private:
  
          // JIT Compile
          const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
@@ -2441,7 +2459,16 @@ index db6af199..301d3f6b 100644
          Optimization::PolyfillPass(ir_block, polyfill_options);
          Optimization::A64CallbackConfigPass(ir_block, conf);
          Optimization::NamingPass(ir_block);
-@@ -364,11 +391,22 @@ private:
+         if (conf.HasOptimization(OptimizationFlag::GetSetElimination) && !conf.check_halt_on_memory_access) {
+             Optimization::A64GetSetElimination(ir_block);
+-            Optimization::DeadCodeElimination(ir_block);
++            Optimization::DeadCodeElimination(ir_block, conf.keep_unused_loads);
+         }
+         if (conf.HasOptimization(OptimizationFlag::ConstProp)) {
+             Optimization::ConstantPropagation(ir_block);
+-            Optimization::DeadCodeElimination(ir_block);
++            Optimization::DeadCodeElimination(ir_block, conf.keep_unused_loads);
+         }
          if (conf.HasOptimization(OptimizationFlag::MiscIROpt)) {
              Optimization::A64MergeInterpretBlocksPass(ir_block, conf.callbacks);
          }
@@ -6616,7 +6643,7 @@ index b455857b..b91b83d5 100644
      std::array<std::uint64_t, 31> GetRegisters() const;
      /// Modify all general-purpose registers.
 diff --git a/src/dynarmic/interface/A64/config.h b/src/dynarmic/interface/A64/config.h
-index f1b813ca..3d69c2db 100644
+index f1b813ca..d39b4f7e 100644
 --- a/src/dynarmic/interface/A64/config.h
 +++ b/src/dynarmic/interface/A64/config.h
 @@ -51,6 +51,21 @@ enum class Exception {
@@ -6743,7 +6770,7 @@ index f1b813ca..3d69c2db 100644
      virtual void ExceptionRaised(VAddr pc, Exception exception) = 0;
      virtual void DataCacheOperationRaised(DataCacheOperation /*op*/, VAddr /*value*/) {}
      virtual void InstructionCacheOperationRaised(InstructionCacheOperation /*op*/, VAddr /*value*/) {}
-@@ -185,6 +288,52 @@ struct UserConfig {
+@@ -185,6 +288,57 @@ struct UserConfig {
      /// instruction is executed.
      bool hook_hint_instructions = false;
  
@@ -6792,6 +6819,11 @@ index f1b813ca..3d69c2db 100644
 +    /// the memory callbacks, which may clear the tag themselves. For guests whose
 +    /// allocator does not tag pointers.
 +    bool top_byte_ignore = true;
++
++    /// Loads whose result nobody uses (into XZR, or a register that is
++    /// overwritten in the same block) are made. Compilers write null checks
++    /// that way: what counts is the fault. When false, they are left out.
++    bool keep_unused_loads = false;
 +
      /// Counter-timer frequency register. The value of the register is not interpreted by
      /// dynarmic.
@@ -7191,6 +7223,24 @@ index f4920156..1ecc8274 100644
          default: {
              if (inst->ReadsFromCPSR() || inst->WritesToCPSR()) {
                  nzcv_info = {};
+diff --git a/src/dynarmic/ir/opt/dead_code_elimination_pass.cpp b/src/dynarmic/ir/opt/dead_code_elimination_pass.cpp
+index 0d0de180..fbe52203 100644
+--- a/src/dynarmic/ir/opt/dead_code_elimination_pass.cpp
++++ b/src/dynarmic/ir/opt/dead_code_elimination_pass.cpp
+@@ -10,11 +10,11 @@
+ 
+ namespace Dynarmic::Optimization {
+ 
+-void DeadCodeElimination(IR::Block& block) {
++void DeadCodeElimination(IR::Block& block, bool keep_memory_reads) {
+     // We iterate over the instructions in reverse order.
+     // This is because removing an instruction reduces the number of uses for earlier instructions.
+     for (auto& inst : mcl::iterator::reverse(block)) {
+-        if (!inst.HasUses() && !inst.MayHaveSideEffects()) {
++        if (!inst.HasUses() && !inst.MayHaveSideEffects() && !(keep_memory_reads && inst.IsMemoryRead())) {
+             inst.Invalidate();
+         }
+     }
 diff --git a/src/dynarmic/ir/opt/identity_removal_pass.cpp b/src/dynarmic/ir/opt/identity_removal_pass.cpp
 index e87fcc33..b5c7d1ad 100644
 --- a/src/dynarmic/ir/opt/identity_removal_pass.cpp
@@ -7216,3 +7266,16 @@ index e87fcc33..b5c7d1ad 100644
              iter = block.Instructions().erase(inst);
              to_invalidate.push_back(&inst);
          } else {
+diff --git a/src/dynarmic/ir/opt/passes.h b/src/dynarmic/ir/opt/passes.h
+index 703145b5..34ab06d5 100644
+--- a/src/dynarmic/ir/opt/passes.h
++++ b/src/dynarmic/ir/opt/passes.h
+@@ -39,7 +39,7 @@ void A64CallbackConfigPass(IR::Block& block, const A64::UserConfig& conf);
+ void A64GetSetElimination(IR::Block& block);
+ void A64MergeInterpretBlocksPass(IR::Block& block, A64::UserCallbacks* cb);
+ void ConstantPropagation(IR::Block& block);
+-void DeadCodeElimination(IR::Block& block);
++void DeadCodeElimination(IR::Block& block, bool keep_memory_reads = false);
+ void IdentityRemovalPass(IR::Block& block);
+ void VerificationPass(const IR::Block& block);
+ void NamingPass(IR::Block& block);
