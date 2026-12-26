@@ -175,6 +175,7 @@ target_link_libraries(axrb-canvas-test PRIVATE user32 gdi32 ole32 windowscodecs 
 add_test(NAME canvas COMMAND axrb-canvas-test)
 add_test(NAME canvas-one-lock COMMAND axrb-canvas-test --one-lock)
 add_test(NAME canvas-late-free COMMAND axrb-canvas-test --late-free)
+add_test(NAME canvas-exit-busy COMMAND axrb-canvas-test --exit-busy)
 set_tests_properties(canvas canvas-one-lock PROPERTIES RESOURCE_LOCK canvas_files)
 # The arguments of an arm64 IFUNC resolver (src/hle/ifunc_arg.h).
 add_executable(axrb-ifunc-arg-test tests/hle/ifunc_arg_test.cpp)

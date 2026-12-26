@@ -135,6 +135,11 @@ Input goes from the display's thread through a queue to the app's main thread,
 then to the views (`ViewRootImpl`) or to native code (`AInputQueue`). Keys
 native code leaves unhandled go back to the views.
 
+On Windows, pictures are decoded, encoded and copied beside the drawing
+(`Graphics::parallel_images`). Large ones wait for their turn, so that together
+they need little memory (`image_turns.h`). `AXRB_DIRECT_PARALLEL_IMAGES=0` does
+all of it under the one lock of the drawing, as before.
+
 Audio is WASAPI, or silent with the same timing.
 
 ### Scripts

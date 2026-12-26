@@ -443,25 +443,14 @@ bool Graphics::DecodeBounds(std::span<const std::uint8_t> bytes, int* width, int
 
 NativeBitmap* Graphics::Copy(NativeBitmap* src, int x, int y, int w, int h, int dst_w, int dst_h, bool filter,
                              std::string* error) {
-  Pixels pixels;
-  bool has_alpha;
-  {
-    std::lock_guard<std::mutex> hold(impl_->lock);
-    if (impl_->live.count(src) == 0) {
-      *error = "not a live bitmap";
-      return nullptr;
-    }
-    if (x < 0 || y < 0 || w <= 0 || h <= 0 || x > src->width - w || y > src->height - h || dst_w <= 0 || dst_h <= 0 ||
-        dst_w > kMaxSize || dst_h > kMaxSize) {
-      *error = "bitmap region out of range";
-      return nullptr;
-    }
-    for (int row = 0; row < h; ++row) pixels.insert(pixels.end(), src->Row(y + row) + x, src->Row(y + row) + x + w);
-    has_alpha = src->has_alpha;
-  }
-  pixels = Scaled(pixels.data(), static_cast<std::size_t>(w), w, h, dst_w, dst_h, filter);
   std::lock_guard<std::mutex> hold(impl_->lock);
-  return impl_->Keep(dst_w, dst_h, has_alpha, std::move(pixels));
+  if (x < 0 || y < 0 || w <= 0 || h <= 0 || x > src->width - w || y > src->height - h || dst_w <= 0 || dst_h <= 0 ||
+      dst_w > kMaxSize || dst_h > kMaxSize) {
+    *error = "bitmap region out of range";
+    return nullptr;
+  }
+  return impl_->Keep(dst_w, dst_h, src->has_alpha,
+                     Scaled(src->Row(y) + x, static_cast<std::size_t>(src->width), w, h, dst_w, dst_h, filter));
 }
 
 void Graphics::Free(NativeBitmap* b) {
@@ -583,24 +572,12 @@ std::vector<std::uint8_t> Graphics::Encode(NativeBitmap* b, int format, int, std
     *error = "JPEG encoding is not supported";
     return {};
   }
-  Pixels pixels;
-  int width, height;
-  {
-    std::lock_guard<std::mutex> hold(impl_->lock);
-    if (impl_->live.count(b) == 0) {
-      *error = "not a live bitmap";
-      return {};
-    }
-    pixels = b->pixels;
-    width = b->width;
-    height = b->height;
-  }
+  std::lock_guard<std::mutex> hold(impl_->lock);
   std::vector<std::uint8_t> raw, header, data, out(kSignature, kSignature + 8);
-  auto pixel = pixels.begin();
-  for (int y = 0; y < height; ++y) {
+  for (int y = 0; y < b->height; ++y) {
     raw.push_back(0);  // no filter
-    for (int x = 0; x < width; ++x) {
-      const std::uint32_t p = Unpremultiply(*pixel++);
+    for (int x = 0; x < b->width; ++x) {
+      const std::uint32_t p = Unpremultiply(b->Row(y)[x]);
       for (int shift : {16, 8, 0, 24}) raw.push_back(static_cast<std::uint8_t>(p >> shift));
     }
   }
@@ -611,8 +588,8 @@ std::vector<std::uint8_t> Graphics::Encode(NativeBitmap* b, int format, int, std
     return {};
   }
   data.resize(size);
-  PutNumber(&header, static_cast<std::uint32_t>(width));
-  PutNumber(&header, static_cast<std::uint32_t>(height));
+  PutNumber(&header, static_cast<std::uint32_t>(b->width));
+  PutNumber(&header, static_cast<std::uint32_t>(b->height));
   header.insert(header.end(), {8, 6, 0, 0, 0});  // 8 bits, RGBA
   PutChunk(&out, "IHDR", header);
   PutChunk(&out, "IDAT", data);

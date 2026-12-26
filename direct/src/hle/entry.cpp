@@ -1,6 +1,7 @@
 #include "entry.h"
 
 #include "native_libs.h"
+#include "render.h"
 #include "system_fonts.h"
 
 #include "../jit_warm.h"
@@ -8,8 +9,6 @@
 #include "../platform/host_fs.h"
 #include "../sysroot.h"
 #include "../vfs.h"
-
-#include "render.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -153,7 +152,6 @@ void warm_start_profile(const LaunchOptions& options, const std::wstring& data) 
 }  // namespace
 
 int launch(LaunchOptions& options) {
-    arun::fw::Graphics::parallel_images = true;
     std::wstring data = options.data.empty() ? data_root() : options.data;
     os::make_directories(data + L"\\hle-root");
     os::make_directories(data + L"\\data\\local\\tmp");
@@ -172,6 +170,10 @@ int launch(LaunchOptions& options) {
         vfs().add_mount(guest, host, true, !directory);
     }
     proc_init();
+    // Pictures are loaded and saved beside the drawing. AXRB_DIRECT_PARALLEL_IMAGES=0: with the canvas's one lock.
+    const char* images = std::getenv("AXRB_DIRECT_PARALLEL_IMAGES");
+    arun::fw::Graphics::parallel_images = !(images && images[0] == '0');
+    arun::fw::Graphics::on_retry = [](const char* why) { LOGW("graphics", "%s; it is made again with the lock", why); };
     HleOptions& h = options.hle;
     // A host library file is mounted read-only with its directory.
     auto mount_host = [&](std::string& path, const char* at) {
