@@ -36,6 +36,7 @@
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #include <sys/timerfd.h>
 #include <sys/vfs.h>
@@ -249,15 +250,17 @@ void test_free_space() {
     close(open(file.c_str(), O_CREAT | O_WRONLY, 0600));
     const bool links = !symlink(file.c_str(), link.c_str());  // the runtime has none
     if (links) CHECK(!symlink((folder + "/none").c_str(), dangling.c_str()));
-    // 0 or errno, the same from both functions.
+    // 0 or errno, the same from both functions and from the system call.
     auto ask = [](const char* path) {
-        struct statfs a = {};
+        struct statfs a = {}, c = {};
         struct statvfs b = {};
         errno = 0;
         const int first = statfs(path, &a) ? errno : 0;
         errno = 0;
         const int second = statvfs(path, &b) ? errno : 0;
-        CHECK(first == second);
+        errno = 0;
+        const int third = syscall(__NR_statfs, path, &c) ? errno : 0;
+        CHECK(first == second && first == third && a.f_blocks == c.f_blocks);
         CHECK(first || (a.f_bsize > 0 && b.f_frsize > 0 && a.f_blocks == b.f_blocks));
         return first;
     };
@@ -269,13 +272,15 @@ void test_free_space() {
     for (const char* path : {"/system/bin", "/vendor", "/mnt"}) CHECK(!ask(path));  // also where the runtime has no such folder
 
     auto ask_open = [](int fd) {
-        struct statfs a = {};
+        struct statfs a = {}, c = {};
         struct statvfs b = {};
         errno = 0;
         const int first = fstatfs(fd, &a) ? errno : 0;
         errno = 0;
         const int second = fstatvfs(fd, &b) ? errno : 0;
-        CHECK(first == second);
+        errno = 0;
+        const int third = syscall(__NR_fstatfs, fd, &c) ? errno : 0;
+        CHECK(first == second && first == third && a.f_blocks == c.f_blocks);
         return first;
     };
     const int open_file = open(file.c_str(), O_RDONLY), open_folder = open(folder.c_str(), O_RDONLY | O_DIRECTORY);

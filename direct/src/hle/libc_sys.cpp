@@ -453,6 +453,7 @@ bool syscall_gate(const HostCall& call) { return syscall_runs_in_jit(call.x(0), 
 i64 syscall_(u64 nr, VarArgs& rest) {
     u64 a[6];
     for (u64& v : a) v = rest.next_int();
+    if (nr == 43 || nr == 44) return checked_statfs(nr, a[0], a[1]);
     // Never taken with the gate set (register_libc_sys): it made this choice.
     if (host_call_in_jit() && !syscall_runs_in_jit(nr, a[1])) throw RetryInRunLoop{};
     return sys(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
