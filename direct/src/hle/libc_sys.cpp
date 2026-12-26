@@ -19,6 +19,26 @@ namespace {
 
 constexpr u64 kAtFdcwd = static_cast<u64>(static_cast<i64>(AT_FDCWD_));
 
+}  // namespace
+
+i64 statfs_error(u64 number, u64 subject) {
+    // Parts of an Android device that exist there for every app, but not here or not whole.
+    constexpr const char* kDeviceOnly[] = {"/apex", "/cache", "/data/user", "/mnt", "/odm", "/product",
+                                           "/storage/self", "/system", "/system_ext", "/vendor"};
+    if (number == 44) return std::min<i64>(sys_raw(25, subject, F_GETFD_), 0);
+    kstat st;
+    const i64 found = sys_raw(79, kAtFdcwd, subject, reinterpret_cast<u64>(&st), 0);
+    if (found != -ENOENT_) return found;
+    const char* const path = reinterpret_cast<const char*>(subject);
+    const bool device_only = std::any_of(std::begin(kDeviceOnly), std::end(kDeviceOnly), [&](const char* folder) {
+        const size_t n = std::strlen(folder);
+        return !std::strncmp(path, folder, n) && (!path[n] || path[n] == '/');
+    });
+    return device_only ? 0 : found;
+}
+
+namespace {
+
 int open_(u64 path, int flags, VarArgs& rest) {
     const u64 mode = (flags & O_CREAT_) || (flags & O_TMPFILE_) == O_TMPFILE_ ? rest.next_int() : 0;
     return static_cast<int>(sys(56, kAtFdcwd, path, static_cast<u64>(flags | O_LARGEFILE_), mode));
@@ -381,15 +401,23 @@ void to_statvfs(const KStatfs& k, GuestStatvfs* v) {
     v->flag = static_cast<uint64_t>(k.flags);
     v->namemax = static_cast<uint64_t>(k.namelen);
 }
+int checked_statfs(u64 number, u64 subject, u64 out) {
+    const i64 error = statfs_error(number, subject);
+    if (!error) return static_cast<int>(sys(number, subject, out));
+    set_errno(static_cast<int>(-error));
+    return -1;
+}
+int statfs_(u64 path, u64 out) { return checked_statfs(43, path, out); }
+int fstatfs_(int fd, u64 out) { return checked_statfs(44, static_cast<u64>(static_cast<i64>(fd)), out); }
 int statvfs_(u64 path, GuestStatvfs* out) {
     KStatfs k{};
-    if (sys(43, path, reinterpret_cast<u64>(&k)) < 0) return -1;
+    if (statfs_(path, reinterpret_cast<u64>(&k)) < 0) return -1;
     to_statvfs(k, out);
     return 0;
 }
 int fstatvfs_(int fd, GuestStatvfs* out) {
     KStatfs k{};
-    if (sys(44, static_cast<u64>(static_cast<i64>(fd)), reinterpret_cast<u64>(&k)) < 0) return -1;
+    if (fstatfs_(fd, reinterpret_cast<u64>(&k)) < 0) return -1;
     to_statvfs(k, out);
     return 0;
 }
@@ -425,6 +453,7 @@ bool syscall_gate(const HostCall& call) { return syscall_runs_in_jit(call.x(0), 
 i64 syscall_(u64 nr, VarArgs& rest) {
     u64 a[6];
     for (u64& v : a) v = rest.next_int();
+    if (nr == 43 || nr == 44) return checked_statfs(nr, a[0], a[1]);
     // Never taken with the gate set (register_libc_sys): it made this choice.
     if (host_call_in_jit() && !syscall_runs_in_jit(nr, a[1])) throw RetryInRunLoop{};
     return sys(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
@@ -482,10 +511,10 @@ void register_libc_sys(HostLibrary& lib) {
     syscall_export<79, int, int, u64, u64, int>(lib, "fstatat");
     syscall_export<79, int, int, u64, u64, int>(lib, "fstatat64");
     syscall_export<291, int, int, u64, int, u64, u64>(lib, "statx");
-    syscall_export<43, int, u64, u64>(lib, "statfs");
-    syscall_export<43, int, u64, u64>(lib, "statfs64");
-    syscall_export<44, int, int, u64>(lib, "fstatfs");
-    syscall_export<44, int, int, u64>(lib, "fstatfs64");
+    lib.fn<&statfs_>("statfs");
+    lib.fn<&statfs_>("statfs64");
+    lib.fn<&fstatfs_>("fstatfs");
+    lib.fn<&fstatfs_>("fstatfs64");
     lib.fn<&statvfs_>("statvfs");
     lib.fn<&statvfs_>("statvfs64");
     lib.fn<&fstatvfs_>("fstatvfs");

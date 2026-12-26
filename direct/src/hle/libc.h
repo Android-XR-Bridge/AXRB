@@ -71,6 +71,10 @@ int64_t system_limit(int name);
 void env_init(const std::vector<std::string>& env);
 u64 environ_address();
 
+// The system calls statfs (43) and fstatfs (44) describe the drive with the app's data
+// whatever they are asked about. 0 if the path or the descriptor is there, else -errno.
+i64 statfs_error(u64 number, u64 subject);
+
 // Process exit: atexit handlers, stdio flush, then the process ends.
 [[noreturn]] void process_exit(int code);
 void flush_all_streams();
