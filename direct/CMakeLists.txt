@@ -164,6 +164,16 @@ target_compile_options(axrb-jit-fallbacks-test PRIVATE /W3 /utf-8 /EHa)
 target_link_libraries(axrb-jit-fallbacks-test PRIVATE dynarmic)
 add_test(NAME jit-fallbacks COMMAND axrb-jit-fallbacks-test)
 set_tests_properties(jit-fallbacks PROPERTIES TIMEOUT 600 PASS_REGULAR_EXPRESSION "JIT_FALLBACKS_PASS")
+# A new thread that goes on with an ended thread's translator (src/jit_recycle.h),
+# against the same thread with a new one: `jitfuzz recycle`.
+add_executable(axrb-jit-recycle-test tests/jitfuzz/jitfuzz.cpp)
+target_compile_definitions(axrb-jit-recycle-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
+  JITFUZZ_HAS_TBI_OPTION JITFUZZ_HAS_CALL_STACK JITFUZZ_HAS_DEAD_FLAGS JITFUZZ_HAS_ATOMIC_LOOPS
+  JITFUZZ_HAS_FALLBACKS_ON_DEMAND JITFUZZ_HAS_SIDE_EXITS JITFUZZ_HAS_SITE_DISPATCH JITFUZZ_HAS_LSE)
+target_compile_options(axrb-jit-recycle-test PRIVATE /W3 /utf-8 /EHa)
+target_link_libraries(axrb-jit-recycle-test PRIVATE dynarmic)
+add_test(NAME jit-recycle COMMAND axrb-jit-recycle-test recycle 3000 1)
+set_tests_properties(jit-recycle PROPERTIES TIMEOUT 600 PASS_REGULAR_EXPRESSION "RECYCLE_PASS")
 # The sampling profiler's units, cadence, block cache and guest address mapping.
 add_executable(axrb-profiler-support-test tests/profiler_support.cpp)
 target_include_directories(axrb-profiler-support-test PRIVATE src)
@@ -299,6 +309,34 @@ add_dependencies(axrb-direct axrb_guest)
 if(AXRB_BUILD_LEGACY_BOOT)
   add_dependencies(axrb-direct arun_boot_dex)
 endif()
+
+# Threads that come and go while code changes: a new one goes on with an ended
+# one's translator (tests/hle/thread_reuse_test.cpp). With eight kept, with one
+# (a thread then gets the last one, whatever it ran), and with none.
+set(_thread_reuse_so "${CMAKE_BINARY_DIR}/tests/libaxrb_thread_reuse_test.so")
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
+add_custom_command(OUTPUT "${_thread_reuse_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -std=c++20 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_thread_reuse_test.so "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/thread_reuse_test.cpp"
+    -o "${_thread_reuse_so}"
+  DEPENDS tests/hle/thread_reuse_test.cpp VERBATIM)
+add_custom_target(axrb-thread-reuse-test ALL DEPENDS "${_thread_reuse_so}")
+add_dependencies(axrb-thread-reuse-test axrb-direct)
+foreach(_kept 8 1 0)
+  set(_name thread-reuse)
+  set(_took_over "new threads take over the translators.*")
+  if(_kept EQUAL 1)
+    set(_name thread-reuse-1)
+  elseif(_kept EQUAL 0)
+    set(_name thread-reuse-off)
+    set(_took_over "")
+  endif()
+  add_test(NAME ${_name} COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/${_name}-data"
+    --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+    --hle "${_thread_reuse_so}" --hle-entry axrb_thread_reuse_test)
+  set_tests_properties(${_name} PROPERTIES TIMEOUT 300 ENVIRONMENT "AXRB_DIRECT_KEEP_TRANSLATORS=${_kept}"
+    PASS_REGULAR_EXPRESSION "${_took_over}thread reuse test: 0 failure")
+endforeach()
 
 # syscall(2) from guest code in the HLE runtime, under each translator: which
 # calls stay in translated code and which go to the run loop, futex wakes

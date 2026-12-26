@@ -132,6 +132,21 @@ void install_translator_fault_handler();
 // Creates the Jit for a thread (on the host thread that will run it).
 void attach_cpu(GuestThread& thread);
 void detach_cpu(GuestThread& thread);
+// For threads that come and go (the HLE runtime's pthreads): a thread that ends
+// leaves its translator behind, and a new one goes on with the code in it
+// instead of translating the same functions again. A translator is part of its
+// thread (translated code holds the addresses of both), so the new GuestThread
+// is made where the old one was.
+// AXRB_DIRECT_KEEP_TRANSLATORS=<n>: up to n are kept (default 8), 0: none.
+//
+bool keeps_translators();
+// Instead of `new GuestThread`, for a thread that starts at `routine`:
+GuestThread* new_guest_thread(uint64_t routine);
+// Instead of attach_cpu:
+void attach_guest_thread(GuestThread& thread);
+// Instead of detach_cpu and delete, on the thread itself, after its last guest
+// code and finish_thread; or for one that never attached.
+void end_guest_thread(GuestThread& thread, uint64_t routine);
 
 // Register access for the current state of a thread's cpu.
 void load_context(GuestThread& thread, const CpuContext& context);
