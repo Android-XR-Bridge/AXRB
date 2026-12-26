@@ -152,6 +152,23 @@ final class ApplicationPackageManager extends PackageManager {
     }
 
     @Override
+    public Property getProperty(String name, String packageName) throws NameNotFoundException {
+        return property(name, packageName, null);
+    }
+
+    @Override
+    public Property getProperty(String name, ComponentName component) throws NameNotFoundException {
+        return property(name, component.getPackageName(), component.getClassName());
+    }
+
+    private Property property(String name, String packageName, String component) throws NameNotFoundException {
+        final HashMap<String, Property> of = isSelf(packageName) ? mManifest.properties.get(component) : null;
+        final Property property = of != null ? of.get(name) : null;
+        if (property == null) throw new NameNotFoundException(name);
+        return property;
+    }
+
+    @Override
     public Intent getLaunchIntentForPackage(String packageName) {
         if (!isSelf(packageName)) return null;
         ActivityInfo launcher = mManifest.launcherActivity();
