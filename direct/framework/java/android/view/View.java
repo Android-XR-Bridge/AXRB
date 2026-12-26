@@ -2946,7 +2946,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     /**
      * Draws this view for its parent, or for its window: then `over` is whether there are others below. Every frame draws all views
      * again, so a layer only costs time unless it shows: with a paint, or if the view changes what is already there, as that has to be
-     * the layer and not what lies below. The first drawing finds that out.
+     * the layer and not what lies below. The first drawing finds that out. With an alpha what overlaps in it is mixed as one:
+     * RenderProperties::promotedToLayer() in hwui.
      */
     final void draw(Canvas canvas, float alpha, boolean over) {
         final boolean separate = over || mLayerType != LAYER_TYPE_NONE;
@@ -2955,6 +2956,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
             final Paint paint = mLayerPaint != null ? new Paint(mLayerPaint) : new Paint();
             paint.setAlpha((int) (paint.getAlpha() * alpha));
             canvas.saveLayer(mScrollX, mScrollY, mScrollX + mRight - mLeft, mScrollY + mBottom - mTop, paint);
+        } else if (alpha < 1f && hasOverlappingRendering()) {
+            canvas.saveGroup(mScrollX, mScrollY, mScrollX + mRight - mLeft, mScrollY + mBottom - mTop, (int) (alpha * 255));
         } else if (alpha < 1f) {
             canvas.saveFaded((int) (alpha * 255));
         }

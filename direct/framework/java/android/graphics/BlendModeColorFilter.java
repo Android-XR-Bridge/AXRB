@@ -8,7 +8,6 @@ public final class BlendModeColorFilter extends ColorFilter {
     public BlendModeColorFilter(int color, BlendMode mode) {
         mColor = color;
         mMode = mode;
-        if (mode.host < 0) android.util.Log.w("BlendModeColorFilter", "not implemented, changes nothing: " + mode);
     }
 
     public int getColor() {
@@ -21,12 +20,12 @@ public final class BlendModeColorFilter extends ColorFilter {
 
     @Override
     int[] spec() {
-        return mMode.host < 0 ? null : blend(mMode.host, mColor);
+        return blend(mMode.host, mColor);
     }
 
     @Override
     boolean scales() {
-        return mMode.host < 0 || scales(mMode.host);
+        return scales(mMode.host);
     }
 
     @Override

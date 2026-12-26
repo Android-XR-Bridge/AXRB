@@ -123,7 +123,7 @@ jboolean JNICALL canvas_blends(JNIEnv*, jclass) {
     const char* setting = std::getenv("AXRB_DIRECT_BLEND");
     return setting && setting[0] == '0' ? JNI_FALSE : JNI_TRUE;
 }
-jboolean JNICALL canvas_clips_paths(JNIEnv*, jclass) { return clip_paths() != ClipPaths::kOff; }
+jint JNICALL canvas_clips_paths(JNIEnv*, jclass) { return static_cast<jint>(clip_paths()); }
 void JNICALL canvas_clear(JNIEnv* env, jclass, jlong target, jfloatArray state, jint color) {
     CANVAS(kClear);
     c.paint.color = static_cast<uint32_t>(color);
@@ -638,7 +638,7 @@ bool register_graphics_natives(JNIEnv* env) {
                       kColorFilter[] = "android/graphics/ColorFilter";
     const Native natives[] = {
         {kCanvas, "nativeBlends", "()Z", (void*)&canvas_blends},
-        {kCanvas, "nativeClipsPaths", "()Z", (void*)&canvas_clips_paths},
+        {kCanvas, "nativeClipsPaths", "()I", (void*)&canvas_clips_paths},
         {kCanvas, "nativeClear", "(J[FI)V", (void*)&canvas_clear},
         {kCanvas, "nativeDrawRect", "(J[FFFFFFFIIFF[F)V", (void*)&canvas_rect},
         {kCanvas, "nativeDrawOval", "(J[FFFFFIIFF[F)V", (void*)&canvas_oval},

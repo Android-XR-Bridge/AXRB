@@ -481,6 +481,7 @@
     <attr name="windowMinWidthMajor" />
     <attr name="windowMinWidthMinor" />
     <attr name="windowElevation" />
+    <attr name="windowClipToOutline" />
     <attr name="windowLightStatusBar" />
     <attr name="windowDrawsSystemBarBackgrounds" />
     <attr name="windowTranslucentStatus" />

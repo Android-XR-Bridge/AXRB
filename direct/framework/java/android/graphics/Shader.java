@@ -3,7 +3,7 @@ package android.graphics;
 /** Base class for paint shaders. The renderer receives a packed description. */
 public class Shader {
     public enum TileMode {
-        CLAMP, REPEAT, MIRROR
+        CLAMP, REPEAT, MIRROR, DECAL
     }
 
     private Matrix mLocalMatrix;
@@ -34,6 +34,7 @@ public class Shader {
         return spec;
     }
 
+    /** DECAL is up to the shader: nothing at its edges, which goes on as with CLAMP. */
     static int tile(TileMode mode) {
         return mode == TileMode.REPEAT ? 1 : mode == TileMode.MIRROR ? 2 : 0;
     }
@@ -50,6 +51,18 @@ public class Shader {
 
     static float[] gradientSpec(int kind, TileMode tile, float[] geometry, int[] colors, float[] positions) {
         int n = colors.length;
+        if (tile == TileMode.DECAL) {
+            final int[] c = new int[n + 2];  // the first and the last are empty
+            final float[] p = new float[n + 2];
+            for (int i = 0; i < n; i++) {
+                c[i + 1] = colors[i];
+                p[i + 1] = positions != null ? positions[i] : i / (n - 1f);
+            }
+            p[n + 1] = 1;
+            colors = c;
+            positions = p;
+            n += 2;
+        }
         float[] spec = new float[9 + geometry.length + 2 * n];
         spec[0] = kind;
         spec[1] = tile(tile);

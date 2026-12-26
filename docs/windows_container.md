@@ -156,15 +156,17 @@ change.
 A colour filter or tint draws a filtered copy of the bitmap
 (`hle/color_filter.h`), kept until the bitmap, the part of it or the filter
 is another. `BitmapShader` is a bitmap brush of Direct2D; the renderers of macOS
-and Linux paint the plain colour instead.
+and Linux paint the plain colour instead. For a `ComposeShader` the canvas draws
+its two shaders into a bitmap as large as the shape, and paints with that.
 
-The host's canvas only knows `SRC_OVER`. With another `PorterDuffXfermode` a call
+The host's canvas only knows `SRC_OVER`. With another `Xfermode` or `BlendMode` a call
 draws into a bitmap of its own, which `graphics_natives.cpp` blends with what is
 there. `Canvas.saveLayer` draws into a bitmap until `restore`. A view with a layer
 type, and a window over another, get such a layer only if they have a layer paint
 or use a mode themselves (`View.draw`): every frame draws all views again, so
 other layers would only cost time. `AXRB_DIRECT_BLEND=0` turns all of this off:
-modes are ignored, and a layer only gives its alpha to what is drawn in it.
+modes and `ComposeShader` are ignored, and a layer only gives its alpha to what is
+drawn in it.
 
 `Canvas.clipPath` and a view's `setClipToOutline` clip to the shape itself, with
 smooth edges. `Canvas.java` keeps the paths of the clip and hands them on with
@@ -173,8 +175,15 @@ for each path, which stays for as long as the calls have that path. The renderer
 for macOS leaves the paths out, so there `graphics_natives.cpp` puts back what lies
 outside after each call. The one for Linux draws no paths and clips to their
 bounds. As on Android only outlines that are rectangles or have one corner radius
-clip a view. `AXRB_DIRECT_CLIP_PATHS=0` clips to the bounds everywhere and leaves
+clip a view. A window clips to its background if the theme sets
+`windowClipToOutline`, as `Theme.Material` does. `AXRB_DIRECT_CLIP_PATHS=0` clips to the bounds everywhere and leaves
 outlines alone; `pixels` makes Windows do as macOS does, for tests.
+
+The alpha of a view belongs to all of it: what lies below in the view does not
+show through what lies above. As on Android that goes for views whose
+`hasOverlappingRendering` says so; the others put the alpha into each call. On
+Windows a layer of Direct2D mixes such a group (`kClipGroup` in `render.h`),
+elsewhere a bitmap. `AXRB_DIRECT_BLEND=0` turns this off too.
 
 Java's message loop also serves the descriptors native code gives its thread's
 `ALooper`, and `AChoreographer` (`looper_watch`).

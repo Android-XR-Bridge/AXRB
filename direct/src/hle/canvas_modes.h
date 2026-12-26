@@ -204,6 +204,18 @@ void within_paths(Graphics& g, NativeBitmap* t, const State& s, const Area& a, C
         });
     });
 }
+// How opaque a group is does not matter for which pixels a call covers.
+inline State without_groups(const State& s) {
+    State plain = s;
+    plain.clip_paths.clear();
+    for (size_t at = 0, end; at + 6 <= s.clip_paths.size(); at = end) {
+        const auto from = s.clip_paths.begin() + static_cast<std::ptrdiff_t>(at);
+        end = std::min(at + 6 + static_cast<size_t>(from[5]), s.clip_paths.size());
+        if (!(static_cast<int>(from[0]) & kClipGroup)) plain.clip_paths.insert(plain.clip_paths.end(), from, s.clip_paths.begin() + static_cast<std::ptrdiff_t>(end));
+    }
+    plain.paths = plain.clip_paths;
+    return plain;
+}
 inline State without_paths(const State& s) {
     State plain = s;
     plain.clip_paths.clear();
@@ -219,7 +231,8 @@ void drawn(Graphics& g, NativeBitmap* t, const State& s, const PaintSpec& p, Wit
     const Area a = area();
     const int w = a.r - a.l, h = a.b - a.t;
     if (w <= 0 || h <= 0) return;
-    const auto alone = [&](const PaintSpec& paint, float alpha) {
+    const State covering = without_groups(s);
+    const auto alone = [&](const PaintSpec& paint, float alpha, const State& s) {
         Words pixels;
         std::string error;
         if (NativeBitmap* b = g.CreateBitmap(w, h, true, &error)) {
@@ -242,7 +255,7 @@ void drawn(Graphics& g, NativeBitmap* t, const State& s, const PaintSpec& p, Wit
     full.shader = {};
     full.bitmap = nullptr;
     const bool is_full = s.mode == kClear || (p.color >> 24 == 255 && p.shader.empty() && s.alpha == 1 && (!p.bitmap || !g.HasAlpha(p.bitmap)));
-    const Words source = s.mode == kClear ? alone(full, 1) : alone(p, s.alpha), covered = blends_empty(s.mode) && !is_full ? alone(full, 1) : nullptr;
+    const Words source = s.mode == kClear ? alone(full, 1, covering) : alone(p, s.alpha, s), covered = blends_empty(s.mode) && !is_full ? alone(full, 1, covering) : nullptr;
     if (!source || (blends_empty(s.mode) && !is_full && !covered)) return;  // no memory
     blend(g, t, s.mode, a, source.get(), !blends_empty(s.mode) ? nullptr : is_full ? source.get() : covered.get(), w);
 }

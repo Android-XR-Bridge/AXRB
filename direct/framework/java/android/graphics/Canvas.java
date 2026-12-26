@@ -3,6 +3,7 @@ package android.graphics;
 import android.util.DisplayMetrics;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.function.Consumer;
 
 /**
  * Draws into a host pixel buffer: a window surface or a Bitmap. The matrix is
@@ -33,8 +34,10 @@ public class Canvas {
 
     /** Whether paths clip as they are, and not to their bounds. */
     private static final class ClipPaths {
-        static final boolean ON = nativeClipsPaths();
-        static final int EVEN_ODD = 1, OUT = 2, HARD = 4;  // render.h: kClip...
+        private static final int WAY = nativeClipsPaths();  // ClipPaths in src/hle/graphics_natives.cpp
+        static final boolean ON = WAY != 0;
+        static final boolean GROUPS = WAY == 2;
+        static final int EVEN_ODD = 1, OUT = 2, HARD = 4, GROUP = 8;  // render.h: kClip...
     }
 
     private long mTarget;
@@ -65,6 +68,7 @@ public class Canvas {
     private final ArrayList<Layer> mLayers = new ArrayList<Layer>();
     private int mLeft, mTop;  // of the target, the layer or 0
     private int mBlends;
+    private int mGroups;
 
     public Canvas() {
         this(0L, 0, 0);
@@ -234,6 +238,20 @@ public class Canvas {
     public int saveFaded(int alpha) {
         final int count = save();
         mAlpha *= alpha / 255f;
+        return count;
+    }
+
+    /**
+     * Runtime-internal: saveLayerAlpha() for what only draws over: a transfer mode sees what is below the layer, and not what is in it.
+     * On Windows the canvas mixes it itself, without a bitmap.
+     */
+    public int saveGroup(float left, float top, float right, float bottom, int alpha) {
+        if (!Blends.ON || alpha <= 0) return saveFaded(alpha);
+        if (!ClipPaths.GROUPS) return saveLayerAlpha(left, top, right, bottom, alpha);
+        final int count = save();
+        if (!clipRect(left, top, right, bottom)) return count;
+        addClip(ClipPaths.GROUP, new float[] {alpha / 255f * mAlpha, ++mGroups}, 2);
+        mAlpha = 1f;
         return count;
     }
 
@@ -487,17 +505,21 @@ public class Canvas {
     private boolean addPath(Path path, Matrix matrix, int flags) {
         final Path p = new Path();
         p.addPath(path, matrix);
-        final float[] state = Arrays.copyOf(mState, mState.length + 6 + p.mCount);
+        addClip(flags, p.mOps, p.mCount);
+        return true;
+    }
+
+    private void addClip(int flags, float[] numbers, int count) {
+        final float[] state = Arrays.copyOf(mState, mState.length + 6 + count);
         int at = mState.length;
         state[at++] = flags;
         state[at++] = mClipL;
         state[at++] = mClipT;
         state[at++] = mClipR;
         state[at++] = mClipB;
-        state[at++] = p.mCount;
-        System.arraycopy(p.mOps, 0, state, at, p.mCount);
+        state[at++] = count;
+        System.arraycopy(numbers, 0, state, at, count);
         mState = state;
-        return true;
     }
 
     public boolean isClipEmpty() {
@@ -568,6 +590,38 @@ public class Canvas {
 
     private float[] state(Paint paint) {
         return state(paint != null && Blends.ON ? paint.hostMode() : SRC_OVER);
+    }
+
+    private static boolean composes(Paint paint) {
+        return paint.getShader() instanceof ComposeShader && Blends.ON;
+    }
+
+    /**
+     * Calls `draw` with a picture of what the paint's ComposeShader paints in its place. The picture lies on the pixels of the canvas,
+     * and has room for a shape with these bounds and its stroke.
+     */
+    private void composed(Paint paint, float left, float top, float right, float bottom, Consumer<Paint> draw) {
+        final Matrix matrix = new Matrix();
+        if (!mMatrix.invert(matrix)) return;
+        final float around = Math.max(paint.getStrokeWidth(), 1) / 2 * Math.max(paint.getStrokeMiter(), 1.5f);
+        final RectF r = new RectF(left - around, top - around, right + around, bottom + around);
+        mMatrix.mapRect(r);
+        final int l = (int) Math.max(mClipL, Math.floor(r.left) - 1), t = (int) Math.max(mClipT, Math.floor(r.top) - 1);
+        final int width = (int) Math.min(mClipR, Math.ceil(r.right) + 1) - l, height = (int) Math.min(mClipB, Math.ceil(r.bottom) + 1) - t;
+        if (width <= 0 || height <= 0) return;
+        final Bitmap picture = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        final Canvas canvas = new Canvas(picture);
+        canvas.translate(-l, -t);
+        canvas.concat(mMatrix);
+        ((ComposeShader) paint.getShader()).drawOn(canvas);
+        matrix.preTranslate(l, t);
+        final BitmapShader shader = new BitmapShader(picture, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+        shader.setLocalMatrix(matrix);
+        shader.setFilterMode(BitmapShader.FILTER_MODE_NEAREST);
+        final Paint with = new Paint(paint);
+        with.setShader(shader);
+        draw.accept(with);
+        picture.recycle();
     }
 
     /** Runtime-internal: AXRB_DIRECT_BLEND. */
@@ -651,6 +705,10 @@ public class Canvas {
 
     public void drawRoundRect(float left, float top, float right, float bottom, float rx, float ry, Paint paint) {
         if (skip() || !(left < right) || !(top < bottom)) return;
+        if (composes(paint)) {
+            composed(paint, left, top, right, bottom, p -> drawRoundRect(left, top, right, bottom, rx, ry, p));
+            return;
+        }
         nativeDrawRect(mTarget, state(paint), left, top, right, bottom, Math.max(0, rx), Math.max(0, ry),
                 paint.hostColor(), paint.hostFlags(), paint.getStrokeWidth(), paint.getStrokeMiter(),
                 paint.hostShader());
@@ -662,6 +720,10 @@ public class Canvas {
 
     public void drawOval(float left, float top, float right, float bottom, Paint paint) {
         if (skip() || !(left < right) || !(top < bottom)) return;
+        if (composes(paint)) {
+            composed(paint, left, top, right, bottom, p -> drawOval(left, top, right, bottom, p));
+            return;
+        }
         nativeDrawOval(mTarget, state(paint), left, top, right, bottom, paint.hostColor(), paint.hostFlags(),
                 paint.getStrokeWidth(), paint.getStrokeMiter(), paint.hostShader());
     }
@@ -678,6 +740,10 @@ public class Canvas {
     public void drawArc(float left, float top, float right, float bottom, float startAngle, float sweepAngle,
             boolean useCenter, Paint paint) {
         if (skip() || !(left < right) || !(top < bottom) || sweepAngle == 0) return;
+        if (composes(paint)) {
+            composed(paint, left, top, right, bottom, p -> drawArc(left, top, right, bottom, startAngle, sweepAngle, useCenter, p));
+            return;
+        }
         nativeDrawArc(mTarget, state(paint), left, top, right, bottom, startAngle, sweepAngle, useCenter,
                 paint.hostColor(), paint.hostFlags(), paint.getStrokeWidth(), paint.getStrokeMiter(),
                 paint.hostShader());
@@ -685,6 +751,11 @@ public class Canvas {
 
     public void drawLine(float startX, float startY, float stopX, float stopY, Paint paint) {
         if (skip()) return;
+        if (composes(paint)) {
+            composed(paint, Math.min(startX, stopX), Math.min(startY, stopY), Math.max(startX, stopX), Math.max(startY, stopY),
+                    p -> drawLine(startX, startY, stopX, stopY, p));
+            return;
+        }
         // Lines are always stroked, whatever the paint style.
         int flags = (paint.hostFlags() & ~(3 << 8)) | (1 << 8);
         nativeDrawLine(mTarget, state(paint), startX, startY, stopX, stopY, paint.hostColor(), flags,
@@ -722,6 +793,13 @@ public class Canvas {
 
     public void drawPath(Path path, Paint paint) {
         if (skip()) return;
+        if (composes(paint)) {
+            final Path shape = path;
+            final RectF b = new RectF(getClipBounds());
+            if (!path.isInverseFillType()) path.computeBounds(b, false);
+            composed(paint, b.left, b.top, b.right, b.bottom, p -> drawPath(shape, p));
+            return;
+        }
         Path.FillType ft = path.getFillType();
         if (Blends.ON && path.isInverseFillType() && paint.getStyle() == Paint.Style.FILL) {
             // All but the path, as in libraries that clear the corners of a picture.
@@ -849,6 +927,12 @@ public class Canvas {
 
     private void drawTextRun(String s, float x, float y, Paint paint) {
         if (skip() || s.length() == 0) return;
+        if (composes(paint)) {
+            final float left = x;
+            final Rect b = getClipBounds();
+            composed(paint, b.left, b.top, b.right, b.bottom, p -> drawTextRun(s, left, y, p));
+            return;
+        }
         Paint.Align align = paint.getTextAlign();
         if (align != Paint.Align.LEFT) {
             float w = paint.measureText(s);
@@ -867,11 +951,11 @@ public class Canvas {
     }
 
     // --- natives ---------------------------------------------------------------------------------
-    // state = {m11 m12 m21 m22 dx dy, clipL clipT clipR clipB, alpha, mode, dx dy of the clip paths, those: addPath()}
+    // state = {m11 m12 m21 m22 dx dy, clipL clipT clipR clipB, alpha, mode, dx dy of the clip paths, those: addClip()}
 
     private static native boolean nativeBlends();
 
-    private static native boolean nativeClipsPaths();
+    private static native int nativeClipsPaths();
 
     private static native void nativeClear(long target, float[] state, int color);
 

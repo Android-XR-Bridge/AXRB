@@ -772,6 +772,11 @@ public class TextView extends View {
     private final Paint mSelectionPaint = new Paint();
 
     @Override
+    public boolean hasOverlappingRendering() {
+        return (getBackground() != null && getBackground().getCurrent() != null) || hasSelection();
+    }
+
+    @Override
     protected void onDraw(Canvas canvas) {
         layoutLines();
         if (mLines.isEmpty()) return;

@@ -295,6 +295,11 @@ public class ImageView extends View {
     }
 
     @Override
+    public boolean hasOverlappingRendering() {
+        return getBackground() != null && getBackground().getCurrent() != null;
+    }
+
+    @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         if (mDrawable == null) return;

@@ -9,6 +9,7 @@ public class BitmapShader extends Shader {
     final Bitmap mBitmap;
     final TileMode mTileX, mTileY;
     private int mFilterMode = FILTER_MODE_DEFAULT;
+    private BitmapShader mDecal;  // keeps its bitmap until it is drawn
 
     public BitmapShader(Bitmap bitmap, TileMode tileX, TileMode tileY) {
         if (bitmap == null) throw new IllegalArgumentException("Bitmap must be non-null");
@@ -26,13 +27,34 @@ public class BitmapShader extends Shader {
         mFilterMode = mode;
     }
 
+    /** With DECAL the same with empty pixels around the bitmap, else null. */
+    private BitmapShader decal() {
+        final int x = mTileX == TileMode.DECAL ? 1 : 0, y = mTileY == TileMode.DECAL ? 1 : 0;
+        if (x + y == 0 || mBitmap.isRecycled()) return null;
+        final Bitmap larger = Bitmap.createBitmap(mBitmap.getWidth() + 2 * x, mBitmap.getHeight() + 2 * y,
+                mBitmap.getConfig() == Bitmap.Config.ALPHA_8 ? Bitmap.Config.ALPHA_8 : Bitmap.Config.ARGB_8888);
+        larger.setDensity(mBitmap.getDensity());
+        new Canvas(larger).drawBitmap(mBitmap, x, y, null);
+        final BitmapShader shader = new BitmapShader(larger, x == 1 ? TileMode.CLAMP : mTileX, y == 1 ? TileMode.CLAMP : mTileY);
+        final Matrix matrix = new Matrix();
+        getLocalMatrix(matrix);
+        matrix.preTranslate(-x, -y);
+        shader.setLocalMatrix(matrix);
+        shader.setFilterMode(mFilterMode);
+        mDecal = shader;
+        return shader;
+    }
+
     @Override
     float[] nativeSpec() {
-        return spec(mBitmap.mNativePtr);
+        final BitmapShader decal = decal();
+        return decal != null ? decal.nativeSpec() : spec(mBitmap.mNativePtr);
     }
 
     @Override
     float[] nativeSpec(int color, ColorFilter filter) {
+        final BitmapShader decal = decal();
+        if (decal != null) return decal.nativeSpec(color, filter);
         final boolean mask = mBitmap.getConfig() == Bitmap.Config.ALPHA_8;  // has the paint's colour
         final int[] spec = filter != null ? filter.spec() : null;
         if (!mask && spec == null || mBitmap.isRecycled()) return nativeSpec();

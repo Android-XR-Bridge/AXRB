@@ -77,6 +77,11 @@ static std::vector<std::vector<float>> clips;
 static void add_path(std::vector<float>& to, const float* outer) {
     const float l = static_cast<float>(number(static_cast<int>(outer[0]), static_cast<int>(outer[2]) - 1)), t = static_cast<float>(number(static_cast<int>(outer[1]), static_cast<int>(outer[3]) - 1));
     const float r = static_cast<float>(number(static_cast<int>(l) + 1, static_cast<int>(outer[2]))), b = static_cast<float>(number(static_cast<int>(t) + 1, static_cast<int>(outer[3])));
+    if (one_in(4)) {  // a group
+        static float group;
+        to.insert(to.end(), {8, l, t, r, b, 2, place(0, 1), ++group});
+        return;
+    }
     const float x = (l + r) / 2, y = (t + b) / 2;
     std::vector<float> path = {0, x, t};
     if (one_in(2)) path.insert(path.end(), {2, r, t, r, y, 2, r, b, x, b, 2, l, b, l, y, 2, l, t, x, t, 4});
@@ -115,7 +120,7 @@ static DrawCall any_call() {
         s.m[0] = std::cos(angle) * size, s.m[1] = std::sin(angle) * size, s.m[2] = -s.m[1], s.m[3] = s.m[0] * (one_in(3) ? -1 : 1);
     }
     if (one_in(4)) s.alpha = place(0, 1) / 2;
-    if (one_in(modes_in)) c.state.mode = number(0, 17);
+    if (one_in(modes_in)) c.state.mode = number(0, 28);
     static size_t last;
     if (one_in(3)) last = static_cast<size_t>(number(0, 7));
     if (edges) {
