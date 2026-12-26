@@ -78,6 +78,11 @@ add_test(NAME spirv-init COMMAND axrb-spirv-init-test)
 add_executable(axrb-xr-frame-test tests/xr_frame.cpp)
 target_include_directories(axrb-xr-frame-test PRIVATE src "${AXRB_ROOT}/third_party/openxr-headers/include")
 add_test(NAME xr-frame COMMAND axrb-xr-frame-test)
+# When the GPU's ASTC transcoder has its shader (runtime/vulkan/texture/gpu_astc.h), on a device made by the test.
+add_executable(axrb-astc-shader-thread-test tests/astc_shader_thread.cpp)
+target_include_directories(axrb-astc-shader-thread-test PRIVATE "${CMAKE_BINARY_DIR}/vulkan-headers" "${AXRB_ROOT}/runtime/vulkan")
+target_compile_options(axrb-astc-shader-thread-test PRIVATE /W3 /utf-8 /EHsc)
+add_test(NAME astc-shader-thread COMMAND axrb-astc-shader-thread-test)
 # VrApi's layers and hands in OpenXR's terms (src/hle/xr/vrapi_layers.h, vrapi_hands.h).
 add_executable(axrb-vrapi-layers-test tests/vrapi_layers.cpp)
 target_include_directories(axrb-vrapi-layers-test PRIVATE src "${AXRB_ROOT}/third_party/openxr-headers/include")

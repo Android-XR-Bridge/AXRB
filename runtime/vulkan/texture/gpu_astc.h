@@ -2,8 +2,12 @@
 // Refract's ASTC -> BC3 compute kernel, with AXRB-owned staging and lifetimes.
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
+#include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
+#include <system_error>
+#include <thread>
 #include <vector>
 #include <type_traits>
 #include "astc_bc3_spirv.h"
@@ -21,17 +25,28 @@ public:
         ~Job() { owner->release(*this); }
     };
     GpuAstc(VkDevice device, PFN_vkGetDeviceProcAddr gdpa, PFN_vkSetDeviceLoaderData loader)
-        : device_(device), loader_(loader) { ready_ = loader && createGpu(gdpa); }
+        : device_(device), loader_(loader) { ready_ = loader && (compileOnThread(gdpa) || compile(gdpa)); }
     ~GpuAstc() {
+        if (compiler_.joinable()) { compiler_.join(); ready_ = compiled_; }
         if (!ready_) return;
         destroyDescriptorPool_(device_, descriptorPool_, nullptr);
         destroyPipeline_(device_, pipeline_, nullptr);
         destroyPipelineLayout_(device_, pipelineLayout_, nullptr);
         destroySetLayout_(device_, setLayout_, nullptr);
     }
+    // The driver takes about a second to compile the shader when it does not have
+    // it: at the first start and after every driver update. With a function here,
+    // set before the first device, that happens on a thread instead of in the
+    // constructor, where it holds up vkCreateDevice. The function hears how it
+    // went, on that thread. Only the HLE runtime sets it.
+    using Report = void (*)(bool compiled, double milliseconds);
+    static inline std::atomic<Report> on_a_thread{nullptr};
+    // The same for the device's whole life. While the shader is being compiled, or if that fails on the
+    // thread, record() has nothing to give and the CPU makes the same BC3.
     bool ready() const { return ready_; }
     std::shared_ptr<Job> record(uint32_t family, VkBuffer buffer, VkDeviceSize bytes,
                                const std::vector<Push>& regions, const std::vector<uint32_t>& slices) {
+        if (!compiled_.load(std::memory_order_acquire)) return {};
         auto job = std::make_shared<Job>(); job->owner = this;
         // Descriptor pools are externally synchronized. Each job owns a separate
         // command pool, so reset/free of different application buffers is safe.
@@ -76,7 +91,29 @@ private:
     VkDevice device_;
     PFN_vkSetDeviceLoaderData loader_;
     bool ready_=false;
+    std::atomic<bool> compiled_{false};
+    std::thread compiler_;
     std::mutex mutex_;
+    bool compile(PFN_vkGetDeviceProcAddr gdpa) {
+        const bool ok = createGpu(gdpa);
+        compiled_.store(ok, std::memory_order_release);
+        return ok;
+    }
+    // False: not wanted, or there is no thread to be had.
+    bool compileOnThread(PFN_vkGetDeviceProcAddr gdpa) {
+        const Report report = on_a_thread;
+        if (!report) return false;
+        try {
+            compiler_ = std::thread([this, gdpa, report] {
+                const auto start = std::chrono::steady_clock::now();
+                const bool ok = compile(gdpa);
+                report(ok, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+            });
+        } catch (const std::system_error&) {
+            return false;
+        }
+        return true;
+    }
     bool createGpu(PFN_vkGetDeviceProcAddr gdpa) {
         auto load = [&](auto& fn, const char* name) {
             fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(gdpa(device_, name)); return fn != nullptr; };
