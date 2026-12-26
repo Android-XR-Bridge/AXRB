@@ -6,7 +6,7 @@ import android.util.Property;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 
-/** A property and the values it takes during an animation: evenly spaced keyframes or points along a path. */
+/** A property and the values it takes during an animation: evenly spaced ones, keyframes or points along a path. */
 public class PropertyValuesHolder implements Cloneable {
     String mPropertyName;
     protected Property mProperty;
@@ -18,13 +18,17 @@ public class PropertyValuesHolder implements Cloneable {
     private TypeConverter mConverter;
     private Object mAnimatedValue;
 
-    /** Instead of mValues, which are none then: the points of a path. */
+    /** Instead of mValues, which are none then: keyframes. */
+    private Keyframe[] mKeyframes;
+    /** Or the points of a path. */
     private PathValues mPath;
     private PointF mPoint;
     private int mPart;
     private static final int POINT = 0, X = 1, Y = 2, WHOLE_X = 3, WHOLE_Y = 4;
 
-    private static final TypeEvaluator sIntEvaluator = new IntEvaluator();
+    private static final TypeEvaluator sIntegerEvaluator = new IntEvaluator();
+    /** For int, Android rounds the way done, not the place reached: from -5 to -2 it is at -4 after half of the time. */
+    private static final TypeEvaluator<Integer> sIntEvaluator = (t, from, to) -> from + (int) (t * (to - from));
     private static final TypeEvaluator sFloatEvaluator = new FloatEvaluator();
 
     private PropertyValuesHolder(String propertyName) {
@@ -72,6 +76,25 @@ public class PropertyValuesHolder implements Cloneable {
         p.setObjectValues(values);
         p.setEvaluator(evaluator);
         return p;
+    }
+
+    public static PropertyValuesHolder ofKeyframe(String propertyName, Keyframe... values) {
+        final PropertyValuesHolder p = new PropertyValuesHolder(propertyName);
+        p.setKeyframes(values);
+        return p;
+    }
+
+    public static PropertyValuesHolder ofKeyframe(Property property, Keyframe... values) {
+        final PropertyValuesHolder p = new PropertyValuesHolder(property);
+        p.setKeyframes(values);
+        return p;
+    }
+
+    public void setKeyframes(Keyframe... values) {
+        mPath = null;
+        mKeyframes = values.clone();
+        mValueType = values[0].getType();
+        mValues = new Object[0];
     }
 
     /** Its values are those of the path: the points, or the x or y of them. */
@@ -146,6 +169,7 @@ public class PropertyValuesHolder implements Cloneable {
 
     public void setIntValues(int... values) {
         mPath = null;
+        mKeyframes = null;
         mValueType = int.class;
         mValues = new Object[values.length];
         for (int i = 0; i < values.length; i++) mValues[i] = values[i];
@@ -153,6 +177,7 @@ public class PropertyValuesHolder implements Cloneable {
 
     public void setFloatValues(float... values) {
         mPath = null;
+        mKeyframes = null;
         mValueType = float.class;
         mValues = new Object[values.length];
         for (int i = 0; i < values.length; i++) mValues[i] = values[i];
@@ -160,6 +185,7 @@ public class PropertyValuesHolder implements Cloneable {
 
     public void setObjectValues(Object... values) {
         mPath = null;
+        mKeyframes = null;
         mValueType = values.length > 0 && values[0] != null ? values[0].getClass() : Object.class;
         mValues = values.clone();
     }
@@ -186,6 +212,10 @@ public class PropertyValuesHolder implements Cloneable {
             PropertyValuesHolder newPVH = (PropertyValuesHolder) super.clone();
             newPVH.mValues = mValues.clone();
             newPVH.mPoint = null;
+            if (mKeyframes != null) {
+                newPVH.mKeyframes = new Keyframe[mKeyframes.length];
+                for (int i = 0; i < mKeyframes.length; i++) newPVH.mKeyframes[i] = mKeyframes[i].clone();
+            }
             return newPVH;
         } catch (CloneNotSupportedException e) {
             return null;
@@ -194,8 +224,10 @@ public class PropertyValuesHolder implements Cloneable {
 
     void init() {
         if (mEvaluator == null) {
-            if (mValueType == int.class || mValueType == Integer.class) {
+            if (mValueType == int.class) {
                 mEvaluator = sIntEvaluator;
+            } else if (mValueType == Integer.class) {
+                mEvaluator = sIntegerEvaluator;
             } else if (mValueType == float.class || mValueType == Float.class) {
                 mEvaluator = sFloatEvaluator;
             }
@@ -243,6 +275,7 @@ public class PropertyValuesHolder implements Cloneable {
                 for (int i = 0; i < mValues.length; i++) {
                     if (mValues[i] == null) mValues[i] = convertBack(mProperty.get(target));
                 }
+                if (asksTarget()) fillKeyframes(mProperty.get(target));
                 return;
             } catch (ClassCastException e) {
                 mProperty = null;
@@ -268,6 +301,32 @@ public class PropertyValuesHolder implements Cloneable {
                     }
                 }
             }
+        }
+        if (asksTarget()) {
+            if (mGetter == null) mGetter = findMethod(targetClass, "get", null);
+            if (mGetter != null) {
+                try {
+                    fillKeyframes(mGetter.invoke(target));
+                } catch (InvocationTargetException | IllegalAccessException e) {
+                    android.util.Log.e("PropertyValuesHolder", e.toString());
+                }
+            }
+        }
+    }
+
+    private boolean asksTarget() {
+        if (mKeyframes != null) {
+            for (Keyframe k : mKeyframes) if (!k.hasValue() || k.mFromTarget) return true;
+        }
+        return false;
+    }
+
+    private void fillKeyframes(Object value) {
+        value = convertBack(value);
+        for (Keyframe k : mKeyframes) {
+            if (k.hasValue() && !k.mFromTarget) continue;
+            k.setValue(value);
+            k.mFromTarget = true;
         }
     }
 
@@ -315,9 +374,32 @@ public class PropertyValuesHolder implements Cloneable {
 
     @SuppressWarnings("unchecked")
     void calculateValue(float fraction) {
-        final Object value = mPath != null ? pathValue(fraction) : evaluate(fraction);
+        final Object value = mPath != null ? pathValue(fraction) : mKeyframes != null ? between(fraction) : evaluate(fraction);
         mAnimatedValue = mConverter != null ? mConverter.convert(value) : value;
 
+    }
+
+    /** The value between the two keyframes around this time. Before 0 and after 1 it goes on as next to them. */
+    @SuppressWarnings("unchecked")
+    private Object between(float fraction) {
+        final int last = mKeyframes.length - 1;
+        if (last == 0) return mKeyframes[0].getValue();
+        // From one object to another it takes the whole time, whatever the keyframes say.
+        final Class type = mKeyframes[0].getType();
+        final boolean whole = last == 1 && !(type.isPrimitive() && type == mKeyframes[1].getType());
+        final boolean inside = !whole && fraction > 0 && fraction < 1;
+        int next = fraction >= 1 ? last : 1;
+        if (inside) {
+            while (next <= last && fraction >= mKeyframes[next].getFraction()) next++;
+            if (next > last) return mKeyframes[last].getValue();
+        }
+        final Keyframe from = mKeyframes[next - 1], to = mKeyframes[next];
+        final TimeInterpolator pace = to.getInterpolator();
+        if (pace != null && !inside) fraction = pace.getInterpolation(fraction);
+        final float start = whole ? 0 : from.getFraction(), length = whole ? 1 : to.getFraction() - start;
+        float t = length != 0 ? (fraction - start) / length : 1;
+        if (pace != null && inside) t = pace.getInterpolation(t);
+        return mEvaluator.evaluate(t, from.getValue(), to.getValue());
     }
 
     @SuppressWarnings("unchecked")
@@ -340,6 +422,11 @@ public class PropertyValuesHolder implements Cloneable {
 
     @Override
     public String toString() {
+        if (mKeyframes != null) {
+            final StringBuilder text = new StringBuilder(mPropertyName).append(':');
+            for (Keyframe k : mKeyframes) text.append(' ').append(k.getValue()).append(" at ").append(k.getFraction());
+            return text.toString();
+        }
         return mPropertyName + ": " + (mPath != null ? "along a path" : java.util.Arrays.toString(mValues));
 
     }
