@@ -140,6 +140,7 @@ public class MainActivity extends Activity {
             test("manifest_properties", () -> Properties.read(this));
             test("web", this::web);
             test("plugin", this::plugin);
+            test("scrollers", () -> Scrolls.run(this));
             recreated = true;
             runOnUiThread(this::recreate);
         }).start();
