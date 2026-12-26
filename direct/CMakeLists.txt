@@ -166,6 +166,14 @@ target_compile_definitions(axrb-platform-test PRIVATE WIN32_LEAN_AND_MEAN NOMINM
 target_compile_options(axrb-platform-test PRIVATE /W3 /utf-8 /EHa)
 target_link_libraries(axrb-platform-test PRIVATE bcrypt psapi iphlpapi ws2_32 advapi32 synchronization onecore)
 add_test(NAME platform COMMAND axrb-platform-test)
+# The guest's mappings (src/memory.cpp) against a model page by page.
+add_executable(axrb-address-space-test tests/hle/address_space_test.cpp src/memory.cpp src/log.cpp ${AXRB_PLATFORM_SOURCES})
+target_include_directories(axrb-address-space-test PRIVATE src)
+target_compile_definitions(axrb-address-space-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
+target_compile_options(axrb-address-space-test PRIVATE /W3 /utf-8 /EHa)
+target_link_libraries(axrb-address-space-test PRIVATE bcrypt psapi iphlpapi ws2_32 advapi32 synchronization onecore)
+add_test(NAME address-space COMMAND axrb-address-space-test)
+set_tests_properties(address-space PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "ADDRESS_SPACE_PASS")
 # What android.graphics draws (vm/framework-host/src/render.h), pixel by pixel.
 add_executable(axrb-canvas-test tests/canvas/canvas_test.cpp vm/framework-host/src/render.cc)
 target_include_directories(axrb-canvas-test PRIVATE vm/framework-host/src)
