@@ -425,21 +425,29 @@ class ContainerTest(unittest.TestCase):
                 expected = colours[(i + turn) % 4]
                 self.assertLess(max(abs(a - b) for a, b in zip(got[i], expected, strict=True)), 6, f"{name}: {got}, quarter {i} should be {expected}")
         self.assertEqual(r["buffer_errors"], ["502 501 bound 0"])
-        return run.log
+        return run
 
     @needs_surfaces
     def test_etc2_in_opengl_es(self):
-        self.assertNotIn("ETC2 and EAC textures", self.etc2_textures("gletc2-off", 3000, {"AXRB_DIRECT_GLES_ETC2": "0"}))
-        log = self.etc2_textures("gletc2", 3000)
-        if "ETC2 and EAC textures" not in log:
-            return  # a GPU that reads them, or another backend of ANGLE than Vulkan
-        # The driver may not have the shader yet: a start that lasts builds it for the next. (NVIDIA's keeps a cache
-        # for each of several programs that run at once, so the next may be without it.)
-        for turn in range(3):
-            if "textures are stored as BC" in log:
-                return
-            log = self.etc2_textures(f"gletc2-{turn}", 9000)
-        self.fail("the shader for ETC2 textures never arrives")
+        off = self.etc2_textures("gletc2-off", 3000, {"AXRB_DIRECT_GLES_ETC2": "0"})
+        self.assertNotIn("ETC2 and EAC textures", off.log)
+        for setting, done in (("small", "textures are stored as BC"), ("exact", "textures are decoded by the GPU")):
+            with self.subTest(setting):
+                run = self.etc2_textures(f"gletc2-{setting}", 3000, {"AXRB_DIRECT_GLES_ETC2": setting})
+                if "ETC2 and EAC textures" not in run.log:
+                    return  # a GPU that reads them, or another backend of ANGLE than Vulkan
+                # The driver may not have the shader yet: a start that lasts builds it for the next. (NVIDIA's keeps a
+                # cache for each of several programs that run at once, so the next may be without it.)
+                for turn in range(3):
+                    if done in run.log:
+                        break
+                    run = self.etc2_textures(f"gletc2-{setting}-{turn}", 9000, {"AXRB_DIRECT_GLES_ETC2": setting})
+                self.assertIn(done, run.log, "the shader for ETC2 textures never arrives")
+                # As with the textures ANGLE decodes.
+                self.assertEqual(off.results["copy_of_integers"], ["502 502 bound"])
+                self.assertEqual(run.results["copy_of_integers"], ["502 502 bound"])
+                for name in ("rgb", "srgb", "rgba", "srgba", "a1", "sa1") if setting == "exact" else ():
+                    self.assertEqual(run.results[f"random_{name}"], off.results[f"random_{name}"], name)
 
     def test_wrong_abi_is_refused(self):
         run = Run("x86", "close")
