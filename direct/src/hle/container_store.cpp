@@ -12,33 +12,27 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// The record's texts, in one place for reading and writing.
+// The record's texts, in one place for reading and writing; the settings follow them.
 struct Field {
     const char* key;
-    std::string& (*of)(Container&);
+    std::string Container::*text;
 };
 constexpr Field kFields[] = {
-    {"package", [](Container& c) -> std::string& { return c.package; }},
-    {"label", [](Container& c) -> std::string& { return c.label; }},
-    {"version_name", [](Container& c) -> std::string& { return c.version_name; }},
-    {"converter", [](Container& c) -> std::string& { return c.converter; }},
-    {"profile", [](Container& c) -> std::string& { return c.settings.profile; }},
-    {"module", [](Container& c) -> std::string& { return c.settings.module; }},
-    {"display", [](Container& c) -> std::string& { return c.settings.display; }},
-    {"size", [](Container& c) -> std::string& { return c.settings.size; }},
-    {"density", [](Container& c) -> std::string& { return c.settings.density; }},
-    {"audio", [](Container& c) -> std::string& { return c.settings.audio; }},
-    {"activity", [](Container& c) -> std::string& { return c.settings.activity; }},
+    {"package", &Container::package},
+    {"label", &Container::label},
+    {"version_name", &Container::version_name},
+    {"converter", &Container::converter},
 };
 
-std::string& (*const kSettings[])(LaunchSettings&) = {
-    [](LaunchSettings& s) -> std::string& { return s.profile; }, [](LaunchSettings& s) -> std::string& { return s.module; },
-    [](LaunchSettings& s) -> std::string& { return s.display; }, [](LaunchSettings& s) -> std::string& { return s.size; },
-    [](LaunchSettings& s) -> std::string& { return s.density; }, [](LaunchSettings& s) -> std::string& { return s.audio; },
-    [](LaunchSettings& s) -> std::string& { return s.activity; },
+constexpr LaunchSetting kSettings[] = {
+    {"profile", "--profile", "auto|desktop|phone|...", &LaunchSettings::profile},
+    {"module", "--module", "auto|none|...", &LaunchSettings::module},
+    {"display", "--display", "auto|window|headless|none", &LaunchSettings::display},
+    {"size", "--size", "WIDTHxHEIGHT", &LaunchSettings::size},
+    {"density", "--density", "DPI", &LaunchSettings::density},
+    {"audio", "--audio", "auto|device|none", &LaunchSettings::audio},
+    {"activity", "--launch", "ACTIVITY", &LaunchSettings::activity},
 };
-constexpr const char* kOptions[] = {"--profile", "--module", "--display", "--size", "--density", "--audio", "--launch"};
-static_assert(std::size(kSettings) == std::size(kOptions));
 
 bool failed(const std::error_code& ec, const fs::path& path, std::string& error) {
     if (!ec) return false;
@@ -49,19 +43,19 @@ bool failed(const std::error_code& ec, const fs::path& path, std::string& error)
 
 }  // namespace
 
+std::span<const LaunchSetting> launch_settings() { return kSettings; }
+
 void LaunchSettings::override_with(const LaunchSettings& other) {
-    LaunchSettings o = other;
-    for (auto of : kSettings)
-        if (!of(o).empty()) of(*this) = of(o);
+    for (const LaunchSetting& s : kSettings)
+        if (!(other.*s.text).empty()) this->*s.text = other.*s.text;
 }
 
 std::vector<std::string> LaunchSettings::arguments() const {
-    LaunchSettings s = *this;
     std::vector<std::string> out;
-    for (size_t i = 0; i < std::size(kSettings); ++i) {
-        if (kSettings[i](s).empty()) continue;
-        out.push_back(kOptions[i]);
-        out.push_back(kSettings[i](s));
+    for (const LaunchSetting& s : kSettings) {
+        if ((this->*s.text).empty()) continue;
+        out.push_back(s.option);
+        out.push_back(this->*s.text);
     }
     return out;
 }
@@ -103,14 +97,14 @@ bool valid_container_name(const std::string& name) {
 }
 
 std::string write_record(const Container& container) {
-    Container c = container;
-    std::string out = "version_code=" + std::to_string(c.version_code) + "\n";
-    for (const Field& f : kFields) {
-        std::string value = f.of(c);
+    std::string out = "version_code=" + std::to_string(container.version_code) + "\n";
+    const auto add = [&out](const char* key, std::string value) {
         // A label may hold anything; a line may not.
         std::erase_if(value, [](char ch) { return static_cast<unsigned char>(ch) < 0x20 || ch == 0x7f; });
-        if (!value.empty()) out += std::string(f.key) + "=" + value + "\n";
-    }
+        if (!value.empty()) out += std::string(key) + "=" + value + "\n";
+    };
+    for (const Field& f : kFields) add(f.key, container.*f.text);
+    for (const LaunchSetting& s : kSettings) add(s.key, container.settings.*s.text);
     return out;
 }
 
@@ -128,7 +122,9 @@ bool read_record(const std::string& text, Container& container) {
         const std::string key = line.substr(0, eq), value = line.substr(eq + 1);
         if (key == "version_code") std::from_chars(value.data(), value.data() + value.size(), c.version_code);
         for (const Field& f : kFields)
-            if (key == f.key) f.of(c) = value;
+            if (key == f.key) c.*f.text = value;
+        for (const LaunchSetting& s : kSettings)
+            if (key == s.key) c.settings.*s.text = value;
     }
     if (c.package.empty()) return false;
     container = std::move(c);
