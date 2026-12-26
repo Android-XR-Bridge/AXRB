@@ -850,7 +850,8 @@ public class Canvas {
         }
         // Lines are always stroked, whatever the paint style.
         int flags = (paint.hostFlags() & ~(3 << 8)) | (1 << 8);
-        final float[] state = state(paint, Math.max(paint.getStrokeWidth(), 1) / 2, Math.min(startX, stopX), Math.min(startY, stopY),
+        // The corners of square ends reach further than half of the width if the line is slanted.
+        final float[] state = state(paint, 1.5f * Math.max(paint.getStrokeWidth(), 1) / 2, Math.min(startX, stopX), Math.min(startY, stopY),
                 Math.max(startX, stopX), Math.max(startY, stopY));
         nativeDrawLine(mTarget, state, startX, startY, stopX, stopY, paint.hostColor(), flags,
                 paint.getStrokeWidth(), paint.getStrokeMiter(), paint.hostShader());

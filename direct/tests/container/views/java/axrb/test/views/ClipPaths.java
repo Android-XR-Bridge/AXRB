@@ -464,7 +464,7 @@ final class ClipPaths extends Checks {
         // Each with a place where all of it is in 8, 10, 32, 30, and one where it is cut at each side.
         final Draw[] draws = {
             c -> c.drawRect(0, 0, 24, 20, fill), c -> c.drawRoundRect(2, 2, 22, 18, 5, 5, line), c -> c.drawOval(0, 0, 24, 20, fill), c -> c.drawOval(2, 2, 22, 18, line),
-            c -> c.drawArc(3, 3, 21, 17, 10, 300, false, line), c -> c.drawLine(2, 10, 22, 10, line), c -> c.drawPath(new Path(at(CIRCLE, 12, 10)), shaded),
+            c -> c.drawArc(3, 3, 21, 17, 10, 300, false, line), c -> c.drawLine(3, 10, 21, 10, line), c -> c.drawPath(new Path(at(CIRCLE, 12, 10)), shaded),
             c -> c.drawPath(at(CIRCLE, 12, 10), line), c -> c.drawBitmap(picture, null, new RectF(0, 0, 24, 20), null),
             c -> c.drawBitmap(picture, null, new RectF(0, 0, 24, 20), paint(0x80000000, null)), c -> c.drawText("WM", 0, 14, small), c -> c.drawText("i", 6, 14, wide),
             c -> c.drawRect(0, 0, 24, 20, paint(0xc0ffc040, PorterDuff.Mode.SRC)), c -> c.drawOval(0, 0, 24, 20, paint(0xff000000, PorterDuff.Mode.CLEAR)),
@@ -480,11 +480,16 @@ final class ClipPaths extends Checks {
                 if (call != 6 && call != 7 && call != 11) same("as without", true, java.util.Arrays.equals(pixels(whole), pixels(got)));
                 same("something", false, java.util.Arrays.equals(pixels(filled(BACK)), pixels(got)));
             });
-            for (int[] d : new int[][] {{-3, 0}, {3, 0}, {0, -9}, {0, 9}}) {
+            for (int[] d : new int[][] {{-4, 0}, {4, 0}, {0, -9}, {0, 9}}) {
                 clipped("call " + i + " moved by " + d[0] + "," + d[1], share, in(turned, c -> c.clipRect(8, 10, 32, 30)),
                         in(turned, c -> { c.translate(8 + d[0], 10 + d[1]); draw.on(c); }));
             }
         }
+        // Half of its width fits at each end. The corners of its square ends reach further, as it is slanted.
+        final Paint slanted = paint(0xff10c0c0, null);
+        slanted.setStrokeWidth(10);
+        slanted.setStrokeCap(Paint.Cap.SQUARE);
+        clipped("the corners of a slanted line", share, in(turned, c -> c.clipRect(8, 10, 32, 30)), in(turned, c -> c.drawLine(13.2f, 15.2f, 22.8f, 24.8f, slanted)));
     }
 
     private static Path at(Path path, float x, float y) {
