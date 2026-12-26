@@ -23,6 +23,7 @@ compare.py (beside this file) runs paired A/B comparisons with these runs.
 """
 
 import argparse
+import ctypes
 import hashlib
 import json
 import math
@@ -387,6 +388,19 @@ class LogFollower:
         return found > 0
 
 
+def ask_to_end(event):
+    """Ends the session as the launcher does. The game need not come to its end:
+    from here on the run counts as one that ended in order (the store of
+    translated code starts anew after one that did not)."""
+    k = ctypes.WinDLL("kernel32")
+    k.OpenEventW.restype = ctypes.c_void_p
+    handle = k.OpenEventW(2, 0, event)  # EVENT_MODIFY_STATE
+    if handle:
+        k.SetEvent(ctypes.c_void_p(handle))
+        k.CloseHandle(ctypes.c_void_p(handle))
+        time.sleep(0.5)
+
+
 def kill_tree(process):
     subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
@@ -472,6 +486,7 @@ def execute(args, launch_prefix=()):
     inherited = {k: v for k, v in sorted(env.items())
                  if (k.upper().startswith("AXRB_") and k.upper() != "AXRB_JDK") or k.upper() == "XR_RUNTIME_JSON"}
     env["AXRB_DIRECT_LOG"] = str(run / "direct.log")
+    env["AXRB_DIRECT_STOP_EVENT"] = f"Local\\AXRB-run-game-{os.getpid()}-{time.monotonic_ns()}"
     if not args.real_xr:
         env["XR_RUNTIME_JSON"] = str(NULLXR)
         env["AXRB_XR_FREERUN"] = f"{args.hz:g}"
@@ -502,6 +517,8 @@ def execute(args, launch_prefix=()):
                 exited = process.poll()
                 ended = time.monotonic()
                 if exited is None:
+                    if os.name == "nt":
+                        ask_to_end(env["AXRB_DIRECT_STOP_EVENT"])
                     kill_tree(process)
     elapsed = (ended if process else time.monotonic()) - started
     if process and follower.poll():

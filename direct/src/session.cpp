@@ -1,5 +1,6 @@
 #include "session.h"
 
+#include "code_store.h"
 #include "log.h"
 
 #ifndef _WIN32
@@ -35,6 +36,7 @@ void request_session_end(const char* why) {
     if (os::Event event = session_stop_event()) os::event_set(event);
     if (requested.exchange(true)) return;
     LOGI("app", "ending the session (%s)", why);
+    code_store_ended();
     // The activity finishes on its main thread and the process exits when
     // ActivityThread.main returns; a game that hangs on the way is cut off.
     std::thread([] {

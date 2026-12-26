@@ -7,7 +7,8 @@
 // failure(s)". The parts that write code write different code in every run, to
 // the same addresses. CODE_STORE_TEST_FOLDER is the store's folder on the host,
 // which must be out of reach, and CODE_STORE_TEST_WAIT_MS how long to stay
-// before the end, for the store to be written.
+// before the end, for the store to be written. CODE_STORE_TEST_CRASH=1 has it
+// call address 16 after that.
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -259,6 +260,7 @@ extern "C" __attribute__((visibility("default"))) int axrb_code_store_test() {
     CHECK(run_all(1) == all);
     if (const char* folder = getenv("CODE_STORE_TEST_FOLDER")) out_of_reach(folder);
     if (const char* wait = getenv("CODE_STORE_TEST_WAIT_MS")) usleep(static_cast<useconds_t>(atoi(wait)) * 1000);
+    if (const char* crash = getenv("CODE_STORE_TEST_CRASH"); crash && *crash == '1') reinterpret_cast<void (*)()>(16)();
     printf("version %x\n", version());
     printf("hash %016llx\n", static_cast<unsigned long long>(all));
     printf("code store test: %d failure(s)\n", failures);

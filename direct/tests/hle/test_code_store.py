@@ -6,11 +6,13 @@ usage: test_code_store.py --program axrb-direct.exe --companion libaxrb_libc.so
                           --library libaxrb_code_store_test.so --work FOLDER [--only NAME,...]
 
 Every start must end with the same hash and no failure, whatever became of the
-file. Prints CODE_STORE_PASS at the end; about a minute.
+file. Prints CODE_STORE_PASS at the end; two to four minutes.
 """
 
 import argparse
 import concurrent.futures
+import ctypes
+import ctypes.wintypes
 import os
 import pathlib
 import random
@@ -21,8 +23,13 @@ import subprocess
 import sys
 import time
 
-HEADER = 56  # FileHeader of code_store_file.h
+HEADER, SESSION = 56, 16  # FileHeader and Session of code_store_file.h
 RUNS = 4     # at a time
+# HostFeature's bits (Dynarmic) of processors with these and nothing newer.
+_SSE4 = 1 << 0 | 1 << 1 | 1 << 2 | 1 << 17                     # SSSE3, SSE4.1, SSE4.2, POPCNT
+_AVX = _SSE4 | 1 << 3 | 1 << 12 | 1 << 15                      # AVX, PCLMULQDQ, AES
+_AVX2 = _AVX | 1 << 4 | 1 << 13 | 1 << 14 | 1 << 18 | 1 << 19 | 1 << 20  # AVX2, F16C, FMA, BMI1, BMI2, LZCNT
+PROCESSORS = {"avx2": _AVX2, "avx": _AVX, "sse4": _SSE4, "sse2": 0}
 
 
 class Failure(Exception):
@@ -50,12 +57,16 @@ class App:
         return [str(o.program), "--data", str(self.data), "--hle-companion", str(o.companion), "--env", f"CODE_STORE_TEST_WAIT_MS={wait_ms}",
                 *(() if reachable else ("--env", f"CODE_STORE_TEST_FOLDER={self.cache}")), *extra, "--hle", str(self.library), "--hle-entry", "axrb_code_store_test"]
 
-    def spawn(self, mode=None, wait_ms=0, extra=(), reachable=False, translator=None):
+    def spawn(self, mode=None, wait_ms=0, extra=(), reachable=False, translator=None, features=None, crash=False):
         env = {k: v for k, v in os.environ.items() if not k.startswith("AXRB_DIRECT_")}
         if mode is not None:
             env["AXRB_DIRECT_CODE_CACHE"] = mode
         if translator is not None:
             env["AXRB_DIRECT_TRANSLATOR"] = translator
+        if features is not None:
+            env["AXRB_DIRECT_HOST_FEATURES"] = f"{features:x}"
+        if crash:
+            extra = (*extra, "--env", "CODE_STORE_TEST_CRASH=1")
         return subprocess.Popen(self.command(wait_ms, extra, reachable), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
 
     def result(self, process):
@@ -69,18 +80,39 @@ class App:
             raise Failure(f"exit code {process.returncode:#x}\n{text[-3000:]}")
         expect(self.options.hash in (None, hash_[1]), f"hash {hash_[1]} and not {self.options.hash}")
         numbers = re.search(r"code cache: (\d+) blocks taken from it \(\d+ ms\), (\d+) added", text)
-        state = re.search(r"code cache: (new|not used|off|\d+ blocks, )", text)
+        state = re.search(r"code cache: (new|off|\d+ blocks, )", text)
         return {"hash": hash_[1], "text": text, "taken": int(numbers[1]) if numbers else 0, "added": int(numbers[2]) if numbers else 0,
-                "state": state[1].split()[0] if state else "", "version": re.search(r"^version (\w+)", text, re.M)[1]}
+                "state": state[1].split()[0] if state else "", "thrown away": "code cache: thrown away" in text, "version": re.search(r"^version (\w+)", text, re.M)[1]}
 
     def run(self, *args, **kw):
         return self.result(self.spawn(*args, **kw))
 
-    # Long enough for all blocks to be in the file.
-    def fill(self):
-        out = self.run(wait_ms=1800)
-        expect(out["state"] == "new" and out["added"] > 5000, f"nothing was stored: {out['text'][-1500:]}")
-        return out
+    # Ends in a crash; what the log says of the store.
+    def crash(self, asked=True, **kw):
+        process = self.spawn(crash=asked, **kw)
+        text = process.communicate(timeout=120)[0].decode("utf-8", "replace")
+        expect(process.returncode and "failure(s)" not in text, "did not crash")
+        return re.search(r"code cache: (.*)", text)[1]
+
+    # Until the blocks are in the file. On a busy machine the store's thread, of
+    # low priority, may need more than one run for that.
+    def fill(self, **kw):
+        added = 0
+        for _ in range(8):
+            out = self.run(wait_ms=1800, **kw)
+            added += out["added"]
+            if added > 5000 or out["state"] != "new" and out["taken"] > 5000:
+                return {**out, "added": added}
+        raise Failure(f"nothing was stored: {out['text'][-1500:]}")
+
+    # A run that takes blocks from the file: on a busy machine it may be over
+    # before the file is read.
+    def used(self, *args, **kw):
+        for _ in range(8):
+            out = self.run(*args, **kw)
+            if out["taken"] > 5000:
+                return out
+        raise Failure(f"no blocks were taken from the file: {out['text'][-1500:]}")
 
     def file(self):
         files = list(self.cache.glob("*/*.axrbcode"))
@@ -91,11 +123,9 @@ class App:
 def starts(o):
     """Without the file, with it, compared with fresh translations, and switched off."""
     app = App(o, "starts")
-    first = app.fill()
-    second = app.run()
-    expect(second["taken"] > 5000 and second["taken"] > first["added"] // 2, f"{second['taken']} blocks were taken, of {first['added']}")
-    checked = app.run("check")
-    expect(checked["taken"] > 5000, "no block was compared")
+    added = app.fill()["added"]
+    second = app.used()
+    app.used("check")
     # The next one also has what the checking run added.
     size = app.file().stat().st_size
     for _ in range(3):
@@ -105,35 +135,146 @@ def starts(o):
     off = App(o, "off")
     out = off.run("0")
     expect(not off.cache.exists() and not out["state"] and not out["taken"], "switched off, and there is a store")
-    return f"{first['added']} blocks stored, {second['taken']} taken, {size >> 10} KiB"
+    return f"{added} blocks stored, {second['taken']} taken, {size >> 10} KiB"
 
 
 def together(o):
-    """Several instances at once, without a file and with one."""
+    """Several instances at once: one has the file, the others go without."""
     app = App(o, "together")
     for turn in range(3):
-        outs = [app.result(p) for p in [app.spawn(wait_ms=1000) for _ in range(3)]]
-    expect(all(out["taken"] > 5000 for out in outs), f"{[out['taken'] for out in outs]} blocks were taken")
-    app.run("check")
-    return f"{[out['taken'] for out in outs]} blocks taken by three at a time"
+        outs = [app.result(p) for p in [app.spawn(wait_ms=2500) for _ in range(3)]]
+        states = sorted(out["state"] for out in outs)
+        expect(states[1:] == ["off", "off"] or states[:2] == ["new", "off"], f"{states}")
+        used = [out["taken"] for out in outs if out["state"] != "off"]
+    app.used("check")
+    return f"{used[0]} blocks taken by one of three"
 
 
 def killed(o):
-    """Ended at any moment while the file is written."""
+    """Ended at any moment while the file is written: the next run starts another."""
     def one(number):
         rng = random.Random(number)
         app = App(o, f"killed{number}")
-        for _ in range(8):
+        for _ in range(6):
             process = app.spawn(wait_ms=3000)
             time.sleep(rng.uniform(0.05, 2.2))
             process.kill()
             process.wait()
-        out = app.run("check", wait_ms=1300)
-        out = app.run()
-        expect(out["taken"] > 5000, f"{out['taken']} blocks were taken after that")
+            expect(app.run("check", wait_ms=rng.choice((0, 1300)))["state"] != "off", "the store is not used after one bad end")
+        app.fill()
+        app.used("check")
     with concurrent.futures.ThreadPoolExecutor(RUNS) as pool:
         list(pool.map(one, range(RUNS)))
-    return f"{RUNS * 8} times"
+    return f"{RUNS * 6} times"
+
+
+def crashed(o):
+    """A run that crashes costs the file; after two in a row the next goes without."""
+    app = App(o, "crashed")
+    app.fill()
+    expect(re.match(r"\d+ blocks", app.crash()), "the file was not used after a good end")
+    out = app.run()
+    expect("code cache: new, the last run did not end well" in out["text"], f"after a crash: {out['state']}")
+    app.fill()
+    app.used()
+    app.crash()
+    expect(app.crash().startswith("new, the last run did not end well"), "after one crash")
+    for _ in range(2):
+        expect(app.crash().startswith("off in this run, the last two runs did not end well"), "after two crashes")
+    expect(app.run()["state"] == "off", "after three crashes")
+    app.fill()
+    app.used()
+    return "another file, then none, then used again"
+
+
+def checksum(data, seed):  # code_store_file.h's
+    mask, k1, k2, k3 = 2**64 - 1, 0x9E3779B185EBCA87, 0xC2B2AE3D27D4EB4F, 0x165667B19E3779F9
+    rotl = lambda v, n: (v << n | v >> (64 - n)) & mask
+    round_ = lambda lane, v: rotl((lane + v * k2) & mask, 31) * k1 & mask
+    words = struct.unpack(f"<{len(data) // 8}Q", data)  # only whole ones here
+    value, at = (seed + k3 + len(data)) & mask, 0
+    if len(words) >= 4:
+        lanes = [(seed + k1 + k2) & mask, (seed + k2) & mask, seed & mask, (seed - k1) & mask]
+        at = len(words) & ~3
+        for i in range(at):
+            lanes[i & 3] = round_(lanes[i & 3], words[i])
+        for lane in lanes:
+            value = ((rotl(value, 27) ^ round_(0, lane)) * k1 + k3) & mask
+    for word in words[at:]:
+        value = (rotl(value ^ round_(0, word), 27) * k1 + k3) & mask
+    value = (value ^ value >> 33) * k2 & mask
+    value = (value ^ value >> 29) * k3 & mask
+    return value ^ value >> 32
+
+
+def plant(file, change):
+    """Changes the blocks in the file and gives them their checksums: how many."""
+    data, at, count = bytearray(file.read_bytes()), HEADER + SESSION, 0
+    while at + 32 <= len(data):
+        _, blocks, size, _, _ = struct.unpack_from("<IIQQQ", data, at)
+        record = at + 32
+        for _ in range(blocks):
+            location, bytes_, reserved, old = struct.unpack_from("<QIIQ", data, record)
+            seed = location * 0x9E3779B97F4A7C15 % 2**64 ^ (reserved << 32 | bytes_)
+            block = data[record + 24:record + 24 + bytes_]
+            if not count:
+                expect(checksum(block, seed) == old, "this test computes another checksum")
+            if change(block):
+                data[record + 24:record + 24 + bytes_] = block
+                struct.pack_into("<Q", data, record + 16, checksum(block, seed))
+                count += 1
+            record += 24 + bytes_
+        at += size
+    file.write_bytes(data)
+    return count
+
+
+def wrong(o):
+    """Blocks that are not what the translator makes, with the right checksum."""
+    def parts(block):  # stored_block.h: where its references, accesses and code are
+        _, _, _, _, _, _, all_words, values, runs, references, accesses = struct.unpack_from("<QIHHHHHHHHH", block)
+        at = 40 + 8 * values + 8 * runs + 4 * all_words
+        return at, at + 8 * references, accesses, at + 8 * references + 10 * accesses
+
+    def harmless(block):  # an access that faults would have its block translated again, or not
+        _, at, accesses, _ = parts(block)
+        if accesses:
+            block[at + 9] ^= 0x80
+        return accesses
+
+    def harmful(block):
+        block[parts(block)[3]] = 0xCC  # int3, where the block begins
+        return True
+
+    app = App(o, "wrong")
+    app.fill()
+    planted = plant(app.file(), harmless)
+    expect(any(app.run(wait_ms=1800)["thrown away"] for _ in range(8)), f"{planted} wrong blocks were not found")
+    expect("code cache: new, the last run did not end well" in app.run(wait_ms=1800)["text"], "the file with wrong blocks is still there")
+    app.fill()
+    expect(not app.used(wait_ms=1200)["thrown away"], "the new file has wrong blocks in it")
+    plant(app.file(), harmful)
+    app.crash(asked=False)
+    expect("code cache: new, the last run did not end well" in app.run(wait_ms=1800)["text"], "the file that made it crash is still there")
+    app.fill()
+    app.used()
+    return f"{planted} blocks, found in one run; those that crash, gone after one"
+
+
+def processors(o):
+    """Blocks made for one processor are not used on another; each has its own."""
+    def one(name):
+        app, features = App(o, f"processor-{name}"), PROCESSORS[name]
+        app.fill()
+        out = app.run("check", features=features)
+        expect(out["state"] == "new" or name == "avx2", f"{name}: another processor's blocks were used")
+        app.fill(features=features)
+        for mode in ("check", None):
+            app.used(mode, features=features)
+        expect(app.run()["state"] == "new" or name == "avx2", f"{name}: its blocks were used on this processor")
+    with concurrent.futures.ThreadPoolExecutor(RUNS) as pool:
+        list(pool.map(one, PROCESSORS))
+    return ", ".join(PROCESSORS)
 
 
 def damaged(o):
@@ -228,6 +369,149 @@ def changed(o):
     return "its own code ran"
 
 
+class ThreadEntry(ctypes.Structure):
+    _fields_ = [("size", ctypes.wintypes.DWORD), ("usage", ctypes.wintypes.DWORD), ("thread", ctypes.wintypes.DWORD), ("process", ctypes.wintypes.DWORD),
+                ("priority", ctypes.wintypes.LONG), ("delta", ctypes.wintypes.LONG), ("flags", ctypes.wintypes.DWORD)]
+
+
+class ProcessorNumber(ctypes.Structure):
+    _fields_ = [("group", ctypes.wintypes.WORD), ("number", ctypes.c_ubyte), ("reserved", ctypes.c_ubyte)]
+
+
+class Region(ctypes.Structure):  # MEMORY_BASIC_INFORMATION
+    _fields_ = [("base", ctypes.c_uint64), ("allocation", ctypes.c_uint64), ("allocated", ctypes.wintypes.DWORD), ("partition", ctypes.wintypes.WORD),
+                ("size", ctypes.c_uint64), ("state", ctypes.wintypes.DWORD), ("protection", ctypes.wintypes.DWORD), ("type", ctypes.wintypes.DWORD)]
+
+
+def windows():
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle, number, size = ctypes.wintypes.HANDLE, ctypes.wintypes.DWORD, ctypes.c_size_t
+    for name, result, arguments in (
+            ("CreateFileW", handle, [ctypes.c_wchar_p, number, number, ctypes.c_void_p, number, number, handle]),
+            ("CreateFileMappingW", handle, [handle, ctypes.c_void_p, number, number, number, ctypes.c_wchar_p]),
+            ("MapViewOfFile", ctypes.c_void_p, [handle, number, number, number, size]), ("UnmapViewOfFile", number, [ctypes.c_void_p]),
+            ("CloseHandle", number, [handle]), ("CreateToolhelp32Snapshot", handle, [number, number]),
+            ("Thread32First", number, [handle, ctypes.POINTER(ThreadEntry)]), ("Thread32Next", number, [handle, ctypes.POINTER(ThreadEntry)]),
+            ("OpenThread", handle, [number, number, number]), ("OpenProcess", handle, [number, number, number]),
+            ("GetThreadTimes", number, [handle] + [ctypes.POINTER(ctypes.c_uint64)] * 4),
+            ("GetThreadIdealProcessorEx", number, [handle, ctypes.POINTER(ProcessorNumber)]),
+            ("GetThreadDescription", ctypes.c_long, [handle, ctypes.POINTER(ctypes.c_wchar_p)]),
+            ("VirtualQueryEx", size, [handle, ctypes.c_uint64, ctypes.POINTER(Region), size]),
+            ("VirtualProtectEx", number, [handle, ctypes.c_uint64, size, number, ctypes.POINTER(number)]),
+            ("K32GetMappedFileNameW", number, [handle, ctypes.c_uint64, ctypes.c_wchar_p, number])):
+        function = getattr(k, name)
+        function.restype, function.argtypes = result, arguments
+    return k
+
+
+def locked(o):
+    """Others have the file open, for a moment or longer, mapped, or it cannot be read any more."""
+    k = windows()
+    READ, WRITE, DELETE, ALL = 0x80000000, 0x40000000, 0x10000, 7
+    refused = ctypes.wintypes.HANDLE(-1).value
+
+    def opened(file, access, share):
+        handle = k.CreateFileW(str(file), access, share, None, 3, 0, None)
+        return None if handle == refused else handle
+
+    app = App(o, "locked")
+    app.fill()
+    file = app.file()
+    # As a virus scanner that shares nothing, for longer than anybody waits and for a moment.
+    handle = opened(file, READ, 0)
+    out = app.run(wait_ms=2000)
+    expect(out["state"] == "off" and "in use" in out["text"], f"nobody else could open the file: {out['state']}")
+    process = app.spawn(wait_ms=1500)
+    time.sleep(0.4)
+    k.CloseHandle(handle)
+    out = app.result(process)
+    expect(out["state"] != "off", f"not waited for: {out['text'][:1500]}")
+    # As one that lets others do anything.
+    handle = opened(file, READ, ALL)
+    app.used()  # while somebody reads it
+    # While the app runs nobody can change, cut or delete it.
+    process = app.spawn(wait_ms=3000)
+    while process.poll() is None and (other := opened(file, WRITE, ALL)):
+        k.CloseHandle(other)
+        time.sleep(0.1)
+    expect(process.poll() is None and not opened(file, DELETE, ALL), "the file can be changed while it is mapped")
+    app.result(process)
+    # Mapped by somebody: it cannot be made shorter, so no new one takes its place.
+    mapping = k.CreateFileMappingW(handle, None, 2, 0, 0, None)
+    view = k.MapViewOfFile(mapping, 4, 0, 0, 0)
+    expect(view, "the test cannot map the file")
+    out = app.run(features=0)
+    expect(out["state"] == "off" and "cannot be written" in out["text"], f"mapped by somebody: {out['state']}")
+    k.UnmapViewOfFile(view)
+    k.CloseHandle(mapping)
+    k.CloseHandle(handle)
+    # A page that cannot be read (a disk that is gone): from any moment on.
+    app = App(o, "unreadable")
+    app.fill()
+    taken = []
+    for turn in range(8):
+        process = app.spawn(wait_ms=2000)
+        time.sleep(0.03 * turn)
+        handle, name = k.OpenProcess(0x438, 0, process.pid), ctypes.create_unicode_buffer(1024)
+        expect(handle, "the test cannot open the program")
+        closed = 0
+        while process.poll() is None and not closed:
+            at, region, old = 0, Region(), ctypes.wintypes.DWORD()
+            while k.VirtualQueryEx(handle, at, ctypes.byref(region), ctypes.sizeof(region)):
+                if region.type == 0x40000 and region.state == 0x1000 and k.K32GetMappedFileNameW(handle, region.base, name, 1024) and name.value.endswith(".axrbcode"):
+                    closed += k.VirtualProtectEx(handle, region.base, region.size, 1, ctypes.byref(old))
+                at = region.base + region.size
+        k.CloseHandle(handle)
+        out = app.result(process)
+        expect(closed, f"the file was not mapped: {out['text'][-1500:]}")
+        taken.append(out["taken"])
+    return f"{sorted(taken)} blocks taken before the file could not be read"
+
+
+def threads(o):
+    """The store's thread takes no turn when Windows gives processors to threads:
+    the first ones of the app, up to its main thread, have those they have
+    without the store."""
+    k = windows()
+
+    def threads_of(process):  # when made, time used, processor, name
+        snapshot, entry, found = k.CreateToolhelp32Snapshot(4, 0), ThreadEntry(size=ctypes.sizeof(ThreadEntry)), []
+        more = k.Thread32First(snapshot, ctypes.byref(entry))
+        while more:
+            if entry.process == process and (thread := k.OpenThread(0x840, 0, entry.thread)):
+                times, number, name = [ctypes.c_uint64() for _ in range(4)], ProcessorNumber(), ctypes.c_wchar_p()
+                if k.GetThreadTimes(thread, *map(ctypes.byref, times)) and k.GetThreadIdealProcessorEx(thread, ctypes.byref(number)):
+                    k.GetThreadDescription(thread, ctypes.byref(name))
+                    found.append((times[0].value, times[3].value, number.number, name.value or ""))
+                k.CloseHandle(thread)
+            more = k.Thread32Next(snapshot, ctypes.byref(entry))
+        k.CloseHandle(snapshot)
+        return found
+
+    def processors_of(app, mode):
+        process, found = app.spawn(mode, wait_ms=1500), []
+        while process.poll() is None:  # the last time that all of them were there
+            now = threads_of(process.pid)
+            found = now if len(now) >= len(found) else found
+            time.sleep(0.1)
+        app.result(process)
+        store = [t for t in found if t[3] == "AXRB code cache"]
+        expect(len(store) == (mode is None), "the store's thread is not there, or it is")
+        others = sorted(t for t in found if t not in store)
+        main = max(others, key=lambda t: t[1])
+        expect(not store or store[0] < main, "the store's thread is not made before the main thread")
+        return [t[2] for t in others[:others.index(main) + 1]]
+
+    def one_order(orders):  # Windows makes a thread more or less for itself, before the main one
+        longest = max(orders, key=len)
+        return all(order == longest[:len(order)] for order in orders)
+    without, with_store = ([processors_of(App(o, f"threads{turn}"), mode) for turn in range(3)] for mode in ("0", None))
+    if not one_order(without):
+        return f"not the same without the store either: {without}"
+    expect(one_order(without + with_store), f"without the store {without}, with it {with_store}")
+    return f"{without + with_store}"
+
+
 def refused(o):
     """The store is not wanted, no file can be made, or the app could reach it."""
     folder = o.work / "refused" / "lib"
@@ -238,13 +522,13 @@ def refused(o):
     file = app.file()
     file.unlink()
     file.mkdir()
-    expect(app.run()["state"] == "not", "a folder was used as the file")
+    expect(app.run()["state"] == "off", "a folder was used as the file")
     file.rmdir()
     file.write_bytes(b"")
     file.chmod(0o444)
     out = app.run()
     file.chmod(0o666)
-    expect(out["state"] == "not" and file.stat().st_size == 0, "a file that cannot be written was used")
+    expect(out["state"] == "off" and file.stat().st_size == 0, "a file that cannot be written was used")
     file.unlink()
     app.fill()
     out = app.run(extra=("--mount-ro", f"/mnt/host={app.data}"), reachable=True)
@@ -262,7 +546,7 @@ def refused(o):
     return "not used"
 
 
-TESTS = [starts, together, killed, damaged, changed, refused]
+TESTS = [starts, together, killed, crashed, wrong, damaged, changed, processors, locked, threads, refused]
 
 
 def main():

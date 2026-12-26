@@ -220,6 +220,7 @@ int launch(LaunchOptions& options) {
     h.props = options.props;
     const int code = hle_main(h);
     code_store_report();
+    if (code == 0) code_store_ended();
     LOGI("main", "HLE runtime exited (%d)", code);
     log_flush();
     return code;

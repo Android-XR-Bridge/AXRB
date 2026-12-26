@@ -388,6 +388,15 @@ public:
                                     Dynarmic::OptimizationFlag::Unsafe_IgnoreStandardFPCRValue;
         }
         if (fast_fp >= 2) config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_ReducedErrorFP;
+        // For tests: which of this processor's features translated code may use,
+        // by the bits of Dynarmic's HostFeature (hexadecimal).
+        if (g_hle_cpu.load()) {
+            static const uint64_t features = [] {
+                const char* v = std::getenv("AXRB_DIRECT_HOST_FEATURES");
+                return v && *v ? std::strtoull(v, nullptr, 16) : ~0ull;
+            }();
+            config.host_features = features;
+        }
         // Blocks of earlier starts, if the runtime opened a store (HLE only).
         block_store_ = code_store_attach(config);
         jit_ = std::make_unique<CpuEngine>(config, thread);

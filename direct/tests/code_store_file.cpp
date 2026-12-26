@@ -39,7 +39,10 @@ struct Maker {
         header.options = 5;
         header.id = id;
         header.seal();
+        Session session{Session::kFine, 0, 0};
+        session.seal(id);
         Bytes out(reinterpret_cast<const uint8_t*>(&header), reinterpret_cast<const uint8_t*>(&header + 1));
+        out.insert(out.end(), reinterpret_cast<const uint8_t*>(&session), reinterpret_cast<const uint8_t*>(&session + 1));
         for (int c = 0; c < chunks; ++c) {
             Bytes chunk(sizeof(ChunkHeader));
             for (int r = 0; r < records; ++r) {
@@ -78,7 +81,7 @@ private:
 };
 
 struct Seen {
-    bool ours = false;
+    bool ours = false, ended_well = false;
     uint64_t end = 0;
     size_t good = 0, bad = 0;
 };
@@ -98,9 +101,11 @@ Seen read_all(const uint8_t* file, uint64_t size, const Blocks& blocks, const ch
     FileHeader header;
     if (!read_header(file, size, kProgram, read, header)) return seen;
     seen.ours = true;
+    Session session{};
+    seen.ended_well = next_run(session, read_session(file, size, header.id, read, session)).keep;
     std::vector<uint64_t> block;
     ChunkHeader chunk;
-    for (seen.end = sizeof header; read_chunk(file, size, header.id, seen.end, read, chunk); seen.end += chunk.bytes)
+    for (seen.end = kChunksAt; read_chunk(file, size, header.id, seen.end, read, chunk); seen.end += chunk.bytes)
         each_record(file + seen.end, chunk, read, [&](uint64_t location, const Record* record) {
             const uint32_t bytes = take_block(record, location, kMaxBlockBytes, read, block);
             if (!bytes) {
@@ -117,9 +122,32 @@ Seen read_all(const uint8_t* file, uint64_t size, const Blocks& blocks, const ch
     return seen;
 }
 
+// What a run does with the file, by what became of those before it.
+void sessions() {
+    std::mt19937_64 random{3};
+    for (int sequence = 0; sequence < 2000; ++sequence) {
+        bool file = false, good = false;  // there is one with blocks in it; its record of the last run can be read
+        Session last{};
+        int bad = 0;  // runs in a row that did not end well, though they could use blocks
+        for (int run = 0; run < 40; ++run) {
+            const Plan plan = file ? next_run(last, good) : Plan{false, true, 0};
+            if (plan.keep && !plan.use) fail("a file that is kept and not used", run);
+            if (plan.keep != (file && good && last.state == Session::kFine)) fail("a file kept after a run that did not end well, or not kept", run);
+            if (bad >= 2 && plan.use) fail("blocks used after two bad runs", run);
+            if (bad == 0 && !plan.use) fail("no blocks used, and no run was bad", run);
+            file = true;
+            const uint64_t end = random() % 8;  // most runs end well
+            last = {end < 5 ? Session::kFine : end == 5 ? Session::kBad : Session::kRunning, end < 5 ? 0 : plan.bad_ends, 0};
+            good = random() % 50 != 0;
+            bad = !good ? 1 : end < 5 ? 0 : bad + 1;  // how often is in the record, too
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
+    sessions();
     Maker maker{std::mt19937_64{7}};
     std::mt19937_64 random{11};
     const Bytes small = maker.file(77, 3, 5, 12);
@@ -146,6 +174,10 @@ int main() {
         file[bit / 8] ^= static_cast<uint8_t>(1 << bit % 8);
         const Seen seen = check(file, "a block with a flipped bit", bit);
         if (bit < sizeof(FileHeader) * 8 && seen.ours) fail("a header with a flipped bit", bit);
+        if (bit >= kSessionAt * 8 && bit < kChunksAt * 8) {
+            if (seen.ended_well) fail("the last run's state with a flipped bit", bit);
+            continue;
+        }
         if (seen.good > 14) lost += seen.good - 14;  // in the padding, or nowhere
     }
     if (lost) fail("flipped bits that nobody noticed", lost);
@@ -164,7 +196,7 @@ int main() {
     for (int i = 0; i < 60000; ++i) {
         Bytes file = i % 4 ? small : large;
         const bool keep_header = random() % 4 != 0;
-        const size_t from = keep_header ? sizeof(FileHeader) : 0;
+        const size_t from = keep_header ? kChunksAt : 0;
         for (int n = 1 + static_cast<int>(random() % 4); n > 0; --n) {
             const size_t at = from + random() % (file.size() - from), length = std::min<size_t>(file.size() - at, 1 + random() % 200);
             switch (random() % 6) {
@@ -190,12 +222,12 @@ int main() {
     for (int i = 0; i < 60000; ++i) {
         Bytes file = small;
         ChunkHeader chunk;
-        std::memcpy(&chunk, file.data() + sizeof(FileHeader), sizeof chunk);
+        std::memcpy(&chunk, file.data() + kChunksAt, sizeof chunk);
         if (random() % 2) chunk.blocks = static_cast<uint32_t>(random() % 2 ? random() : random() % 40);
         if (random() % 2) chunk.bytes = random() % 2 ? random() : (random() % 80) * 8 + random() % 2;
         if (random() % 8 == 0) chunk.position ^= 8;
         chunk.seal(random() % 8 ? 77 : 79);
-        std::memcpy(file.data() + sizeof(FileHeader), &chunk, sizeof chunk);
+        std::memcpy(file.data() + kChunksAt, &chunk, sizeof chunk);
         for (int n = static_cast<int>(random() % 3); n > 0; --n) file[random() % file.size()] ^= static_cast<uint8_t>(1 << random() % 8);
         check(file, "a chunk header that is wrong", static_cast<uint64_t>(i));
     }
@@ -218,8 +250,9 @@ int main() {
     // A chunk of another file at the right place.
     {
         Bytes file = small;
-        std::memcpy(file.data() + sizeof(FileHeader), other.data() + sizeof(FileHeader), std::min(small.size(), other.size()) - sizeof(FileHeader));
-        if (check(file, "another file's chunks", 0).good) fail("another file's chunks are taken", 0);
+        std::memcpy(file.data() + kSessionAt, other.data() + kSessionAt, std::min(small.size(), other.size()) - kSessionAt);
+        const Seen seen = check(file, "another file's chunks", 0);
+        if (seen.good || seen.ended_well) fail("another file's chunks or state are taken", 0);
     }
 
     std::printf(g_failures ? "CODE_STORE_FILE_FAIL %d\n" : "CODE_STORE_FILE_PASS\n", g_failures);

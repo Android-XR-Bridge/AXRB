@@ -5,6 +5,7 @@
 //
 //   header   magic, layout, the program that wrote it, the translator's
 //            options, checksum
+//   session  what became of the run that used the file last
 //   chunks   header (blocks, bytes, position, checksum), then the records:
 //            location, bytes, checksum of both and of the block, the block
 //
@@ -24,7 +25,7 @@
 
 namespace axrb::code_store {
 
-constexpr uint32_t kLayout = 1;
+constexpr uint32_t kLayout = 2;
 constexpr uint32_t kChunkMagic = 0x4b4e4843;  // "CHNK"
 constexpr uint32_t kMaxBlockBytes = 1u << 20;
 constexpr uint64_t kMaxChunkBytes = 16u << 20;
@@ -86,6 +87,38 @@ struct FileHeader {
 };
 static_assert(sizeof(FileHeader) == 56);
 
+// Behind the header, written over in place. A wrong block that got into the file
+// in spite of everything would do its harm at every start, so a file does not
+// outlive a run that crashed or was killed early.
+struct Session {
+    enum State : uint32_t {
+        kRunning = 1,  // for less than a few minutes, or it ended in that time and nobody knows how
+        kFine,         // ended in order, or has run for a few minutes
+        kBad,          // crashed, or found a wrong block
+    };
+    uint32_t state;
+    uint32_t bad_ends;  // of the runs before it, in a row
+    uint64_t checksum;
+
+    void seal(uint64_t id) { checksum = sum(id); }
+    bool good(uint64_t id) const { return state >= kRunning && state <= kBad && checksum == sum(id); }
+    uint64_t sum(uint64_t id) const { return code_store::checksum(this, offsetof(Session, checksum), id); }
+};
+static_assert(sizeof(Session) == 16);
+constexpr uint64_t kSessionAt = sizeof(FileHeader), kChunksAt = kSessionAt + sizeof(Session);
+
+// What the next run does with a file.
+struct Plan {
+    bool keep;          // else it starts again, empty
+    bool use;           // else the run goes without stored blocks, to see whether they are to blame
+    uint32_t bad_ends;  // in a row so far
+};
+inline Plan next_run(const Session& last, bool good) {
+    if (good && last.state == Session::kFine) return {true, true, 0};
+    const uint32_t bad_ends = good && last.bad_ends ? 2 : 1;
+    return {false, bad_ends < 2, bad_ends};
+}
+
 struct ChunkHeader {
     uint32_t magic;
     uint32_t blocks;
@@ -130,6 +163,12 @@ inline uint64_t record_size(const Record& record, uint64_t left) {
 template <class Read>
 bool read_header(const uint8_t* file, uint64_t size, const uint64_t (&program)[2], const Read& read, FileHeader& header) {
     return size >= sizeof header && read(&header, file, sizeof header) && header.good() && std::memcmp(header.program, program, sizeof header.program) == 0;
+}
+
+// The session's, or false: it is damaged, as good as a bad end.
+template <class Read>
+bool read_session(const uint8_t* file, uint64_t size, uint64_t id, const Read& read, Session& session) {
+    return size >= kChunksAt && read(&session, file + kSessionAt, sizeof session) && session.good(id);
 }
 
 // The header of the chunk at `at`, or false: the file ends there.
