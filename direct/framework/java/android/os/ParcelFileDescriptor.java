@@ -55,6 +55,7 @@ public class ParcelFileDescriptor implements java.io.Closeable {
     }
 
     public static ParcelFileDescriptor dup(FileDescriptor orig) throws IOException {
+        com.axrb.runtime.FileDescriptors.sync(orig);
         return adoptFd(duplicate(com.axrb.runtime.FileDescriptors.get(orig)));
     }
 
@@ -98,6 +99,7 @@ public class ParcelFileDescriptor implements java.io.Closeable {
 
     public int getFd() {
         if (mClosed) throw new IllegalStateException("Already closed");
+        com.axrb.runtime.FileDescriptors.sync(mFd);
         return com.axrb.runtime.FileDescriptors.get(mFd);
     }
 
@@ -108,7 +110,14 @@ public class ParcelFileDescriptor implements java.io.Closeable {
         return fd;
     }
 
+    /** -1 if it is not a file. */
     public long getStatSize() {
+        try {
+            final int mode = android.system.Os.fstat(mFd).st_mode;
+            if (!android.system.OsConstants.S_ISREG(mode) && !android.system.OsConstants.S_ISLNK(mode)) return -1;
+        } catch (android.system.ErrnoException e) {
+            return -1;
+        }
         return nativeStatSize(com.axrb.runtime.FileDescriptors.get(mFd));
     }
 

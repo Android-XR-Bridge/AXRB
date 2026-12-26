@@ -266,7 +266,8 @@ class ContainerTest(unittest.TestCase):
     def test_descriptors(self):
         run = Run("descriptors", "wait 40000", limit=60)
         self.finished(run)
-        areas = "system copies parcels detached parcel_streams streams assets provider media two_close forgotten".split()
+        areas = ("system copies parcels detached parcel_streams streams assets asset_part asset_twice asset_channel asset_pipe asset_output "
+                 "second_streams positions any_positions rewritten provider media two_close forgotten").split()
         self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
 
     def test_native_code_finishes_the_activity(self):
