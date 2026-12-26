@@ -100,6 +100,12 @@ add_test(NAME media-engine COMMAND axrb-media-engine-test)
 add_executable(axrb-vk-cache-test tests/vk_cache.cpp)
 target_include_directories(axrb-vk-cache-test PRIVATE src)
 add_test(NAME vk-cache COMMAND axrb-vk-cache-test)
+# printf formats with numbered arguments against the same without numbers.
+add_executable(axrb-printf-test tests/hle/printf_test.cpp src/hle/libc_format.cpp)
+target_include_directories(axrb-printf-test PRIVATE src)
+target_compile_definitions(axrb-printf-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_options(axrb-printf-test PRIVATE /W3 /utf-8 /EHa)
+add_test(NAME printf COMMAND axrb-printf-test)
 # The HLE call ABI, libm and the guest heap against a fake HostCall: the real
 # sources, with no translator and no guest.
 add_executable(axrb-host-abi-test tests/hle/host_abi_test.cpp src/hle/libm.cpp src/hle/libc_memory.cpp)

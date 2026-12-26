@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <string_view>
 
 namespace axrb::hle {
 
@@ -36,14 +37,75 @@ void append_utf8(std::string& out, uint32_t c) {
     }
 }
 
-}  // namespace
+// The arguments of a format that numbers them, as "%2$s %1$d" does. Where one
+// lies depends on the types of all before it, so the format is gone through
+// twice: the first time only to note the types.
+class NumberedArgs final : public ArgSource {
+public:
+    size_t next = 1;  // the one to give next
 
-std::string format(const char* fmt, ArgSource& args) {
+    uint64_t next_int() override { return take(kInt).integer; }
+    double next_double() override { return take(kDouble).real; }
+    Quad next_quad() override { return take(kQuad).quad; }
+
+    // Reads them all once their types are known. One that the format leaves out
+    // is an int, as on Android (__find_arguments(), libc/stdio/printf_common.h).
+    void read(ArgSource& args) {
+        for (Argument& a : all_) {
+            if (a.type == kInt) a.integer = args.next_int();
+            else if (a.type == kDouble) a.real = args.next_double();
+            else a.quad = args.next_quad();
+        }
+        next = 1;
+        known_ = true;
+    }
+
+private:
+    enum Type : uint8_t { kInt, kDouble, kQuad };
+    struct Argument {
+        Type type = kInt;
+        uint64_t integer = 0;
+        double real = 0;
+        Quad quad{};
+    };
+    const Argument& take(Type type) {
+        if (next > all_.size()) all_.resize(next);
+        Argument& a = all_[next++ - 1];
+        if (!known_) a.type = type;
+        return a;
+    }
+
+    std::vector<Argument> all_;
+    bool known_ = false;
+};
+
+// The number at `p` that a '$' follows, which `p` then moves past; or 0.
+size_t argument_number(const char*& p) {
+    constexpr size_t kMost = 4096;  // glibc's NL_ARGMAX
+    const char* q = p;
+    size_t n = 0;
+    while (std::isdigit(static_cast<unsigned char>(*q)) && n <= kMost) n = n * 10 + static_cast<size_t>(*q++ - '0');
+    if (*q != '$' || n > kMost) return 0;
+    if (n) p = q + 1;
+    return n;
+}
+
+// `numbered`: the arguments once more, where the format may number them.
+std::string format_with(const char* fmt, ArgSource& args, NumberedArgs* numbered) {
     std::string out;
-    if (!fmt) return out;
+    // The argument for the '*' at p.
+    const auto star = [&](const char*& p) {
+        const size_t next = numbered ? numbered->next : 0, n = argument_number(++p);
+        if (n && numbered) numbered->next = n;
+        const int value = static_cast<int>(args.next_int());
+        if (n && numbered) numbered->next = next;
+        return value;
+    };
     for (const char* p = fmt; *p; ++p) {
         if (*p != '%') {
-            out += *p;
+            const char* text = p;
+            while (p[1] && p[1] != '%') ++p;
+            out.append(text, p + 1);
             continue;
         }
         const char* spec_start = p++;
@@ -51,18 +113,16 @@ std::string format(const char* fmt, ArgSource& args) {
             out += '%';
             continue;
         }
-        // Positional arguments (%1$d) are rare in games; they are read in order.
-        const char* digits = p;
-        while (std::isdigit(static_cast<unsigned char>(*p))) ++p;
-        if (*p != '$') p = digits;
-        else ++p;
+        if (const size_t n = argument_number(p); n && numbered) numbered->next = n;
         std::string flags;
-        while (*p && std::strchr("-+ #0'", *p)) flags += *p++;
+        for (; *p && std::strchr("-+ #0'", *p); ++p)
+            if (*p != '\'') flags += *p;  // no grouping on Android; Windows does not know the flag
         std::string width, precision;
         bool has_precision = false;
         if (*p == '*') {
-            width = std::to_string(static_cast<int>(args.next_int()));
-            ++p;
+            const int64_t v = star(p);
+            if (v < 0) flags += '-';
+            width = std::to_string(v < 0 ? -v : v);
         } else {
             while (std::isdigit(static_cast<unsigned char>(*p))) width += *p++;
         }
@@ -70,10 +130,9 @@ std::string format(const char* fmt, ArgSource& args) {
             has_precision = true;
             ++p;
             if (*p == '*') {
-                const int v = static_cast<int>(args.next_int());
+                const int v = star(p);
                 precision = v < 0 ? "" : std::to_string(v);
                 if (v < 0) has_precision = false;
-                ++p;
             } else {
                 while (std::isdigit(static_cast<unsigned char>(*p))) precision += *p++;
                 if (precision.empty()) precision = "0";
@@ -94,10 +153,40 @@ std::string format(const char* fmt, ArgSource& args) {
             length = 6;
             ++p;
         }
-        const char conv = *p;
+        char conv = *p;
         if (!conv) break;
-        std::string spec = "%" + flags + width + (has_precision ? "." + precision : "");
-        char buffer[512];
+        // Android's names of old: %S is %ls, %C is %lc, %D is %ld, %O is %lo, %U is %lu.
+        if (std::strchr("SCDOU", conv)) length = 3, conv += 'a' - 'A';
+        // The C library's printf, with the flags, the width and the precision.
+        const auto print = [&](std::string_view conversion, auto value) {
+            std::string spec = "%";
+            spec.append(flags).append(width);
+            if (has_precision) spec.append(1, '.').append(precision);
+            spec.append(conversion);
+            char buffer[512];
+            const int n = std::snprintf(buffer, sizeof buffer, spec.c_str(), value);
+            if (n < 0) return;
+            const size_t before = out.size(), size = static_cast<size_t>(n);
+            if (size < sizeof buffer) {
+                out.append(buffer, size);
+                return;
+            }
+            out.resize(before + size + 1);
+            std::snprintf(out.data() + before, size + 1, spec.c_str(), value);
+            out.pop_back();
+        };
+        const auto pad = [&](std::string_view text) {
+            if (width.empty()) {
+                out += text;
+                return;
+            }
+            const int w = std::atoi(width.c_str());
+            const size_t n = w > 0 && static_cast<size_t>(w) > text.size() ? static_cast<size_t>(w) - text.size() : 0;
+            const bool left = flags.find('-') != std::string::npos;
+            if (!left) out.append(n, flags.find('0') != std::string::npos ? '0' : ' ');  // zeros, too, on Android
+            out += text;
+            if (left) out.append(n, ' ');
+        };
         switch (conv) {
             case 'd':
             case 'i': {
@@ -105,30 +194,36 @@ std::string format(const char* fmt, ArgSource& args) {
                 if (length == 1) v = static_cast<int8_t>(v);
                 else if (length == 2) v = static_cast<int16_t>(v);
                 else if (length == 0) v = static_cast<int32_t>(v);
-                std::snprintf(buffer, sizeof buffer, (spec + "lld").c_str(), static_cast<long long>(v));
-                out += buffer;
+                print("lld", static_cast<long long>(v));
                 break;
             }
             case 'u':
             case 'x':
             case 'X':
             case 'o':
-            case 'b': {
+            case 'b':
+            case 'B': {
                 uint64_t v = args.next_int();
                 if (length == 1) v = static_cast<uint8_t>(v);
                 else if (length == 2) v = static_cast<uint16_t>(v);
                 else if (length == 0) v = static_cast<uint32_t>(v);
-                if (conv == 'b') {
-                    std::string bits;
-                    do {
-                        bits.insert(bits.begin(), static_cast<char>('0' + (v & 1)));
-                        v >>= 1;
-                    } while (v);
-                    std::snprintf(buffer, sizeof buffer, (spec + "s").c_str(), bits.c_str());
+                if (conv == 'b' || conv == 'B') {  // not in every C library
+                    std::string prefix, bits;
+                    if (v && flags.find('#') != std::string::npos) prefix = {'0', conv};
+                    for (; v; v >>= 1) bits.insert(bits.begin(), static_cast<char>('0' + (v & 1)));
+                    int digits = 1;
+                    if (has_precision) {
+                        digits = std::atoi(precision.c_str());
+                        std::erase(flags, '0');
+                    } else if (flags.find('0') != std::string::npos && flags.find('-') == std::string::npos) {
+                        digits = std::max(digits, std::atoi(width.c_str()) - static_cast<int>(prefix.size()));
+                    }
+                    if (static_cast<size_t>(digits) > bits.size()) bits.insert(0, static_cast<size_t>(digits) - bits.size(), '0');
+                    pad(prefix + bits);
                 } else {
-                    std::snprintf(buffer, sizeof buffer, (spec + "ll" + conv).c_str(), static_cast<unsigned long long>(v));
+                    const char conversion[] = {'l', 'l', conv};
+                    print({conversion, 3}, static_cast<unsigned long long>(v));
                 }
-                out += buffer;
                 break;
             }
             case 'f':
@@ -140,63 +235,39 @@ std::string format(const char* fmt, ArgSource& args) {
             case 'a':
             case 'A': {
                 const double v = length == 5 ? quad_to_double(args.next_quad()) : args.next_double();
-                const int n = std::snprintf(buffer, sizeof buffer, (spec + conv).c_str(), v);
-                if (n >= static_cast<int>(sizeof buffer)) {
-                    std::string big(static_cast<size_t>(n) + 1, '\0');
-                    std::snprintf(big.data(), big.size(), (spec + conv).c_str(), v);
-                    big.resize(static_cast<size_t>(n));
-                    out += big;
-                } else {
-                    out += buffer;
-                }
+                print({&conv, 1}, v);
                 break;
             }
             case 'c': {
                 const uint32_t c = static_cast<uint32_t>(args.next_int());
                 std::string text;
                 if (length == 3) append_utf8(text, c);
-                else text = std::string(1, static_cast<char>(c));
-                const int w = width.empty() ? 0 : std::atoi(width.c_str());
-                const bool left = flags.find('-') != std::string::npos;
-                if (!left)
-                    for (int i = static_cast<int>(text.size()); i < w; ++i) out += ' ';
-                out += text;
-                if (left)
-                    for (int i = static_cast<int>(text.size()); i < w; ++i) out += ' ';
+                else text = static_cast<char>(c);
+                pad(text);
                 break;
             }
             case 's': {
                 const uint64_t address = untag(args.next_int());
-                std::string text;
                 const size_t limit = has_precision ? static_cast<size_t>(std::atoll(precision.c_str())) : SIZE_MAX;
-                if (!address) {
-                    text = "(null)";
-                } else if (length == 3) {
-                    for (const uint32_t* w = reinterpret_cast<const uint32_t*>(address); *w && text.size() < limit; ++w)
+                if (address && length == 3) {
+                    std::string text;
+                    size_t whole = 0;  // the bytes of the characters that fit
+                    for (const uint32_t* w = reinterpret_cast<const uint32_t*>(address); *w && text.size() < limit; ++w) {
                         append_utf8(text, *w);
+                        if (text.size() <= limit) whole = text.size();
+                    }
+                    text.resize(whole);
+                    pad(text);
                 } else {
-                    const char* s = reinterpret_cast<const char*>(address);
-                    text.assign(s, strnlen(s, limit));
+                    const char* s = address ? reinterpret_cast<const char*>(address) : "(null)";
+                    pad({s, strnlen(s, limit)});
                 }
-                if (text.size() > limit) text.resize(limit);
-                const int w = width.empty() ? 0 : std::atoi(width.c_str());
-                const bool left = flags.find('-') != std::string::npos;
-                if (!left)
-                    for (int i = static_cast<int>(text.size()); i < w; ++i) out += ' ';
-                out += text;
-                if (left)
-                    for (int i = static_cast<int>(text.size()); i < w; ++i) out += ' ';
                 break;
             }
             case 'p': {
-                const uint64_t v = args.next_int();
-                std::snprintf(buffer, sizeof buffer, (spec + "s").c_str(),
-                              (std::string("0x") + [&] {
-                                  char hex[32];
-                                  std::snprintf(hex, sizeof hex, "%llx", static_cast<unsigned long long>(v));
-                                  return std::string(hex);
-                              }()).c_str());
-                out += buffer;
+                char hex[32];
+                std::snprintf(hex, sizeof hex, "0x%llx", static_cast<unsigned long long>(args.next_int()));
+                print("s", static_cast<const char*>(hex));
                 break;
             }
             case 'n': {
@@ -217,6 +288,17 @@ std::string format(const char* fmt, ArgSource& args) {
         }
     }
     return out;
+}
+
+}  // namespace
+
+std::string format(const char* fmt, ArgSource& args) {
+    if (!fmt) return {};
+    if (!std::strchr(fmt, '$')) return format_with(fmt, args, nullptr);
+    NumberedArgs numbered;
+    format_with(fmt, numbered, &numbered);
+    numbered.read(args);
+    return format_with(fmt, numbered, &numbered);
 }
 
 namespace {
