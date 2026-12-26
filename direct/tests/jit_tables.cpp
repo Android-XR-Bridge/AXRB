@@ -4,16 +4,17 @@
 //
 // 1. The tables alone: random operations, compared with std::map. The blocks
 //    (added, resized, erased, found by an address in their code), the links to
-//    each block (added, removed, listed) and its stub, and the memory accesses
-//    that may fault, which come almost in the order of their addresses, or in
-//    none. Now and then there is no memory: the operation must throw, and have
-//    changed nothing.
+//    each block (added, removed, listed) and its stub, the memory accesses that
+//    may fault, which come almost in the order of their addresses, or in none,
+//    and which code was thrown away. Now and then there is no memory: the
+//    operation must throw, and have changed nothing.
 // 2. Translated code: programs with branches, calls, loops and accesses to
 //    memory that is not there run with the hash maps, with the compact tables,
-//    and with both, compared at every use (check_compact_tables), and must end
-//    in the same state: undisturbed, with a code cache that is emptied on the
-//    way, with code that is replaced between runs, and while another thread
-//    invalidates ranges of it and translates ahead.
+//    and with both, compared at every use (check_compact_tables), each without
+//    and with forget_dead_links, and must end in the same state: undisturbed,
+//    with a code cache that is emptied on the way, with code that is replaced
+//    between runs, and while another thread invalidates ranges of it and
+//    translates ahead.
 //
 // Prints JIT_TABLES_PASS.
 
@@ -257,6 +258,33 @@ void test_links() {
             }
         }
         CHECK(table.Size() == added.size());
+        // Some of all, or all.
+        for (unsigned i = 0; i < 5000; ++i) {
+            const Location at = location(i < 10 ? i : rng.below(30000));
+            std::multiset<Place>& places = model[at.Value()].places;
+            const unsigned of_ten = rng.below(11);
+            std::multiset<Place> seen, kept;
+            table.RemoveIf(at, [&](const PatchPlace& place) {
+                const Place same{static_cast<int>(place.kind), place.location, place.condition_code};
+                seen.insert(same);
+                if (rng.below(10) < of_ten) return true;
+                kept.insert(same);
+                return false;
+            });
+            CHECK(seen == places);
+            places = kept;
+        }
+        size_t left = 0;
+        for (const auto& [value, target] : model) left += target.places.size();
+        CHECK(table.Size() == left && left < added.size());
+        // What was removed is used again.
+        for (unsigned i = 0; i < 20000; ++i) {
+            const Location at = location(rng.below(30000));
+            const PatchPlace place{PatchKind::Jmp, code_at(code += 5)};
+            table.Add(at, place);
+            model[at.Value()].places.emplace(static_cast<int>(place.kind), place.location, 0);
+        }
+        CHECK(table.Size() == left + 20000);
         for (unsigned i = 0; i < 30000; ++i) {
             const Location at = location(i);
             const auto known = model.find(at.Value());
@@ -268,6 +296,30 @@ void test_links() {
         table.Clear();
         CHECK(table.Size() == 0 && !table.Stub(location(1)));
         table.ForEach(location(0), [](const PatchPlace&) { CHECK(!"no links"); });
+    }
+}
+
+void test_dead_code() {
+    constexpr size_t kHalf = 1 << 19;
+    Rng rng{5};
+    DeadCode table(kCodeBuffer);
+    for (int round = 0; round < 2; ++round) {
+        std::vector<bool> model(kHalf * 2);
+        CHECK(table.Empty() && !table.Contains(code_at(0x1000)));
+        table.Add(nullptr, 0);  // a block without cold code
+        CHECK(table.Empty());
+        // Half of them in the second half of 1 GiB, and some across pages.
+        const auto address = [&](size_t i) { return code_at(i < kHalf ? 0x1000 + i : 0x2000'0000 + i); };
+        for (unsigned i = 0; i < 600; ++i) {
+            const size_t size = 1 + rng.below(rng.below(20) ? 600 : 100000);
+            const size_t first = rng.below(static_cast<unsigned>(kHalf - size)) + rng.below(2) * kHalf;
+            table.Add(address(first), size);
+            std::fill_n(model.begin() + static_cast<ptrdiff_t>(first), size, true);
+        }
+        size_t different = 0;
+        for (size_t i = 0; i < model.size(); ++i) different += table.Contains(address(i)) != model[i];
+        CHECK(different == 0 && !table.Empty() && !table.Contains(code_at(0x3FFF'FFFF)));
+        table.Clear();
     }
 }
 
@@ -437,7 +489,7 @@ void generate(std::vector<uint32_t>& code, size_t index, uint64_t seed) {
 
 enum class Case { Undisturbed, SmallCache, Replaced, OtherThread };
 
-enum class Tables { HashMaps, Compact, Both };
+enum class Tables { HashMaps, Compact, Both, CompactForget, BothForget };
 
 uint64_t run(Case which, Tables tables, bool recompile, bool counting) {
     Env env;
@@ -459,7 +511,8 @@ uint64_t run(Case which, Tables tables, bool recompile, bool counting) {
     config.omit_dead_flags = true;
     config.code_cache_size = 64 << 20;
     config.compact_tables = tables != Tables::HashMaps;
-    config.check_compact_tables = tables == Tables::Both;
+    config.check_compact_tables = tables == Tables::Both || tables == Tables::BothForget;
+    config.forget_dead_links = tables == Tables::CompactForget || tables == Tables::BothForget;
     if (which == Case::SmallCache) {
         // The cache is emptied when less than 1 MiB of it is free. How much the
         // translator's own routines take depends on the host.
@@ -526,6 +579,7 @@ int main() {
     for (unsigned locations : {1u, 7u, 1000u, 200000u}) test_map(locations, locations < 1000 ? 5000 : locations * 4);
     test_blocks();
     test_links();
+    test_dead_code();
     for (bool compact : {false, true}) {
         test_accesses(compact, false, 300000);
         test_accesses(compact, true, 5000);
@@ -537,7 +591,7 @@ int main() {
             const auto expected = [&](Case which) { return run(which, Tables::HashMaps, recompile, counting); };
             const uint64_t undisturbed = expected(Case::Undisturbed), longer = expected(Case::SmallCache), replaced = expected(Case::Replaced);
             CHECK(expected(Case::OtherThread) == longer);
-            for (Tables tables : {Tables::Compact, Tables::Both}) {
+            for (Tables tables : {Tables::Compact, Tables::Both, Tables::CompactForget, Tables::BothForget}) {
                 CHECK(run(Case::Undisturbed, tables, recompile, counting) == undisturbed);
                 CHECK(run(Case::Replaced, tables, recompile, counting) == replaced);
                 CHECK(run(Case::SmallCache, tables, recompile, counting) == longer);
