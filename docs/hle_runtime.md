@@ -170,6 +170,18 @@ itself (below). The SDK's telemetry still fails to
 start (`com/oculus/os/UnifiedTelemetryLogger`), which it logs and survives.
 Test: `dl-api` (`direct/tests/hle/dl_api_test.cpp`, over a fake loader).
 
+## Loader: libraries that need each other
+
+An import is looked up in the global group, then in the library itself and what
+it needs, breadth first; `dlsym` on a handle searches only the latter
+(`hle/library_scope.h`). Each library is visited once, also where libraries
+need each other in a circle. The loader used to follow every path from library
+to library: with 23 libraries that need 8 others each, one `dlsym` took 0.1 s,
+with 50 it did not end, and neither did loading two that need each other.
+`AXRB_DIRECT_QUICK_LIBRARIES=0` brings that walk back. Tests: `dl-api` compares
+both on generated graphs, and `library-graph`
+(`direct/tests/hle/library_graph_test.cpp`) loads generated libraries.
+
 Arguments follow AAPCS64: `hle/abi.h` turns a C++ signature into reads of
 x0-x7, v0-v7 and stack slots, including variadic calls (`printf`) and `va_list`.
 `long double` is IEEE binary128 on AArch64 and is converted at the boundary.

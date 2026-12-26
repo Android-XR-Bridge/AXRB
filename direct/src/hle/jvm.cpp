@@ -215,8 +215,10 @@ std::string bind_library(GuestThread& thread, Library* library, void* loader_obj
     jclass loader_class = env->FindClass("java/lang/ClassLoader");
     jmethodID load_class = env->GetMethodID(loader_class, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
     jclass reflection = env->FindClass("com/axrb/runtime/Reflection");
-    jmethodID natives = env->GetStaticMethodID(reflection, "nativeDescriptors", "(Ljava/lang/Class;Ljava/lang/String;)[Ljava/lang/String;");
-    std::map<std::string, jclass> classes;
+    jmethodID natives = env->GetStaticMethodID(reflection, "nativeMethods", "(Ljava/lang/Class;)Ljava/util/Map;");
+    jmethodID named = env->GetStaticMethodID(reflection, "nativeDescriptors", "(Ljava/util/Map;Ljava/lang/String;)[Ljava/lang/String;");
+    // Global references: a class and its native methods by name, listed once.
+    std::map<std::string, std::pair<jclass, jobject>> classes;
     int bound = 0;
     for_each_export(library, [&](const char* symbol, uint64_t address) {
         std::string cls, method, signature;
@@ -230,14 +232,20 @@ std::string bind_library(GuestThread& thread, Library* library, void* loader_obj
                 env->ExceptionClear();
                 c = nullptr;
             }
-            it = classes.emplace(cls, c ? static_cast<jclass>(env->NewGlobalRef(c)) : nullptr).first;
+            jobject methods = c ? env->CallStaticObjectMethod(reflection, natives, c) : nullptr;
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                methods = nullptr;
+            }
+            it = classes.emplace(cls, std::pair{static_cast<jclass>(env->NewGlobalRef(c)), env->NewGlobalRef(methods)}).first;
         }
-        if (!it->second) return;
+        const auto [found, methods] = it->second;
+        if (!methods) return;
         // The declared native methods of that name; a long-form symbol
         // (with "__<parameters>") picks one overload.
         std::vector<std::string> descriptors;
         jstring name = env->NewStringUTF(method.c_str());
-        auto list = static_cast<jobjectArray>(env->CallStaticObjectMethod(reflection, natives, it->second, name));
+        auto list = static_cast<jobjectArray>(env->CallStaticObjectMethod(reflection, named, methods, name));
         env->DeleteLocalRef(name);
         if (env->ExceptionCheck()) env->ExceptionClear();
         for (jsize i = 0; list && i < env->GetArrayLength(list); ++i) {
@@ -249,12 +257,14 @@ std::string bind_library(GuestThread& thread, Library* library, void* loader_obj
         for (const std::string& d : descriptors) {
             JNINativeMethod m{const_cast<char*>(method.c_str()), const_cast<char*>(d.c_str()), jni::native_stub(address, d.c_str(), false)};
             TRACE("jni", "RegisterNatives %s.%s%s -> %s", cls.c_str(), method.c_str(), d.c_str(), describe_guest_address(address).c_str());
-            if (env->RegisterNatives(it->second, &m, 1) == JNI_OK) ++bound;
+            if (env->RegisterNatives(found, &m, 1) == JNI_OK) ++bound;
             else if (env->ExceptionCheck()) env->ExceptionClear();
         }
     });
-    for (auto& [name, c] : classes)
-        if (c) env->DeleteGlobalRef(c);
+    for (auto& [name, c] : classes) {
+        env->DeleteGlobalRef(c.first);
+        env->DeleteGlobalRef(c.second);
+    }
     LOGI("jni", "%d native method(s) bound by name", bound);
     // JNI_OnLoad(JavaVM*, void* reserved)
     if (const uint64_t on_load = find_symbol(library, "JNI_OnLoad")) {
