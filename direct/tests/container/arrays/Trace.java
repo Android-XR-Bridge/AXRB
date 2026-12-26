@@ -4,6 +4,9 @@ import java.util.IdentityHashMap;
 
 /** What the random methods (programs.py) call: everything that shows which array a method uses, when, and what is in it. */
 public final class Trace {
+    /** 0, which no compiler knows: R8 makes one object for every Integer.valueOf(1000) in a method. */
+    static final int zero = Integer.getInteger("axrb.zero", 0);
+
     private static StringBuilder text = new StringBuilder();
     private static IdentityHashMap<Object, Integer> objects = new IdentityHashMap<>();
 

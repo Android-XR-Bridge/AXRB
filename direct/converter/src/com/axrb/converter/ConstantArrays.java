@@ -9,6 +9,7 @@ import com.googlecode.dex2jar.ir.expr.Value.VT;
 import com.googlecode.dex2jar.ir.stmt.AssignStmt;
 import com.googlecode.dex2jar.ir.stmt.Stmt;
 import com.googlecode.dex2jar.ir.stmt.Stmt.ST;
+import com.googlecode.dex2jar.ir.ts.AggTransformer;
 import com.googlecode.dex2jar.ir.ts.Cfg;
 import com.googlecode.dex2jar.ir.ts.array.FillArrayTransformer;
 import java.io.IOException;
@@ -38,6 +39,11 @@ import org.objectweb.asm.Type;
  * being made again.
  */
 public final class ConstantArrays extends FillArrayTransformer {
+    /** dex2jar's classes, and what Dex2Asm uses instead of them. */
+    private static final Map<String, String> OURS = Map.of(
+            Type.getInternalName(FillArrayTransformer.class), Type.getInternalName(ConstantArrays.class),
+            Type.getInternalName(AggTransformer.class), Type.getInternalName(BoxedNumbers.class));
+
     @Override
     public boolean transformReportChanged(IrMethod method) {
         Map<TypeExpr, Value> sizes = new HashMap<>();
@@ -83,7 +89,7 @@ public final class ConstantArrays extends FillArrayTransformer {
     }
 
     /** Whether a way leads from `use` back to it that does not pass `made`. Every way to `use` passes `made`, so this looks at what is between them. */
-    private static boolean repeats(Stmt use, Stmt made) {
+    static boolean repeats(Stmt use, Stmt made) {
         Set<Stmt> seen = new HashSet<>();
         Queue<Stmt> open = new ArrayDeque<>();
         for (Stmt at = use; at != null; at = open.poll()) {
@@ -95,9 +101,8 @@ public final class ConstantArrays extends FillArrayTransformer {
         return false;
     }
 
-    /** Makes the library of dex2jar that is args[0] (dex-translator) use this class. */
+    /** Makes the library of dex2jar that is args[0] (dex-translator) use this class and BoxedNumbers. */
     public static void main(String[] args) {
-        final String theirs = Type.getInternalName(FillArrayTransformer.class), ours = Type.getInternalName(ConstantArrays.class);
         int[] replaced = {0};
         try (FileSystem jar = FileSystems.newFileSystem(Path.of(args[0]))) {
             Path file = jar.getPath("com/googlecode/d2j/dex/Dex2Asm.class");
@@ -109,23 +114,23 @@ public final class ConstantArrays extends FillArrayTransformer {
                     return new MethodVisitor(Opcodes.ASM9, super.visitMethod(access, name, desc, signature, exceptions)) {
                         @Override
                         public void visitTypeInsn(int opcode, String type) {
-                            super.visitTypeInsn(opcode, opcode == Opcodes.NEW && type.equals(theirs) ? ours : type);
+                            super.visitTypeInsn(opcode, opcode == Opcodes.NEW ? OURS.getOrDefault(type, type) : type);
                         }
 
                         @Override
                         public void visitMethodInsn(int opcode, String owner, String mname, String mdesc, boolean itf) {
-                            final boolean made = owner.equals(theirs) && mname.equals("<init>");
+                            final boolean made = OURS.containsKey(owner) && mname.equals("<init>");
                             if (made) ++replaced[0];
-                            super.visitMethodInsn(opcode, made ? ours : owner, mname, mdesc, itf);
+                            super.visitMethodInsn(opcode, made ? OURS.get(owner) : owner, mname, mdesc, itf);
                         }
                     };
                 }
             }, 0);
-            if (replaced[0] != 1) throw new IOException(args[0] + ": expected one FillArrayTransformer in Dex2Asm, found " + replaced[0]);
+            if (replaced[0] != OURS.size()) throw new IOException(args[0] + ": expected one each of " + OURS.keySet() + " in Dex2Asm, found " + replaced[0]);
             Files.write(file, writer.toByteArray());
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
-        System.out.println("arrays stay before loops in " + args[0]);
+        System.out.println("arrays and boxed numbers stay before loops in " + args[0]);
     }
 }

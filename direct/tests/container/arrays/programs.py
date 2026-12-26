@@ -1,5 +1,6 @@
-"""Writes random Java methods that make and use arrays: with constants, variables and
-calls as elements, used once or often, in loops, branches, switches and handlers.
+"""Writes random Java methods that make and use arrays (with constants, variables and
+calls as elements) and boxed numbers, used once or often, in loops, branches, switches
+and handlers.
 
 programs(seed, classes, methods) returns {file name: source}. The class Run calls every
 method with several arguments and prints one line for each call.
@@ -9,6 +10,8 @@ import random
 
 PRIMITIVES = ("int", "long", "float", "double", "byte", "char", "short", "boolean")
 ARRAYS = tuple(t + "[]" for t in PRIMITIVES) + ("String[]", "Object[]", "int[][]")
+BOXES = (("Integer", "int"), ("Integer", "int"), ("Long", "long"), ("Float", "float"), ("Double", "double"), ("Character", "char"),
+         ("Short", "short"), ("Byte", "byte"), ("Boolean", "boolean"), ("String", "int"), ("String", "double"))
 STRINGS = ('"a"', '"loop"', '""', '"\\u00e9"')
 
 
@@ -86,8 +89,11 @@ class Method:
         return self.use(depth - 1)
 
     def use(self, depth=1):
-        """An array in an expression of type int."""
+        """An array or a boxed number in an expression of type int."""
         r = self.r
+        box = self.pick("box") if r.random() < 0.3 else None
+        if box:
+            return f"Trace.id({box})" if r.random() < 0.8 else f"Trace.show({box}).length()"
         kind = r.choice(ARRAYS)
         array = self.pick(kind) if r.random() < 0.8 else self.array(kind, depth - 1)
         if not array:
@@ -121,8 +127,13 @@ class Method:
         return f"new {kind} {{{', '.join(self.constant(element) if plain and element != 'int[]' else self.value(element, depth) for _ in range(size))}}}"
 
     def make_array(self):
-        """A new array variable, most of them for one use only: those are the ones dex2jar moves."""
+        """A variable with a new array or boxed number, most of them for one use only: those are the ones dex2jar moves."""
         r, name, kind = self.r, self.new(), self.r.choice(ARRAYS)
+        if r.random() < 0.25:
+            box, number = r.choice(BOXES)
+            value = self.value(number)
+            self.put(f"Object {name} = {box}.valueOf({value if number == 'boolean' else f'({number}) ({value} + Trace.zero)'});")
+            return self.vars.append(["box", name, r.choice((1, 1, 1, 2, None))])
         if r.random() < 0.6 or kind == "int[][]":
             self.put(f"{kind} {name} = {self.array(kind)};")
         else:
@@ -134,7 +145,7 @@ class Method:
                 self.put(f"{name}[{i}] = {self.value(kind[:-2], 1)};")
                 if r.random() < 0.15:
                     self.statement(0)
-        self.vars.append([kind, name, r.choice((1, 1, 1, 2, None))])
+        return self.vars.append([kind, name, r.choice((1, 1, 1, 2, None))])
 
     def block(self, depth, count):
         reach = len(self.vars)
