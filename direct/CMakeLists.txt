@@ -224,6 +224,15 @@ target_compile_options(axrb-jit-forms-test PRIVATE /W3 /utf-8 /EHa)
 target_link_libraries(axrb-jit-forms-test PRIVATE dynarmic)
 add_test(NAME jit-forms COMMAND axrb-jit-forms-test)
 set_tests_properties(jit-forms PROPERTIES TIMEOUT 600 PASS_REGULAR_EXPRESSION "JIT_FORMS_PASS")
+# LD2 to LD4 and ST2 to ST4 around pages that cannot be accessed, with whole
+# vectors (whole_structure_accesses, AXRB_DIRECT_STRUCTURES) and element by
+# element, against a model of them (tests/jit_structures.cpp).
+add_executable(axrb-jit-structures-test tests/jit_structures.cpp)
+target_compile_definitions(axrb-jit-structures-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_options(axrb-jit-structures-test PRIVATE /W3 /utf-8 /EHa)
+target_link_libraries(axrb-jit-structures-test PRIVATE dynarmic)
+add_test(NAME jit-structures COMMAND axrb-jit-structures-test)
+set_tests_properties(jit-structures PROPERTIES TIMEOUT 600 PASS_REGULAR_EXPRESSION "JIT_STRUCTURES_PASS")
 # The sampling profiler's units, cadence, block cache and guest address mapping.
 add_executable(axrb-profiler-support-test tests/profiler_support.cpp)
 target_include_directories(axrb-profiler-support-test PRIVATE src)
@@ -495,6 +504,29 @@ add_test(NAME code-store COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE
   --program "$<TARGET_FILE:axrb-direct>" --companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
   --library "${_code_store_so}" --work "${CMAKE_BINARY_DIR}/tests/code-store-data")
 set_tests_properties(code-store PROPERTIES TIMEOUT 600 PASS_REGULAR_EXPRESSION "CODE_STORE_PASS")
+
+# LD2 to LD4 and ST2 to ST4 that fault, with the guest's SIGSEGV handler
+# (tests/hle/structure_faults_test.cpp): in whole vectors and by element.
+set(_structure_faults_so "${CMAKE_BINARY_DIR}/tests/libaxrb_structure_faults_test.so")
+add_custom_command(OUTPUT "${_structure_faults_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_structure_faults_test.so "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/structure_faults_test.cpp"
+    -o "${_structure_faults_so}"
+  DEPENDS tests/hle/structure_faults_test.cpp VERBATIM)
+add_custom_target(axrb-structure-faults-test ALL DEPENDS "${_structure_faults_so}")
+add_dependencies(axrb-structure-faults-test axrb-direct)
+foreach(_structures 1 0)
+  set(_name structure-faults)
+  if(NOT _structures)
+    set(_name structure-faults-elements)
+  endif()
+  add_test(NAME ${_name} COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/${_name}-data"
+    --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+    --hle "${_structure_faults_so}" --hle-entry axrb_structure_faults_test)
+  set_tests_properties(${_name} PROPERTIES TIMEOUT 300
+    ENVIRONMENT "AXRB_DIRECT_TRANSLATOR=dynarmic;AXRB_DIRECT_STRUCTURES=${_structures}"
+    PASS_REGULAR_EXPRESSION "STRUCTURE_FAULTS_PASS")
+endforeach()
 
 # The rarely used functions of libc, libm, libz and libandroid, called from
 # guest code (tests/hle/extra_libc_test.cpp).

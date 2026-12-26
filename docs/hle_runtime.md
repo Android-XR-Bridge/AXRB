@@ -724,6 +724,17 @@ sections below.
   Test: `jit-forms` (`direct/tests/jit_forms.cpp`), against a model written from
   Arm's manual, with every mode of FPCR; `axrb-jit-forms-test.exe all` takes all
   2^32 inputs of the 32-bit forms, `time` measures.
+- `LD2`, `LD3`, `LD4`, `ST2` and `ST4` of multiple structures (interleaved
+  pixels, sound and vertices) access memory in whole vectors and shuffle,
+  instead of one access per element (`whole_structure_accesses`). If such an
+  access faults, the memory callbacks get its elements one by one, in order, as
+  they did before: the address and code a `SIGSEGV` handler sees, the registers
+  and what was stored are the same. `ST3` still stores element by element.
+  `AXRB_DIRECT_STRUCTURES=0` turns it off; the ART-based mode does not use it.
+  Tests: `jit-structures` (`direct/tests/jit_structures.cpp`: every form at
+  every offset around protected pages; `axrb-jit-structures-test.exe time`
+  measures), `structure-faults` (guest code with a `SIGSEGV` handler) and
+  jitfuzz's class `structures` with `--new-env FUZZ_STRUCTURES=1`.
 - Fused multiply-adds take the fast path with host NaNs too
   (`AXRB_DIRECT_FAST_FP`, above): the sign and payload of a NaN result can
   differ from ARM's, as for the other operations.
