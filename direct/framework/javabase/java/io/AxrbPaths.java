@@ -18,6 +18,12 @@ public final class AxrbPaths {
         return host != null ? host : path;
     }
 
+    /** The same for a stream, which can be one of a device as well. */
+    static String hostOrDevice(String path) {
+        String host = host(path);
+        return host == path && enabled && path != null ? AxrbHost.deviceFile(path) : host;
+    }
+
     /** The canonical guest path (symbolic links of the guest file system resolved). */
     static String canonical(String path) {
         if (!enabled || AxrbHost.isHost(path)) return path;

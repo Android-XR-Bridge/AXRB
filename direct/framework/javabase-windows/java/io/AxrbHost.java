@@ -62,4 +62,50 @@ final class AxrbHost {
         if (path.length() > 1 && path.endsWith("/")) return path.substring(0, path.length() - 1);
         return path;
     }
+
+    /** What streams of Android's devices open, as Windows does not have these: its null device. */
+    static String deviceFile(String path) {
+        return device(path, false) != null ? "NUL" : path;
+    }
+
+    /** What a FileInputStream of `path` reads if that is one of these devices, else null (all files). */
+    static InputStream device(String path, boolean closed) {
+        if (path == null || !path.startsWith("/dev/") || closed) return null;
+        return switch (path) {
+            case "/dev/urandom", "/dev/random" -> Device.RANDOM;
+            case "/dev/zero" -> Device.ZERO;
+            case "/dev/null" -> Device.NULL;
+            default -> null;
+        };
+    }
+
+    /** An endless device: random numbers, or zeros. */
+    private static final class Device extends InputStream {
+        static final InputStream RANDOM = new Device(new java.security.SecureRandom()), ZERO = new Device(null), NULL = nullInputStream();
+
+        private final java.security.SecureRandom random;
+
+        private Device(java.security.SecureRandom random) {
+            this.random = random;
+        }
+
+        @Override
+        public int read() {
+            return random == null ? 0 : random.nextInt(256);
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) {
+            java.util.Objects.checkFromIndexSize(off, len, b.length);
+            byte[] bytes = new byte[len];
+            if (random != null) random.nextBytes(bytes);
+            System.arraycopy(bytes, 0, b, off, len);
+            return len;
+        }
+
+        @Override
+        public long skip(long n) {
+            return Math.max(n, 0);
+        }
+    }
 }
