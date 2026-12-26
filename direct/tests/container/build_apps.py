@@ -3,6 +3,7 @@
   views    Java views, resources, a dialog, a SurfaceView drawn with lockCanvas,
            a second activity and a JNI library (bitmaps, sockets, files, threads)
   software NativeActivity (native_app_glue) drawing with ANativeWindow_lock
+  looper   Java only: descriptors that a MessageQueue watches
   gles     the same drawing with EGL and OpenGL ES 3
   vulkan   the same drawing with a Vulkan swapchain
   glview   Java only: GLSurfaceView with OpenGL ES 2 and 1, EGL14 offscreen
@@ -36,6 +37,7 @@ NDK_HOST = "windows-x86_64" if WINDOWS else "darwin-x86_64" if MACOS else "linux
 APPS = {
     "views": {"dir": "views", "native": {"arm64-v8a": ["views/native.cpp"]}, "lib": "viewstest", "flags": ["-ljnigraphics", "-landroid", "-llog"]},
     "software": {"dir": "native", "define": "SOFTWARE", "flags": []},
+    "looper": {"dir": "looper", "native": {}, "flags": []},
     "gles": {"dir": "native", "define": "GLES", "flags": ["-lEGL", "-lGLESv3"]},
     "vulkan": {"dir": "native", "define": "VULKAN", "flags": ["-lvulkan"]},
     "glview": {"dir": "glview", "native": {}, "flags": []},

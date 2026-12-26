@@ -129,7 +129,8 @@ Every producer of frames is held to the display's refresh rate with two frames
 ahead (`display_frame_turn`), as Android's queue of buffers does.
 
 Java's message loop also serves the descriptors native code gives its thread's
-`ALooper`, and `AChoreographer` (`looper_watch`).
+`ALooper`, those of `MessageQueue.addOnFileDescriptorEventListener`, and
+`AChoreographer` (`looper_watch`).
 
 Input goes from the display's thread through a queue to the app's main thread,
 then to the views (`ViewRootImpl`) or to native code (`AInputQueue`). Keys

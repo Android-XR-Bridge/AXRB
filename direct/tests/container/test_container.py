@@ -269,6 +269,13 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual(run.results["destroy"], ["1"])
 
     @needs_surfaces
+    def test_message_queue(self):
+        run = Run("looper", "wait 40000", limit=60)
+        self.finished(run)
+        areas = "input output error other_events added_again from_inside closed number_in_use_again many_threads arguments".split()
+        names = [f"{looper}_{area}" for looper in ("main", "thread") for area in areas] + ["thrown", "ended"]
+        self.assertEqual({name: run.results.get(name) for name in names}, {name: ["ok"] for name in names})
+
     def test_native_vulkan(self):
         run = self.drawing("vulkan")
         self.assertEqual(run.results["swapchain"][-1], "640x400")

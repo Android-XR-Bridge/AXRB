@@ -43,11 +43,13 @@ void native_window_resized(uint64_t handle, int32_t width, int32_t height);
 void* native_window_host(uint64_t address, int32_t width, int32_t height);
 
 // The calling thread's looper (made when `prepare`), and descriptors on one.
-// `host`, in place of a guest callback, returns whether to keep the descriptor.
+// `host`, in place of a guest callback, gets the ALOOPER_EVENT_* that happened
+// and returns whether to keep the descriptor.
 struct Looper;
 Looper* thread_looper(bool prepare);
+void drop_thread_looper();
 bool looper_add_fd(Looper* looper, int fd, int ident, int events, uint64_t callback, uint64_t data);
-bool looper_add_host_fd(Looper* looper, int fd, std::function<bool(GuestThread&)> host);
+bool looper_add_host_fd(Looper* looper, int fd, int events, std::function<bool(GuestThread&, int happened)> host);
 void looper_remove_fd(Looper* looper, int fd);
 
 // Java's message loop waits for its own events, not for descriptors. A watch
