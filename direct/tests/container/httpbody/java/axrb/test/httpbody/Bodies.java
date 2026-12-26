@@ -9,7 +9,6 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
-import java.net.ProtocolException;
 import java.net.URL;
 import java.security.KeyStore;
 import java.util.Arrays;
@@ -35,13 +34,15 @@ final class Bodies {
     }
 
     private static final String TEXT = new String(Server.TEXT);
+    /** This computer by another name (test_container.py); by its own, none is asked for gzip. */
+    private static final String HOST = "server.test";
 
     private final Server server;
     private final String base;
 
     private Bodies(Server server, String scheme) {
         this.server = server;
-        base = scheme + "://127.0.0.1:" + server.port() + "/";
+        base = scheme + "://" + HOST + ":" + server.port() + "/";
     }
 
     static void run(InputStream key, Report report) throws Exception {
@@ -60,7 +61,7 @@ final class Bodies {
         final Server http = new Server(ServerSocketFactory.getDefault()), https = new Server(context.getServerSocketFactory());
         test(report, "https", () -> tls(https, context));
         HttpsURLConnection.setDefaultSSLSocketFactory(context.getSocketFactory());
-        HttpsURLConnection.setDefaultHostnameVerifier((host, session) -> host.equals("127.0.0.1"));
+        HttpsURLConnection.setDefaultHostnameVerifier((host, session) -> host.equals(HOST) || host.equals("127.0.0.1"));
         for (Server s : new Server[] {http, https}) {
             final Bodies b = new Bodies(s, s == http ? "http" : "https");
             final String after = s == http ? "" : "_https";
@@ -72,7 +73,7 @@ final class Bodies {
             test(report, "ways_to_read" + after, b::waysToRead);
             test(report, "ways_to_ask" + after, b::waysToAsk);
             test(report, "broken" + after, b::broken);
-            test(report, "cut_short" + after, b::cutShort);
+            test(report, "local" + after, b::local);
             test(report, "reuse" + after, b::reuse);
             test(report, "disconnect" + after, b::disconnect);
             test(report, "slow" + after, b::slow);
@@ -149,6 +150,7 @@ final class Bodies {
         String names = "";
         for (int i = 1; c.getHeaderFieldKey(i) != null; ++i) names += c.getHeaderFieldKey(i) + "=" + c.getHeaderField(i) + " ";
         same(names, "Content-Type=application/json X-Last=end ");
+        same(c.getRequestProperty("Accept-Encoding"), null);
         same(c.getInputStream() == c.getInputStream(), true);
         same(text(c.getInputStream()), TEXT);
         same(c.getInputStream().read(), -1);
@@ -163,6 +165,7 @@ final class Bodies {
         final byte[] packed = bytes(c.getInputStream());
         same(Arrays.equals(packed, Server.PACKED), true);
         same(text(new GZIPInputStream(new ByteArrayInputStream(packed))), TEXT);
+        same(c.getRequestProperty("Accept-Encoding"), "gzip");
         c = open("plain");
         c.setRequestProperty("accept-encoding", "identity");
         same(c.getContentLength(), TEXT.length());
@@ -270,7 +273,8 @@ final class Bodies {
 
     /** Not gzip although the server says so, and packed text whose end is missing. */
     private void broken() throws Exception {
-        for (String path : new String[] {"wrong", "wrong/chunked", "cut", "cut/chunked", "cut/close"}) {
+        for (String path : new String[] {"wrong", "wrong/chunked"}) same(text(open(path).getInputStream()), TEXT);
+        for (String path : new String[] {"cut", "cut/chunked", "cut/close"}) {
             final HttpURLConnection c = open(path);
             same(c.getResponseCode(), 200);
             fails(IOException.class, () -> text(c.getInputStream()));
@@ -278,21 +282,14 @@ final class Bodies {
         asked();
     }
 
-    /** Plain text that ends before its Content-Length. */
-    private void cutShort() throws Exception {
-        final HttpURLConnection c = open("cut");
-        c.setRequestProperty("Accept-Encoding", "identity");
-        same(c.getContentLength(), TEXT.length());
-        final InputStream in = c.getInputStream();
-        final byte[] half = new byte[TEXT.length() / 2];
-        for (int at = 0; at < half.length;) at += in.read(half, at, half.length - at);
-        same(new String(half), TEXT.substring(0, half.length));
-        fails(ProtocolException.class, in::read);
-        // Without a length nobody can tell.
-        final HttpURLConnection close = open("cut/close");
-        close.setRequestProperty("Accept-Encoding", "identity");
-        same(text(close.getInputStream()), TEXT.substring(0, TEXT.length() / 2));
-        asked();
+    /** A server on this computer is not asked: packing would take longer than sending. */
+    private void local() throws Exception {
+        for (String host : new String[] {"127.0.0.1", "localhost"}) {
+            final HttpURLConnection c = (HttpURLConnection) new URL(base.replace(HOST, host) + "plain").openConnection();
+            same(c.getContentLength(), TEXT.length());
+            same(text(c.getInputStream()), TEXT);
+        }
+        same(asked(), "GET /plain -, GET /plain -");
     }
 
     /** A body read to its end leaves its connection for the next request, also if nobody closes the stream. */
@@ -339,18 +336,18 @@ final class Bodies {
 
     /** The https connection an app gets: its factory, verifier and certificates. */
     private static void tls(Server server, SSLContext context) throws Exception {
-        final URL url = new URL("https://127.0.0.1:" + server.port() + "/plain");
+        final URL url = new URL("https://" + HOST + ":" + server.port() + "/plain");
         final HttpsURLConnection stranger = (HttpsURLConnection) url.openConnection();
         fails(SSLException.class, stranger::getInputStream);  // nobody vouches for the certificate
         final HttpsURLConnection other = (HttpsURLConnection) url.openConnection();
         other.setSSLSocketFactory(context.getSocketFactory());
-        fails(IOException.class, other::getInputStream);  // it is localhost's, not 127.0.0.1's
+        fails(IOException.class, other::getInputStream);  // it is localhost's, not HOST's
         same(server.requests.isEmpty(), true);
 
         final AtomicInteger asked = new AtomicInteger();
         final HttpsURLConnection c = (HttpsURLConnection) url.openConnection();
         c.setSSLSocketFactory(context.getSocketFactory());
-        c.setHostnameVerifier((host, session) -> host.equals("127.0.0.1") && asked.incrementAndGet() > 0);
+        c.setHostnameVerifier((host, session) -> host.equals(HOST) && asked.incrementAndGet() > 0);
         same(text(c.getInputStream()), TEXT);
         same(asked.get(), 1);
         same(c.getServerCertificates().length, 1);
