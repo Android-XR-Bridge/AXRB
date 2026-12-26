@@ -145,7 +145,8 @@ final class AxrbFileSystem extends FileSystem {
 
     @Override
     public boolean rename(File f1, File f2) {
-        return host.rename(hostFile(f1), hostFile(f2));
+        File from = hostFile(f1), to = hostFile(f2);
+        return host.rename(from, to) || AxrbHost.replace(from, to);
     }
 
     @Override
