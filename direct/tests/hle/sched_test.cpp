@@ -100,6 +100,8 @@ void log_flush() {}
 void GuestCpuDeleter::operator()(GuestCpu*) const {}
 void attach_cpu(GuestThread&) {}
 void detach_cpu(GuestThread&) {}
+bool reserve_cpu(GuestThread&, bool) { return true; }
+void unreserve_cpu(GuestThread&) {}
 void load_context(GuestThread&, const CpuContext& context) { t_context = context; }
 void save_context(GuestThread&, CpuContext& context) { context = t_context; }
 void dump_thread_state(GuestThread&, const char*) {}

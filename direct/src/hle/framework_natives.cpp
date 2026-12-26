@@ -430,8 +430,8 @@ jlongArray package_file_fd(JNIEnv* env, const std::string& path) {
     if (!e || e->is_directory) return nullptr;
     jlong values[3] = {-1, 0, 0};
     if (e->method == arun::pkg::CompressionMethod::kStore) {
-        GuestThread* t = current_thread();
-        if (!t) t = libc::adopt_current_thread();
+        GuestThread* t = jni::java_guest_thread(env);
+        if (!t) return nullptr;
         const int64_t fd = do_syscall(*t, 56, static_cast<uint64_t>(static_cast<int64_t>(AT_FDCWD_)),
                                       reinterpret_cast<uint64_t>(g_app.guest_apk.c_str()), O_RDONLY_ | O_CLOEXEC_, 0, 0, 0);
         if (fd >= 0) {
@@ -562,21 +562,21 @@ jint JNICALL pfd_open(JNIEnv* env, jclass, jstring path_text, jint mode) {
     if (mode & 0x08000000) flags |= O_CREAT_;
     if (mode & 0x04000000) flags |= O_TRUNC_;
     if (mode & 0x02000000) flags |= O_APPEND_;
-    GuestThread* t = current_thread();
-    if (!t) t = libc::adopt_current_thread();
+    GuestThread* t = jni::java_guest_thread(env);
+    if (!t) return -1;
     return static_cast<jint>(do_syscall(*t, 56, static_cast<uint64_t>(static_cast<int64_t>(AT_FDCWD_)), reinterpret_cast<uint64_t>(path.c_str()),
                                         flags, 0660, 0, 0));
 }
-jlong JNICALL pfd_stat_size(JNIEnv*, jclass, jint fd) {
-    GuestThread* t = current_thread();
-    if (!t) t = libc::adopt_current_thread();
+jlong JNICALL pfd_stat_size(JNIEnv* env, jclass, jint fd) {
+    GuestThread* t = jni::java_guest_thread(env);
+    if (!t) return -1;
     kstat st{};
     if (do_syscall(*t, 80, static_cast<uint64_t>(fd), reinterpret_cast<uint64_t>(&st), 0, 0, 0, 0) < 0) return -1;
     return st.st_size;
 }
-void JNICALL pfd_close(JNIEnv*, jclass, jint fd) {
-    GuestThread* t = current_thread();
-    if (!t) t = libc::adopt_current_thread();
+void JNICALL pfd_close(JNIEnv* env, jclass, jint fd) {
+    GuestThread* t = jni::java_guest_thread(env);
+    if (!t) return;
     do_syscall(*t, 57, static_cast<uint64_t>(fd), 0, 0, 0, 0, 0);
 }
 jlongArray JNICALL stat_fs(JNIEnv* env, jclass, jstring) {

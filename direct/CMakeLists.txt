@@ -322,7 +322,8 @@ add_dependencies(axrb-extra-libc-test axrb-direct)
 add_test(NAME extra-libc COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/extra-libc-data"
   --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
   --hle "${_extra_libc_so}" --hle-entry axrb_extra_libc_test)
-set_tests_properties(extra-libc PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "extra libc test: 0 failure")
+set_tests_properties(extra-libc PROPERTIES TIMEOUT 120 ENVIRONMENT "AXRB_DIRECT_THREAD_LIMIT=40"
+  PASS_REGULAR_EXPRESSION "extra libc test: 0 failure")
 
 # AXRB's OpenXR runtime (arm64, built with the NDK) and the host GPU-share layer,
 # installed beside the runner when they have been built.

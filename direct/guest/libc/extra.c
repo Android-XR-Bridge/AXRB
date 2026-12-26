@@ -559,12 +559,17 @@ int epoll_pwait64(int fd, struct epoll_event* e, int n, int t, const sigset64_t*
 
 time_t timelocal(struct tm* t) { return mktime(t); }
 
-// POSIX timers: a thread per timer that calls the function (SIGEV_THREAD) or
-// sends the signal to the process.
-struct axrb_timer {
-    pthread_t thread;
+// POSIX timers. As in bionic (posix_timers.cpp) a SIGEV_THREAD timer has a
+// thread of its own that calls the function, and the others need none: one
+// thread stands in for the kernel and sends the signals of all of them.
+struct timer_wait {
     pthread_mutex_t lock;
     pthread_cond_t changed;
+};
+struct axrb_timer {
+    struct timer_wait* wait;  // `own`, or that of all timers without a thread
+    struct timer_wait own;
+    struct axrb_timer* next;  // in signal_timers
     struct sigevent event;
     clockid_t clock;
     struct timespec due;  // CLOCK_MONOTONIC; tv_sec < 0: not armed
@@ -582,65 +587,128 @@ static struct timespec subtract(struct timespec a, struct timespec b) {
     return r;
 }
 static int before(struct timespec a, struct timespec b) { return a.tv_sec != b.tv_sec ? a.tv_sec < b.tv_sec : a.tv_nsec < b.tv_nsec; }
+static void start_waiting(struct timer_wait* w) {
+    pthread_condattr_t monotonic;
+    pthread_condattr_init(&monotonic);
+    pthread_condattr_setclock(&monotonic, CLOCK_MONOTONIC);
+    pthread_cond_init(&w->changed, &monotonic);
+    pthread_mutex_init(&w->lock, 0);
+}
+// True if the timer has expired; it is then set to its next time.
+static int expired(struct axrb_timer* t) {
+    struct timespec now;
+    if (t->due.tv_sec < 0) return 0;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (before(now, t->due)) return 0;
+    t->overrun = 0;
+    if (t->interval.tv_sec || t->interval.tv_nsec) {
+        t->due = add(t->due, t->interval);
+        while (before(t->due, now) && t->overrun < INT_MAX) {
+            t->due = add(t->due, t->interval);
+            ++t->overrun;
+        }
+    } else {
+        t->due.tv_sec = -1;
+    }
+    return 1;
+}
+static void wait_until(struct timer_wait* w, const struct timespec* due) {
+    if (due->tv_sec < 0) pthread_cond_wait(&w->changed, &w->lock);
+    else pthread_cond_timedwait(&w->changed, &w->lock, due);
+}
 static void* run_timer(void* p) {
     struct axrb_timer* t = p;
-    pthread_mutex_lock(&t->lock);
+    pthread_mutex_lock(&t->own.lock);
     while (!t->stop) {
-        struct timespec now;
-        if (t->due.tv_sec < 0) {
-            pthread_cond_wait(&t->changed, &t->lock);
+        if (!expired(t)) {
+            wait_until(&t->own, &t->due);
             continue;
         }
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        if (before(now, t->due)) {
-            pthread_cond_timedwait(&t->changed, &t->lock, &t->due);
-            continue;
-        }
-        t->overrun = 0;
-        if (t->interval.tv_sec || t->interval.tv_nsec) {
-            t->due = add(t->due, t->interval);
-            while (before(t->due, now) && t->overrun < INT_MAX) {
-                t->due = add(t->due, t->interval);
-                ++t->overrun;
-            }
-        } else {
-            t->due.tv_sec = -1;
-        }
-        pthread_mutex_unlock(&t->lock);
-        if (t->event.sigev_notify == SIGEV_THREAD) t->event.sigev_notify_function(t->event.sigev_value);
-        else if (t->event.sigev_notify == SIGEV_SIGNAL) kill(getpid(), t->event.sigev_signo);
-        pthread_mutex_lock(&t->lock);
+        pthread_mutex_unlock(&t->own.lock);
+        t->event.sigev_notify_function(t->event.sigev_value);
+        pthread_mutex_lock(&t->own.lock);
     }
-    pthread_mutex_unlock(&t->lock);
-    pthread_mutex_destroy(&t->lock);
-    pthread_cond_destroy(&t->changed);
+    pthread_mutex_unlock(&t->own.lock);
+    pthread_mutex_destroy(&t->own.lock);
+    pthread_cond_destroy(&t->own.changed);
     free(t);
     return 0;
 }
+static struct timer_wait shared_wait;
+static struct axrb_timer* signal_timers;
+static int signal_thread;  // what pthread_create returned for it, -1: not started
+// The runtime's own (libc_misc.cpp); tid 0: to the process.
+__attribute__((weak)) void __axrb_timer_signal(int tid, int signal, void* value, int overrun);
+static void* run_signal_timers(void* p) {
+    (void)p;
+    pthread_mutex_lock(&shared_wait.lock);
+    for (;;) {
+        struct timespec due = {-1, 0};
+        for (struct axrb_timer* t = signal_timers; t; t = t->next) {
+            if (expired(t))
+                __axrb_timer_signal(t->event.sigev_notify == SIGEV_THREAD_ID ? t->event.sigev_notify_thread_id : 0,
+                                    t->event.sigev_signo, t->event.sigev_value.sival_ptr, t->overrun);
+            if (t->due.tv_sec >= 0 && (due.tv_sec < 0 || before(t->due, due))) due = t->due;
+        }
+        wait_until(&shared_wait, &due);
+    }
+    return 0;
+}
+static void start_shared_wait(void) {
+    start_waiting(&shared_wait);
+    signal_thread = -1;
+}
+// Signals stay out while the lock is held: a handler may set timers too.
+static void lock_timer(struct timer_wait* w, sigset_t* old) {
+    sigset_t all;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, old);
+    pthread_mutex_lock(&w->lock);
+}
+static void unlock_timer(struct timer_wait* w, const sigset_t* old) {
+    pthread_mutex_unlock(&w->lock);
+    pthread_sigmask(SIG_SETMASK, old, 0);
+}
 int timer_create(clockid_t clock, struct sigevent* event, timer_t* out) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    if (event && event->sigev_notify == SIGEV_THREAD && !event->sigev_notify_function) return errno = EINVAL, -1;
     struct axrb_timer* t = calloc(1, sizeof *t);
     if (!t) return -1;
     if (event) t->event = *event;
     else t->event.sigev_notify = SIGEV_SIGNAL, t->event.sigev_signo = SIGALRM, t->event.sigev_value.sival_ptr = t;
     t->clock = clock;
     t->due.tv_sec = -1;
-    pthread_condattr_t monotonic;
-    pthread_condattr_init(&monotonic);
-    pthread_condattr_setclock(&monotonic, CLOCK_MONOTONIC);
-    pthread_cond_init(&t->changed, &monotonic);
-    pthread_mutex_init(&t->lock, 0);
-    const int r = pthread_create(&t->thread, event && event->sigev_notify == SIGEV_THREAD ? event->sigev_notify_attributes : 0, run_timer, t);
+    int r = 0;
+    if (t->event.sigev_notify == SIGEV_THREAD) {
+        pthread_t thread;
+        start_waiting(t->wait = &t->own);
+        r = pthread_create(&thread, event->sigev_notify_attributes, run_timer, t);
+        if (!r) pthread_detach(thread);
+    } else {
+        pthread_once(&once, start_shared_wait);
+        t->wait = &shared_wait;
+        if (t->event.sigev_notify != SIGEV_NONE) {
+            pthread_t thread;
+            sigset_t old;
+            lock_timer(&shared_wait, &old);
+            // It inherits the mask: signals are for the app's own threads.
+            if (signal_thread && !(signal_thread = pthread_create(&thread, 0, run_signal_timers, 0))) pthread_detach(thread);
+            r = signal_thread;
+            if (!r) t->next = signal_timers, signal_timers = t;
+            unlock_timer(&shared_wait, &old);
+        }
+    }
     if (r) {
         free(t);
         errno = r;
         return -1;
     }
-    pthread_detach(t->thread);
     *out = t;
     return 0;
 }
 static void left_of(struct axrb_timer* t, struct itimerspec* out) {
     struct timespec now;
+    if (t->event.sigev_notify == SIGEV_NONE) expired(t);  // no thread looks after it
     clock_gettime(CLOCK_MONOTONIC, &now);
     out->it_interval = t->interval;
     out->it_value.tv_sec = out->it_value.tv_nsec = 0;
@@ -649,7 +717,8 @@ static void left_of(struct axrb_timer* t, struct itimerspec* out) {
 int timer_settime(timer_t id, int flags, const struct itimerspec* to, struct itimerspec* old) {
     struct axrb_timer* t = id;
     struct timespec now;
-    pthread_mutex_lock(&t->lock);
+    sigset_t mask;
+    lock_timer(t->wait, &mask);
     if (old) left_of(t, old);
     t->interval = to->it_interval;
     clock_gettime(CLOCK_MONOTONIC, &now);
@@ -662,28 +731,51 @@ int timer_settime(timer_t id, int flags, const struct itimerspec* to, struct iti
     } else {
         t->due = add(now, to->it_value);
     }
-    pthread_cond_signal(&t->changed);
-    pthread_mutex_unlock(&t->lock);
+    pthread_cond_signal(&t->wait->changed);
+    unlock_timer(t->wait, &mask);
     return 0;
 }
 int timer_gettime(timer_t id, struct itimerspec* out) {
     struct axrb_timer* t = id;
-    pthread_mutex_lock(&t->lock);
+    sigset_t mask;
+    lock_timer(t->wait, &mask);
     left_of(t, out);
-    pthread_mutex_unlock(&t->lock);
+    unlock_timer(t->wait, &mask);
     return 0;
 }
 int timer_getoverrun(timer_t id) { return ((struct axrb_timer*)id)->overrun; }
 int timer_delete(timer_t id) {
     struct axrb_timer* t = id;
-    pthread_mutex_lock(&t->lock);
-    t->stop = 1;
-    pthread_cond_signal(&t->changed);
-    pthread_mutex_unlock(&t->lock);
+    struct timer_wait* w = t->wait;
+    sigset_t mask;
+    lock_timer(w, &mask);
+    if (w == &t->own) {
+        t->stop = 1;  // its thread frees it
+        pthread_cond_signal(&w->changed);
+    } else {
+        for (struct axrb_timer** at = &signal_timers; *at; at = &(*at)->next)
+            if (*at == t) {
+                *at = t->next;
+                break;
+            }
+        free(t);
+    }
+    unlock_timer(w, &mask);
     return 0;
 }
 
-int pthread_sigqueue(pthread_t thread, int signal, const union sigval value) { (void)value; return pthread_kill(thread, signal); }
+int pthread_sigqueue(pthread_t thread, int signal, const union sigval value) {
+    if (!signal) return pthread_kill(thread, 0);
+    const int old = errno;
+    siginfo_t info = {.si_signo = signal, .si_code = SI_QUEUE};
+    info.si_pid = getpid();
+    info.si_uid = getuid();
+    info.si_value = value;
+    const pid_t tid = pthread_gettid_np(thread);
+    const int result = tid < 0 ? ESRCH : syscall(SYS_rt_tgsigqueueinfo, getpid(), tid, signal, &info) ? errno : 0;
+    errno = old;
+    return result;
+}
 char* ctermid(char* out) {
     static char name[L_ctermid];
     return strcpy(out ? out : name, "/dev/tty");

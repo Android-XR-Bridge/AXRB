@@ -254,11 +254,18 @@ int sigismember_(const uint64_t* set, int sig) {
 }
 int sigpending_(u64 set) { return static_cast<int>(sys(136, set, 8)); }
 int sigsuspend_(u64 set) { return static_cast<int>(sys(133, set, 8)); }
+// Not interrupted by the handlers of other signals: they run and the wait goes
+// on, as in bionic (signal.cpp, sigwait64).
 int sigwait_(const uint64_t* set, int* sig) {
-    const i64 r = sys_raw(137, reinterpret_cast<u64>(set), 0, 0, 8);
-    if (r < 0) return static_cast<int>(-r);
-    *sig = static_cast<int>(r);
-    return 0;
+    for (;;) {
+        const i64 r = sys_raw(137, reinterpret_cast<u64>(set), 0, 0, 8);
+        if (r >= 0) {
+            *sig = static_cast<int>(r);
+            return 0;
+        }
+        if (r != -EINTR_) return static_cast<int>(-r);
+        deliver_signals_now(self());
+    }
 }
 int sigwaitinfo_(u64 set, u64 info) { return static_cast<int>(sys(137, set, info, 0, 8)); }
 int sigtimedwait_(u64 set, u64 info, u64 timeout) { return static_cast<int>(sys(137, set, info, timeout, 8)); }
@@ -271,8 +278,24 @@ int sigqueue_(int pid, int sig, u64 value) {
     ksiginfo info{};
     info.si_signo = sig;
     info.si_code = SI_QUEUE_;
-    (void)value;
+    info.fields.rt.pid = process().pid;
+    info.fields.rt.uid = process().uid;
+    info.fields.rt.value = value;
     return static_cast<int>(sys(138, static_cast<u64>(pid), static_cast<u64>(sig), reinterpret_cast<u64>(&info)));
+}
+// What the kernel sends when a timer expires (guest/libc/extra.c): to a thread,
+// or (tid 0) to the process.
+void timer_signal_(int tid, int sig, u64 value, int overrun) {
+    if (sig < 1 || sig > NSIG_) return;
+    ksiginfo info{};
+    info.si_signo = sig;
+    info.si_code = SI_TIMER_;
+    info.fields.timer.overrun = overrun;
+    info.fields.timer.value = value;
+    if (!tid) return void(signal_process(info));
+    std::lock_guard<std::mutex> held(process().threads_lock);
+    const auto it = process().threads.find(tid);
+    if (it != process().threads.end()) send_signal(*it->second, sig, info);
 }
 int sigrtmin_() { return 35; }  // bionic reserves the first three real-time signals
 int sigrtmax_() { return 64; }
@@ -575,7 +598,7 @@ void register_libc_misc(HostLibrary& lib) {
     lib.fn<&sigismember_>("sigismember64");
     lib.fn<&sigpending_>("sigpending");
     lib.fn<&sigsuspend_>("sigsuspend");
-    lib.fn<&sigwait_>("sigwait");
+    lib.fn<&sigwait_>("sigwait", R);
     lib.fn<&sigwaitinfo_>("sigwaitinfo");
     lib.fn<&sigtimedwait_>("sigtimedwait");
     lib.fn<&raise_>("raise");
@@ -584,6 +607,8 @@ void register_libc_misc(HostLibrary& lib) {
     lib.fn<&tgkill_>("tgkill");
     lib.fn<&sigaltstack_>("sigaltstack");
     lib.fn<&sigqueue_>("sigqueue");
+    lib.fn<&timer_signal_>("__axrb_timer_signal");
+    use_process_signals();
     lib.fn<&sigrtmin_>("__libc_current_sigrtmin");
     lib.fn<&sigrtmax_>("__libc_current_sigrtmax");
     lib.fn<&siginterrupt_>("siginterrupt");
