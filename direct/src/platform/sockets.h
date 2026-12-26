@@ -55,6 +55,10 @@ struct SocketState {
 };
 SocketState socket_state(Socket socket);
 int64_t socket_shutdown(Socket socket, bool receiving, bool sending);
+// For a connected stream socket that is not writable: whether it has become so.
+// If not, its SocketWatch tells when it does (Windows does that only after a
+// send() that failed).
+bool socket_await_room(Socket socket);
 // Sets the family of a zeroed address (and its length byte, on macOS).
 void set_address_family(sockaddr_storage& address, int host_family);
 // The first IPv4 address of a network interface that is up, not the loopback's. Network byte order.

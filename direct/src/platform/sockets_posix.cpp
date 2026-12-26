@@ -183,6 +183,8 @@ int64_t socket_shutdown(Socket socket, bool receiving, bool sending) {
     return ::shutdown(socket, receiving && sending ? SHUT_RDWR : receiving ? SHUT_RD : SHUT_WR) != 0 ? socket_errno() : 0;
 }
 
+bool socket_await_room(Socket) { return false; }  // the watch tells anyway
+
 void set_address_family(sockaddr_storage& address, int family) {
     address.ss_family = static_cast<sa_family_t>(family);
 #ifdef __APPLE__

@@ -139,6 +139,13 @@ int64_t socket_shutdown(Socket socket, bool receiving, bool sending) {
     return ::shutdown(socket, receiving && sending ? SD_BOTH : receiving ? SD_RECEIVE : SD_SEND) != 0 ? socket_errno() : 0;
 }
 
+bool socket_await_room(Socket socket) {
+    // Nothing is sent, but it fails like a send() when there is no room.
+    WSABUF nothing{0, nullptr};
+    DWORD sent = 0;
+    return WSASend(socket, &nothing, 1, &sent, 0, nullptr, nullptr) == 0;
+}
+
 void set_address_family(sockaddr_storage& address, int family) { address.ss_family = static_cast<ADDRESS_FAMILY>(family); }
 
 bool primary_interface(uint32_t& address, uint32_t& mask) {

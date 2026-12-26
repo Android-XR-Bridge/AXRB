@@ -344,6 +344,19 @@ if(EXISTS "${AXRB_GPU_LAYER_DLL}")
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_BINARY_DIR}/axrb_gpu_layer.json" "$<TARGET_FILE_DIR:axrb-direct>/gpu/axrb_gpu_layer.json")
 endif()
 
+# poll() and select() for writing (tests/hle/poll_writable_test.cpp).
+set(_poll_writable_so "${CMAKE_BINARY_DIR}/tests/libaxrb_poll_writable_test.so")
+add_custom_command(OUTPUT "${_poll_writable_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -std=c++20 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_poll_writable_test.so "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/poll_writable_test.cpp" -o "${_poll_writable_so}"
+  DEPENDS tests/hle/poll_writable_test.cpp VERBATIM)
+add_custom_target(axrb-poll-writable-test ALL DEPENDS "${_poll_writable_so}")
+add_dependencies(axrb-poll-writable-test axrb-direct)
+add_test(NAME poll-writable COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/poll-writable-data"
+  --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --hle "${_poll_writable_so}" --hle-entry axrb_poll_writable_test)
+set_tests_properties(poll-writable PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "poll writable test: 0 failure")
+
 # Developer-only embedding of the proven ARM userspace for native x86 ART.
 # Kept out of normal launcher/runtime builds until mixed-ISA game tests pass.
 option(AXRB_BUILD_ARM_SERVICE "Build experimental embedded ARM service" OFF)
