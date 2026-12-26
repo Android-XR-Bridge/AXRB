@@ -90,6 +90,10 @@ GuestThread* adopt_current_thread();
 // on other threads, those pthread_create made among them, nor while guest code
 // is still running on this one.
 void release_adopted_thread();
+// The signals that are blocked in the main thread and in Java's, and so in every
+// thread they start: SIGPIPE, as ART does it. Without that, writing to a socket
+// or pipe that the other side has closed ends the app instead of giving EPIPE.
+u64 first_sigmask();
 // The main thread's guest pthread_t etc.
 void init_main_thread(GuestThread& t, u64 stack_base, u64 stack_size);
 

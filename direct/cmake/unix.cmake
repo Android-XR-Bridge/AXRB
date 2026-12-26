@@ -331,3 +331,4 @@ if(TEST epoll-random)  # and with every signal of the host's sockets lost
 endif()
 axrb_guest_test(dual-stack dual_stack 29 -std=c++20)
 axrb_guest_test(socket-close socket_close 29 -std=c++20)
+axrb_guest_test(closed-peer closed_peer 29 -std=c++20)
