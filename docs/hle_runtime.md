@@ -718,6 +718,13 @@ Without a watch none of this runs, and no thread exists for it.
 `AXRB_DIRECT_FILE_WATCHES=0` turns it off: the calls succeed and never report
 anything, as they do on macOS and Linux hosts and in the other runtimes.
 
+An `AudioTrack` opens, starts and closes its sound stream on its own thread
+(`src/hle/media/pcm_track.cpp`), because that takes 40 ms or more in all. Only
+the first track of each rate and channel count opens before the constructor
+returns, so that the app is told what the device refuses. If a later one cannot
+open, it plays silently, the log says so, and the next one is told again.
+`AXRB_DIRECT_TRACK_THREAD=0` makes the app's thread wait for all of it.
+
 ### What is missing
 
 - What only Meta's servers or a real headset can answer: attestation,

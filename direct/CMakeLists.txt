@@ -156,6 +156,12 @@ target_include_directories(axrb-printf-test PRIVATE src)
 target_compile_definitions(axrb-printf-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
 target_compile_options(axrb-printf-test PRIVATE /W3 /utf-8 /EHa)
 add_test(NAME printf COMMAND axrb-printf-test)
+# AudioTrack's player on a made-up sound device (src/hle/media/pcm_track.h).
+add_executable(axrb-pcm-track-test tests/hle/pcm_track_test.cpp src/hle/media/pcm_track.cpp)
+target_include_directories(axrb-pcm-track-test PRIVATE src)
+target_compile_definitions(axrb-pcm-track-test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+target_compile_options(axrb-pcm-track-test PRIVATE /W3 /utf-8 /EHsc)
+add_test(NAME pcm-track COMMAND axrb-pcm-track-test)
 # The HLE call ABI, libm and the guest heap against a fake HostCall: the real
 # sources, with no translator and no guest.
 add_executable(axrb-host-abi-test tests/hle/host_abi_test.cpp src/hle/libm.cpp src/hle/libc_memory.cpp)

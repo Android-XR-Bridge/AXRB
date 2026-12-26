@@ -167,6 +167,10 @@ int64_t audio_open(int32_t rate, int32_t channels, int32_t format, int32_t* out_
     return open_stream(rate, channels, format, out_rate, out_burst, out_capacity, input);
 }
 
+int64_t audio_open_silent(int32_t rate, int32_t channels, int32_t format, int32_t* out_rate, int32_t* out_burst, int32_t* out_capacity) {
+    return open_silent_stream(rate, channels, format, out_rate, out_burst, out_capacity, false);
+}
+
 int32_t audio_start(int64_t handle) {
     const auto s = stream_of(handle);
     if (!s) return kAudioInvalidHandle;
