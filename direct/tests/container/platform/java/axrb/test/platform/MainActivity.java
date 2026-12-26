@@ -180,6 +180,7 @@ public class MainActivity extends Activity {
             test("util_values", Values::run);
             test("distances", Places::distances);
             test("text_direction", Directions::run);
+            test("interface_methods", () -> Answers.run(this));
             test("services", this::services);
             test("messengers", () -> Speaking.run(this));
             test("broadcasts", this::broadcasts);
