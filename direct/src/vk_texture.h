@@ -20,6 +20,9 @@ using Lookup = PFN_vkVoidFunction (*)(VkInstance instance, const char* name);
 // lookup resolves host commands (instance-level, through the system loader).
 void init(Lookup lookup);
 bool enabled();
+// Has the GPU's ASTC shader compiled on a thread, not in vkCreateDevice. Before
+// the first device.
+void compile_astc_shader_on_a_thread();
 
 // Overrides for the commands the substitution needs to see.
 std::vector<std::pair<const char*, Override>> overrides();
