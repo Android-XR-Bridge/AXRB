@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <map>
 
 namespace axrb::hle {
@@ -389,11 +390,13 @@ jlong JNICALL record_position(JNIEnv* env, jclass, jlong id, jlongArray time) {
     return frames;
 }
 jlong JNICALL track_create(JNIEnv*, jclass, jint rate, jint channels, jint encoding, jint bytes, jboolean fixed) {
-    auto track = std::make_shared<PcmTrack>(rate, channels, encoding, static_cast<size_t>(std::max<jint>(bytes, 0)), fixed != 0);
-    return track->valid() ? handles<PcmTrack>().add(std::move(track)) : 0;
+    // AXRB_DIRECT_TRACK_THREAD=0: the app's thread opens, starts and closes the stream, as before.
+    static const char* const setting = std::getenv("AXRB_DIRECT_TRACK_THREAD");
+    auto track = PcmTrack::make(rate, channels, encoding, static_cast<size_t>(std::max<jint>(bytes, 0)), fixed != 0, !setting || setting[0] != '0');
+    return track ? handles<PcmTrack>().add(std::move(track)) : 0;
 }
 void JNICALL track_release(JNIEnv*, jclass, jlong id) {
-    if (const auto track = handles<PcmTrack>().take(id)) track->pause();  // ends a blocked write
+    if (const auto track = handles<PcmTrack>().take(id)) track->release();
 }
 jint JNICALL track_write(JNIEnv* env, jclass, jlong id, jobject buffer, jobject array, jint offset, jint size, jboolean blocking) {
     const auto track = handles<PcmTrack>().get(id);

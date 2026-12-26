@@ -18,6 +18,8 @@ bool audio_active();
 // 2 float, 3 packed 24-bit, 4 32-bit. Results below 0 are AAudio's errors.
 int64_t audio_open(int32_t rate, int32_t channels, int32_t format, int32_t* out_rate, int32_t* out_burst, int32_t* out_capacity,
                    bool input = false);
+// One that plays to nowhere whatever the device is.
+int64_t audio_open_silent(int32_t rate, int32_t channels, int32_t format, int32_t* out_rate, int32_t* out_burst, int32_t* out_capacity);
 int32_t audio_start(int64_t stream);
 int32_t audio_stop(int64_t stream);   // keeps what waits, for the next start
 int32_t audio_flush(int64_t stream);  // of a stopped stream: drops it, position 0

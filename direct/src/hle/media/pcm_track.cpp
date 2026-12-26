@@ -2,10 +2,14 @@
 
 #include "../../audio.h"
 #include "../../kernel.h"
+#include "../../log.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <set>
+#include <system_error>
+#include <utility>
 
 namespace axrb::hle {
 
@@ -20,26 +24,123 @@ int PcmTrack::sample_bytes(int encoding) {
     }
 }
 
-PcmTrack::PcmTrack(int rate, int channels, int encoding, size_t buffer_bytes, bool fixed)
-    : rate_(rate), channels_(channels), encoding_(encoding), frame_bytes_(static_cast<size_t>(sample_bytes(encoding)) * channels),
-      capacity_(std::max<size_t>(buffer_bytes / frame_bytes_, 1) * frame_bytes_), fixed_(fixed), ring_(capacity_), last_(channels) {
+namespace {
+
+int64_t open_stream(int rate, int channels, bool silent = false) {
     int32_t real_rate = 0, burst = 0, room = 0;
-    stream_ = audio_open(rate, channels, 2, &real_rate, &burst, &room);
-    if (stream_ > 0) thread_ = std::thread([this] { pump(); });
+    return silent ? audio_open_silent(rate, channels, 2, &real_rate, &burst, &room) : audio_open(rate, channels, 2, &real_rate, &burst, &room);
 }
 
-PcmTrack::~PcmTrack() {
+// The rates and channels whose last stream opened.
+class Kinds {
+public:
+    bool opened(int rate, int channels) {
+        std::lock_guard<std::mutex> held(lock_);
+        return kinds_.count({rate, channels}) != 0;
+    }
+    void set(int rate, int channels, bool opened) {
+        std::lock_guard<std::mutex> held(lock_);
+        if (opened) kinds_.insert({rate, channels});
+        else kinds_.erase({rate, channels});
+    }
+
+private:
+    std::mutex lock_;
+    std::set<std::pair<int, int>> kinds_;
+};
+Kinds& kinds() {
+    static auto& all = *new Kinds();  // outlives threads that still run at exit
+    return all;
+}
+
+// The last stream this thread asked for: ready once it is open. What a thread
+// asks for happens in its order, as if it had waited for each: opening all at
+// once would be over sooner, but the first sound would come later, and so it
+// would if the track of the last click were closed at the same time.
+thread_local std::shared_future<void> t_last_opening;
+
+}  // namespace
+
+PcmTrack::PcmTrack(int rate, int channels, int encoding, size_t buffer_bytes, bool fixed, bool in_background)
+    : rate_(rate), channels_(channels), encoding_(encoding), frame_bytes_(static_cast<size_t>(sample_bytes(encoding)) * channels),
+      capacity_(std::max<size_t>(buffer_bytes / frame_bytes_, 1) * frame_bytes_), fixed_(fixed), in_background_(in_background), ring_(capacity_),
+      last_(channels) {}
+
+std::shared_ptr<PcmTrack> PcmTrack::make(int rate, int channels, int encoding, size_t buffer_bytes, bool fixed, bool in_background) {
+    const std::shared_ptr<PcmTrack> track(new PcmTrack(rate, channels, encoding, buffer_bytes, fixed, in_background));
+    const bool later = in_background && kinds().opened(rate, channels);
+    if (!later) {
+        track->stream_ = open_stream(rate, channels);
+        kinds().set(rate, channels, track->stream_ > 0);
+        if (track->stream_ <= 0) return nullptr;
+    }
+    std::promise<void> opened;
+    std::shared_future<void> before = later ? std::exchange(t_last_opening, opened.get_future().share()) : std::shared_future<void>();
+    try {
+        track->thread_ = std::thread([track, later, before = std::move(before), opened = std::move(opened)]() mutable {
+            if (later) {
+                if (before.valid()) before.wait();
+                track->open_later();
+                opened.set_value();
+            }
+            track->pump();
+            if (track->in_background_) track->close();
+        });
+    } catch (const std::system_error&) {
+        LOGW("audio", "no thread for a track");
+        audio_close(track->stream_);
+        return nullptr;
+    }
+    return track;
+}
+
+void PcmTrack::open_later() {
+    {
+        std::lock_guard<std::mutex> held(lock_);
+        if (quit_) return;
+    }
+    int64_t stream = open_stream(rate_, channels_);
+    if (stream <= 0) {
+        // The device went away since the last one. The app has its track, so it
+        // plays to nowhere, as without a device; the next one is told.
+        LOGW("audio", "a track of %d Hz and %d channels found no device (%lld) and stays silent", rate_, channels_, static_cast<long long>(stream));
+        kinds().set(rate_, channels_, false);
+        stream = open_stream(rate_, channels_, true);
+    }
+    std::lock_guard<std::mutex> held(lock_);
+    stream_ = stream;
+}
+
+void PcmTrack::release() {
+    const bool wait = in_background_ && t_last_opening.valid() && t_last_opening.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
     {
         std::lock_guard<std::mutex> held(lock_);
         quit_ = true;
         ++interruptions_;
+        if (wait) close_after_ = t_last_opening;
+        else audio_stop(stream_);
         changed_.notify_all();
     }
-    if (thread_.joinable()) thread_.join();
-    if (stream_ > 0) {
-        audio_stop(stream_);
-        audio_close(stream_);
+    if (in_background_) {
+        thread_.detach();
+    } else {
+        thread_.join();
+        close();
     }
+}
+
+void PcmTrack::close() {
+    if (close_after_.valid()) close_after_.wait();
+    audio_stop(stream_);
+    // One at a time: many at once hold up those who open, start or stop one.
+    static auto& turn = *new std::mutex();
+    std::lock_guard<std::mutex> held(turn);
+    audio_close(stream_);
+}
+
+void PcmTrack::start() {
+    starting_ = false;
+    audio_start(stream_);
 }
 
 size_t PcmTrack::write(const uint8_t* data, size_t size, bool blocking) {
@@ -76,7 +177,7 @@ size_t PcmTrack::write(const uint8_t* data, size_t size, bool blocking) {
 
 void PcmTrack::play() {
     std::lock_guard<std::mutex> held(lock_);
-    if (state_ == State::kPlaying) return;
+    if (quit_ || state_ == State::kPlaying) return;
     if (state_ == State::kStopped || state_ == State::kDraining) {
         if (state_ == State::kStopped) {
             base_ = taken_ = sent_ = 0;
@@ -85,7 +186,8 @@ void PcmTrack::play() {
         if (fixed_) static_at_ = 0;
     }
     state_ = State::kPlaying;
-    audio_start(stream_);
+    starting_ = true;
+    if (!in_background_) start();
     changed_.notify_all();
 }
 
@@ -222,6 +324,8 @@ void PcmTrack::pump() {
         held.lock();
         if (quit_ || (state_ != State::kPlaying && state_ != State::kDraining)) continue;
         const bool waiting = fixed_ ? static_size_ && (loops_ || static_cast<size_t>(static_at_) * frame_bytes_ < static_size_) : filled_ > 0;
+        // With samples in its buffer a stream is heard a period (10 ms) sooner.
+        if (starting_ && (!waiting || room <= 0)) start();
         if (!waiting) {
             int64_t heard = 0, at = 0;
             if (state_ == State::kDraining && (audio_position(stream_, &heard, &at) < 0 || heard >= sent_)) {
@@ -265,6 +369,7 @@ void PcmTrack::pump() {
         const auto frames = static_cast<int32_t>(sent.size() / channels_);
         const int32_t written = audio_write(stream_, sent.data(), frames);
         if (written > 0) sent_ += written;
+        if (starting_) start();
         changed_.notify_all();
     }
 }

@@ -347,6 +347,13 @@ loads every class of `framework.jar`.
 The microphone is the PC's default one for apps with the permission;
 `AXRB_MICROPHONE=0` is silence and `tone` a test tone.
 
+An `AudioTrack` opens, starts and closes its sound stream on its own thread
+(`src/hle/media/pcm_track.cpp`), because that takes 40 ms or more in all. Only
+the first track of each rate and channel count opens before the constructor
+returns, so that the app is told what the device refuses. If a later one cannot
+open, it plays silently, the log says so, and the next one is told again.
+`AXRB_DIRECT_TRACK_THREAD=0` makes the app's thread wait for all of it.
+
 ### What is missing
 
 - What only Meta's servers or a real headset can answer: attestation,
