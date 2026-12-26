@@ -1,10 +1,12 @@
 package android.animation;
 
+import android.graphics.Path;
+import android.graphics.PointF;
 import android.util.Property;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 
-/** A property and the values it takes during an animation (evenly spaced keyframes). */
+/** A property and the values it takes during an animation: evenly spaced keyframes or points along a path. */
 public class PropertyValuesHolder implements Cloneable {
     String mPropertyName;
     protected Property mProperty;
@@ -13,7 +15,14 @@ public class PropertyValuesHolder implements Cloneable {
     Class mValueType;
     Object[] mValues;
     private TypeEvaluator mEvaluator;
+    private TypeConverter mConverter;
     private Object mAnimatedValue;
+
+    /** Instead of mValues, which are none then: the points of a path. */
+    private PathValues mPath;
+    private PointF mPoint;
+    private int mPart;
+    private static final int POINT = 0, X = 1, Y = 2, WHOLE_X = 3, WHOLE_Y = 4;
 
     private static final TypeEvaluator sIntEvaluator = new IntEvaluator();
     private static final TypeEvaluator sFloatEvaluator = new FloatEvaluator();
@@ -65,19 +74,92 @@ public class PropertyValuesHolder implements Cloneable {
         return p;
     }
 
+    /** Its values are those of the path: the points, or the x or y of them. */
+    private PropertyValuesHolder along(PathValues path, int part) {
+        mPath = path;
+        mPart = part;
+        mValueType = part == POINT ? PointF.class : part == X || part == Y ? float.class : int.class;
+        mValues = new Object[0];
+        return this;
+    }
+
+    /** One for x and one for y. */
+    static PropertyValuesHolder[] alongPath(String x, String y, Path path, boolean whole) {
+        return alongPath(new PropertyValuesHolder(x), new PropertyValuesHolder(y), path, whole);
+    }
+
+    static PropertyValuesHolder[] alongPath(Property x, Property y, Path path, boolean whole) {
+        return alongPath(new PropertyValuesHolder(x), new PropertyValuesHolder(y), path, whole);
+    }
+
+    private static PropertyValuesHolder[] alongPath(PropertyValuesHolder x, PropertyValuesHolder y, Path path, boolean whole) {
+        final PathValues values = new PathValues(path);
+        return new PropertyValuesHolder[] {x.along(values, whole ? WHOLE_X : X), y.along(values, whole ? WHOLE_Y : Y)};
+    }
+
+    private Object pathValue(float fraction) {
+        if (mPoint == null) mPoint = new PointF();
+        mPath.at(fraction, mPoint);
+        switch (mPart) {
+            case X: return mPoint.x;
+            case Y: return mPoint.y;
+            case WHOLE_X: return Math.round(mPoint.x);
+            case WHOLE_Y: return Math.round(mPoint.y);
+            default: return mPoint;
+        }
+    }
+
+    public static PropertyValuesHolder ofObject(String propertyName, TypeConverter<PointF, ?> converter, Path path) {
+        final PropertyValuesHolder p = new PropertyValuesHolder(propertyName).along(new PathValues(path), POINT);
+        p.setConverter(converter);
+        return p;
+    }
+
+    public static <V> PropertyValuesHolder ofObject(Property<?, V> property, TypeConverter<PointF, V> converter, Path path) {
+        final PropertyValuesHolder p = new PropertyValuesHolder(property).along(new PathValues(path), POINT);
+        p.setConverter(converter);
+        return p;
+    }
+
+    public static <T, V> PropertyValuesHolder ofObject(Property<?, V> property, TypeConverter<T, V> converter, TypeEvaluator<T> evaluator,
+            T... values) {
+        final PropertyValuesHolder p = new PropertyValuesHolder(property);
+        p.setConverter(converter);
+        p.setObjectValues(values);
+        p.setEvaluator(evaluator);
+        return p;
+    }
+
+    public void setConverter(TypeConverter converter) {
+        mConverter = converter;
+    }
+
+    /** A value of the target as one of the animation's type. */
+    @SuppressWarnings("unchecked")
+    private Object convertBack(Object value) {
+        if (mConverter == null) return value;
+        if (!(mConverter instanceof BidirectionalTypeConverter)) {
+            throw new IllegalArgumentException("Converter " + mConverter.getClass().getName() + " must be a BidirectionalTypeConverter");
+        }
+        return ((BidirectionalTypeConverter) mConverter).convertBack(value);
+    }
+
     public void setIntValues(int... values) {
+        mPath = null;
         mValueType = int.class;
         mValues = new Object[values.length];
         for (int i = 0; i < values.length; i++) mValues[i] = values[i];
     }
 
     public void setFloatValues(float... values) {
+        mPath = null;
         mValueType = float.class;
         mValues = new Object[values.length];
         for (int i = 0; i < values.length; i++) mValues[i] = values[i];
     }
 
     public void setObjectValues(Object... values) {
+        mPath = null;
         mValueType = values.length > 0 && values[0] != null ? values[0].getClass() : Object.class;
         mValues = values.clone();
     }
@@ -103,6 +185,7 @@ public class PropertyValuesHolder implements Cloneable {
         try {
             PropertyValuesHolder newPVH = (PropertyValuesHolder) super.clone();
             newPVH.mValues = mValues.clone();
+            newPVH.mPoint = null;
             return newPVH;
         } catch (CloneNotSupportedException e) {
             return null;
@@ -145,7 +228,7 @@ public class PropertyValuesHolder implements Cloneable {
         for (Class c : candidates) {
             try {
                 Method m = targetClass.getMethod(name, c);
-                mValueType = c;
+                if (mConverter == null) mValueType = c;
                 return m;
             } catch (NoSuchMethodException e) {
                 // Try the next parameter type.
@@ -158,7 +241,7 @@ public class PropertyValuesHolder implements Cloneable {
         if (mProperty != null) {
             try {
                 for (int i = 0; i < mValues.length; i++) {
-                    if (mValues[i] == null) mValues[i] = mProperty.get(target);
+                    if (mValues[i] == null) mValues[i] = convertBack(mProperty.get(target));
                 }
                 return;
             } catch (ClassCastException e) {
@@ -167,10 +250,11 @@ public class PropertyValuesHolder implements Cloneable {
         }
         Class targetClass = target.getClass();
         if (mSetter == null) {
-            mSetter = findMethod(targetClass, "set", mValueType);
+            final Class type = mConverter != null ? mConverter.getTargetType() : mValueType;
+            mSetter = findMethod(targetClass, "set", type);
             if (mSetter == null) {
                 android.util.Log.w("PropertyValuesHolder", "Method " + getMethodName("set", mPropertyName)
-                        + "() with type " + mValueType + " not found on target class " + targetClass);
+                        + "() with type " + type + " not found on target class " + targetClass);
             }
         }
         for (int i = 0; i < mValues.length; i++) {
@@ -178,7 +262,7 @@ public class PropertyValuesHolder implements Cloneable {
                 if (mGetter == null) mGetter = findMethod(targetClass, "get", null);
                 if (mGetter != null) {
                     try {
-                        mValues[i] = mGetter.invoke(target);
+                        mValues[i] = convertBack(mGetter.invoke(target));
                     } catch (InvocationTargetException | IllegalAccessException e) {
                         android.util.Log.e("PropertyValuesHolder", e.toString());
                     }
@@ -191,12 +275,12 @@ public class PropertyValuesHolder implements Cloneable {
     void setupStartValue(Object target) {
         Object start = null;
         if (mProperty != null) {
-            start = mProperty.get(target);
+            start = convertBack(mProperty.get(target));
         } else {
             if (mGetter == null) mGetter = findMethod(target.getClass(), "get", null);
             if (mGetter != null) {
                 try {
-                    start = mGetter.invoke(target);
+                    start = convertBack(mGetter.invoke(target));
                 } catch (InvocationTargetException | IllegalAccessException e) {
                     android.util.Log.e("PropertyValuesHolder", e.toString());
                 }
@@ -213,7 +297,9 @@ public class PropertyValuesHolder implements Cloneable {
         if (mSetter != null) {
             try {
                 Object v = getAnimatedValue();
-                if (mValueType == int.class || mValueType == Integer.class) {
+                if (mConverter != null) {
+                    // The converter has made it what the setter takes.
+                } else if (mValueType == int.class || mValueType == Integer.class) {
                     v = ((Number) v).intValue();
                 } else if (mValueType == float.class || mValueType == Float.class) {
                     v = ((Number) v).floatValue();
@@ -229,23 +315,23 @@ public class PropertyValuesHolder implements Cloneable {
 
     @SuppressWarnings("unchecked")
     void calculateValue(float fraction) {
+        final Object value = mPath != null ? pathValue(fraction) : evaluate(fraction);
+        mAnimatedValue = mConverter != null ? mConverter.convert(value) : value;
+
+    }
+
+    @SuppressWarnings("unchecked")
+    private Object evaluate(float fraction) {
         final int n = mValues.length;
-        if (n == 1) {
-            mAnimatedValue = mValues[0];
-            return;
-        }
-        if (fraction <= 0f) {
-            mAnimatedValue = mEvaluator.evaluate(fraction * (n - 1), mValues[0], mValues[1]);
-            return;
-        }
+        if (n == 1) return mValues[0];
+        if (fraction <= 0f) return mEvaluator.evaluate(fraction * (n - 1), mValues[0], mValues[1]);
         if (fraction >= 1f) {
             float f = (fraction - (n - 2) / (float) (n - 1)) * (n - 1);
-            mAnimatedValue = mEvaluator.evaluate(f, mValues[n - 2], mValues[n - 1]);
-            return;
+            return mEvaluator.evaluate(f, mValues[n - 2], mValues[n - 1]);
         }
         float scaled = fraction * (n - 1);
         int index = Math.min((int) scaled, n - 2);
-        mAnimatedValue = mEvaluator.evaluate(scaled - index, mValues[index], mValues[index + 1]);
+        return mEvaluator.evaluate(scaled - index, mValues[index], mValues[index + 1]);
     }
 
     Object getAnimatedValue() {
@@ -254,6 +340,7 @@ public class PropertyValuesHolder implements Cloneable {
 
     @Override
     public String toString() {
-        return mPropertyName + ": " + java.util.Arrays.toString(mValues);
+        return mPropertyName + ": " + (mPath != null ? "along a path" : java.util.Arrays.toString(mValues));
+
     }
 }
