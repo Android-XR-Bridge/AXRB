@@ -400,6 +400,16 @@ public class Paint {
         return f;
     }
 
+    /** The ordinal of a PorterDuff.Mode. */
+    final int hostMode() {
+        return xfermode != null ? xfermode.mode : PorterDuff.Mode.SRC_OVER.ordinal();
+    }
+
+    /** Whether a layer with this paint changes what is below its empty pixels: blends_empty() in src/hle/color_filter.h. */
+    final boolean changesEmpty() {
+        return (0b100_0100_1110_0011 >> hostMode() & 1) != 0 || colorFilter != null && colorFilter.filter(0) != 0;
+    }
+
     final float[] hostShader() {
         return shader != null ? shader.nativeSpec(color, colorFilter) : null;
     }

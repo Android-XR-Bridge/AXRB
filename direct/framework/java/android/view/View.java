@@ -2923,6 +2923,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public void setLayerType(int layerType, Paint paint) {
+        mLayerPaint = layerType != LAYER_TYPE_NONE ? paint : null;
+        if (mLayerType != layerType || paint != null) invalidate();
         mLayerType = layerType;
     }
 
@@ -2930,7 +2932,41 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         return mLayerType;
     }
 
-    public void setLayerPaint(Paint paint) {}
+    public void setLayerPaint(Paint paint) {
+        if (mLayerType != LAYER_TYPE_NONE) setLayerType(mLayerType, paint);
+    }
+
+    private Paint mLayerPaint;
+    private boolean mHasDrawn, mBlends;
+
+    /**
+     * Draws this view for its parent, or for its window: then `over` is whether there are others below. Every frame draws all views
+     * again, so a layer only costs time unless it shows: with a paint, or if the view changes what is already there, as that has to be
+     * the layer and not what lies below. The first drawing finds that out.
+     */
+    final void draw(Canvas canvas, float alpha, boolean over) {
+        final boolean separate = over || mLayerType != LAYER_TYPE_NONE;
+        final boolean layer = Canvas.canBlend() && (mLayerPaint != null || (separate ? mBlends || !mHasDrawn : mBlends && alpha < 1f));
+        if (layer) {
+            final Paint paint = mLayerPaint != null ? new Paint(mLayerPaint) : new Paint();
+            paint.setAlpha((int) (paint.getAlpha() * alpha));
+            canvas.saveLayer(mScrollX, mScrollY, mScrollX + mRight - mLeft, mScrollY + mBottom - mTop, paint);
+        } else if (alpha < 1f) {
+            canvas.saveFaded((int) (alpha * 255));
+        }
+        final int blends = canvas.blends();
+        computeScroll();
+        if (skipsDraw()) {
+            dispatchDraw(canvas);
+        } else {
+            draw(canvas);
+        }
+        mHasDrawn = true;
+        if (canvas.blends() != blends && !mBlends) {
+            mBlends = true;
+            if (!layer && (separate || alpha < 1f)) invalidate();
+        }
+    }
 
     public void buildLayer() {}
 
