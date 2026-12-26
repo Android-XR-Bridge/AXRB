@@ -289,6 +289,7 @@ if(TEST socket-shutdown)  # and the ART-based mode's shutdown, see socket_shutdo
 endif()
 axrb_guest_test(syscall-gate syscall_gate 29)
 axrb_guest_test(generated-code generated_code 29)
+axrb_guest_test(poll-writable poll_writable 29 -std=c++20)
 axrb_guest_test(extra-libc extra_libc 35 -Wl,--no-undefined -landroid -lz -lm)
 if(NOT APPLE)  # host pages of 16 KiB: shared mappings are copies there (pages_posix.cpp)
   axrb_guest_test(shared-memory shared_memory 29 -landroid)
