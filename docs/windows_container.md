@@ -85,6 +85,12 @@ program, and in the Android SDK's emulator (`emulator\lib64\gles_angle`). It
 does not ship them. Without them apps get no EGL display; Vulkan and Android's
 own drawing work.
 
+ANGLE keeps a program's compiled pipelines in its binary (`glGetProgramBinary`).
+NVIDIA's driver adds 2 MB of its own to them once its shader cache on disk has
+grown, which made the first draw with every program 65 ms longer. Binaries leave
+data of more than 1 MB out (`hle/angle_vulkan.cpp`): the driver finds the
+pipelines in its cache. `AXRB_DIRECT_GLES_TRIM_BINARIES=0` puts it back.
+
 ## How it is divided
 
 ```
@@ -282,7 +288,8 @@ python direct/tests/converter/test_NAME.py          code from D8 and R8, convert
 SDK, an NDK and a JDK), runs them with scripts and checks what they report and
 the pixels of their screenshots: views, dialogs and a second activity; a
 `SurfaceView`; native code with files, sockets and threads; `NativeActivity`
-with software, Vulkan and OpenGL ES; Java-only OpenGL ES; video and audio;
+with software, Vulkan and OpenGL ES; Java-only OpenGL ES; binaries of OpenGL ES
+programs; video and audio;
 hardware buffers; bitmaps in buffers, native code and textures; databases,
 services, broadcasts, system calls and DEX loaded at run time; hundreds of Java
 threads that call native code and end; both profiles; saved data, also when an
