@@ -6,6 +6,9 @@
 #include "libc.h"
 
 #include "../log.h"
+#include "../platform/text.h"
+
+#include <algorithm>
 
 #ifndef _WIN32
 #include <arpa/inet.h>
@@ -77,11 +80,21 @@ int getaddrinfo_(const char* node, const char* service, const GuestAddrinfo* hin
         host_hints.ai_socktype = hints->socktype;
         host_hints.ai_protocol = hints->protocol;
     }
+    // Android's hosts file gives "localhost" 127.0.0.1 alone, and servers on it
+    // listen there; Windows puts ::1 first. (It stays, as the second choice.)
+    // The file does not depend on the network, where Windows leaves out what
+    // AI_ADDRCONFIG finds no address for, and the canonical name is its own.
+    const bool localhost = os::g_linux_loopback && node && compare_no_case(node, "localhost") == 0;
+    const bool names = localhost && (host_hints.ai_flags & AI_CANONNAME);
+    if (localhost) host_hints.ai_flags &= ~(AI_ADDRCONFIG | AI_CANONNAME);
     const int r = ::getaddrinfo(node, service, hints ? &host_hints : nullptr, &list);
     if (r != 0) return gai_error(r);
     GuestAddrinfo* first = nullptr;
     GuestAddrinfo** tail = &first;
-    for (addrinfo* a = list; a; a = a->ai_next) {
+    std::vector<addrinfo*> found;
+    for (addrinfo* a = list; a; a = a->ai_next) found.push_back(a);
+    if (localhost) std::stable_partition(found.begin(), found.end(), [](const addrinfo* a) { return a->ai_family == AF_INET; });
+    for (const addrinfo* a : found) {
         if (a->ai_family != AF_INET && a->ai_family != AF_INET6) continue;
         auto* g = static_cast<GuestAddrinfo*>(gcalloc(1, sizeof(GuestAddrinfo)));
         g->flags = a->ai_flags;
@@ -90,7 +103,7 @@ int getaddrinfo_(const char* node, const char* service, const GuestAddrinfo* hin
         g->protocol = a->ai_protocol;
         g->addrlen = static_cast<uint32_t>(a->ai_addrlen);
         g->addr = guest_sockaddr(a->ai_addr, a->ai_addrlen);
-        if (a->ai_canonname) g->canonname = reinterpret_cast<uint64_t>(gstrdup(a->ai_canonname));
+        if (const char* name = names && !first ? "localhost" : a->ai_canonname) g->canonname = reinterpret_cast<uint64_t>(gstrdup(name));
         *tail = g;
         tail = reinterpret_cast<GuestAddrinfo**>(&g->next);
     }

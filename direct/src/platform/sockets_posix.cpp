@@ -291,4 +291,7 @@ SocketWatch::~SocketWatch() {
     w.watched.erase(id_);
 }
 
+int64_t SocketWatch::connect(const sockaddr* to, AddressLength length) { return socket_connect(socket_, to, length); }
+bool SocketWatch::stop_connecting() { return false; }
+
 }  // namespace axrb::os
