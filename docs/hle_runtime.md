@@ -190,14 +190,19 @@ other's writes, and so do `read` and `write` on a descriptor: JIT compilers map
 their code once writable and once executable, ring buffers map the same pages
 twice in a row, LMDB reads through a mapping and writes with `pwrite`.
 
-A shared mapping starts as a copy that is filled on first touch and written back
-by `msync` and `munmap`. It stays one while nothing else gets at the same bytes.
-With a second mapping of them (one of the descriptors can write), or a `read` or
-`write` of them, the copies of that file are written back and dropped, and the
-next touch maps a view of the file itself (`AddressSpace::view_locked`). On
-Windows the guest's arena is reserved through a placeholder for this (Windows 10
-1803 or later). Shortening a file takes its views away for a moment, because
-Windows refuses it otherwise.
+The first touch of a shared mapping maps a view of the file itself
+(`AddressSpace::view_locked`). On Windows the guest's arena is reserved through a
+placeholder for this (Windows 10 1803 or later). Shortening a file takes its
+views away for a moment, because Windows refuses it otherwise. This goes for the
+guest's calls; Java code that shortens a file which native code has mapped gets an
+`IOException`.
+
+On Windows other threads can use a page the moment it is there, so it must
+appear with its content. A private mapping that is only read is a view of the
+file too. One that is written gets memory that was filled elsewhere and then
+takes the place of the absent pages (`pages::publish`); so does what `mremap`
+moves to addresses in use. Mappings of up to 64 MiB that `mmap` reads itself, at
+addresses nobody knows yet, are filled in place.
 
 `IC IVAU` on a writable view also discards the translations of the executable
 view of the same bytes: `CTR_EL0` tells the guest that the instruction cache is
@@ -207,10 +212,12 @@ What is not there: `mremap` with an old size of 0 on memory without a file gives
 new memory; a futex in shared memory wakes only waiters at the same address;
 descriptors do not go through sockets (`SCM_RIGHTS`); and where the host's pages
 are larger than 4 KiB (Apple Silicon) shared mappings remain copies.
-`AXRB_DIRECT_SHARED_FILES=0` makes them copies everywhere.
+`AXRB_DIRECT_SHARED_FILES=0` makes them copies everywhere, and a page can then be
+seen before its content.
 
-Tests: `shared-files` (the memory layer against a model) and `shared-memory`
-(arm64 code; the same source is a Linux program).
+Tests: `shared-files` (the memory layer against a model), `first-touch` (threads
+that touch the same new pages) and `shared-memory` (arm64 code; the same source is
+a Linux program).
 
 ## OpenXR extensions the runtime answers itself
 

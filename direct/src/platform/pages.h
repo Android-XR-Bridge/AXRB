@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -41,6 +42,9 @@ bool can_view();
 // end of the file, `end` at most on the page behind it, and for_each_run
 // reports the pages as one run. False: nothing changed.
 bool view(uint64_t start, uint64_t end, void* file, uint64_t offset, uint64_t bytes, bool writable, Access access);
+// What release() below gives back: all pages, only those that are no view of a
+// file, or only the views.
+enum class Which : uint8_t { All, Own, Views };
 // Free ranges below 4 GiB (Windows only, for ART's compressed references).
 void reserve_low(std::vector<std::pair<uint64_t, uint64_t>>& ranges);
 
@@ -76,19 +80,39 @@ void for_each_run(uint64_t start, uint64_t end, F&& visit) {
 // Since the first view the arena is several allocations to Windows, and one
 // call must not span two: these make a call for each.
 extern bool g_divided;
-bool commit_parts(uint64_t start, uint64_t end);
+bool commit_parts(uint64_t start, uint64_t end, Access access);
 void protect_parts(uint64_t start, uint64_t end, Access access);
-void release_parts(uint64_t start, uint64_t end);
-
-// Makes absent pages present: zeros, writable.
-inline bool commit(uint64_t start, uint64_t end) {
-    return VirtualAlloc(reinterpret_cast<void*>(start), end - start, MEM_COMMIT, PAGE_READWRITE) != nullptr ||
-           (g_divided && commit_parts(start, end));
-}
+void release_parts(uint64_t start, uint64_t end, Which which);
 
 inline DWORD host_protection(Access access) {
     return access == Access::Write ? PAGE_READWRITE : access == Access::Read ? PAGE_READONLY : PAGE_NOACCESS;
 }
+
+// Makes absent pages present: zeros.
+inline bool commit(uint64_t start, uint64_t end, Access access = Access::Write) {
+    return VirtualAlloc(reinterpret_cast<void*>(start), end - start, MEM_COMMIT, host_protection(access)) != nullptr ||
+           (g_divided && commit_parts(start, end, access));
+}
+
+// Memory outside the arena, in which the content of pages is put together.
+class Content {
+public:
+    explicit Content(uint64_t bytes);  // zeros
+    ~Content();
+    Content(const Content&) = delete;
+    Content& operator=(const Content&) = delete;
+    uint8_t* data() const { return data_; }  // null: none to be had
+
+private:
+    friend bool publish(uint64_t start, uint64_t end, const Content& content, uint64_t offset, Access access);
+    std::shared_ptr<void> memory_;
+    uint8_t* data_ = nullptr;
+};
+// Makes absent pages present that hold what `content` does from `offset` on: no
+// other thread sees a page before its content. The memory itself changes hands,
+// so nobody may write to `content` after this. Only when can_view(); `start` and
+// `end` as for view(). False: nothing changed.
+bool publish(uint64_t start, uint64_t end, const Content& content, uint64_t offset, Access access);
 
 // Of pages that are all present.
 inline void protect(uint64_t start, uint64_t end, Access access) {
@@ -97,10 +121,14 @@ inline void protect(uint64_t start, uint64_t end, Access access) {
         protect_parts(start, end, access);
 }
 
-// Of a view also the pages outside the range become absent: the next touch
-// brings them back.
-inline void release(uint64_t start, uint64_t end) {
-    if (!VirtualFree(reinterpret_cast<void*>(start), end - start, MEM_DECOMMIT) && g_divided) release_parts(start, end);
+// Of a view of a file also the pages outside the range become absent: the next
+// touch brings them back.
+inline void release(uint64_t start, uint64_t end, Which which = Which::All) {
+    if (which == Which::Views) {
+        if (g_divided) release_parts(start, end, which);
+    } else if (!VirtualFree(reinterpret_cast<void*>(start), end - start, MEM_DECOMMIT) && g_divided) {
+        release_parts(start, end, which);
+    }
 }
 
 #else
@@ -130,7 +158,7 @@ bool publish(uint64_t start, uint64_t end, const std::vector<Piece>& pieces, con
 void publish_page(uint64_t page, Access access, const std::function<void(uint8_t*)>& fill);
 // Of those pages in the range that are present.
 void protect(uint64_t start, uint64_t end, Access access);
-void release(uint64_t start, uint64_t end);
+void release(uint64_t start, uint64_t end, Which which = Which::All);
 
 #endif
 
