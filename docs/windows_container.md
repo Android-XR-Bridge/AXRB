@@ -60,6 +60,34 @@ app's code is converted again at the next start. `list --json` and
 app's code runs in a normal process with the rights of the user who started
 it; the translator does not confine it. Run only apps you trust.
 
+### The launcher
+
+`launcher/` plays games through `axrb-container` when both flags of
+`launcher/core/build-profile.mjs` (`emulatorEnabled`, `artDirectEnabled`) are
+off. The code is the macOS launcher's (`launcher/core/hle.mjs`,
+`hle-deps.mjs`); what differs on Windows:
+
+- First-run setup asks for the runtime data folder and the downloads folder. It
+  downloads Eclipse Temurin 21 (205 MB) if there is no 64-bit JDK 21, and, if
+  the user wants OpenGL ES and accepts Google's license, the Android Emulator
+  package (420 MB), of which it keeps ANGLE. Both are pinned by SHA-256 and go
+  to `hle-deps` in the runtime data folder.
+- Containers are in `containers` in that folder, not in this tool's default
+  place, so that games and saves are on the drive the user chose and a portable
+  launcher keeps them in its folder. `AXRB_CONTAINERS` names another place.
+- It looks for a JDK in `AXRB_JDK`, `JAVA_HOME`, its own folder and Program
+  Files, takes only a 64-bit 21, and hands it to `axrb-container` as `AXRB_JDK`;
+  the same for ANGLE and `AXRB_ANGLE_DIR`.
+- A game with the `xr` module needs an active OpenXR runtime
+  (`XR_RUNTIME_JSON`, or `ActiveRuntime` in the registry). Without one Play says
+  so and does not start the game.
+- The store APK is installed as it is. Of a game that was patched with OVRPort
+  for the older ways, the original is installed if it is still there.
+
+`npm start` in `launcher/` uses `build/direct/Release`; `AXRB_HLE_BIN` names
+another build. `AXRB_HLE_ISOLATE_DEPS=1` ignores what is installed on the PC, to
+test the first-run setup.
+
 ### OpenGL ES
 
 Windows has no OpenGL ES. The runtime uses ANGLE's `libEGL.dll` and
