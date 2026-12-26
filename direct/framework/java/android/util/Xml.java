@@ -13,6 +13,7 @@ import org.xml.sax.SAXException;
 import org.xml.sax.XMLReader;
 import org.xml.sax.helpers.DefaultHandler;
 import org.xmlpull.v1.XmlPullParser;
+import org.xmlpull.v1.XmlPullParserException;
 import org.xmlpull.v1.XmlSerializer;
 
 /** XML utilities. */
@@ -75,6 +76,17 @@ public class Xml {
         reader.setContentHandler(contentHandler);
         reader.setErrorHandler(new DefaultHandler());  // without one the JDK prints them as well
         reader.parse(source);
+    }
+
+    public static XmlPullParser newPullParser() {
+        try {
+            final XmlPullParser parser = new com.axrb.runtime.XmlTextParser();
+            parser.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, true);
+            parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, true);
+            return parser;
+        } catch (XmlPullParserException e) {
+            throw new AssertionError(e);
+        }
     }
 
     public static XmlSerializer newSerializer() {
