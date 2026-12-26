@@ -75,6 +75,8 @@ add_custom_command(OUTPUT "${NATIVE_BRIDGE}"
     "${ARM_TRAMPOLINES}" -landroid -o "${NATIVE_BRIDGE}"
   DEPENDS arm_jni_bridge.c arm_jni_bridge.h arm_bridge_abi.h native_bridge_adapter.cpp "${ARM_TRAMPOLINES}" VERBATIM)
 add_custom_target(android-native-bridge ALL DEPENDS "${NATIVE_BRIDGE}")
+# Both make ARM_TRAMPOLINES; without an order they do it at the same time.
+add_dependencies(android-native-bridge arm-jni-probe)
 set(PLATFORM "${CMAKE_BINARY_DIR}/platform")
 add_custom_command(OUTPUT "${PLATFORM}/libaxrb_art_bridge.so" "${PLATFORM}/libaxrb_art_bridge.so.axrb-code"
     "${PLATFORM}/arm64/libandroid.so" "${PLATFORM}/arm64/libOpenSLES.so"
@@ -161,6 +163,8 @@ foreach(format android android+relr)
       "-Wl,--pack-dyn-relocs=${format}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/arm_link_parent.c" "${ARM_LINK_DEP}" -o "${packed}"
     DEPENDS tests/arm_link_parent.c "${ARM_LINK_DEP}" VERBATIM)
   add_custom_target(arm-link-${format} ALL DEPENDS "${packed}")
+  # The same with ARM_LINK_DEP.
+  add_dependencies(arm-link-${format} arm-link-fixtures)
   add_dependencies(arm-elf-test arm-link-${format})
   add_test(NAME native-x64-arm-linker-${format} COMMAND arm-elf-test "${packed}" "${ARM_LINK_DEP}")
 endforeach()

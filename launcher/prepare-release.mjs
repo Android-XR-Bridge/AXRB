@@ -1,4 +1,4 @@
-import { buildProfile } from './core/build-profile.mjs';
+import { buildProfile, windowsUsesHle } from './core/build-profile.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,11 +6,18 @@ import { createHash } from 'node:crypto';
 import { extractZip } from './core/archive.mjs';
 import { downloadFile } from './core/download.mjs';
 import { verify } from './core/setup.mjs';
+import { TEMURIN_21, javaRelease, sameJava } from './core/hle-deps.mjs';
 
 const launcher = path.dirname(fileURLToPath(import.meta.url)), root = path.dirname(launcher);
 const staging = path.join(root, 'out/distribution/resources'), runtime = path.join(staging, 'runtime');
 await fs.rm(staging, { recursive: true, force: true });
 await fs.mkdir(runtime, { recursive: true });
+// The HLE runtime alone, or the files of the older backends (core/build-profile.mjs).
+const usesHle = windowsUsesHle(buildProfile);
+// The runtime runs only on the Java it was built with, and that has to be the one
+// the launcher installs.
+const java = usesHle ? await javaRelease(path.join(root, 'out/hle')) : null;
+if (usesHle && !sameJava(java, TEMURIN_21)) throw new Error(`out/hle was built with Java ${java.version || '(unknown)'} of ${java.vendor || '(unknown)'}, but the launcher installs ${TEMURIN_21.version} of ${TEMURIN_21.vendor} (core/hle-deps.mjs). Build it with the JDK that launcher/release-java.mjs names.`);
 // Match the OpenXR headers pinned in host/src/CMakeLists.txt. The checksum
 // covers Khronos's complete NuGet artifact, not just the extracted desktop DLL.
 const openxr = {
@@ -28,7 +35,9 @@ const loaderStaging = path.join(root, 'out/distribution/openxr-loader');
 const loaderEntry = 'native/x64/release/bin/openxr_loader.dll';
 await fs.rm(loaderStaging, { recursive: true, force: true });
 await extractZip(loaderArchive, loaderStaging, { entries: [loaderEntry] });
-const files = [
+// What the launcher itself needs to read APKs.
+const readerFiles = ['launcher/inspect_apk.py', 'scripts/run/android_tools.py'].map(p => [p, p]);
+const files = usesHle ? readerFiles : [
   ['out/distribution/build-host/bin/Release/axrb-host-bridge.exe', 'out/host/bin/Release/axrb-host-bridge.exe'],
   [`out/distribution/openxr-loader/${loaderEntry}`, 'out/host/bin/Release/openxr_loader.dll'],
   ['out/distribution/build-gpu/Release/axrb_gpu_layer.dll', 'out/gpu/Release/axrb_gpu_layer.dll'],
@@ -59,9 +68,9 @@ async function addDigitalis(directory, relative = 'out/digitalis/prebuilts') {
   }
 }
 const digitalis = path.join(root, 'out/digitalis/prebuilts');
-try { if (process.env.AXRB_SKIP_DIGITALIS !== '1') { await fs.access(digitalis); await addDigitalis(digitalis); } }
+try { if (!usesHle && process.env.AXRB_SKIP_DIGITALIS !== '1') { await fs.access(digitalis); await addDigitalis(digitalis); } }
 catch (error) { if (error.code !== 'ENOENT') throw error; }
-// Direct mode (scripts/build/build_direct.ps1 stages it in out/direct).
+// The older direct mode (scripts/build/build_direct.ps1 stages it in out/direct).
 async function tree(directory) {
   const found = [];
   for (const item of await fs.readdir(path.join(root, directory), { withFileTypes: true })) {
@@ -70,7 +79,7 @@ async function tree(directory) {
   }
   return found;
 }
-files.push(...await tree('out/direct'));
+if (!usesHle) files.push(...await tree('out/direct'));
 // The Maven standalone binary needs neither an installed SDK nor Java.
 const aapt2 = {
   url: 'https://dl.google.com/dl/android/maven2/com/android/tools/build/aapt2/8.6.1-11315950/aapt2-8.6.1-11315950-windows.jar',
@@ -82,7 +91,7 @@ if (!await verify(aaptArchive, aapt2)) await downloadFile({ ...aapt2, destinatio
 } });
 if (!await verify(aaptArchive, aapt2)) throw new Error('APK reader checksum mismatch');
 await extractZip(aaptArchive, path.join(runtime, 'tools/aapt2'), { entries: ['aapt2.exe', 'NOTICE'] });
-files.push(['scripts/run/android_tools.py', 'scripts/run/android_tools.py']);
+if (!usesHle) files.push(['scripts/run/android_tools.py', 'scripts/run/android_tools.py']);
 const sha256 = {};
 for (const name of ['aapt2.exe', 'NOTICE']) {
   sha256[`tools/aapt2/${name}`] = createHash('sha256').update(await fs.readFile(path.join(runtime, 'tools/aapt2', name))).digest('hex');
@@ -95,15 +104,29 @@ for (const [from, to] of files) {
   await fs.writeFile(path.join(runtime, to), bytes);
   sha256[to] = createHash('sha256').update(bytes).digest('hex');
 }
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+if (usesHle) {
+  // scripts/build/build_hle.ps1 stages it in out/hle. It uses the PC's OpenXR
+  // runtime through the loader beside the program.
+  const hle = path.join(staging, 'hle'), hashes = {};
+  const parts = (await Promise.all(['bin', 'framework', 'guest'].map(name => tree(`out/hle/${name}`)))).flat().map(([from]) => [from, from.slice('out/hle/'.length)]);
+  for (const [from, to] of [...parts, [`out/distribution/openxr-loader/${loaderEntry}`, 'bin/openxr_loader.dll']]) {
+    const bytes = await fs.readFile(path.join(root, from));
+    await fs.mkdir(path.dirname(path.join(hle, to)), { recursive: true });
+    await fs.writeFile(path.join(hle, to), bytes);
+    hashes[to] = digest(bytes);
+  }
+  await fs.writeFile(path.join(hle, 'distribution.json'), JSON.stringify({ version: 1, java: { version: java.version, vendor: java.vendor }, sha256: hashes }, null, 2));
+}
 const layer = { file_format_version: '1.2.0', layer: { name: 'VK_LAYER_AXRB_gpu_share', type: 'GLOBAL', library_path: '.\\axrb_gpu_layer.dll', api_version: '1.3.0', implementation_version: '1', description: 'AXRB Windows shared eye textures' } };
-await fs.writeFile(path.join(runtime, 'out/gpu/Release/axrb_gpu_layer.json'), JSON.stringify(layer));
+if (!usesHle) await fs.writeFile(path.join(runtime, 'out/gpu/Release/axrb_gpu_layer.json'), JSON.stringify(layer));
 await fs.writeFile(path.join(runtime, 'distribution.json'), JSON.stringify({ version: 1, sha256 }, null, 2));
 const python = { url: 'https://www.python.org/ftp/python/3.14.3/python-3.14.3-embed-amd64.zip', size: 12023245, sha256: 'ad4961a479dedbeb7c7d113253f8db1b1935586b73c27488712beec4f2c894e6' };
 const archive = path.join(root, 'out/distribution/python.zip');
 if (!await verify(archive, python)) await downloadFile({ ...python, destination: archive, validate: value => { if (new URL(value).origin !== 'https://www.python.org') throw new Error('Unexpected Python download host'); } });
 if (!await verify(archive, python)) throw new Error('Python checksum mismatch');
 await extractZip(archive, path.join(runtime, 'tools/python'));
-await fs.appendFile(path.join(runtime, 'tools/python/python314._pth'), '\n../../scripts/emulator\n../../scripts/run\n../../launcher\n');
+await fs.appendFile(path.join(runtime, 'tools/python/python314._pth'), `\n${usesHle ? '' : '../../scripts/emulator\n'}../../scripts/run\n../../launcher\n`);
 await fs.cp(path.join(launcher, 'licenses'), path.join(staging, 'licenses'), { recursive: true });
 await fs.copyFile(path.join(runtime, 'tools/aapt2/NOTICE'), path.join(staging, 'licenses/aapt2-NOTICE.txt'));
 await fs.cp(path.join(root, 'licenses'), path.join(staging, 'licenses'), { recursive: true });
@@ -113,15 +136,18 @@ for (const name of ['bc7e', 'bc7enc']) {
   await fs.copyFile(path.join(root, `runtime/vulkan/texture/${name}/LICENSE`), path.join(staging, `licenses/${name}.txt`));
 }
 await fs.copyFile(path.join(launcher, 'LICENSE'), path.join(staging, 'licenses/AXRB-launcher-GPL-3.0.txt'));
-// axrb-direct.exe links Dynarmic, the libraries it vendors, and Boost headers.
+// axrb-direct.exe links Dynarmic, the libraries it vendors, Boost headers, mimalloc and zlib.
 for (const [from, name] of [['dynarmic/LICENSE.txt', 'dynarmic.txt'], ['dynarmic/externals/fmt/LICENSE.rst', 'fmt.txt'],
   ['dynarmic/externals/mcl/LICENSE', 'mcl.txt'], ['dynarmic/externals/robin-map/LICENSE', 'robin-map.txt'],
   ['dynarmic/externals/xbyak/COPYRIGHT', 'xbyak.txt'], ['dynarmic/externals/zycore/LICENSE', 'zycore.txt'],
-  ['dynarmic/externals/zydis/LICENSE', 'zydis.txt'], ['boost_1_84_0/LICENSE_1_0.txt', 'boost.txt']]) {
+  ['dynarmic/externals/zydis/LICENSE', 'zydis.txt'], ['boost_1_84_0/LICENSE_1_0.txt', 'boost.txt'],
+  ['mimalloc/LICENSE', 'mimalloc.txt'], ['zlib/LICENSE', 'zlib.txt']]) {
   await fs.copyFile(path.join(root, 'third_party', from), path.join(staging, 'licenses', name));
 }
 await fs.copyFile(path.join(launcher, 'THIRD_PARTY_NOTICES.md'), path.join(staging, 'licenses/THIRD_PARTY_NOTICES.md'));
-await fs.copyFile(path.join(root, 'out/direct/art/AOSP-NOTICE.xml.gz'), path.join(staging, 'licenses/AOSP-NOTICE.xml.gz'));
+// The DEX converter's libraries and the classes of OpenJDK in java-base-patch.jar.
+if (usesHle) await fs.cp(path.join(root, 'out/hle/licenses'), path.join(staging, 'licenses'), { recursive: true });
+else await fs.copyFile(path.join(root, 'out/direct/art/AOSP-NOTICE.xml.gz'), path.join(staging, 'licenses/AOSP-NOTICE.xml.gz'));
 // Preserve the license texts for renderer dependencies, which Vite embeds in JS.
 async function licenses(directory) {
   for (const item of await fs.readdir(directory, { withFileTypes: true })) {

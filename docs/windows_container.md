@@ -62,9 +62,9 @@ it; the translator does not confine it. Run only apps you trust.
 
 ### The launcher
 
-`launcher/` plays games through `axrb-container` when both flags of
-`launcher/core/build-profile.mjs` (`emulatorEnabled`, `artDirectEnabled`) are
-off. The code is the macOS launcher's (`launcher/core/hle.mjs`,
+`launcher/` plays games through `axrb-container`, unless a flag of
+`launcher/core/build-profile.mjs` (`emulatorEnabled`, `artDirectEnabled`) brings
+back an older way. The code is the macOS launcher's (`launcher/core/hle.mjs`,
 `hle-deps.mjs`); what differs on Windows:
 
 - First-run setup asks for the runtime data folder and the downloads folder. It
@@ -90,6 +90,19 @@ off. The code is the macOS launcher's (`launcher/core/hle.mjs`,
   so and does not start the game.
 - The store APK is installed as it is. Of a game that was patched with OVRPort
   for the older ways, the original is installed if it is still there.
+
+A packaged launcher carries the runtime in `resources\hle`:
+
+```
+bin\           axrb-container.exe, axrb-direct.exe, openxr_loader.dll
+framework\     framework.jar, framework-res.apk, java-base-patch.jar,
+               axrb-converter.jar and its libraries in lib\
+guest\lib64\   libaxrb_libc.so, libaxrb_extra.so, libaxrb_nativeactivity.so,
+               libaaudio.so, libOpenSLES.so
+```
+
+`scripts/build/build_hle.ps1` builds and stages it in `out\hle`, and
+`scripts/build/build-launcher.ps1 -Setup` makes the installer.
 
 `npm start` in `launcher/` uses `build/direct/Release`; `AXRB_HLE_BIN` names
 another build. `AXRB_HLE_ISOLATE_DEPS=1` ignores what is installed on the PC, to
