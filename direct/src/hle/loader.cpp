@@ -111,6 +111,7 @@ struct Library {
     bool constructed = false;
     int refs = 0;
 
+    ~Library();
     uint64_t lookup_local(const char* name, uint32_t gnu, uint32_t elf) const;
     std::string symbol_near(uint64_t address, uint64_t& at) const;
     // dladdr's index (made on first use, under the loader's lock): symbols by
@@ -143,6 +144,14 @@ uint32_t elf_hash_of(const char* s) {
 }
 
 struct Loader {
+    // The threads and the libraries whose TLS block each of them has. Their own
+    // lock, as in bionic (tls_modules.rwlock beside g_dl_mutex): `lock` is held
+    // while constructors run, and a constructor may wait for a thread to start or
+    // end. Taken after `lock`, never before it.
+    std::mutex tls_lock;
+    std::set<uint64_t> thread_pointers;
+    std::set<const Library*> tls_libraries;  // relocated, so their images are ready
+
     std::recursive_mutex lock;
     std::vector<std::unique_ptr<Library>> libraries;  // load order
     std::vector<std::string> search_paths;
@@ -154,7 +163,6 @@ struct Loader {
     // TLS
     uint64_t next_tls_module = 1;
     uint64_t next_tls_offset = kFirstTlsOffset;
-    std::set<uint64_t> thread_pointers;
     uint64_t tlsdesc_static = 0;  // guest code: ldr x0, [x0, #8]; ret
 
     Library* by_name(const std::string& name) {
@@ -189,6 +197,13 @@ uint64_t guest_string_copy(const std::string& s) {
 }
 
 }  // namespace
+
+// New threads must not copy the TLS image of a library that is gone.
+Library::~Library() {
+    if (!tls_module) return;
+    std::lock_guard<std::mutex> held(loader().tls_lock);
+    loader().tls_libraries.erase(this);
+}
 
 uint64_t Library::lookup_local(const char* name, uint32_t gnu, uint32_t elf) const {
     if (host) {
@@ -742,9 +757,12 @@ private:
             const uint64_t end = page_down(it->second.first + it->second.second);
             if (end > start) address_space().mprotect(start, end - start, PROT_READ_);
         }
-        // Static TLS of a library loaded after threads exist.
-        if (library.tls_module)
+        // Static TLS: for the threads there are, and from now on for every new one.
+        if (library.tls_module) {
+            std::lock_guard<std::mutex> held(loader().tls_lock);
+            loader().tls_libraries.insert(&library);
             for (uint64_t tp : loader().thread_pointers) init_tls_block(library, tp);
+        }
         return true;
     }
 
@@ -927,15 +945,14 @@ uint64_t phdr_adds() { return loader().adds; }
 
 void tls_thread_created(uint64_t tp) {
     Loader& l = loader();
-    std::lock_guard<std::recursive_mutex> held(l.lock);
+    std::lock_guard<std::mutex> held(l.tls_lock);
     l.thread_pointers.insert(tp);
-    for (auto& library : l.libraries)
-        if (library->tls_module) Linker::init_tls_block(*library, tp);
+    for (const Library* library : l.tls_libraries) Linker::init_tls_block(*library, tp);
 }
 
 void tls_thread_exited(uint64_t tp) {
     Loader& l = loader();
-    std::lock_guard<std::recursive_mutex> held(l.lock);
+    std::lock_guard<std::mutex> held(l.tls_lock);
     l.thread_pointers.erase(tp);
 }
 
