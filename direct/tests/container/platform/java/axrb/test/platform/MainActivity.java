@@ -144,6 +144,7 @@ public class MainActivity extends Activity {
             test("edit_keys", () -> EditKeys.run(this));
             test("parcel_values", () -> ParcelValues.run(this));
             test("package", this::packages);
+            test("manifest_properties", () -> Properties.read(this));
             test("web", this::web);
             test("bundles", () -> Bundles.run(this));
             test("plugin", this::plugin);
