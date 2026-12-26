@@ -51,7 +51,7 @@ APPS = {
     "glview": {"dir": "glview", "native": {}, "flags": []},
     "keepalive": {"dir": "keepalive", "native": {}, "flags": []},
     "media": {"dir": "media", "native": {"arm64-v8a": ["media/native.cpp", "media/microphone.cpp"]}, "lib": "mediatest", "flags": ["-lmediandk", "-landroid", "-llog", "-laaudio", "-lOpenSLES"]},
-    "platform": {"dir": "platform", "native": {}, "flags": [], "plugin": "platform/plugin", "signed": True},
+    "platform": {"dir": "platform", "native": {"arm64-v8a": ["platform/configuration.cpp"]}, "lib": "platformtest", "flags": ["-landroid"], "plugin": "platform/plugin", "signed": True},
     "prefs": {"dir": "prefs", "native": {"arm64-v8a": ["prefs/native.cpp"]}, "lib": "prefstest", "flags": []},
     "threads": {"dir": "threads", "native": {"arm64-v8a": ["threads/native.cpp"]}, "lib": "threadstest", "flags": ["-landroid", "-llog"]},
     "buffers": {"dir": "buffers", "native": {"arm64-v8a": ["buffers/main.cpp"]}, "define": "BUFFERS", "assets": "media/assets",
