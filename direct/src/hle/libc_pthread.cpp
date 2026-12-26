@@ -6,6 +6,7 @@
 #include "libc.h"
 
 #include "../cpu.h"
+#include "../linux_sockets.h"
 #include "../log.h"
 #include "../memory.h"
 #include "../platform/os.h"
@@ -1024,10 +1025,13 @@ void init_main_thread(GuestThread& t, u64 stack_base, u64 stack_size) {
     *reinterpret_cast<uint64_t*>(t.tpidr + 8) = reinterpret_cast<uint64_t>(info->object);
 }
 
+u64 first_sigmask() { return linux_sockets ? 1ull << (SIGPIPE_ - 1) : 0; }
+
 GuestThread* adopt_current_thread() {
     auto* t = new GuestThread();
     t->tid = process().next_tid.fetch_add(1);
     t->name = "java";
+    t->sigmask = first_sigmask();
     t->host_thread = os::thread_self();
     t->host_tid = os::thread_id();
     register_main_thread(t);

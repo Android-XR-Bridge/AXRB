@@ -236,6 +236,10 @@ The HLE runtime sets it, the ART-based mode keeps what it has always done, and
 `AXRB_DIRECT_LINUX_SOCKETS=0` gives the same in the HLE runtime, to compare. The
 tests also run on Linux itself, where they have to pass, too.
 
+Writing to a socket or pipe that the other side has closed gives `EPIPE`. The
+`SIGPIPE` that comes with it does not end an app: the main thread and Java's start
+with it blocked, as ART does it, and other threads take that over.
+
 ## Meta's libraries without OVRPort
 
 What OVRPort is used for, and what does it here:

@@ -274,3 +274,4 @@ foreach(_pair "syscall-gate;syscall gate test: 0 failure" "extra-libc;extra libc
   endif()
 endforeach()
 axrb_guest_test(socket-close socket_close 29 -std=c++20)
+axrb_guest_test(closed-peer closed_peer 29 -std=c++20)

@@ -136,7 +136,10 @@ int64_t socket_send(Socket socket, const SocketBuffer* buffers, size_t count, in
     DWORD sent = 0;
     if (WSASendTo(socket, list.data(), static_cast<DWORD>(list.size()), &sent, static_cast<DWORD>(flags), to, to_length, nullptr, nullptr) == 0)
         return static_cast<int64_t>(sent);
-    return socket_errno();
+    const int error = WSAGetLastError();
+    // The peer has closed the connection. (recv() says the end of the data.)
+    if (error == WSAECONNABORTED && linux_sockets) return -EPIPE_;
+    return socket_errno(error);
 }
 
 int64_t socket_available(Socket socket) {

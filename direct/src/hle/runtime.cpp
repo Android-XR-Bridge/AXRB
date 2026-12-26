@@ -308,6 +308,7 @@ int run(const HleOptions& o, const ContainerPlan& plan) {
     auto* thread = new GuestThread();
     thread->tid = proc.pid;
     thread->name = o.thread_name;
+    thread->sigmask = libc::first_sigmask();
     register_main_thread(thread);
     if (o.time_limit > 0)
         std::thread([seconds = o.time_limit] {

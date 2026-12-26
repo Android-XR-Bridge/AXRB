@@ -390,6 +390,12 @@ public class MainActivity extends Activity {
         }
     }
 
+    static {
+        System.loadLibrary("platformtest");
+    }
+
+    private static native int writeToNobody();
+
     private void sockets() throws Exception {
         final InetAddress local = InetAddress.getByName("127.0.0.1");
         final FileDescriptor server = Os.socket(OsConstants.AF_INET, OsConstants.SOCK_STREAM, 0);
@@ -406,6 +412,7 @@ public class MainActivity extends Activity {
         same(Os.read(accepted, got, 0, 3), 3);
         same(got[2], (byte) 3);
         for (FileDescriptor fd : new FileDescriptor[] {client, accepted, server}) Os.close(fd);
+        same(writeToNobody(), OsConstants.EPIPE);
         same(Os.inet_pton(OsConstants.AF_INET, "example.com"), null);
     }
 
