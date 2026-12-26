@@ -6,6 +6,7 @@
 // are under way.
 
 #include "codec_session.h"
+#include "decoder_list.h"
 #include "java_stream.h"
 #include "pcm_recorder.h"
 #include "pcm_track.h"
@@ -77,8 +78,9 @@ std::vector<uint8_t> bytes_of(JNIEnv* env, jbyteArray array) {
 
 jobjectArray JNICALL codec_types(JNIEnv* env, jclass) {
     std::vector<const char*> names;
-    for (const Mime& m : kMimes)
-        if (std::none_of(names.begin(), names.end(), [&](const char* n) { return !std::strcmp(n, m.mime); }) && decoder_exists(m)) names.push_back(m.mime);
+    const std::vector<bool> exists = existing_decoders();
+    for (size_t i = 0; i < exists.size(); ++i)
+        if (exists[i] && std::none_of(names.begin(), names.end(), [&](const char* n) { return !std::strcmp(n, kMimes[i].mime); })) names.push_back(kMimes[i].mime);
     jobjectArray out = env->NewObjectArray(static_cast<jsize>(names.size()), env->FindClass("java/lang/String"), nullptr);
     for (size_t i = 0; i < names.size(); ++i) env->SetObjectArrayElement(out, static_cast<jsize>(i), env->NewStringUTF(names[i]));
     return out;
