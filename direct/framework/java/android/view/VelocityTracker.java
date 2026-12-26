@@ -1,12 +1,15 @@
 package android.view;
 
 /**
- * Pointer velocity from recent samples: a least-squares line fit over the
- * last 100 ms of positions (the "lsq2"-style estimate reduced to degree 1).
+ * Pointer velocity from recent samples: the slope at the newest one of a
+ * parabola through the last 100 ms of positions, by least squares, as Android
+ * does it for touches ("lsq2").
  */
 public final class VelocityTracker {
     private static final int HISTORY = 20;
     private static final long HORIZON_MS = 100;
+    /** Without news for longer than this, the pointer stood still. */
+    private static final long STOPPED_MS = 40;
 
     private final long[] mTimes = new long[HISTORY];
     private final float[] mX = new float[HISTORY];
@@ -35,10 +38,20 @@ public final class VelocityTracker {
 
     public void addMovement(MotionEvent event) {
         final int action = event.getActionMasked();
-        if (action == MotionEvent.ACTION_DOWN) clear();
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_HOVER_ENTER) clear();
+        final long time = event.getEventTime();
+        final int newest = (mHead - 1 + HISTORY) % HISTORY;
+        if (mCount > 0 && time - mTimes[newest] > STOPPED_MS) mCount = 0;
+        // The end of a touch repeats the last position: that is not a movement that became slower.
+        if (action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_MOVE
+                && action != MotionEvent.ACTION_HOVER_ENTER && action != MotionEvent.ACTION_HOVER_MOVE) return;
+        if (mCount > 0 && time == mTimes[newest]) {
+            mHead = newest;
+            mCount--;
+        }
         // Samples are in raw (window) coordinates so that scrolling the view
         // under the pointer does not feed back into the velocity.
-        mTimes[mHead] = event.getEventTime();
+        mTimes[mHead] = time;
         mX[mHead] = event.getRawX();
         mY[mHead] = event.getRawY();
         mHead = (mHead + 1) % HISTORY;
@@ -50,33 +63,35 @@ public final class VelocityTracker {
     }
 
     public void computeCurrentVelocity(int units, float maxVelocity) {
-        mXVelocity = 0;
-        mYVelocity = 0;
-        if (mCount < 2) return;
+        mXVelocity = clamp((float) (slope(mX) * units), maxVelocity);
+        mYVelocity = clamp((float) (slope(mY) * units), maxVelocity);
+    }
+
+    /** Pixels per millisecond at the newest sample. */
+    private double slope(float[] positions) {
         final int newest = (mHead - 1 + HISTORY) % HISTORY;
-        final long tEnd = mTimes[newest];
-        double st = 0, sx = 0, sy = 0, stt = 0, stx = 0, sty = 0;
+        // Sums of powers of the time and of their products with the way from the newest position.
+        double t1 = 0, t2 = 0, t3 = 0, t4 = 0, p = 0, tp = 0, t2p = 0;
         int n = 0;
-        for (int k = 0; k < mCount; k++) {
-            int i = (newest - k + HISTORY) % HISTORY;
-            long age = tEnd - mTimes[i];
-            if (age > HORIZON_MS) break;
-            double t = -age;
-            st += t;
-            sx += mX[i];
-            sy += mY[i];
-            stt += t * t;
-            stx += t * mX[i];
-            sty += t * mY[i];
+        while (n < mCount) {
+            final int i = (newest - n + HISTORY) % HISTORY;
+            final double t = mTimes[i] - mTimes[newest], way = positions[i] - positions[newest], square = t * t;
+            if (t < -HORIZON_MS) break;
+            t1 += t;
+            t2 += square;
+            t3 += t * square;
+            t4 += square * square;
+            p += way;
+            tp += t * way;
+            t2p += square * way;
             n++;
         }
-        if (n < 2) return;
-        double denom = n * stt - st * st;
-        if (denom == 0) return;
-        double vx = (n * stx - st * sx) / denom; // pixels per ms
-        double vy = (n * sty - st * sy) / denom;
-        mXVelocity = clamp((float) (vx * units), maxVelocity);
-        mYVelocity = clamp((float) (vy * units), maxVelocity);
+        if (n < 2) return 0;
+        if (n == 2) return p / t1;  // a line
+        // The same sums, measured from the averages.
+        final double tt = t2 - t1 * t1 / n, tq = t3 - t1 * t2 / n, qq = t4 - t2 * t2 / n;
+        final double ty = tp - t1 * p / n, qy = t2p - t2 * p / n;
+        return (ty * qq - qy * tq) / (tt * qq - tq * tq);
     }
 
     private static float clamp(float v, float max) {

@@ -141,6 +141,7 @@ public class MainActivity extends Activity {
             test("web", this::web);
             test("plugin", this::plugin);
             test("scrollers", () -> Scrolls.run(this));
+            test("velocities", Velocities::run);
             recreated = true;
             runOnUiThread(this::recreate);
         }).start();
