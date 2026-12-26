@@ -1,8 +1,8 @@
 diff --git a/src/dynarmic/CMakeLists.txt b/src/dynarmic/CMakeLists.txt
-index c9556f91..ff1810fb 100644
+index 966fb8a6..88ff9e02 100644
 --- a/src/dynarmic/CMakeLists.txt
 +++ b/src/dynarmic/CMakeLists.txt
-@@ -350,6 +350,7 @@ if ("arm64" IN_LIST ARCHITECTURE)
+@@ -351,6 +351,7 @@ if ("arm64" IN_LIST ARCHITECTURE)
          backend/arm64/abi.h
          backend/arm64/address_space.cpp
          backend/arm64/address_space.h
@@ -10,7 +10,7 @@ index c9556f91..ff1810fb 100644
          backend/arm64/devirtualize.h
          backend/arm64/emit_arm64.cpp
          backend/arm64/emit_arm64.h
-@@ -444,8 +445,16 @@ if ("riscv" IN_LIST ARCHITECTURE)
+@@ -445,8 +446,16 @@ if ("riscv" IN_LIST ARCHITECTURE)
      endif()
  endif()
  
@@ -173,7 +173,7 @@ index 6b38c410..04f1c224 100644
 +
  }  // namespace Dynarmic::A32
 diff --git a/src/dynarmic/backend/arm64/a64_address_space.cpp b/src/dynarmic/backend/arm64/a64_address_space.cpp
-index d4fe9a9c..887eaf9d 100644
+index d4fe9a9c..48bbede1 100644
 --- a/src/dynarmic/backend/arm64/a64_address_space.cpp
 +++ b/src/dynarmic/backend/arm64/a64_address_space.cpp
 @@ -5,11 +5,14 @@
@@ -407,7 +407,7 @@ index d4fe9a9c..887eaf9d 100644
                   ? 0
                   : 1;
      };
-@@ -321,16 +381,103 @@ static void* EmitExclusiveWrite128CallTrampoline(oaknut::CodeGenerator& code, co
+@@ -321,16 +381,104 @@ static void* EmitExclusiveWrite128CallTrampoline(oaknut::CodeGenerator& code, co
      return target;
  }
  
@@ -511,11 +511,12 @@ index d4fe9a9c..887eaf9d 100644
 +    A64::TranslationOptions translation{conf.define_unpredictable_behaviour, conf.wall_clock_cntpct, conf.hook_hint_instructions, conf.top_byte_ignore,
 +                                        conf.block_side_exits, conf.block_instruction_limit};
 +    translation.exclusive_loops_as_atomics = conf.exclusive_loops_as_atomics;
++    translation.all_saturating_instructions = conf.all_saturating_instructions;
 +    IR::Block ir_block = A64::Translate(A64::LocationDescriptor{descriptor}, get_code, translation);
  
      Optimization::A64CallbackConfigPass(ir_block, conf);
      Optimization::NamingPass(ir_block);
-@@ -345,13 +492,23 @@ IR::Block A64AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
+@@ -345,13 +493,23 @@ IR::Block A64AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
      if (conf.HasOptimization(OptimizationFlag::MiscIROpt)) {
          Optimization::A64MergeInterpretBlocksPass(ir_block, conf.callbacks);
      }
@@ -541,7 +542,7 @@ index d4fe9a9c..887eaf9d 100644
  }
  
  void A64AddressSpace::EmitPrelude() {
-@@ -359,6 +516,8 @@ void A64AddressSpace::EmitPrelude() {
+@@ -359,6 +517,8 @@ void A64AddressSpace::EmitPrelude() {
  
      UnprotectCodeMemory();
  
@@ -550,7 +551,7 @@ index d4fe9a9c..887eaf9d 100644
      prelude_info.read_memory_8 = EmitCallTrampoline<&A64::UserCallbacks::MemoryRead8>(code, conf.callbacks);
      prelude_info.read_memory_16 = EmitCallTrampoline<&A64::UserCallbacks::MemoryRead16>(code, conf.callbacks);
      prelude_info.read_memory_32 = EmitCallTrampoline<&A64::UserCallbacks::MemoryRead32>(code, conf.callbacks);
-@@ -374,15 +533,15 @@ void A64AddressSpace::EmitPrelude() {
+@@ -374,15 +534,15 @@ void A64AddressSpace::EmitPrelude() {
      prelude_info.exclusive_read_memory_32 = EmitExclusiveReadCallTrampoline<&A64::UserCallbacks::MemoryRead32, u32>(code, conf);
      prelude_info.exclusive_read_memory_64 = EmitExclusiveReadCallTrampoline<&A64::UserCallbacks::MemoryRead64, u64>(code, conf);
      prelude_info.exclusive_read_memory_128 = EmitExclusiveRead128CallTrampoline(code, conf);
@@ -574,7 +575,7 @@ index d4fe9a9c..887eaf9d 100644
      prelude_info.wrapped_write_memory_128 = EmitWrappedWrite128CallTrampoline(code, conf.callbacks);
      prelude_info.exclusive_write_memory_8 = EmitExclusiveWriteCallTrampoline<&A64::UserCallbacks::MemoryWriteExclusive8, u8>(code, conf);
      prelude_info.exclusive_write_memory_16 = EmitExclusiveWriteCallTrampoline<&A64::UserCallbacks::MemoryWriteExclusive16, u16>(code, conf);
-@@ -397,6 +556,10 @@ void A64AddressSpace::EmitPrelude() {
+@@ -397,6 +557,10 @@ void A64AddressSpace::EmitPrelude() {
      prelude_info.get_cntpct = EmitCallTrampoline<&A64::UserCallbacks::GetCNTPCT>(code, conf.callbacks);
      prelude_info.add_ticks = EmitCallTrampoline<&A64::UserCallbacks::AddTicks>(code, conf.callbacks);
      prelude_info.get_ticks_remaining = EmitCallTrampoline<&A64::UserCallbacks::GetTicksRemaining>(code, conf.callbacks);
@@ -585,7 +586,7 @@ index d4fe9a9c..887eaf9d 100644
  
      oaknut::Label return_from_run_code, l_return_to_dispatcher;
  
-@@ -482,7 +645,7 @@ void A64AddressSpace::EmitPrelude() {
+@@ -482,7 +646,7 @@ void A64AddressSpace::EmitPrelude() {
  
      prelude_info.return_to_dispatcher = code.xptr<void*>();
      {
@@ -594,7 +595,7 @@ index d4fe9a9c..887eaf9d 100644
  
          code.LDAR(Wscratch0, Xhalt);
          code.CBNZ(Wscratch0, return_from_run_code);
-@@ -492,17 +655,48 @@ void A64AddressSpace::EmitPrelude() {
+@@ -492,17 +656,48 @@ void A64AddressSpace::EmitPrelude() {
              code.B(LE, return_from_run_code);
          }
  
@@ -645,7 +646,7 @@ index d4fe9a9c..887eaf9d 100644
          code.l(l_this);
          code.dx(mcl::bit_cast<u64>(this));
          code.l(l_addr);
-@@ -538,7 +732,7 @@ void A64AddressSpace::EmitPrelude() {
+@@ -538,7 +733,7 @@ void A64AddressSpace::EmitPrelude() {
  
      prelude_info.end_of_prelude = code.offset();
  
@@ -654,7 +655,7 @@ index d4fe9a9c..887eaf9d 100644
      ProtectCodeMemory();
  }
  
-@@ -586,15 +780,36 @@ EmitConfig A64AddressSpace::GetEmitConfig() {
+@@ -586,15 +781,36 @@ EmitConfig A64AddressSpace::GetEmitConfig() {
  
          .coprocessors{},
  
@@ -1640,7 +1641,7 @@ index 835566bd..fd8a9e01 100644
  }  // namespace Dynarmic::Backend::Arm64
 diff --git a/src/dynarmic/backend/arm64/block_ranges.h b/src/dynarmic/backend/arm64/block_ranges.h
 new file mode 100644
-index 00000000..8343db1b
+index 00000000..84a8ed6d
 --- /dev/null
 +++ b/src/dynarmic/backend/arm64/block_ranges.h
 @@ -0,0 +1,116 @@

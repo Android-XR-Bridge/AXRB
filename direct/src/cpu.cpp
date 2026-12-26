@@ -301,6 +301,8 @@ public:
             return !(v && v[0] == '0');
         }();
         config.exclusive_loops_as_atomics = g_hle_cpu.load() && atomic_loops;
+        // SQDMLAL, SQRSHL and others that would be an illegal instruction.
+        config.all_saturating_instructions = g_hle_cpu.load();
         config.block_side_exits = side_exits;
         config.block_instruction_limit = block_size;
         config.recompile_on_exclusive_fastmem_failure = true;

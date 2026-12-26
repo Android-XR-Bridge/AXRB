@@ -148,6 +148,14 @@ set_tests_properties(jit-block-jumps PROPERTIES
   ENVIRONMENT_MODIFICATION "AXRB_DIRECT_BLOCK_JUMPS=unset:;JUMPS_CYCLES=unset:")
 set_tests_properties(jit-block-jumps-cycles PROPERTIES
   ENVIRONMENT_MODIFICATION "AXRB_DIRECT_BLOCK_JUMPS=unset:;JUMPS_CYCLES=set:1")
+# Saturating instructions that Dynarmic did not translate
+# (all_saturating_instructions) against a model of them (tests/jit_saturating.cpp).
+add_executable(axrb-jit-saturating-test tests/jit_saturating.cpp)
+target_compile_definitions(axrb-jit-saturating-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_options(axrb-jit-saturating-test PRIVATE /W3 /utf-8 /EHa)
+target_link_libraries(axrb-jit-saturating-test PRIVATE dynarmic)
+add_test(NAME jit-saturating COMMAND axrb-jit-saturating-test)
+set_tests_properties(jit-saturating PROPERTIES TIMEOUT 300 PASS_REGULAR_EXPRESSION "JIT_SATURATING_PASS")
 # The sampling profiler's units, cadence, block cache and guest address mapping.
 add_executable(axrb-profiler-support-test tests/profiler_support.cpp)
 target_include_directories(axrb-profiler-support-test PRIVATE src)
@@ -308,6 +316,21 @@ foreach(_translator dynarmic digitalis)
   set_tests_properties(${_name} PROPERTIES TIMEOUT 300 ENVIRONMENT "AXRB_DIRECT_TRANSLATOR=${_translator}"
     PASS_REGULAR_EXPRESSION "syscall gate test: 0 failure")
 endforeach()
+
+# The same instructions in guest code of the HLE runtime (tests/jit_saturating.cpp).
+set(_saturating_so "${CMAKE_BINARY_DIR}/tests/libaxrb_saturating_instructions_test.so")
+add_custom_command(OUTPUT "${_saturating_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -std=c++20 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -DJIT_SATURATING_NATIVE -Wl,-soname,libaxrb_saturating_instructions_test.so
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/jit_saturating.cpp" -o "${_saturating_so}"
+  DEPENDS tests/jit_saturating.cpp VERBATIM)
+add_custom_target(axrb-saturating-instructions-test ALL DEPENDS "${_saturating_so}")
+add_dependencies(axrb-saturating-instructions-test axrb-direct)
+add_test(NAME saturating-instructions COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/saturating-instructions-data"
+  --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --hle "${_saturating_so}" --hle-entry axrb_saturating_instructions_test)
+set_tests_properties(saturating-instructions PROPERTIES TIMEOUT 300 ENVIRONMENT "AXRB_DIRECT_TRANSLATOR=dynarmic"
+  PASS_REGULAR_EXPRESSION "JIT_SATURATING_PASS")
 
 # The rarely used functions of libc, libm, libz and libandroid, called from
 # guest code (tests/hle/extra_libc_test.cpp).
