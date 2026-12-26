@@ -1,6 +1,7 @@
 #include "entry.h"
 
 #include "native_libs.h"
+#include "render.h"
 #include "system_fonts.h"
 
 #include "../jit_warm.h"
@@ -169,6 +170,10 @@ int launch(LaunchOptions& options) {
         vfs().add_mount(guest, host, true, !directory);
     }
     proc_init();
+    // Pictures are loaded and saved beside the drawing. AXRB_DIRECT_PARALLEL_IMAGES=0: with the canvas's one lock.
+    const char* images = std::getenv("AXRB_DIRECT_PARALLEL_IMAGES");
+    arun::fw::Graphics::parallel_images = !(images && images[0] == '0');
+    arun::fw::Graphics::on_retry = [](const char* why) { LOGW("graphics", "%s; it is made again with the lock", why); };
     HleOptions& h = options.hle;
     // A host library file is mounted read-only with its directory.
     auto mount_host = [&](std::string& path, const char* at) {
