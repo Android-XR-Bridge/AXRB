@@ -476,6 +476,21 @@ sections below.
   that is translated right after the one that jumps to it follows it without
   any. The guest state register points 0x80 into the state, so X0 to X30 are
   within a signed byte of it and their loads and stores are 4 bytes long.
+- The routines a block calls when a memory access of its own faults (one per
+  size, direction and pair of host registers, about 6000 in all) are made when
+  a block first needs one (`memory_fallbacks_on_demand`,
+  `A64EmitX64::Fallback`), in the cold region, and made again after the code
+  cache was emptied. Without the option, which only the HLE runtime sets, all
+  are made with the translator: 7 ms and 1.4 MB for every guest thread. With
+  it, the cache (1 GiB) is emptied 4 MiB earlier, so that a block that needs
+  many new ones finds room for them. The HLE runtime also has the decoder's
+  lookup table built without copies (`A64::PrepareDecoder`), about 60 ms less
+  once per process; the table is the same. `AXRB_DIRECT_FAST_THREAD_START=0`
+  turns off both. Tests in the build: `jit-fallbacks`
+  (`direct/tests/jit_fallbacks.cpp`) runs random accesses once on memory and
+  once on addresses without any, where every one of them goes through these
+  routines, and compares the results (`axrb-jit-fallbacks-test PROGRAMS SEED`
+  for more of them); `jit-decoder` compares the two tables entry by entry.
 - Condition flags that every path behind a block sets again before reading them
   are not stored (`omit_dead_flags`, `frontend/A64/nzcv_liveness.cpp`): a
   compare and branch is a compare and a branch. The code behind the block is
@@ -488,6 +503,21 @@ sections below.
   signal handler sees in PSTATE can be older than the last instruction that set
   flags. `AXRB_DIRECT_DEAD_FLAGS=1` stores them all; the ART-based mode always
   does.
+- What a translator notes about its code (its blocks, the links to each block,
+  the memory accesses that may fault) is in compact tables (`compact_tables`,
+  `backend/x64/compact_tables.h`): offsets into the code cache instead of
+  addresses, in chunks of up to 64 KiB, so that a table that grows moves next to
+  nothing and stops nobody. Accesses are kept in the order of their addresses,
+  in which they are emitted, and only looked up after a fault. The hash maps
+  they replace took 900 MB for the main thread of Pinball FX VR after a minute,
+  over three times its translated code, and doubling one of them took up to
+  0.1 s. `AXRB_DIRECT_COMPACT_TABLES=0` uses the hash maps again, as the
+  ART-based mode and the emulator runtime's ARM service always do.
+  `AXRB_DIRECT_COMPACT_TABLES=check` fills both and compares them at every
+  lookup, link and invalidation: it prints how much it has compared (`dynarmic:
+  compact tables and hash maps: ...`) and ends the program at the first
+  difference. Tests: `jit-tables` in the build (`direct/tests/jit_tables.cpp`),
+  and `jitfuzz` with `--new-env FUZZ_TABLES=1` or `=check`.
 - A 32-bit value is not zero-extended again when the host instruction that made
   it has done so (`IsZeroExtendedInGpr`).
 - Scalar and vector code keeps values in XMM registers: 32- and 64-bit
@@ -1054,6 +1084,147 @@ Working on the translator:
 `powershell -NoProfile -ExecutionPolicy Bypass -File tests/integration/test_direct_deps.ps1`
 tests these cases against a throwaway repository in the temp directory.
 
+### Translated code kept between starts (experimental)
+
+A game translates the same few hundred thousand blocks at every start (Pinball
+FX VR 850,000 until its first frame). With `direct/src/code_store.cpp` they are
+kept in a file and copied from it at the next start. HLE runtime with Dynarmic
+on x64 Windows only: the arm64 translator, the ART-based direct mode and the
+emulator's ARM service do not have a store, and `UserConfig::block_store` is
+null there.
+
+It is experimental, and off unless it is asked for: `--code-cache on`, stored for
+an app with `axrb-container set com.example.app --code-cache on`
+(`windows_container.md`) or given to `axrb-direct`. Off, there is no file,
+folder or thread of it, a file from before is neither read nor changed,
+libraries lie where the system puts them, and the translator makes the same code
+as without this feature. The rest of this section is about a run that has it on.
+
+- `AXRB_DIRECT_CODE_CACHE` is for tests and wins over the setting: `0` is off,
+  `1` is on, and `check` is on with every block taken from the file translated
+  as well and compared; the first difference ends the process. Empty is as if it
+  were not set, anything else is off. `AXRB_DIRECT_HOST_FEATURES=<mask>`, also
+  for tests, has the translator use only these features of the processor
+  (hexadecimal, the bits of Dynarmic's `HostFeature`).
+- The file is `<data>\code-cache\<package>\<fingerprint>.axrbcode`, beside the
+  folders that are mounted for the app and not in one of them. The fingerprint
+  is made of the names, sizes and CRC-32s of the APK's arm64 libraries. Files
+  of other versions of the app are deleted at the start, and another build of
+  AXRB starts the file anew. The folder goes with the container, when the app's
+  data is cleared, and when `axrb-container set` turns the setting off. After a
+  single run with it (`run --code-cache on`) or with the variable the file stays
+  until then; nothing makes it grow meanwhile.
+- Its size is 380 bytes per block, 340 MiB for Pinball, and at most 512 MiB.
+  Nothing is written when less than 1 GiB is free on the drive. Nine of ten
+  blocks in it are used again at a later start, so there is little to drop. (As
+  a compressed file it takes half the space, but the start is slower.)
+- What a game reads of the file counts as its working set (400 to 500 MiB more
+  while Pinball loads), but Windows can take those pages away without writing
+  them. When a game has hardly needed new blocks for ten seconds, the store
+  gives them back itself (70 to 85 MiB more are left after a minute).
+
+**Writing.** A thread that has translated a block copies it, with notes of every
+address in it, into a queue (at most 64 MiB; what does not fit is not kept).
+One thread below normal priority checks the blocks and appends them in pieces
+of 512 KiB, or after a second. What was written is mapped and used at once, so
+that threads of one run take blocks from each other as well. The end of an app
+does not wait for the thread: what is not written by then is translated and
+written at the next start.
+
+**What an address in a block becomes** (`stored_block.h` in our Dynarmic). The
+emitter notes each when it writes it, by what it is: an offset in the program,
+in the code buffer's fixed part or in its constants; a link to another block; a
+place that is patched when an access faults; a pointer to the translator's own
+objects. A block with something nobody noted is not kept, for instance one that
+calls a host function by a pointer made at run time. The writer decodes the code
+once more and refuses a block with an immediate or displacement that looks like
+an address of the host and has no note.
+
+**Reading.** At the start a thread maps the file and builds the index
+(0.2 s for Pinball's); until it has come to a block, that block is translated.
+A thread that needs a block copies it out of the mapping, and uses the copy if
+
+- the file's header names this very build (a hash of the program's code), and
+  the same processor model, features and translator options
+  (`Jit::BlockStoreKey`, which does not compile when an option is missing in it).
+  `compact_tables` and `memory_fallbacks_on_demand` are not among them: they
+  change what is noted about a block and where it lies, not the block;
+- its checksum is right, and every offset and size in it is within bounds;
+- all instructions the translation was made from are in memory now, in a
+  mapping of a file that is executable, no longer writable and not shared (which
+  another mapping could write to). Code a game generates, or a library it has
+  patched, is translated as before and never written: the writer compares a
+  block's instructions with the library's file.
+
+From there on the block is one the translator made itself: it is linked,
+patched when an access faults, and thrown away by `mprotect`, `munmap`, an
+instruction cache flush or a full code buffer in the same way.
+
+Blocks have guest addresses in them, so the loader puts each library at an
+address that depends on its path alone, in 4 GiB at 253 GiB that are kept free
+for that. If Windows has put something there, as it does in one of about 200
+starts, the run has no store and starts as slowly as without it.
+
+**Protection.** The file holds x64 code that runs as it is. The app's file
+system has no path that leads to it: there is no store if the folder lies in a
+directory mounted for the app, also by another name (`Vfs::reaches`), and the
+test tries the ways around that. The checksums find damage, not intent: a
+program with the user's rights can change the file, as it can change `app.jar`
+or AXRB itself. The same goes for an app that sets out to break AXRB, with or
+without the file (`docs/windows_container.md`: a container is not a sandbox).
+
+**When a block is wrong after all.** It would do its harm at every start, so the
+file is not trusted for longer than it works:
+
+- The file says what became of the run that used it last (`Session` in
+  `code_store_file.h`). It is marked as running before the first block is taken,
+  and as good when the app ends in order or has run for three minutes. A crash
+  marks it as bad, also later than that. If the last run did not end well, the
+  next one starts another file; if two in a row did not, the next goes without,
+  until one ends well. A game that crashes by itself therefore loses its file,
+  and one that is killed in its first minutes too.
+- While the game runs, the store's thread translates blocks of the file again,
+  below normal priority, and compares: 200 per second while the game loads
+  (0.3 % of one processor), then 1,000 (1.5 %) until all were looked at. One
+  difference, and the file is not used any more: all threads discard their
+  translations, the game goes on with fresh ones, and the next start makes
+  another file. If one block in a thousand is wrong, that is found within
+  seconds, and a single one among Pinball's 900,000 within 15 minutes. Shorter
+  sessions find it by chance: each begins at a random place.
+
+Each of these says so in one line of the log (`code cache: ...`).
+
+**Several at once, damage, what is in the way.** One instance of an app has the
+file, for itself; another one started meanwhile goes without. While it is open
+no other program can change, cut or delete it. If something else has it open
+(a virus scanner), the store waits up to a second, and goes without then; so it
+does if the file or its folder cannot be made, read, written or emptied. Pages
+that cannot be read (a disk that is gone) count as blocks that are not there. A
+piece that was not written completely fails its checksum and is overwritten at
+the next start. A file with another header is replaced.
+
+**Threads.** Windows gives each new thread the next processor as its preferred
+one. The store's thread is made with a processor of its own choice, which takes
+no turn: the game's threads have the same processors as without the store.
+(When it took one, the game's main thread moved to a processor whose core was
+taken, and got 30 % of its time instead of 62 % on a busy machine.)
+
+Tests: `direct/tests/code_store_file.cpp` (the format, every bit and every
+length), `direct/tests/hle/test_code_store.py` (a guest program killed while it
+writes, crashing, started several times at once, with damaged files, with wrong
+blocks that have the right checksum, with fewer processor features, with each
+kind of the translator's tables, as a copy of `axrb-direct.exe` that Windows puts
+at another address, with files that others hold or that cannot be read any more,
+with another library of the same name), `run.py --store` and
+`jitfuzz stored-damage` in `direct/tests/jitfuzz`.
+
+Limitations:
+
+- A first start gains only what threads take from each other, and writes the
+  file while the game loads.
+- Code of the Java part of an app is not concerned: that is the JVM's.
+- `compare.py` starts every run without the file, so it measures first starts.
+
 ### Translation ahead of execution (experimental, off)
 
 `direct/src/jit_warm.cpp` (described for the ART path in `direct_mode.md`) can
@@ -1349,10 +1520,11 @@ result too, and a single round is reported as not confirmed.
   it after every change to the translator, in each mode
   (`--new-env FUZZ_TBI=0 --new-env FUZZ_CALLS=1 --new-env FUZZ_EXITS=4`).
   `--new-env FUZZ_FLAGS=1` omits dead flags and `--new-env FUZZ_LOOPS=1` turns
-  exclusive loops into atomics, as the HLE runtime does; `--env FUZZ_ONLY=`
-  takes a list of classes, of which `flags` and `lanes` (values that go through
-  parts of vector registers) are for those paths. `--orig-build DIR` and
-  `--new-build DIR` name the two build folders.
+  exclusive loops into atomics, as the HLE runtime does, and
+  `--new-env FUZZ_FALLBACKS=1` makes the memory fallbacks on demand;
+  `--env FUZZ_ONLY=` takes a list of classes, of which `flags` and `lanes`
+  (values that go through parts of vector registers) are for those paths.
+  `--orig-build DIR` and `--new-build DIR` name the two build folders.
   Upstream does not translate class `lse`: there, and wherever AXRB's tree
   leaves one to the interpreter, a model in `jitfuzz.cpp` executes them, so
   that class compares the translation with the model. A side that exits with 4

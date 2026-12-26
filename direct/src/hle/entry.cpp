@@ -3,6 +3,7 @@
 #include "native_libs.h"
 #include "system_fonts.h"
 
+#include "../code_store.h"
 #include "../jit_warm.h"
 #include "../log.h"
 #include "../platform/host_fs.h"
@@ -20,6 +21,7 @@ const char kOptionsUsage[] =
     "  --module NAMES      optional parts of the runtime: auto (by what the APK contains), none, xr\n"
     "  --display KIND      auto, window, headless or none\n"
     "  --size WxH, --density DPI, --audio auto|device|none, --time-limit SECONDS\n"
+    "  --code-cache on|off experimental, off by default: keeps translated code between starts\n"
     "  --input-script FILE input for the display, one command per line; screenshots go beside it\n"
     "  --hle-jit-warm (or AXRB_DIRECT_HLE_JIT_WARM=1) translates ahead of execution in the HLE\n"
     "  runtime, with a profile per version of the game's native libraries.\n";
@@ -61,6 +63,10 @@ Parsed parse_option(const std::wstring& a, const std::function<std::wstring()>& 
     else if (a == L"--size") return parse_size(narrow(next()), h.container.width, h.container.height) ? Parsed::Taken : Parsed::Invalid;
     else if (a == L"--density") return number(h.container.density);
     else if (a == L"--audio") h.container.audio = narrow(next());
+    else if (a == L"--code-cache") {
+        h.container.code_cache = narrow(next());
+        return h.container.code_cache == "on" || h.container.code_cache == "off" ? Parsed::Taken : Parsed::Invalid;
+    }
     else if (a == L"--input-script") o.input_script = next();
     else if (a == L"--time-limit") return number(h.time_limit);
     else if (a == L"--hle-jit-warm") o.jit_warm = true;
@@ -148,6 +154,16 @@ void warm_start_profile(const LaunchOptions& options, const std::wstring& data) 
     warm_start(data + L"\\jit-profiles\\" + widen(name) + L".hle.axrbjit", warm);
 }
 
+// Translated code kept between starts (code_store.h), if the app has that on: a
+// folder per app, outside of what is mounted for the app, with one file for its
+// version. Called while the library's path is still the host's.
+void code_store_start_for(const LaunchOptions& options, const std::wstring& data) {
+    std::string name;
+    if (!code_store_wanted(options.hle.container.code_cache == "on") || !profile_name(options.hle, name)) return;
+    const size_t fingerprint = name.rfind('-');
+    code_store_start(data + L"\\code-cache", name.substr(0, fingerprint), name.substr(fingerprint + 1));
+}
+
 }  // namespace
 
 int launch(LaunchOptions& options) {
@@ -194,6 +210,7 @@ int launch(LaunchOptions& options) {
         h.screenshot_dir = std::filesystem::absolute(os::fs_path(options.input_script)).parent_path().wstring();
     }
     h.data_root = data;
+    code_store_start_for(options, data);
     warm_start_profile(options, data);
     if (h.apk.empty()) {
         mount_host(h.library, "/data/local/tmp/axrb-host");
@@ -207,6 +224,8 @@ int launch(LaunchOptions& options) {
     for (auto& e : options.env) h.env.push_back(e);
     h.props = options.props;
     const int code = hle_main(h);
+    code_store_report();
+    if (code == 0) code_store_ended();
     LOGI("main", "HLE runtime exited (%d)", code);
     log_flush();
     return code;

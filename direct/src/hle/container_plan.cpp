@@ -102,6 +102,11 @@ bool plan_container(const ContainerRequest& request, const AppTraits& app, Conta
         return false;
     }
     p.audio = request.audio != "none";
+    if (request.code_cache != "on" && request.code_cache != "off") {
+        error = "unknown setting for the experimental code cache \"" + request.code_cache + "\" (on, off)";
+        return false;
+    }
+    p.code_cache = request.code_cache == "on";
     plan = std::move(p);
     return true;
 }

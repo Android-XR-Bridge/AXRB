@@ -29,24 +29,76 @@ Indirect branches that remember their target (--new-env FUZZ_SITES=1, with or
 without --new-env FUZZ_CALLS=1) have a test and a benchmark of their own too:
     build/jitfuzz-new/Release/jitfuzz.exe indirect
     build/jitfuzz-new/Release/jitfuzz.exe indirect-bench [ITERATIONS]
+
+--store tests UserConfig::block_store instead, AXRB's side against itself: the
+programs as translated, then stored in a file, then taken from the file by
+another process, then taken and compared with a fresh translation, then with one
+bit changed, which has to be found, and at last on a processor without AVX, which
+must not take any. Those that take blocks run a copy of the program: Windows puts
+it at another address, as it does with every program after a restart of the PC.
+FUZZ_FEATURES=<mask> runs all of it as on an older processor.
+--taken-env K=V applies only where blocks are taken: the options that a stored
+block does not depend on (FUZZ_TABLES, FUZZ_FALLBACKS) may differ there.
+The special tests above run with blocks from a file too (FUZZ_STORE, see jitfuzz.cpp), and
+    FUZZ_STORE=<file> build/jitfuzz-new/Release/jitfuzz.exe stored-damage [SEED] [TIMES]
+reads damaged copies of a file's blocks.
 """
 
 import argparse
 import concurrent.futures
 import os
 import pathlib
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 ORIG = ROOT / "build" / "jitfuzz-orig" / "Release" / "jitfuzz.exe"
 NEW = ROOT / "build" / "jitfuzz-new" / "Release" / "jitfuzz.exe"
+AVX = 1 << 3  # HostFeature::AVX
 
 
 def run(exe, seed, count, env, index=None):
     command = [str(exe), str(seed), str(count)] + ([str(index)] if index is not None else [])
     result = subprocess.run(command, capture_output=True, text=True, env=env)
     return result.returncode, result.stdout, result.stderr
+
+
+def store_test(seed, count, env, taken_env, copy):
+    """What is wrong with one seed, or None, and the blocks taken from the file."""
+    with tempfile.TemporaryDirectory() as folder:
+        store = {**env, "FUZZ_STORE": str(pathlib.Path(folder) / "blocks")}
+        code, expected, errors = run(NEW, seed, count, env)
+        if code or len(expected.splitlines()) != count:
+            return f"translated: exit {code} {errors[-300:]}", 0
+        taken, places = 0, set()
+        features = int(env.get("FUZZ_FEATURES", "ffffffffffffffff"), 16)
+        for name, extra in (("stored", {"FUZZ_STORE_WRITE": "1"}), ("taken", {}), ("checked", {"FUZZ_STORE_CHECK": "1"}),
+                            ("sampled", {"FUZZ_STORE_SAMPLE": "1"}), ("another processor", {"FUZZ_FEATURES": f"{features ^ AVX:x}"})):
+            if name == "another processor":  # the unsafe optimizations of FUZZ_FASTFP are not as exact on each
+                _, expected, _ = run(NEW, seed, count, {**env, **extra})
+            code, out, errors = run(NEW if name == "stored" else copy, seed, count, {**store, **({} if name == "stored" else taken_env), **extra})
+            if code:
+                return f"{name}: exit {code} {out[-300:] if code == 5 else ''} {errors[-300:]}", taken
+            different = [i for i, (x, y) in enumerate(zip(expected.splitlines(), out.splitlines())) if x != y]
+            if different or len(out) != len(expected):
+                return f"{name}: {len(different)} programs differ (first: {different[:8]})", taken
+            found = re.search(r"store: (\d+) blocks taken", errors)
+            if name == "another processor":
+                if int(found[1]):
+                    return f"{name}: {found[1]} blocks were taken", taken
+                break
+            taken = int(found[1]) if found else 0
+            places.add(re.search(r"program at (\w+)", errors)[1])
+            if name != "stored" and len(places) < 2:
+                return f"{name}: the program lay at the same address", taken
+            if name == "sampled" and "translated again" not in errors:
+                return f"{name}: no block was translated again", taken
+            if name != "stored" and not taken:
+                return f"{name}: no block was taken from the file", 0
+        return None, taken
 
 
 def disassemble(words):
@@ -70,7 +122,9 @@ def main():
     parser.add_argument("--count", type=int, default=3000)
     parser.add_argument("--env", action="append", default=[])
     parser.add_argument("--new-env", action="append", default=[])
+    parser.add_argument("--taken-env", action="append", default=[])
     parser.add_argument("--show", type=int, default=1, help="differing programs shown in full")
+    parser.add_argument("--store", action="store_true", help="blocks taken from a file against translated ones, AXRB's side only")
     parser.add_argument("--decode", action="store_true", help="only report how many generated words a disassembler rejects")
     parser.add_argument("--new-build", help="AXRB's side from this build directory instead of build/jitfuzz-new")
     parser.add_argument("--orig-build", help="the reference from this build directory instead of build/jitfuzz-orig")
@@ -108,6 +162,16 @@ def main():
         print(f"{bad} of {total} words undecodable; {len(names)} distinct mnemonics")
         print(" ".join(f"{n}:{c}" for n, c in names.most_common()))
         return 0
+
+    if args.store:
+        failures = 0
+        taken_env = dict(item.split("=", 1) for item in args.taken_env)
+        with tempfile.TemporaryDirectory() as folder, concurrent.futures.ThreadPoolExecutor(max(1, min(len(seeds), (os.cpu_count() or 4) // 2))) as pool:
+            copy = shutil.copy(NEW, folder)
+            for seed, (wrong, taken) in zip(seeds, pool.map(lambda s: store_test(s, args.count, new_env, taken_env, copy), seeds)):
+                print(f"seed {seed}: " + (wrong or f"the same, {taken} blocks taken from the file"))
+                failures += wrong is not None
+        return 1 if failures else 0
 
     def one(seed):
         with concurrent.futures.ThreadPoolExecutor(2) as pool:

@@ -39,7 +39,7 @@ void plain_apps() {
     AppTraits app;
     app.package = "com.example.app";
     ContainerPlan plan = planned(app);
-    CHECK(plan.profile.name == "desktop" && plan.modules.empty() && plan.display == DisplayKind::kWindow && plan.audio && !plan.sized);
+    CHECK(plan.profile.name == "desktop" && plan.modules.empty() && plan.display == DisplayKind::kWindow && plan.audio && !plan.code_cache && !plan.sized);
 
     app.portrait = true;
     CHECK(planned(app).profile.name == "phone");
@@ -56,9 +56,10 @@ void plain_apps() {
     r.width = 640, r.height = 480, r.density = 120;
     r.display = DisplayKind::kHeadless;
     r.audio = "none";
+    r.code_cache = "on";
     plan = planned(app, r);
     CHECK(plan.sized && plan.profile.width == 640 && plan.profile.height == 480 && plan.profile.density == 120);
-    CHECK(plan.display == DisplayKind::kHeadless && !plan.audio);
+    CHECK(plan.display == DisplayKind::kHeadless && !plan.audio && plan.code_cache);
 }
 
 void bad_requests() {
@@ -74,6 +75,9 @@ void bad_requests() {
     r = {};
     r.audio = "loud";
     CHECK(!refused(r).empty());
+    r = {};
+    r.code_cache = "maybe";
+    CHECK(refused(r).find("on, off") != std::string::npos);
     int w = 0, h = 0;
     CHECK(parse_size("1280x800", w, h) && w == 1280 && h == 800);
     for (const char* bad : {"", "x", "1280", "1280x", "x800", "1280x800x", "-5x800", "10x10", "99999x800", "1280 x800"}) CHECK(!parse_size(bad, w, h));
@@ -165,6 +169,26 @@ void records() {
     CHECK(read_record("package=x\r\nfrom_the_future=1\r\nno equals\r\n", back) && back.package == "x");
     CHECK(!read_record("", back) && !read_record("label=x\n", back));
 
+    // A record as it was before the settings had a table: read, and written the same.
+    const std::string before =
+        "version_code=7\npackage=com.example.app\nlabel=App\nversion_name=1.0\nconverter=12-34\nprofile=phone\nmodule=none\n"
+        "display=headless\nsize=640x480\ndensity=160\naudio=none\nactivity=com.example.app.Main\n";
+    CHECK(read_record(before, back) && write_record(back) == before);
+    CHECK((back.settings.arguments() == std::vector<std::string>{"--profile", "phone", "--module", "none", "--display", "headless", "--size", "640x480",
+                                                                 "--density", "160", "--audio", "none", "--launch", "com.example.app.Main"}));
+    // Every setting of the table has a text, a key and an option of its own.
+    Container all;
+    all.package = "x";
+    std::vector<std::string> arguments;
+    std::set<std::string> keys = {"version_code", "package", "label", "version_name", "converter"};
+    for (const LaunchSetting& s : launch_settings()) {
+        all.settings.*s.text = s.key;
+        arguments.insert(arguments.end(), {s.option, s.key});
+        CHECK(keys.insert(s.key).second && keys.insert(s.option).second);
+    }
+    CHECK(all.settings.arguments() == arguments);
+    CHECK(read_record(write_record(all), back) && back.settings.arguments() == arguments);
+
     LaunchSettings s;
     s.profile = "phone", s.size = "640x480";
     LaunchSettings o;
@@ -173,7 +197,9 @@ void records() {
     CHECK((s.arguments() == std::vector<std::string>{"--profile", "phone", "--size", "800x600", "--audio", "none"}));
     ContainerRequest r;
     std::string error;
-    CHECK(s.request(r, error) && r.width == 800 && r.audio == "none" && r.module == "auto");
+    CHECK(s.request(r, error) && r.width == 800 && r.audio == "none" && r.code_cache == "off" && r.module == "auto");
+    s.code_cache = "on";
+    CHECK(s.request(r, error) && r.code_cache == "on");
     s.density = "12x";
     CHECK(!s.request(r, error));
     s.density.clear(), s.display = "hologram";

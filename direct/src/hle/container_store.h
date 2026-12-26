@@ -13,15 +13,24 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <span>
 #include <string>
 #include <vector>
 
 namespace axrb::hle {
 
 // How a container runs unless a session asks for something else; empty for
-// the runtime's own choice (container_plan.h).
+// the runtime's own choice (container_plan.h). Each has its line in the table
+// behind launch_settings().
 struct LaunchSettings {
-    std::string profile, module, display, size, density, audio, activity;
+    std::string profile;
+    std::string module;
+    std::string display;
+    std::string size;
+    std::string density;
+    std::string audio;
+    std::string code_cache;
+    std::string activity;
 
     // The other's settings where it has any.
     void override_with(const LaunchSettings& other);
@@ -30,6 +39,15 @@ struct LaunchSettings {
     // False with an error for values the runtime would refuse.
     bool request(ContainerRequest& request, std::string& error) const;
 };
+
+// One of them: what the record, the options and the help call it.
+struct LaunchSetting {
+    const char* key;     // in container.txt
+    const char* option;  // axrb-container's and axrb-direct's
+    const char* values;  // for the help
+    std::string LaunchSettings::*text;
+};
+std::span<const LaunchSetting> launch_settings();
 
 struct Container {
     std::string name;  // of the directory
@@ -58,6 +76,7 @@ public:
     std::filesystem::path jar(const std::string& name) const { return directory(name) / "app" / "app.jar"; }
     std::filesystem::path obb(const std::string& name) const { return directory(name) / "app" / "obb"; }
     std::filesystem::path data(const std::string& name) const { return directory(name) / "data"; }
+    std::filesystem::path code_cache(const std::string& name) const { return data(name) / "code-cache"; }  // entry.cpp makes it
     std::filesystem::path log(const std::string& name) const { return directory(name) / "log.txt"; }
 
     // By name, or by package when just one container has it.

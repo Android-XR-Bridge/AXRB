@@ -38,6 +38,24 @@ int fail(const std::string& message) {
     return kFailed;
 }
 
+// Every setting with its values, in lines of the help's width.
+std::string settings_help() {
+    std::string out = "SETTINGS:";
+    size_t begin = 0;
+    for (const LaunchSetting& s : launch_settings()) {
+        std::string values = s.values;
+        if (&s != launch_settings().data()) out += ",";
+        // The sound device by the name it has on this system.
+        if (const size_t at = values.find("device"); at != std::string::npos) values.replace(at, 6, host::kAudioDevice);
+        if (out.size() - begin + std::string(s.option).size() + values.size() > 110) {
+            out += "\n ";
+            begin = out.size() - 1;
+        }
+        out += std::string(" ") + s.option + " " + values;
+    }
+    return out;
+}
+
 int usage() {
     std::fprintf(stderr,
         "usage: axrb-container [--root DIR] COMMAND\n"
@@ -51,10 +69,9 @@ int usage() {
         "  clear NAME                                         deletes what the app saved\n"
         "  uninstall NAME                                     deletes the app and what it saved\n"
         "NAME is the container's, the app's package unless --name gave another.\n"
-        "SETTINGS: --profile auto|desktop|phone|..., --module auto|none|..., --display auto|window|headless|none,\n"
-        "  --size WIDTHxHEIGHT, --density DPI, --audio auto|%s|none, --launch ACTIVITY\n"
+        "%s\n"
         "Containers are in --root, AXRB_CONTAINERS or %s.\n",
-        host::kAudioDevice, host::kDefaultRoot);
+        settings_help().c_str(), host::kDefaultRoot);
     return kUsage;
 }
 
@@ -122,13 +139,8 @@ struct Arguments {
 };
 
 std::string* setting(LaunchSettings& s, const std::string& option) {
-    if (option == "--profile") return &s.profile;
-    if (option == "--module") return &s.module;
-    if (option == "--display") return &s.display;
-    if (option == "--size") return &s.size;
-    if (option == "--density") return &s.density;
-    if (option == "--audio") return &s.audio;
-    if (option == "--launch") return &s.activity;
+    for (const LaunchSetting& known : launch_settings())
+        if (option == known.option) return &(s.*known.text);
     return nullptr;
 }
 
@@ -239,6 +251,7 @@ int install(const ContainerStore& store, const Arguments& a, const std::string& 
         fs::remove_all(next, ec);
         return converted ? fail(error) : kFailed;
     }
+    if (!plan.code_cache) fs::remove_all(store.code_cache(name), ec);
     std::printf("installed %s (%s %s)\n", name.c_str(), c.label.empty() ? c.package.c_str() : c.label.c_str(), c.version_name.c_str());
     return 0;
 }
@@ -324,6 +337,7 @@ int info(const ContainerStore& store, const Arguments& a, const std::string& wha
     text("size", size);
     rows.emplace_back("density", std::to_string(plan.profile.density));
     text("audio", plan.audio ? host::kAudioDevice : "none");
+    text("codeCache", plan.code_cache ? "on" : "off");
     if (a.json) {
         std::string out = "{";
         for (const auto& [key, value] : rows) out += std::string(out.size() > 1 ? ",\n " : "") + json(key) + ": " + value;
@@ -343,7 +357,14 @@ int set(const ContainerStore& store, const Arguments& a, Container c) {
     std::string error;
     if (!read_app_traits(store.apk(c.name).wstring(), traits, error)) return fail(error);
     if (!checked_plan(c.settings, traits, plan)) return kFailed;
-    return store.save(c, error) ? 0 : fail(error);
+    if (!store.save(c, error)) return fail(error);
+    // What starts with the code cache have left is of no use without it, and large.
+    std::error_code ec;
+    if (const fs::path kept = store.code_cache(c.name); !plan.code_cache && fs::exists(kept, ec)) {
+        if (const Held held = hold(store, c.name); held) fs::remove_all(kept, ec);
+        if (fs::exists(kept, ec)) return fail("the setting is stored, but " + show(kept) + " is in use; set it again when " + c.name + " has ended");
+    }
+    return 0;
 }
 
 int run(const ContainerStore& store, const Arguments& a, Container c) {

@@ -42,14 +42,19 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ../jitfuzz/jitfuz
 add_executable(jitfuzz "${CMAKE_CURRENT_BINARY_DIR}/jitfuzz.cpp")
 target_include_directories(jitfuzz PRIVATE compat)
 target_compile_definitions(jitfuzz PRIVATE JITFUZZ_HAS_TBI_OPTION JITFUZZ_HAS_CALL_STACK JITFUZZ_HAS_DEAD_FLAGS
-  JITFUZZ_HAS_ATOMIC_LOOPS JITFUZZ_HAS_SIDE_EXITS JITFUZZ_HAS_SITE_DISPATCH JITFUZZ_HAS_LSE)
+  JITFUZZ_HAS_ATOMIC_LOOPS JITFUZZ_HAS_FALLBACKS_ON_DEMAND JITFUZZ_HAS_SIDE_EXITS JITFUZZ_HAS_SITE_DISPATCH JITFUZZ_HAS_LSE)
 target_link_libraries(jitfuzz PRIVATE dynarmic Threads::Threads)
+target_compile_definitions(jitfuzz PRIVATE JITFUZZ_HAS_COMPACT_TABLES)
 
 # Blocks that follow jumps, and code that rewrites itself.
 add_executable(jit_block_jumps ../jit_block_jumps.cpp)
 target_include_directories(jit_block_jumps PRIVATE compat "${DYNARMIC_SOURCE}/src" "${Boost_INCLUDE_DIR}")
 target_compile_options(jit_block_jumps PRIVATE "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/compat/msvc.h")
 target_link_libraries(jit_block_jumps PRIVATE dynarmic fmt::fmt merry::mcl Threads::Threads)
+
+# Accesses that fault, from every register.
+add_executable(jit_fallbacks ../jit_fallbacks.cpp)
+target_link_libraries(jit_fallbacks PRIVATE dynarmic Threads::Threads)
 
 # Everything else AXRB relies on, and every instruction on its own.
 add_executable(jit_arm64 jit_arm64.cpp)
@@ -67,6 +72,7 @@ add_test(NAME jitfuzz.exclusive-stress COMMAND jitfuzz exclusive-stress strict 4
 add_test(NAME jitfuzz.exclusive-stress-callbacks COMMAND jitfuzz exclusive-stress strict-callbacks 4 20000)
 add_test(NAME jitfuzz.lse-stress COMMAND jitfuzz lse-stress 4 20000)
 add_test(NAME jitfuzz.indirect COMMAND jitfuzz indirect)
+add_test(NAME jit_fallbacks COMMAND jit_fallbacks)
 add_test(NAME jit_block_jumps COMMAND jit_block_jumps)
 add_test(NAME jit_block_jumps.cycles COMMAND jit_block_jumps)
 # It starts itself again for each configuration.

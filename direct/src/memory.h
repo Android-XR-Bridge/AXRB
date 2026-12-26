@@ -65,6 +65,8 @@ public:
 
     // Whether [addr, addr+len) is mapped with at least `prot`.
     bool check(uint64_t addr, uint64_t len, uint32_t prot) const;
+    // The mapping that `addr` lies in.
+    bool find(uint64_t addr, Vma& out) const;
     // Whether any part of [addr, addr+len) is mapped executable.
     bool any_exec(uint64_t addr, uint64_t len) const;
     // Makes sure the range is committed (host code about to touch it in bulk).
@@ -75,6 +77,10 @@ public:
 
     // Writes to present pages whatever their protection (breakpoints).
     bool patch(uint64_t addr, const void* data, size_t len);
+
+    // Keeps mappings without a fixed address out of a range, for a loader that
+    // places libraries there itself. False if some of it is in use.
+    bool keep_for_libraries(uint64_t start, uint64_t length);
 
     std::string maps_text() const;
     uint64_t mapped_bytes() const;
@@ -112,6 +118,7 @@ private:
     uint64_t base_ = 0, end_ = 0;
     std::vector<std::pair<uint64_t, uint64_t>> low_reservations_;
     uint64_t mmap_top_ = 0;   // next top-down allocation candidate
+    std::pair<uint64_t, uint64_t> libraries_{0, 0};  // keep_for_libraries
     uint64_t brk_base_ = 0, brk_ = 0;
     mutable std::shared_mutex lock_;
     // Odd while a page is committed but its content not yet copied in.

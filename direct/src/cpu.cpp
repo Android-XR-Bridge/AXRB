@@ -2,6 +2,7 @@
 #include "cpu_engine.h"
 #include "kernel.h"
 
+#include "code_store.h"
 #include "jit_warm.h"
 #include "log.h"
 #include "memory.h"
@@ -293,6 +294,16 @@ public:
             return v && v[0] == '1';
         }();
         config.omit_dead_flags = g_hle_cpu.load() && !store_dead_flags;
+        // What the translator notes about its code in tables an eighth as large
+        // (see UserConfig::compact_tables). AXRB_DIRECT_COMPACT_TABLES=0: in
+        // hash maps, as in the ART-based mode; =check: in both, compared at
+        // every use, and the program ends at the first difference.
+        static const char compact_tables = [] {
+            const char* v = std::getenv("AXRB_DIRECT_COMPACT_TABLES");
+            return v ? v[0] : '1';
+        }();
+        config.compact_tables = g_hle_cpu.load() && compact_tables != '0';
+        config.check_compact_tables = compact_tables == 'c';
         // LDXR/STXR loops that are one atomic operation become one (see
         // UserConfig::exclusive_loops_as_atomics). IL2CPP's write barrier and
         // reference counts are such loops. AXRB_DIRECT_ATOMIC_LOOPS=0: off.
@@ -301,6 +312,16 @@ public:
             return !(v && v[0] == '0');
         }();
         config.exclusive_loops_as_atomics = g_hle_cpu.load() && atomic_loops;
+        // A thread's translator makes the routines for accesses that fault when
+        // a block needs them, not all at its start (see
+        // UserConfig::memory_fallbacks_on_demand), and the first thread's builds
+        // the decoder's table the fast way. AXRB_DIRECT_FAST_THREAD_START=0: off.
+        static const bool fast_thread_start = [] {
+            const char* v = std::getenv("AXRB_DIRECT_FAST_THREAD_START");
+            return !(v && v[0] == '0');
+        }();
+        config.memory_fallbacks_on_demand = g_hle_cpu.load() && fast_thread_start;
+        if (config.memory_fallbacks_on_demand) Dynarmic::A64::PrepareDecoder();
         config.block_side_exits = side_exits;
         config.block_instruction_limit = block_size;
         config.recompile_on_exclusive_fastmem_failure = true;
@@ -380,6 +401,17 @@ public:
                                     Dynarmic::OptimizationFlag::Unsafe_IgnoreStandardFPCRValue;
         }
         if (fast_fp >= 2) config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_ReducedErrorFP;
+        // For tests: which of this processor's features translated code may use,
+        // by the bits of Dynarmic's HostFeature (hexadecimal).
+        if (g_hle_cpu.load()) {
+            static const uint64_t features = [] {
+                const char* v = std::getenv("AXRB_DIRECT_HOST_FEATURES");
+                return v && *v ? std::strtoull(v, nullptr, 16) : ~0ull;
+            }();
+            config.host_features = features;
+        }
+        // Blocks of earlier starts, if the runtime opened a store (HLE only).
+        block_store_ = code_store_attach(config);
         jit_ = std::make_unique<CpuEngine>(config, thread);
         registers_ = {jit_->register_file(), jit_->stack_pointer(), jit_->vector_file()};
         std::lock_guard<std::mutex> held(g_cpus_lock);
@@ -655,6 +687,7 @@ public:
         g_compile_ns.fetch_add(nanoseconds, std::memory_order_relaxed);
         warm_block_compiled(thread_, pc, fpcr, nanoseconds);
     }
+    void BlockLoaded(Dynarmic::A64::VAddr, uint32_t, uint64_t nanoseconds) override { code_store_count_loaded(nanoseconds); }
     void PrecompiledBlockUsed(Dynarmic::A64::VAddr pc, uint32_t fpcr) override { warm_block_used(thread_, pc, fpcr); }
     void CodeCacheCleared() override {
         g_cache_clears.fetch_add(1, std::memory_order_relaxed);
@@ -707,6 +740,7 @@ private:
     }
 
     GuestThread& thread_;
+    std::unique_ptr<Dynarmic::A64::BlockStore> block_store_;
     std::unique_ptr<CpuEngine> jit_;
     uint64_t tpidrro_ = 0;
     HostCall::Registers registers_{};  // jit_'s
@@ -1035,6 +1069,7 @@ void kick_thread(GuestThread& thread) {
 }
 
 void invalidate_code(uint64_t addr, uint64_t len) {
+    if (g_hle_cpu.load(std::memory_order_relaxed)) code_store_code_changed();
     g_syscall_counts[503].fetch_add(1, std::memory_order_relaxed);
     g_syscall_counts[504].fetch_add((len + 4095) >> 12, std::memory_order_relaxed);
     std::lock_guard<std::mutex> held(g_cpus_lock);

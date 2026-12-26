@@ -35,6 +35,7 @@ axrb-container uninstall com.example.app
 | `--display` | `window`, `headless`, `none` | the module's; else `window` |
 | `--size`, `--density` | `1280x800`, `160` | the profile's, adapted to the monitor's scale |
 | `--audio` | `device`, `none` | `device`: WASAPI, or CoreAudio on macOS |
+| `--code-cache` | `on`, `off` | `off`. Experimental, x64 Windows only: keeps an app's translated code, for shorter starts from the second one on (`hle_runtime.md`). Up to 512 MiB per app; `set` with `off` or `""` deletes it |
 | `--launch` | an activity's class | the launcher activity |
 
 What follows `--` goes to `axrb-direct` unchanged (`--input-script`, `--env`,
@@ -47,13 +48,15 @@ Containers are in `%LOCALAPPDATA%\AXRB\containers`, or `--root` or
 ```
 <root>\<name>\container.txt   what is installed, and its settings
               app\            base.apk, app.jar (its converted code), obb\
-              data\           what the app wrote
+              data\           what the app wrote; with --code-cache on also
+                              data\code-cache, its translated code, which the
+                              app itself cannot reach
               log.txt         the last session run with --detach
 ```
 
 An update is put together beside the installed version and takes its place in
 one step. A container runs once at a time. After an update of the runtime the
-app's code is converted again at the next start. `list --json` and
+app's code is converted and translated again at the next start. `list --json` and
 `info --json` are for programs.
 
 **A container is not a sandbox.** It keeps apps' files and settings apart. An
@@ -108,6 +111,12 @@ them, their device and display, libraries that replace the APK's, and Java
 providers. To add one, describe it in a file of its own, list it in
 `modules()` and register its libraries in `module_libraries.cpp`. The core
 does not change.
+
+**A setting** of a container (`container_store.h`) is a text in
+`LaunchSettings` and its line in the table in `container_store.cpp`. The
+record, the options of `install`, `set` and `run`, the help and the command
+line for `axrb-direct` follow from the table. `info` shows what the plan made
+of the settings.
 
 **`AXRB_HLE_XR=OFF`** (CMake) builds the runtime without the XR module, the
 OpenXR headers and `openxr_loader.dll`.

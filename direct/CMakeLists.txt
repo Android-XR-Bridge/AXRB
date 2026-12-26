@@ -127,6 +127,16 @@ add_subdirectory(vm)
 add_executable(axrb-jit-warm-test tests/jit_warm.cpp)
 target_include_directories(axrb-jit-warm-test PRIVATE src)
 add_test(NAME jit-warm COMMAND axrb-jit-warm-test)
+# The translator's compact tables of the code it made (compact_tables), alone and
+# under translated code (tests/jit_tables.cpp). Dynarmic's src
+# directory and the libraries it keeps private, as for the test below.
+add_executable(axrb-jit-tables-test tests/jit_tables.cpp)
+target_include_directories(axrb-jit-tables-test PRIVATE "${DYNARMIC_SOURCE}/src")
+target_compile_definitions(axrb-jit-tables-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(axrb-jit-tables-test PRIVATE /W3 /utf-8 /EHa)
+target_link_libraries(axrb-jit-tables-test PRIVATE dynarmic fmt::fmt merry::mcl tsl::robin_map)
+add_test(NAME jit-tables COMMAND axrb-jit-tables-test)
+set_tests_properties(jit-tables PROPERTIES TIMEOUT 600 PASS_REGULAR_EXPRESSION "JIT_TABLES_PASS")
 # Blocks that continue behind an unconditional B (block_follow_jumps,
 # AXRB_DIRECT_BLOCK_JUMPS): the translator alone, then programs run with the
 # option off and on in child processes of the test (tests/jit_block_jumps.cpp).
@@ -148,6 +158,29 @@ set_tests_properties(jit-block-jumps PROPERTIES
   ENVIRONMENT_MODIFICATION "AXRB_DIRECT_BLOCK_JUMPS=unset:;JUMPS_CYCLES=unset:")
 set_tests_properties(jit-block-jumps-cycles PROPERTIES
   ENVIRONMENT_MODIFICATION "AXRB_DIRECT_BLOCK_JUMPS=unset:;JUMPS_CYCLES=set:1")
+# The decoder's table, built with copies and by reference (tests/jit_decoder.cpp).
+add_executable(axrb-jit-decoder-test tests/jit_decoder.cpp)
+target_include_directories(axrb-jit-decoder-test PRIVATE "${DYNARMIC_SOURCE}/src" "${Boost_INCLUDE_DIR}")
+target_compile_definitions(axrb-jit-decoder-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(axrb-jit-decoder-test PRIVATE /W3 /utf-8 /EHa)
+target_link_libraries(axrb-jit-decoder-test PRIVATE dynarmic fmt::fmt merry::mcl)
+add_test(NAME jit-decoder COMMAND axrb-jit-decoder-test)
+set_tests_properties(jit-decoder PROPERTIES TIMEOUT 300 PASS_REGULAR_EXPRESSION "JIT_DECODER_PASS")
+# The translator's calls of the memory callbacks for accesses that fault, made
+# when a block needs them (tests/jit_fallbacks.cpp).
+add_executable(axrb-jit-fallbacks-test tests/jit_fallbacks.cpp)
+target_compile_definitions(axrb-jit-fallbacks-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(axrb-jit-fallbacks-test PRIVATE /W3 /utf-8 /EHa)
+target_link_libraries(axrb-jit-fallbacks-test PRIVATE dynarmic)
+add_test(NAME jit-fallbacks COMMAND axrb-jit-fallbacks-test)
+set_tests_properties(jit-fallbacks PROPERTIES TIMEOUT 600 PASS_REGULAR_EXPRESSION "JIT_FALLBACKS_PASS")
+# The file translated code is kept in, damaged in every way (src/code_store_file.h).
+add_executable(axrb-code-store-file-test tests/code_store_file.cpp)
+target_include_directories(axrb-code-store-file-test PRIVATE src)
+target_compile_definitions(axrb-code-store-file-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_options(axrb-code-store-file-test PRIVATE /W3 /utf-8)
+add_test(NAME code-store-file COMMAND axrb-code-store-file-test)
+set_tests_properties(code-store-file PROPERTIES TIMEOUT 300 PASS_REGULAR_EXPRESSION "CODE_STORE_FILE_PASS")
 # The sampling profiler's units, cadence, block cache and guest address mapping.
 add_executable(axrb-profiler-support-test tests/profiler_support.cpp)
 target_include_directories(axrb-profiler-support-test PRIVATE src)
@@ -308,6 +341,23 @@ foreach(_translator dynarmic digitalis)
   set_tests_properties(${_name} PROPERTIES TIMEOUT 300 ENVIRONMENT "AXRB_DIRECT_TRANSLATOR=${_translator}"
     PASS_REGULAR_EXPRESSION "syscall gate test: 0 failure")
 endforeach()
+
+# Translated code kept between starts (src/code_store.h): one guest program
+# (tests/hle/code_store_test.cpp) started again and again, with blocks from the
+# file, killed while it is written, with damaged files and so on.
+set(_code_store_so "${CMAKE_BINARY_DIR}/tests/libaxrb_code_store_test.so")
+add_custom_command(OUTPUT "${_code_store_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_code_store_test.so "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/code_store_test.cpp"
+    -o "${_code_store_so}"
+  DEPENDS tests/hle/code_store_test.cpp VERBATIM)
+add_custom_target(axrb-code-store-test ALL DEPENDS "${_code_store_so}")
+add_dependencies(axrb-code-store-test axrb-direct)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(NAME code-store COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/test_code_store.py"
+  --program "$<TARGET_FILE:axrb-direct>" --companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --library "${_code_store_so}" --work "${CMAKE_BINARY_DIR}/tests/code-store-data")
+set_tests_properties(code-store PROPERTIES TIMEOUT 600 PASS_REGULAR_EXPRESSION "CODE_STORE_PASS")
 
 # The rarely used functions of libc, libm, libz and libandroid, called from
 # guest code (tests/hle/extra_libc_test.cpp).

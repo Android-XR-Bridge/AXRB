@@ -86,6 +86,27 @@ bool Vfs::guest_for_host(const std::string& host_path, std::string& guest) const
     return true;
 }
 
+bool Vfs::reaches(const std::wstring& host_directory) const {
+    std::vector<std::wstring> roots;
+    {
+        std::shared_lock<std::shared_mutex> held(lock_);
+        for (const Mount& m : mounts_)
+            if (!m.is_file) roots.push_back(m.host);
+    }
+    std::error_code error;
+    const std::filesystem::path directory = std::filesystem::canonical(os::fs_path(host_directory), error);
+    if (error) return true;  // nothing is known about it
+    for (const std::wstring& root : roots) {
+        const std::filesystem::path mounted = std::filesystem::canonical(os::fs_path(root), error);
+        if (error) continue;  // not there
+        for (std::filesystem::path above = directory;; above = above.parent_path()) {
+            if (above == mounted) return true;
+            if (above == above.parent_path()) break;
+        }
+    }
+    return false;
+}
+
 #ifdef _WIN32
 void Vfs::add_host_root(const std::wstring&) {}
 bool Vfs::is_host_path(const std::string& p) {

@@ -149,6 +149,7 @@ class Run:
 
 # What only some hosts have (docs/hle_runtime.md).
 needs_codecs = unittest.skipUnless(os.name == "nt", "the runtime's media codecs are Windows' Media Foundation")
+needs_code_cache = unittest.skipUnless(os.name == "nt", "translated code is only kept on x64 Windows")
 needs_surfaces = unittest.skipIf(sys.platform.startswith("linux"), "the Linux build has no windows, so nothing shows native surfaces")
 
 
@@ -407,10 +408,10 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual(run.code, 8)
         self.assertIn("x86_64", run.log)
 
-    def tool(self, *arguments, code=0):
+    def tool(self, *arguments, code=0, env=None):
         """axrb-container with a store of its own."""
         done = subprocess.run([str(program("axrb-container")), "--root", str(OPTIONS.work / "store"), *map(str, arguments)],
-                              stdin=subprocess.DEVNULL, capture_output=True, timeout=90, encoding="utf-8")
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=90, encoding="utf-8", env={**os.environ, **(env or {})})
         self.assertEqual(done.returncode, code, done.stdout[-1500:] + done.stderr[-1500:])
         return done.stdout + done.stderr
 
@@ -431,6 +432,9 @@ class ContainerTest(unittest.TestCase):
 
         self.tool("install", views, "--display", OPTIONS.display, "--audio", "none", "--size", "640x480", "--jdk", jdk)
         self.assertEqual([c["name"] for c in json.loads(self.tool("list", "--json"))], [name])
+        record = OPTIONS.work / "store" / name / "container.txt"
+        stored = lambda: record.read_text(encoding="utf-8").split("converter=")[1].splitlines()[1:]
+        self.assertEqual(stored(), [f"display={OPTIONS.display}", "size=640x480", "audio=none"])
         script = OPTIONS.work / "store" / "script.txt"
         script.write_text("wait 100\nclose", encoding="utf-8")
         for runs in ("1", "2"):  # in the foreground; what it saved is there again
@@ -440,6 +444,7 @@ class ContainerTest(unittest.TestCase):
 
         self.tool("set", name, "--profile", "phone", "--size", "")
         self.assertEqual(json.loads(self.tool("info", name, "--json"))["size"], "450x900")
+        self.assertEqual(stored(), ["profile=phone", f"display={OPTIONS.display}", "audio=none"])
         self.tool("run", name, "--detach", "--jdk", jdk, "--", "--time-limit", 60)
         log = OPTIONS.work / "store" / name / "log.txt"
         for _ in range(100):
@@ -463,6 +468,65 @@ class ContainerTest(unittest.TestCase):
         self.assertFalse((OPTIONS.work / "store" / name / "data").exists())
         self.tool("uninstall", name)
         self.assertFalse((OPTIONS.work / "store" / name).exists())
+
+    @needs_code_cache
+    def test_code_cache_setting(self):
+        """`--code-cache on`, stored for an app, reaches the runtime; without it
+        nothing is kept, and turning it off gives the space back."""
+        jdk = build_apps.find_jdk(OPTIONS.jdk)
+        app, name = build_app("software", jdk), "axrb.test.software"
+        if (OPTIONS.work / "store" / name).exists():
+            self.tool("uninstall", name)
+        cache = OPTIONS.work / "store" / name / "data" / "code-cache"
+        script = OPTIONS.work / "software-script.txt"
+        script.write_text("wait 2500\nback", encoding="utf-8")
+
+        def setting():
+            return json.loads(self.tool("info", name, "--json"))["codeCache"]
+
+        def run(*settings, env=None):  # what the runtime's log says of it
+            out = self.tool("run", name, *settings, "--jdk", jdk, "--", "--input-script", script, "--time-limit", 20,
+                            env={"AXRB_DIRECT_CODE_CACHE": "", **(env or {})})
+            return [line.split("code cache: ", 1)[1] for line in out.splitlines() if "code cache: " in line]
+
+        def kept():
+            return sum(file.stat().st_size for file in cache.rglob("*.axrbcode"))
+
+        self.assertIn("code cache", self.tool("install", app, "--code-cache", "maybe", code=1))
+        self.tool("install", app, "--display", OPTIONS.display, "--audio", "none", "--jdk", jdk)
+        self.assertEqual((setting(), run(), cache.exists()), ("off", [], False))  # as every app has it
+
+        self.assertIn("code cache", self.tool("set", name, "--code-cache", "maybe", code=1))
+        self.tool("set", name, "--code-cache", "on")
+        self.assertEqual(setting(), "on")
+        self.assertEqual(run(env={"AXRB_DIRECT_CODE_CACHE": "0"}), [])  # the variable wins
+        self.assertEqual((run("--code-cache", "off"), cache.exists()), ([], False))  # and so does a session's own setting
+        for _ in range(6):  # on a busy PC less is written in a run; one of 200 has no store
+            said = run()
+            self.assertTrue(said, "the setting did not reach the runtime")
+            taken = re.match(r"(\d+) blocks taken", said[-1])
+            if re.match(r"\d+ blocks, ", said[0]) and taken and int(taken[1]) > 200:  # a small app
+                break
+        else:
+            self.fail(f"the second start took nothing from the file: {said}")
+        self.tool("install", app, "--jdk", jdk)  # an update keeps the setting
+        self.assertEqual(setting(), "on")
+        self.assertGreater(kept(), 10_000)
+
+        self.tool("set", name, "--code-cache", "off")
+        self.assertEqual((setting(), cache.exists(), cache.parent.is_dir()), ("off", False, True))
+        self.assertEqual((run(), cache.exists()), ([], False))
+        self.assertTrue(run("--code-cache", "on"))  # for one session
+        self.assertGreater(kept(), 0)
+        self.assertEqual((setting(), run()), ("off", []))
+        self.tool("set", name, "--code-cache", "")
+        self.assertEqual((setting(), cache.exists()), ("off", False))
+        self.tool("set", name, "--code-cache", "on")
+        self.assertTrue(run())
+        self.assertGreater(kept(), 0)
+        self.tool("clear", name)
+        self.assertEqual((setting(), cache.exists()), ("on", False))
+        self.tool("uninstall", name)
 
     def test_script_error_fails_the_run(self):
         run = Run("software", "tpa 1 2\nclose", label="bad-script")

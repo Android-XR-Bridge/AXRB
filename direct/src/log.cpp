@@ -2,6 +2,7 @@
 
 #include "platform/os.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -97,7 +98,16 @@ void log_flush() {
     if (g_file) std::fflush(g_file);
 }
 
+namespace {
+std::atomic<void (*)()> g_crash_hook{nullptr};
+}
+void on_crash(void (*what)()) { g_crash_hook.store(what); }
+void crashing() {
+    if (auto* what = g_crash_hook.load()) what();
+}
+
 void fatal(const char* format, ...) {
+    crashing();
     va_list args;
     va_start(args, format);
     log_writev(LogLevel::Error, "fatal", format, args);

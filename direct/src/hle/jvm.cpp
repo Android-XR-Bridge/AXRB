@@ -8,6 +8,7 @@
 #include "libc.h"
 #include "loader.h"
 
+#include "../code_store.h"
 #include "../cpu.h"
 #include "../log.h"
 #include "../platform/host_fs.h"
@@ -336,6 +337,13 @@ bool start_jvm(const JvmOptions& o) {
     for (const std::string& extra : o.options) texts.push_back(extra);
     std::vector<JavaVMOption> options(texts.size());
     for (size_t i = 0; i < texts.size(); ++i) options[i].optionString = texts[i].data();
+    // For the store of translated code: System.exit(0), and Process.killProcess(myPid()),
+    // with which many apps end.
+    const auto java_exits = +[](jint code) {
+        if (code == 0 || code == 9) code_store_ended();
+        if (code == 10) crashing();  // ActivityThread: an exception nobody caught
+    };
+    if (code_store_started()) options.push_back({const_cast<char*>("exit"), reinterpret_cast<void*>(java_exits)});
     JavaVMInitArgs args{};
     args.version = JNI_VERSION_21;
     args.nOptions = static_cast<jint>(options.size());
