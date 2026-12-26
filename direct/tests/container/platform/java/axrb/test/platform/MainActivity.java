@@ -68,6 +68,19 @@ public class MainActivity extends Activity {
         void run() throws Exception;
     }
 
+    private interface Start {
+        Process start() throws java.io.IOException;
+    }
+
+    /** Only a Windows host has the programs. */
+    private static void prints(String want, Start program) throws java.io.IOException {
+        try (java.io.InputStream output = program.start().getInputStream()) {
+            same(new String(output.readAllBytes()).trim(), want);
+        } catch (java.io.IOException e) {
+            if (!e.getMessage().contains("No such file")) throw e;
+        }
+    }
+
     static void report(String name, Object value) {
         Log.i("Test", "RESULT " + name + "=" + value);
     }
@@ -377,11 +390,20 @@ public class MainActivity extends Activity {
         program.environment().remove("ANDROID_DATA");
         same(program.environment().size(), environment.size());  // It stays as the app left it.
         same(new ProcessBuilder().environment(), environment);
-        try (java.io.InputStream output = program.start().getInputStream()) {
-            same(new String(output.readAllBytes()).trim(), "/system yes %ANDROID_DATA%");
-        } catch (java.io.IOException e) {
-            same(e.getMessage().contains("No such file"), true);  // Only a Windows host has it.
-        }
+        prints("/system yes %ANDROID_DATA%", program::start);
+        // Without a question for the environment: every way to start a program.
+        final String line = "cmd.exe /c echo %ANDROID_ROOT% %AXRB_PROGRAM% %USERPROFILE%";
+        final String[] words = line.split(" "), none = null, own = {"AXRB_PROGRAM=own"};
+        final Runtime runtime = Runtime.getRuntime();
+        prints("/system %AXRB_PROGRAM% %USERPROFILE%", () -> new ProcessBuilder(words).start());
+        prints("/system %AXRB_PROGRAM% %USERPROFILE%", () -> runtime.exec(line));
+        prints("/system %AXRB_PROGRAM% %USERPROFILE%", () -> runtime.exec(words));
+        prints("/system %AXRB_PROGRAM% %USERPROFILE%", () -> runtime.exec(line, none));
+        prints("/system %AXRB_PROGRAM% %USERPROFILE%", () -> runtime.exec(words, none));
+        prints("/system %AXRB_PROGRAM% %USERPROFILE%", () -> runtime.exec(line, none, null));
+        prints("/system %AXRB_PROGRAM% %USERPROFILE%", () -> runtime.exec(words, none, null));
+        prints("%ANDROID_ROOT% own %USERPROFILE%", () -> runtime.exec(line, own));
+        prints("%ANDROID_ROOT% own %USERPROFILE%", () -> runtime.exec(words, own, null));
         Os.unsetenv("AXRB_JAVA");
         same(Os.getenv("AXRB_JAVA"), null);
         same(System.getenv("AXRB_JAVA") + " " + System.getenv().get("AXRB_JAVA"), "null null");

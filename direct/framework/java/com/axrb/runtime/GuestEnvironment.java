@@ -1,5 +1,7 @@
 package com.axrb.runtime;
 
+import java.io.File;
+import java.io.IOException;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -36,5 +38,36 @@ public final class GuestEnvironment {
             out.putAll(getenv());
         }
         return out;
+    }
+
+    public static Process start(ProcessBuilder builder) throws IOException {
+        environment(builder);
+        return builder.start();
+    }
+
+    // Runtime.exec: without variables of its own a program gets the app's.
+
+    public static Process exec(Runtime runtime, String command) throws IOException {
+        return exec(runtime, command, null, null);
+    }
+
+    public static Process exec(Runtime runtime, String[] command) throws IOException {
+        return exec(runtime, command, null, null);
+    }
+
+    public static Process exec(Runtime runtime, String command, String[] variables) throws IOException {
+        return exec(runtime, command, variables, null);
+    }
+
+    public static Process exec(Runtime runtime, String[] command, String[] variables) throws IOException {
+        return exec(runtime, command, variables, null);
+    }
+
+    public static Process exec(Runtime runtime, String command, String[] variables, File directory) throws IOException {
+        return runtime.exec(command, variables != null ? variables : OsHost.environ(), directory);
+    }
+
+    public static Process exec(Runtime runtime, String[] command, String[] variables, File directory) throws IOException {
+        return runtime.exec(command, variables != null ? variables : OsHost.environ(), directory);
     }
 }

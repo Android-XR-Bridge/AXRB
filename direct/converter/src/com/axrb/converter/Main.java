@@ -56,6 +56,13 @@ public final class Main {
         replace("java/lang/System", "getenv", "()Ljava/util/Map;", ENVIRONMENT, "getenv", "()Ljava/util/Map;");
         // Instance calls become static calls taking the receiver first.
         replace("java/lang/ProcessBuilder", "environment", "()Ljava/util/Map;", ENVIRONMENT, "environment", "(Ljava/lang/ProcessBuilder;)Ljava/util/Map;");
+        replace("java/lang/ProcessBuilder", "start", "()Ljava/lang/Process;", ENVIRONMENT, "start", "(Ljava/lang/ProcessBuilder;)Ljava/lang/Process;");
+        for (String command : List.of("Ljava/lang/String;", "[Ljava/lang/String;")) {
+            for (String rest : List.of("", "[Ljava/lang/String;", "[Ljava/lang/String;Ljava/io/File;")) {
+                final String desc = command + rest + ")Ljava/lang/Process;";
+                replace("java/lang/Runtime", "exec", "(" + desc, ENVIRONMENT, "exec", "(Ljava/lang/Runtime;" + desc);
+            }
+        }
         replace("java/lang/Runtime", "loadLibrary", "(Ljava/lang/String;)V", LOADER, "runtimeLoadLibrary",
                 "(Ljava/lang/Runtime;Ljava/lang/String;)V");
         replace("java/lang/Runtime", "load", "(Ljava/lang/String;)V", LOADER, "runtimeLoad", "(Ljava/lang/Runtime;Ljava/lang/String;)V");
