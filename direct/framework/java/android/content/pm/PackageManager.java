@@ -188,4 +188,125 @@ public abstract class PackageManager {
     public abstract int getPackageUid(String packageName, int flags) throws NameNotFoundException;
 
     public abstract List<IntentFilter> getIntentFilters(ComponentName component);
+
+    /** Flags of 64 bits, for the getters since Android 13. */
+    public static class Flags {
+        private final long mValue;
+
+        protected Flags(long value) {
+            mValue = value;
+        }
+
+        public long getValue() {
+            return mValue;
+        }
+    }
+
+    public static final class PackageInfoFlags extends Flags {
+        private PackageInfoFlags(long value) {
+            super(value);
+        }
+
+        public static PackageInfoFlags of(long value) {
+            return new PackageInfoFlags(value);
+        }
+    }
+
+    public static final class ApplicationInfoFlags extends Flags {
+        private ApplicationInfoFlags(long value) {
+            super(value);
+        }
+
+        public static ApplicationInfoFlags of(long value) {
+            return new ApplicationInfoFlags(value);
+        }
+    }
+
+    public static final class ComponentInfoFlags extends Flags {
+        private ComponentInfoFlags(long value) {
+            super(value);
+        }
+
+        public static ComponentInfoFlags of(long value) {
+            return new ComponentInfoFlags(value);
+        }
+    }
+
+    public static final class ResolveInfoFlags extends Flags {
+        private ResolveInfoFlags(long value) {
+            super(value);
+        }
+
+        public static ResolveInfoFlags of(long value) {
+            return new ResolveInfoFlags(value);
+        }
+    }
+
+    // The getters of Android 13 and later: the older ones with the flags in an object. This package manager knows
+    // no flag above the 32 bits of the older ones.
+
+    public PackageInfo getPackageInfo(String packageName, PackageInfoFlags flags) throws NameNotFoundException {
+        return getPackageInfo(packageName, (int) flags.getValue());
+    }
+
+    public int getPackageUid(String packageName, PackageInfoFlags flags) throws NameNotFoundException {
+        return getPackageUid(packageName, (int) flags.getValue());
+    }
+
+    public ApplicationInfo getApplicationInfo(String packageName, ApplicationInfoFlags flags)
+            throws NameNotFoundException {
+        return getApplicationInfo(packageName, (int) flags.getValue());
+    }
+
+    public ActivityInfo getActivityInfo(ComponentName component, ComponentInfoFlags flags)
+            throws NameNotFoundException {
+        return getActivityInfo(component, (int) flags.getValue());
+    }
+
+    public ActivityInfo getReceiverInfo(ComponentName component, ComponentInfoFlags flags)
+            throws NameNotFoundException {
+        return getReceiverInfo(component, (int) flags.getValue());
+    }
+
+    public ServiceInfo getServiceInfo(ComponentName component, ComponentInfoFlags flags)
+            throws NameNotFoundException {
+        return getServiceInfo(component, (int) flags.getValue());
+    }
+
+    public ProviderInfo getProviderInfo(ComponentName component, ComponentInfoFlags flags)
+            throws NameNotFoundException {
+        return getProviderInfo(component, (int) flags.getValue());
+    }
+
+    public ProviderInfo resolveContentProvider(String authority, ComponentInfoFlags flags) {
+        return resolveContentProvider(authority, (int) flags.getValue());
+    }
+
+    public List<PackageInfo> getInstalledPackages(PackageInfoFlags flags) {
+        return getInstalledPackages((int) flags.getValue());
+    }
+
+    public List<ApplicationInfo> getInstalledApplications(ApplicationInfoFlags flags) {
+        return getInstalledApplications((int) flags.getValue());
+    }
+
+    public ResolveInfo resolveActivity(Intent intent, ResolveInfoFlags flags) {
+        return resolveActivity(intent, (int) flags.getValue());
+    }
+
+    public ResolveInfo resolveService(Intent intent, ResolveInfoFlags flags) {
+        return resolveService(intent, (int) flags.getValue());
+    }
+
+    public List<ResolveInfo> queryIntentActivities(Intent intent, ResolveInfoFlags flags) {
+        return queryIntentActivities(intent, (int) flags.getValue());
+    }
+
+    public List<ResolveInfo> queryIntentServices(Intent intent, ResolveInfoFlags flags) {
+        return queryIntentServices(intent, (int) flags.getValue());
+    }
+
+    public List<ResolveInfo> queryBroadcastReceivers(Intent intent, ResolveInfoFlags flags) {
+        return queryBroadcastReceivers(intent, (int) flags.getValue());
+    }
 }
