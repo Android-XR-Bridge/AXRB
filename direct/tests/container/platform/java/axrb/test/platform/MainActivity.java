@@ -176,6 +176,7 @@ public class MainActivity extends Activity {
             test("system_colors", () -> SystemColors.run(this));
             test("locations", Places::run);
             test("util_values", Values::run);
+            test("distances", Places::distances);
             test("services", this::services);
             test("messengers", () -> Speaking.run(this));
             test("broadcasts", this::broadcasts);
