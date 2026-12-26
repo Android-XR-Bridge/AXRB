@@ -134,6 +134,7 @@ public class MainActivity extends Activity {
             test("xml_animators", () -> XmlAnimators.run(this));
             test("animator_starts", () -> AnimatorStarts.run(this));
             test("state_animators", () -> StateAnimators.run(this));
+            test("hidden_setters", HiddenSetters::run);
             test("web", this::web);
             test("plugin", this::plugin);
             recreated = true;

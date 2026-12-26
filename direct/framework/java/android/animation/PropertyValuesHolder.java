@@ -255,13 +255,7 @@ public class PropertyValuesHolder implements Cloneable {
 
     private Method findMethod(Class targetClass, String prefix, Class valueType) {
         String name = getMethodName(prefix, mPropertyName);
-        if (valueType == null) {
-            try {
-                return targetClass.getMethod(name);
-            } catch (NoSuchMethodException e) {
-                return null;
-            }
-        }
+        if (valueType == null) return method(targetClass, name);
         Class[] candidates;
         if (valueType == float.class || valueType == Float.class) {
             candidates = new Class[] {float.class, Float.class, double.class, int.class, Double.class, Integer.class};
@@ -271,15 +265,33 @@ public class PropertyValuesHolder implements Cloneable {
             candidates = new Class[] {valueType};
         }
         for (Class c : candidates) {
-            try {
-                Method m = targetClass.getMethod(name, c);
-                if (mConverter == null) mValueType = c;
-                return m;
-            } catch (NoSuchMethodException e) {
-                // Try the next parameter type.
-            }
+            final Method m = method(targetClass, name, c);
+            if (m == null) continue;
+            if (mConverter == null) mValueType = c;
+            return m;
         }
         return null;
+    }
+
+    /** Null without one. The class may be hidden and, as on Android, so may a setter for a float or an int. */
+    private static Method method(Class target, String name, Class... types) {
+        Method found = null;
+        try {
+            found = target.getMethod(name, types);
+        } catch (NoSuchMethodException e) {
+            final boolean number = types.length == 1 && (types[0] == float.class || types[0] == int.class);
+            for (Class c = target; number && found == null && c != null; c = c.getSuperclass()) {
+                try {
+                    for (Method m : c.getDeclaredMethods()) {
+                        if (m.getName().equals(name) && m.getReturnType() == void.class && java.util.Arrays.equals(m.getParameterTypes(), types)) found = m;
+                    }
+                } catch (LinkageError missing) {
+                    // Another of its hidden methods names a class that the app does not contain: only public setters count.
+                }
+            }
+        }
+        if (found != null) found.trySetAccessible();
+        return found;
     }
 
     void setupSetterAndGetter(Object target) {
