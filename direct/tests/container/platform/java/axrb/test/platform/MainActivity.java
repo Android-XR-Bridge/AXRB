@@ -130,6 +130,7 @@ public class MainActivity extends Activity {
             test("package", this::packages);
             test("path", Outlines::run);
             test("path_op", Unions::run);
+            test("region", Regions::run);
             test("web", this::web);
             test("plugin", this::plugin);
             recreated = true;
