@@ -78,6 +78,12 @@ run loop, in two ways (`cpu.h`):
   to the run loop as it is; the host function has not started. A gate must be
   cheap, must not throw and decides on the registers alone.
 
+`statfs`, `statvfs` and the two for a descriptor answer with the free space of the
+drive that holds the app's data, but only for what is there: a missing path is
+`ENOENT`, a closed descriptor `EBADF`, as on Android. Paths on parts of a device
+that every app sees there and the runtime does not have (`/vendor`, `/system/bin`,
+`/mnt`, ...; the list is in `statfs_`, `hle/libc_sys.cpp`) still get an answer.
+
 `syscall` has a gate (`syscall_gate`, `hle/libc_sys.cpp`). From `x0` (the
 number) and `x2` (for `futex`, the operation) it keeps in translated code the
 calls that never block and never deliver signals: `futex` with `FUTEX_WAKE` or
