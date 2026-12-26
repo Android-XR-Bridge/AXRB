@@ -239,7 +239,8 @@ void protect(uint64_t start, uint64_t end, Access access) {
     if (changed) apply(granule_down(start), granule_up(end));
 }
 
-void release(uint64_t start, uint64_t end) {
+void release(uint64_t start, uint64_t end, Which which) {
+    if (which == Which::Views) return;  // private mappings are none here
     const uint64_t first = granule_down(start), last = granule_up(end);
     // Granules to give back in one call: those that had something and have nothing left.
     uint64_t run = 0;

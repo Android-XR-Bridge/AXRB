@@ -1,8 +1,9 @@
-// Host-side test of the shared file mappings of memory.cpp: random mmap,
-// munmap, mprotect, mremap, madvise and msync, reads and writes through mappings
-// and descriptors and changes of the files' sizes, against a model of what Linux
-// does; private memory comes to lie where views were and the other way round.
-// Then threads that count through mappings while these become views.
+// Host-side test of the file mappings of memory.cpp: random mmap, munmap,
+// mprotect, mremap, madvise and msync, reads and writes through mappings and
+// descriptors and changes of the files' sizes, against a model of what Linux
+// does; private memory, with and without a file, comes to lie where views were
+// and the other way round. Then threads that count through mappings while other
+// views of the file come and go.
 //   axrb-shared-files-test [SECONDS [SEED [SHARE]]]
 // In the build: the target axrb-shared-files-test, the test "shared-files".
 // Prints SHARED_FILES_PASS, or one line per failed check and a nonzero exit code.
@@ -60,7 +61,7 @@ int g_step = 0;
 
 constexpr uint32_t R = PROT_READ_, RW = PROT_READ_ | PROT_WRITE_, NONE = PROT_NONE_;
 
-// A descriptor, with what files.cpp does before it reads, writes or cuts.
+// A descriptor, with what files.cpp does when it cuts.
 struct Descriptor : OpenFile {
     Descriptor(os::File file, bool writable) : file(file) {
         status_flags = writable ? O_RDWR_ : O_RDONLY_;
@@ -72,16 +73,8 @@ struct Descriptor : OpenFile {
     int64_t pwrite_host(const void* buf, uint64_t len, uint64_t offset) override { return os::file_write(file, buf, len, offset); }
     bool mappable() const override { return true; }
     os::File host_file() const override { return file; }
-    int64_t get(void* buf, uint64_t len, uint64_t offset) {
-        if (address_space().has_shared_files()) address_space().before_file_access(id, offset, len, false);
-        return pread_host(buf, len, offset);
-    }
-    int64_t put(const void* buf, uint64_t len, uint64_t offset) {
-        if (address_space().has_shared_files()) address_space().before_file_access(id, offset, len, true);
-        return pwrite_host(buf, len, offset);
-    }
     int64_t resize(uint64_t bytes) {
-        return address_space().has_shared_files() ? address_space().resize_file(file, id, bytes) : os::file_resize(file, bytes);
+        return address_space().has_file_views() ? address_space().resize_file(file, id, bytes) : os::file_resize(file, bytes);
     }
     os::File file;
     os::FileId id;
@@ -112,6 +105,7 @@ struct TestFile {
 
 constexpr uint64_t kPages = 96;      // of the range everything happens in
 constexpr uint64_t kFilePages = 12;  // the largest file
+constexpr uint64_t kFixedBytes = 50 * kPageSize + 1234;  // of the file that private mappings show
 
 struct Page {
     bool mapped = false;
@@ -120,6 +114,7 @@ struct Page {
     uint64_t at = 0;
     bool writable = true;      // the descriptor's
     std::vector<uint8_t> own = std::vector<uint8_t>(kPageSize);  // private
+    std::vector<uint8_t> origin = own;  // what it holds before it is written
 };
 
 struct Model {
@@ -130,6 +125,9 @@ struct Model {
         pages.resize(kPages);
         for (Page& p : pages) p.mapped = true;
         for (int i = 0; i < 3; ++i) files.push_back(std::make_unique<TestFile>(i)), resize(*files.back(), pick(kFilePages * kPageSize));
+        fixed.bytes.resize(kFixedBytes);
+        for (uint8_t& b : fixed.bytes) b = static_cast<uint8_t>(random());
+        CHECK(fixed.open[0]->pwrite_host(fixed.bytes.data(), kFixedBytes, 0) == static_cast<int64_t>(kFixedBytes));
     }
     ~Model() { address_space().munmap(base, kPages * kPageSize); }
 
@@ -179,7 +177,7 @@ struct Model {
         const uint64_t offset = pick(kFilePages * kPageSize), length = 1 + pick(3 * kPageSize);
         std::vector<uint8_t> data(length);
         if (pick(2)) {
-            const int64_t got = f.open[pick(3)]->get(data.data(), length, offset);
+            const int64_t got = f.open[pick(3)]->pread_host(data.data(), length, offset);
             const uint64_t want = f.bytes.size() <= offset ? 0 : std::min<uint64_t>(length, f.bytes.size() - offset);
             CHECK(got == static_cast<int64_t>(want));
             CHECK(got <= 0 || std::memcmp(data.data(), f.bytes.data() + offset, want) == 0);
@@ -187,7 +185,7 @@ struct Model {
         }
         if (offset + length > kFilePages * kPageSize) return;
         for (uint8_t& b : data) b = static_cast<uint8_t>(random());
-        CHECK(f.open[pick(2)]->put(data.data(), length, offset) == static_cast<int64_t>(length));
+        CHECK(f.open[pick(2)]->pwrite_host(data.data(), length, offset) == static_cast<int64_t>(length));
         if (f.bytes.size() < offset + length) f.bytes.resize(offset + length);
         std::copy(data.begin(), data.end(), f.bytes.begin() + static_cast<ptrdiff_t>(offset));
     }
@@ -210,7 +208,19 @@ struct Model {
                 }
                 break;
             }
-            case 3: case 4: {  // private memory
+            case 3: {  // a private mapping of a file
+                const uint64_t at = pick(kFixedBytes / kPageSize + 1), n = std::min(count, kFixedBytes / kPageSize + 1 - at);
+                CHECK(space.mmap(address(first), n * kPageSize, prot, MAP_PRIVATE_ | MAP_FIXED_, fixed.open[pick(3)], at * kPageSize) ==
+                      static_cast<int64_t>(address(first)));
+                for (uint64_t i = 0; i < n; ++i) {
+                    Page& p = pages[first + i] = Page{true, prot};
+                    const uint64_t from = (at + i) * kPageSize;
+                    std::copy_n(fixed.bytes.begin() + static_cast<ptrdiff_t>(from), std::min(kPageSize, kFixedBytes - from), p.own.begin());
+                    p.origin = p.own;
+                }
+                break;
+            }
+            case 4: {  // private memory
                 CHECK(space.mmap(address(first), count * kPageSize, prot, MAP_PRIVATE_ | MAP_ANONYMOUS_ | MAP_FIXED_, nullptr, 0) ==
                       static_cast<int64_t>(address(first)));
                 for (uint64_t n = first; n < last; ++n) pages[n] = Page{true, prot};
@@ -242,7 +252,7 @@ struct Model {
             case 9:
                 if (!pages[first].mapped) break;
                 CHECK(space.madvise(address(first), count * kPageSize, MADV_DONTNEED_) == 0);
-                for (uint64_t n = first; n < last; ++n) if (!pages[n].file) std::fill(pages[n].own.begin(), pages[n].own.end(), uint8_t{0});
+                for (uint64_t n = first; n < last; ++n) if (!pages[n].file) pages[n].own = pages[n].origin;
                 break;
             case 10: {
                 bool mapped = true;
@@ -296,11 +306,11 @@ struct Model {
     uint64_t base = 0;
     std::vector<Page> pages;
     std::vector<std::unique_ptr<TestFile>> files;
+    TestFile fixed{9};
 };
 
-// Threads count through one mapping; meanwhile there is a second one, or the
-// file is read, and their copies become views under their hands. Neighbouring
-// views come and go. No count may be lost.
+// Threads count through one mapping, which nobody has touched before; meanwhile
+// there is a second one, and neighbouring views come and go. No count may be lost.
 void test_threads(int round) {
     g_step = round;
     TestFile f(round % 100);
@@ -309,11 +319,6 @@ void test_threads(int round) {
         return static_cast<uint64_t>(address_space().mmap(0, bytes, RW, MAP_SHARED_, f.open[0], 0));
     };
     const uint64_t a = map(8 * kPageSize);
-#ifdef _WIN32
-    // Present before the threads begin: here the first touch of a copy by two
-    // of them at once can lose a write, which is not what is tested.
-    for (uint64_t page = 0; page < 4; ++page) *reinterpret_cast<volatile uint64_t*>(a + page * kPageSize) = 0;
-#endif
     std::atomic<uint64_t> other{0};
     std::atomic<int> running{0};
     constexpr int kThreads = 3, kCounts = 60000;
@@ -332,7 +337,7 @@ void test_threads(int round) {
     while (running < kThreads) std::this_thread::yield();
     for (int spin = 0; spin < round % 50 * 200; ++spin) std::atomic_signal_fence(std::memory_order_seq_cst);
     uint64_t first = 0;
-    if (round % 3 == 0) f.open[1]->get(&first, 8, 0);
+    if (round % 3 == 0) f.open[1]->pread_host(&first, 8, 0);
     const uint64_t b = map(4 * kPageSize);
     other = b;
     for (int i = 0; i < 20; ++i) {
@@ -359,25 +364,20 @@ void test_threads(int round) {
 void test_rules() {
     AddressSpace& space = address_space();
     {
-        // One mapping of a file stays what it was, and its writes reach the file.
+        // Writes reach the file at once, and those to the file its mappings.
         TestFile f(0);
         CHECK(f.open[0]->resize(100) == 0);
         const uint64_t a = static_cast<uint64_t>(space.mmap(0, 2 * kPageSize, RW, MAP_SHARED_, f.open[0], 0));
         *reinterpret_cast<uint32_t*>(a) = 5;
-        CHECK(!space.has_file_views());
+        uint32_t v = 0;
+        CHECK(f.open[1]->pread_host(&v, 4, 0) == 4 && v == 5);
         CHECK(space.munmap(a, 2 * kPageSize) == 0);
         CHECK(os::file_size(f.open[0]->file) == 100);  // no longer than before
-        // Two mappings that only read are no reason either.
         const uint64_t b = static_cast<uint64_t>(space.mmap(0, kPageSize, R, MAP_SHARED_, f.open[2], 0));
         const uint64_t c = static_cast<uint64_t>(space.mmap(0, kPageSize, R, MAP_SHARED_, f.open[2], 0));
         CHECK(*reinterpret_cast<uint32_t*>(b) == 5 && *reinterpret_cast<uint32_t*>(c) == 5);
-        uint32_t v = 0;
-        CHECK(f.open[1]->get(&v, 4, 0) == 4 && v == 5);
-        CHECK(!space.has_file_views());
-        // Until someone writes.
         v = 6;
-        CHECK(f.open[1]->put(&v, 4, 0) == 4);
-        CHECK(space.has_file_views());
+        CHECK(f.open[1]->pwrite_host(&v, 4, 0) == 4);
         CHECK(*reinterpret_cast<uint32_t*>(b) == 6 && *reinterpret_cast<uint32_t*>(c) == 6);
         CHECK(space.mprotect(b, kPageSize, RW) == -EACCES_);  // as on Linux: the descriptor can only read
         CHECK(space.munmap(b, kPageSize) == 0 && space.munmap(c, kPageSize) == 0);
@@ -404,6 +404,31 @@ void test_rules() {
         const uint64_t b = static_cast<uint64_t>(space.mmap(0, kPageSize, R, MAP_SHARED_, f.open[2], 0));
         CHECK(*reinterpret_cast<uint32_t*>(b) == 7);
         CHECK(space.munmap(a, kPageSize) == 0 && space.munmap(b, kPageSize) == 0);
+    }
+    {
+        // A large private mapping that is only read is a view as well: the file
+        // can be cut all the same, and what is written after mprotect is its own.
+        TestFile f(4);
+        CHECK(f.open[0]->resize(70ull << 20) == 0);
+        for (uint32_t i = 0; i < 70; ++i) CHECK(f.open[0]->pwrite_host(&i, 4, uint64_t{i} << 20) == 4);
+        const uint64_t a = static_cast<uint64_t>(space.mmap(0, 70ull << 20, R, MAP_PRIVATE_, f.open[2], 0));
+        const auto at = [&](uint64_t mib) { return reinterpret_cast<uint32_t*>(a + (mib << 20)); };
+        for (uint32_t i = 0; i < 70; ++i) CHECK(*at(i) == i);
+        uint32_t v = 1;
+        CHECK(!guest_write(a, &v, 4));
+        for (uint32_t now : {1234u, 3u}) {  // as a breakpoint is set and taken away
+            CHECK(space.patch(a + (3ull << 20), &now, 4) && *at(3) == now && *at(4) == 4 && !guest_write(a + (3ull << 20), &v, 4));
+            CHECK(f.open[1]->pread_host(&v, 4, 3ull << 20) == 4 && v == 3);
+        }
+        CHECK(space.mprotect(a + (20ull << 20), 2ull << 20, RW) == 0);
+        CHECK(*at(20) == 20 && *at(21) == 21 && *at(19) == 19 && *at(69) == 69);
+        *at(20) = 1000;
+        CHECK(f.open[1]->pread_host(&v, 4, 20ull << 20) == 4 && v == 20);
+        CHECK(f.open[1]->resize(50ull << 20) == 0 && os::file_size(f.open[2]->file) == 50ll << 20);
+        for (uint32_t i = 0; i < 50; ++i) CHECK(*at(i) == (i == 20 ? 1000 : i));
+        CHECK(space.madvise(a, 70ull << 20, MADV_DONTNEED_) == 0);
+        for (uint32_t i = 0; i < 50; ++i) CHECK(*at(i) == i);
+        CHECK(space.munmap(a, 70ull << 20) == 0);
     }
     {
         // The executable view of what is flushed at the other address, and only that.
