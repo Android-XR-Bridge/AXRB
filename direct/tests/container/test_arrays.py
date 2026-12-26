@@ -29,7 +29,7 @@ MODES = {"debug": ("D8", "--debug", "--min-api", "29"), "release": ("D8", "--rel
 def run(*command):
     done = subprocess.run([str(part) for part in command], stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace")
     if done.returncode:
-        raise SystemExit(f"{command[0]} failed:\n{done.stderr[-3000:]}")
+        raise SystemExit(f"{' '.join(map(str, command))} failed:\n{(done.stdout + done.stderr)[-3000:]}")
     return done.stdout
 
 

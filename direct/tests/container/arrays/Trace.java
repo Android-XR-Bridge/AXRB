@@ -89,8 +89,10 @@ public final class Trace {
         return bump(a[a.length - 1]);
     }
 
-    /** What is in an array, without its identity. */
+    /** What is in an array, without its identity, and without the sign of a zero: dex2jar makes 0.0 of a constant -0.0. */
     static String show(Object value) {
+        if (value instanceof Float f) value = f + 0f;
+        if (value instanceof Double d) value = d + 0.;
         if (value == null || !value.getClass().isArray()) return String.valueOf(value);
         final StringBuilder out = new StringBuilder(value.getClass().getName()).append('{');
         for (int i = 0; i < java.lang.reflect.Array.getLength(value); ++i) out.append(show(java.lang.reflect.Array.get(value, i))).append(',');

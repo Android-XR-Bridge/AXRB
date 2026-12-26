@@ -36,7 +36,6 @@ class Method:
         return var[1]
 
     def constant(self, kind):
-        """No -0.0: dex2jar makes 0.0 of it."""
         r = self.r
         if kind == "String":
             return r.choice(STRINGS)
