@@ -7,6 +7,7 @@
 #include "memory.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <optional>
@@ -222,8 +223,9 @@ public:
         : socket_(socket), family_(family), type_(type), protocol_(protocol) {
         watch_.emplace(socket_, [this](int connect_error, uint32_t events) {
             if (connect_error) connect_error_ = connect_error;
-            if (events == POLLIN_ && edge_watched_ && !new_data()) events = 0;
-            waiters_.wake_all(events);
+            static const bool lose = std::getenv("AXRB_TEST_LOSE_SOCKET_SIGNALS") != nullptr;  // see epoll_random_test.cpp
+            if (edge_watched_ && lose) return;
+            waiters_.wake_all(edge_watched_ ? told(events) : events);
         });
         assign_inode("socket:" + std::to_string(static_cast<uint64_t>(socket_)));
     }
@@ -289,17 +291,35 @@ public:
     }
     WaitQueue* wait_queue() override { return &waiters_; }
     uint64_t edges(uint32_t events) override {
-        if constexpr (os::kWatchFollowsReceive) {
-            if (type_ == SOCK_STREAM_ && (unread_ || !edge_watched_)) {
-                edge_watched_ = true;
-                if (new_data()) waiters_.wake_all(POLLIN_);
-            }
+        if (!edge_watched_) {
+            std::lock_guard<std::mutex> held(receive_lock_);
+            edge_watched_ = true;
+            untold_ = ~poll_mask();
+            if (counts_data()) new_data(false);
         }
         return waiters_.edges(events);
     }
-    // The watch may keep quiet about more data on top of unread data (Windows
-    // 11 does not), so that is looked at now and then.
-    int64_t edge_in_ns(uint32_t events, uint64_t) override { return unread_ && (events & POLLIN_) ? 50'000'000 : -1; }
+    void look(bool thorough) override {
+        if (!edge_watched_ || (type_ == SOCK_STREAM_ && state_ == State::Fresh)) return;
+        uint32_t found = 0;
+        {
+            std::lock_guard<std::mutex> held(receive_lock_);
+            uint32_t ask = untold_ & (thorough ? ~0u : kReadEvents | kWriteEvents);
+            if (counts_data()) {
+                if (new_data(false)) found = POLLIN_;
+                if (!thorough || arrived_ > received_) ask &= ~kReadEvents;  // otherwise it is the end of the data
+            }
+            if (ask) found |= poll_mask() & ask;
+            untold_ &= ~found;
+            // Once can be chance: the signal may just be on its way, and Windows
+            // takes it back when the data is read before.
+            if (found && thorough && ++found_alone_ == 3) {
+                static std::atomic<bool> logged{false};
+                if (!logged.exchange(true)) LOGW("net", "a socket's signals are missing; epoll found event %x by looking", found);
+            }
+        }
+        if (found) waiters_.wake_all(found);
+    }
 
     int64_t receive(GuestThread& t, const kiovec* iov, size_t count, int flags, uint64_t from, uint64_t from_len,
                     int* out_flags = nullptr) {
@@ -310,11 +330,12 @@ public:
             os::AddressLength address_len = 0;
             bool truncated = false;
             std::unique_lock<std::mutex> held(receive_lock_, std::defer_lock);
-            if (os::kWatchFollowsReceive && linux_epoll()) held.lock();
+            if (linux_epoll()) held.lock();
             const int64_t got = os::socket_receive(socket_, buffers.data(), buffers.size(), host_msg_flags(flags), from ? &address : nullptr,
                                                    &address_len, &truncated);
             if (held) {
                 if (got > 0 && !(flags & MSG_PEEK_)) received_ += static_cast<uint64_t>(got);
+                if (got == -EAGAIN_) untold_ |= POLLIN_;
                 held.unlock();
             }
             if (got < 0) return got;
@@ -329,13 +350,17 @@ public:
         std::vector<os::SocketBuffer> buffers;
         if (int64_t e = host_buffers(iov, count, buffers)) return e;
         const int64_t r = block(t, (flags & MSG_DONTWAIT_) != 0, sndtimeo_ns_, POLLOUT_, [&] {
-            return os::socket_send(socket_, buffers.data(), buffers.size(), host_msg_flags(flags), to, to_len);
+            const bool told = edge_watched_ && !(untold_.fetch_or(POLLOUT_) & POLLOUT_);
+            const int64_t sent = os::socket_send(socket_, buffers.data(), buffers.size(), host_msg_flags(flags), to, to_len);
+            if (told && sent != -EAGAIN_) untold_ &= ~POLLOUT_;
+            return sent;
         });
         if (r == -EPIPE_ && type_ == SOCK_STREAM_ && !(flags & MSG_NOSIGNAL_)) raise_sigpipe(t);
         return r;
     }
 
     int64_t connect(GuestThread& t, const sockaddr* address, os::AddressLength len) {
+        if (edge_watched_) untold_ = ~0u;
         connect_error_ = 0;
         const int64_t r = os::socket_connect(socket_, address, len);
         if (r == 0) {
@@ -376,6 +401,13 @@ public:
     void mark_bound() {
         if (state_ == State::Fresh && type_ != SOCK_STREAM_) state_ = State::Connected;
     }
+    int64_t accept(os::Socket& out, sockaddr_storage& from, os::AddressLength& from_length) {
+        std::unique_lock<std::mutex> held(receive_lock_, std::defer_lock);
+        if (linux_epoll()) held.lock();
+        const int64_t r = os::socket_accept(socket_, out, from, from_length);
+        if (r == -EAGAIN_) untold_ |= POLLIN_;
+        return r;
+    }
 
     int64_t rcvtimeo_ns_ = 0;
     int64_t sndtimeo_ns_ = 0;
@@ -398,15 +430,26 @@ private:
         }
     }
 
-    // Whether there is unread data that was not there at the last call: the
-    // watch alone does not say (kWatchFollowsReceive).
-    bool new_data() {
-        std::lock_guard<std::mutex> held(receive_lock_);
+    // For a socket that is in an epoll with EPOLLET, under receive_lock_:
+
+    // The watch alone does not say whether data is new (kWatchFollowsReceive).
+    bool counts_data() const { return os::kWatchFollowsReceive && type_ == SOCK_STREAM_; }
+    // Whether there is unread data that was not there at the last call;
+    // `unknown` if the host does not say.
+    bool new_data(bool unknown) {
         const int64_t available = os::socket_available(socket_);
-        unread_ = available > 0;
         const uint64_t before = arrived_;
         arrived_ = received_ + static_cast<uint64_t>(std::max<int64_t>(0, available));
-        return available < 0 || (available > 0 && arrived_ > before);
+        return available < 0 ? unknown : available > 0 && arrived_ > before;
+    }
+    // The watch told of `events`; returns those that are new.
+    uint32_t told(uint32_t events) {
+        std::lock_guard<std::mutex> held(receive_lock_);
+        found_alone_ = 0;
+        if (events == ~0u) untold_ = ~poll_mask();
+        else untold_ &= ~events;
+        const bool data = !counts_data() || !(events & POLLIN_) || new_data(true);
+        return data || events == ~0u ? events : events & ~POLLIN_;
     }
 
     static int64_t host_buffers(const kiovec* iov, size_t count, std::vector<os::SocketBuffer>& out) {
@@ -425,7 +468,11 @@ private:
     std::mutex receive_lock_;  // around a receive and its count
     uint64_t received_ = 0;    // bytes, by the guest
     uint64_t arrived_ = 0;     // received_ and what was unread, at the last new_data()
-    std::atomic<bool> unread_{false}, edge_watched_{false};
+    std::atomic<bool> edge_watched_{false};
+    // What was not ready when the guest or told() saw it last: the watch owes a
+    // signal for it, see look().
+    std::atomic<uint32_t> untold_{~0u};
+    int found_alone_ = 0;  // how often look() found something since the watch told of anything
     std::atomic<int> connect_error_{0};
     std::atomic<State> state_{State::Fresh};
 };
@@ -1153,7 +1200,7 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
                     sockaddr_storage address{};
                     os::AddressLength len = 0;
                     os::Socket c;
-                    const int64_t error = os::socket_accept(s->socket(), c, address, len);
+                    const int64_t error = s->accept(c, address, len);
                     if (error == 0) {
                         auto connection = std::make_shared<SocketFile>(c, s->family(), s->type(), s->protocol());
                         connection->mark_connected();

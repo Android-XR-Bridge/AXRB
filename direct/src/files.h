@@ -59,6 +59,10 @@ public:
     virtual int64_t readable_in_ns() { return -1; }
     // The same for edges(events), which was `seen` at the last look.
     virtual int64_t edge_in_ns(uint32_t events, uint64_t seen) { return -1; }
+    // Asks the host whether something became ready of which its signal has not
+    // told yet, and wakes the queues if so. Not `thorough`: only for data, room
+    // and connections, not for the end of a connection.
+    virtual void look(bool thorough) {}
 
     // Host-level access for mmap.
     virtual int64_t pread_host(void* buf, uint64_t len, uint64_t offset);
@@ -244,7 +248,8 @@ private:
     uint64_t edges_locked();
     std::mutex lock_;
     int clock_;
-    uint64_t rounds_ = 0;      // times it was set or read: each can expire once more
+    uint64_t edges_ = 0;
+    bool told_ = false;        // edges_ counts that it expired since it was set or read
     int64_t next_ns_ = 0;      // absolute monotonic ns of the next expiry (0 = disarmed)
     int64_t interval_ns_ = 0;
     WaitQueue waiters_;
@@ -264,7 +269,7 @@ public:
         uint64_t seen = 0;
         uint64_t counted = 0;  // the file's edges() that this epoll's own edges() counted
     };
-    int64_t ctl(int op, int fd, const linux_abi::kepoll_event* event);
+    virtual int64_t ctl(int op, int fd, const linux_abi::kepoll_event* event);
     virtual int64_t wait(GuestThread& t, uint64_t events, int max, int64_t deadline_ticks);
     int64_t stat(linux_abi::kstat& st) override;
     uint32_t poll_mask() override;
@@ -278,18 +283,30 @@ protected:
 };
 
 // What epoll_create1 makes after use_linux_epoll(): EPOLLET reports an entry
-// once for each edge, and a waiting thread does not keep the files open.
+// once for each edge, and a waiting thread does not keep the files open. That
+// is for an epoll with an entry that asks for it or is an epoll itself; any
+// other one waits as EpollFile does.
 class LinuxEpollFile final : public EpollFile {
 public:
+    int64_t ctl(int op, int fd, const linux_abi::kepoll_event* event) override;
     int64_t wait(GuestThread& t, uint64_t events, int max, int64_t deadline_ticks) override;
     uint32_t poll_mask() override;
     int64_t readable_in_ns() override;
     void wait_queues(uint32_t events, std::vector<WaitQueue>& out) override;
     uint64_t edges(uint32_t events) override;
     int64_t edge_in_ns(uint32_t events, uint64_t seen) override;
+    void look(bool thorough) override;
 
 private:
+    void look_locked(bool thorough);
+    void count(Interest& interest, OpenFile& file);
+    std::atomic<bool> edge_{false}, once_{false};  // had an entry for wait(), or one with EPOLLONESHOT
     uint64_t edges_ = 0;  // of the interests, see edges()
+    int first_ = 0;       // where wait() begins: the entry there was no room for
+    // The next look(true) of a wait(), in monotonic_ns(), the time to the one
+    // after it, and the least one.
+    int64_t look_ns_ = 0, pause_ns_ = 0, least_pause_ns_ = 100'000'000;
+    std::atomic<bool> quick_{false};  // the last wait() took some microseconds only
 };
 
 // The process's descriptor table.

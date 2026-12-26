@@ -159,7 +159,7 @@ bool primary_interface(uint32_t& address, uint32_t& mask) {
     return false;
 }
 
-SocketWatch::SocketWatch(Socket socket, std::function<void(int, uint32_t)> changed) : socket_(socket), changed_(std::move(changed)) {
+SocketWatch::SocketWatch(Socket socket, std::function<void(int, uint32_t)> changed) : socket_(socket), changed_{std::move(changed)} {
     event_ = WSACreateEvent();
     WSAEventSelect(socket_, event_, FD_READ | FD_WRITE | FD_ACCEPT | FD_CONNECT | FD_CLOSE | FD_OOB);
     RegisterWaitForSingleObject(&wait_, event_, &SocketWatch::on_event, this, INFINITE, WT_EXECUTEINWAITTHREAD);

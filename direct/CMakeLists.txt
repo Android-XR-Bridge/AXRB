@@ -339,8 +339,29 @@ add_test(NAME epoll-edge COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/e
 add_test(NAME epoll-level COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/epoll-level-data"
   --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
   --hle "${_epoll_edge_so}" --hle-entry axrb_epoll_edge_test -- level ignored)
-set_tests_properties(epoll-edge epoll-level PROPERTIES TIMEOUT 300 PASS_REGULAR_EXPRESSION "epoll edge test: 0 failure")
+set_tests_properties(epoll-edge epoll-level PROPERTIES TIMEOUT 300 PASS_REGULAR_EXPRESSION "epoll edge test: 0 failure"
+  FAIL_REGULAR_EXPRESSION "signals are missing")
 set_tests_properties(epoll-level PROPERTIES ENVIRONMENT "AXRB_DIRECT_LINUX_EPOLL=0")
+
+# Random use of epoll against a model of Linux's (tests/hle/epoll_random_test.cpp),
+# also with every signal of the host's sockets lost.
+set(_epoll_random_so "${CMAKE_BINARY_DIR}/tests/libaxrb_epoll_random_test.so")
+add_custom_command(OUTPUT "${_epoll_random_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -std=c++20 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_epoll_random_test.so "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/epoll_random_test.cpp" -o "${_epoll_random_so}"
+  DEPENDS tests/hle/epoll_random_test.cpp VERBATIM)
+add_custom_target(axrb-epoll-random-test ALL DEPENDS "${_epoll_random_so}")
+add_dependencies(axrb-epoll-random-test axrb-direct)
+add_test(NAME epoll-random COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/epoll-random-data"
+  --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --hle "${_epoll_random_so}" --hle-entry axrb_epoll_random_test)
+add_test(NAME epoll-random-lost COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/epoll-random-lost-data"
+  --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --hle "${_epoll_random_so}" --hle-entry axrb_epoll_random_test -- 60 1 lost)
+set_tests_properties(epoll-random PROPERTIES TIMEOUT 300 PASS_REGULAR_EXPRESSION "epoll random test: 0 failure"
+  FAIL_REGULAR_EXPRESSION "signals are missing")
+set_tests_properties(epoll-random-lost PROPERTIES TIMEOUT 300 PASS_REGULAR_EXPRESSION "signals are missing.*epoll random test: 0 failure"
+  ENVIRONMENT "AXRB_TEST_LOSE_SOCKET_SIGNALS=1")
 
 # AXRB's OpenXR runtime (arm64, built with the NDK) and the host GPU-share layer,
 # installed beside the runner when they have been built.

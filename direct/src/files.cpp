@@ -618,20 +618,24 @@ int64_t TimerFile::readable_in_ns() {
 // An interval timer that is not read expires many times, but Linux tells of
 // the first only.
 uint64_t TimerFile::edges_locked() {
-    const bool expired = next_ns_ && (clock_ == CLOCK_REALTIME_ ? realtime_ns() : monotonic_ns()) >= next_ns_;
-    return 2 * rounds_ + expired;
+    if (!told_ && next_ns_ && (clock_ == CLOCK_REALTIME_ ? realtime_ns() : monotonic_ns()) >= next_ns_) {
+        told_ = true;
+        ++edges_;
+    }
+    return edges_;
 }
 
-uint64_t TimerFile::edges(uint32_t) {
+uint64_t TimerFile::edges(uint32_t events) {
+    if (!(events & kReadEvents)) return 0;
     std::lock_guard<std::mutex> held(lock_);
     return edges_locked();
 }
 
-int64_t TimerFile::edge_in_ns(uint32_t, uint64_t seen) {
+int64_t TimerFile::edge_in_ns(uint32_t events, uint64_t seen) {
+    if (!(events & kReadEvents)) return -1;
     std::lock_guard<std::mutex> held(lock_);
-    const uint64_t now = edges_locked();
-    if (now != seen) return 1;
-    if (!next_ns_ || (now & 1)) return -1;
+    if (edges_locked() != seen) return 1;
+    if (!next_ns_ || told_) return -1;
     return std::max<int64_t>(1, next_ns_ - (clock_ == CLOCK_REALTIME_ ? realtime_ns() : monotonic_ns()));
 }
 
@@ -641,9 +645,10 @@ int64_t TimerFile::read(GuestThread& t, uint64_t buf, uint64_t len) {
         int64_t wait_ns = -1;
         {
             std::lock_guard<std::mutex> held(lock_);
+            edges_locked();
             uint64_t count = expirations_locked();
             if (count) {
-                ++rounds_;
+                told_ = false;
                 return guest_write(buf, &count, 8) ? 8 : -EFAULT_;
             }
             if (next_ns_) wait_ns = next_ns_ - (clock_ == CLOCK_REALTIME_ ? realtime_ns() : monotonic_ns());
@@ -657,6 +662,7 @@ int64_t TimerFile::read(GuestThread& t, uint64_t buf, uint64_t len) {
 
 int64_t TimerFile::settime(int flags, const kitimerspec& value, kitimerspec* old) {
     std::lock_guard<std::mutex> held(lock_);
+    edges_locked();
     if (old) {
         int64_t now = clock_ == CLOCK_REALTIME_ ? realtime_ns() : monotonic_ns();
         int64_t left = next_ns_ ? std::max<int64_t>(0, next_ns_ - now) : 0;
@@ -668,7 +674,7 @@ int64_t TimerFile::settime(int flags, const kitimerspec& value, kitimerspec* old
     if (!v) next_ns_ = 0;
     else if (flags & TIMER_ABSTIME_) next_ns_ = v;
     else next_ns_ = (clock_ == CLOCK_REALTIME_ ? realtime_ns() : monotonic_ns()) + v;
-    ++rounds_;
+    told_ = false;
     waiters_.wake_all();
     return 0;
 }
@@ -830,16 +836,20 @@ void LinuxEpollFile::wait_queues(uint32_t, std::vector<WaitQueue>& out) {
 
 // For an epoll that watches this one: an edge of any interest is one of the
 // epoll, and so is a new or modified interest, which wakes its own queue.
-uint64_t LinuxEpollFile::edges(uint32_t) {
+uint64_t LinuxEpollFile::edges(uint32_t events) {
+    if (!(events & kReadEvents)) return 0;  // never writable
     std::lock_guard<std::mutex> held(lock_);
     for (auto& [fd, interest] : interests_) {
         auto file = interest.file.lock();
-        if (!file || interest.disabled) continue;
-        const uint64_t now = file->edges(interest.events);
-        if (now != interest.counted) ++edges_;
-        interest.counted = now;
+        if (file && !interest.disabled) count(interest, *file);
     }
     return edges_ + waiters_.edges(~0u);
+}
+
+void LinuxEpollFile::count(Interest& interest, OpenFile& file) {
+    const uint64_t now = file.edges(interest.events);
+    if (now != interest.counted) ++edges_;
+    interest.counted = now;
 }
 
 int64_t LinuxEpollFile::edge_in_ns(uint32_t events, uint64_t seen) {
@@ -852,16 +862,60 @@ int64_t LinuxEpollFile::edge_in_ns(uint32_t events, uint64_t seen) {
     return first;
 }
 
+void LinuxEpollFile::look(bool thorough) {
+    std::lock_guard<std::mutex> held(lock_);
+    look_locked(thorough);
+}
+
+void LinuxEpollFile::look_locked(bool thorough) {
+    for (auto& [fd, interest] : interests_)
+        if (auto file = interest.file.lock(); file && !interest.disabled) file->look(thorough);
+}
+
+int64_t LinuxEpollFile::ctl(int op, int fd, const kepoll_event* event) {
+    if (op != EPOLL_CTL_DEL_) {
+        if (event->events & EPOLLONESHOT_) once_ = true;
+        if ((event->events & EPOLLET_) || dynamic_cast<EpollFile*>(fds().get(fd).get())) edge_ = true;
+    }
+    {
+        std::lock_guard<std::mutex> held(lock_);
+        if (auto it = interests_.find(fd); it != interests_.end()) {
+            const auto file = it->second.file.lock();
+            if (!file) interests_.erase(it);  // was closed, and its number is in use again
+            else if (op == EPOLL_CTL_DEL_ && !it->second.disabled) count(it->second, *file);  // no longer possible later
+        }
+    }
+    return EpollFile::ctl(op, fd, event);
+}
+
 int64_t LinuxEpollFile::wait(GuestThread& t, uint64_t events, int max, int64_t deadline) {
+    if (!edge_) {
+        const int64_t r = EpollFile::wait(t, events, max, deadline);
+        // An entry with EPOLLET can have come meanwhile: then that was not the
+        // answer, unless an entry with EPOLLONESHOT was reported in it.
+        if (r <= 0 || !edge_ || once_) return r;
+    }
     if (max <= 0) return -EINVAL_;
     std::vector<kepoll_event> ready;
     // The queues, not the files: a close by another thread takes effect at once.
     std::vector<WaitQueue> watched;
     uint64_t seen = ~0ull;
     bool nested = false;  // an epoll is watched, whose own interests change unseen
+    bool few = false;
     auto collect = [&]() {
         ready.clear();
         std::lock_guard<std::mutex> held(lock_);
+        // Sockets wait for signals from the host. Should one get lost, this look
+        // finds what it was for: 100 ms after the last event, then less often,
+        // and at most 2 % of the time.
+        const int64_t now = monotonic_ns();
+        if (look_ns_ && now >= look_ns_) {
+            look_locked(true);
+            least_pause_ns_ = std::max<int64_t>(100'000'000, 50 * (monotonic_ns() - now));
+            pause_ns_ = std::max(least_pause_ns_, std::min<int64_t>(2 * pause_ns_, 1'600'000'000));
+            look_ns_ = now + pause_ns_;
+        }
+        few = interests_.size() <= 16;
         if (seen != changes_ || nested) {
             seen = changes_;
             std::vector<WaitQueue> queues;
@@ -879,36 +933,67 @@ int64_t LinuxEpollFile::wait(GuestThread& t, uint64_t events, int max, int64_t d
                 watched.push_back(std::move(q));
             }
         }
-        for (auto it = interests_.begin(); it != interests_.end();) {
+        auto it = interests_.lower_bound(first_);
+        bool full = false;
+        for (size_t left = interests_.size(); left; --left) {
+            if (it == interests_.end()) it = interests_.begin();
             auto file = it->second.file.lock();
             if (!file) {
                 it = interests_.erase(it);
                 continue;
             }
+            const int fd = it->first;
             Interest& in = it->second;
             ++it;
+            if (in.disabled) continue;
             uint64_t edges = 0;
             if (in.events & EPOLLET_) {
                 edges = file->edges(in.events);
-                if (in.disabled || (!in.armed && edges == in.seen)) continue;
+                if (!in.armed && edges == in.seen) continue;
             }
             uint32_t mask = file->poll_mask() & (in.events | EPOLLERR_ | EPOLLHUP_);
-            if (mask && !in.disabled && static_cast<int>(ready.size()) < max) {
+            if (mask && static_cast<int>(ready.size()) < max) {
                 ready.push_back({mask, 0, in.data});
-                if (in.events & EPOLLONESHOT_) in.disabled = true;
+                if (in.events & EPOLLONESHOT_) {
+                    count(in, *file);  // no longer possible later
+                    in.disabled = true;
+                }
             } else if (mask) {
+                if (!full) first_ = fd;
+                full = true;
                 continue;  // no room: still due at the next call
             }
             in.armed = false;
             in.seen = edges;
         }
+        if (!ready.empty() || !look_ns_) {
+            pause_ns_ = least_pause_ns_;
+            if (!look_ns_ || look_ns_ > now + pause_ns_) look_ns_ = now + pause_ns_;
+        }
         return !ready.empty();
+    };
+    const auto next = [this] {
+        const int64_t timer = readable_in_ns();
+        std::lock_guard<std::mutex> held(lock_);
+        return sooner(timer, std::max<int64_t>(1, look_ns_ - monotonic_ns()));
     };
     waiters_.add(&t);
     int64_t r = 0;
     if (!collect()) {
-        if (deadline == -1) r = -ETIMEDOUT_;
-        else r = block_until(t, collect, deadline, "epoll_wait", [this] { return readable_in_ns(); });
+        // The signals take some microseconds. Who does not wait shall get what is
+        // there; and while the events of a few entries come as fast as that, it
+        // is quicker not to sleep.
+        constexpr int64_t kQuick = 50'000;
+        const int64_t start = monotonic_ns();
+        bool found = false;
+        if (few && deadline == -1) {
+            look(false);
+            found = collect();
+        } else if (few && quick_) {
+            while (!found && monotonic_ns() - start < kQuick) found = collect();
+        }
+        if (!found) r = deadline == -1 ? -ETIMEDOUT_ : block_until(t, collect, deadline, "epoll_wait", next);
+        if (deadline != -1) quick_ = monotonic_ns() - start < kQuick;
     }
     waiters_.remove(&t);
     for (WaitQueue& q : watched) q.remove(&t);

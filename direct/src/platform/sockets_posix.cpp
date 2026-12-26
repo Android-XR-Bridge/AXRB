@@ -263,11 +263,11 @@ Watcher& watcher() {
 
 }  // namespace
 
-SocketWatch::SocketWatch(Socket socket, std::function<void(int, uint32_t)> changed) : socket_(socket), changed_(std::move(changed)) {
+SocketWatch::SocketWatch(Socket socket, std::function<void(int, uint32_t)> changed) : socket_(socket), changed_{std::move(changed)} {
     Watcher& w = watcher();
     std::lock_guard<std::mutex> held(w.lock);
     id_ = w.next++;
-    w.watched[id_] = &changed_;
+    w.watched[id_] = &changed_.call;
 #ifdef __APPLE__
     struct kevent changes[2];
     EV_SET(&changes[0], socket_, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, reinterpret_cast<void*>(id_));

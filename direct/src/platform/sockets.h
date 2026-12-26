@@ -81,7 +81,11 @@ public:
 
 private:
     Socket socket_;
-    std::function<void(int, uint32_t)> changed_;
+    struct {
+        std::function<void(int, uint32_t)> call;
+        // With the outcome of a connect alone, too: that is any change.
+        void operator()(int connect_error, uint32_t events = ~0u) const { call(connect_error, events); }
+    } changed_;
 #ifdef _WIN32
     static void CALLBACK on_event(void* self, BOOLEAN);
     HANDLE event_ = nullptr;
