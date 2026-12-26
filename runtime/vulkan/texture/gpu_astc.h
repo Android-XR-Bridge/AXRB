@@ -2,7 +2,6 @@
 // Refract's ASTC -> BC3 compute kernel, with AXRB-owned staging and lifetimes.
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
-#include <android/log.h>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -39,8 +38,11 @@ public:
     }
     bool ready() const { return ready_; }
     // For more than kMaxSets jobs at a time; without this the CPU has to
-    // transcode what is past them. Called before the first record().
-    void allow_blocks(PFN_vkGetDeviceProcAddr gdpa) {
+    // transcode what is past them. Called before the first record(). The function
+    // hears once that there is a block, and once that there cannot be one.
+    using Note = void (*)(bool warning, const char* what);
+    void allow_blocks(PFN_vkGetDeviceProcAddr gdpa, Note note) {
+        note_ = note;
         createDescriptorPool_ = reinterpret_cast<PFN_vkCreateDescriptorPool>(gdpa(device_, "vkCreateDescriptorPool"));
         freeCommands_ = reinterpret_cast<PFN_vkFreeCommandBuffers>(gdpa(device_, "vkFreeCommandBuffers"));
         blocksAllowed_ = ready_ && createDescriptorPool_ && freeCommands_;
@@ -114,10 +116,10 @@ private:
         }
         Block block; block.family = family;
         if (!unused || !createPools(block)) {
-            note(ANDROID_LOG_WARN, failed_, "ASTC: no GPU resources for more uploads at a time; the CPU transcodes the rest");
+            noteOnce(true, failed_, "ASTC: no GPU resources for more uploads at a time; the CPU transcodes the rest");
             return nullptr;
         }
-        note(ANDROID_LOG_INFO, used_, "ASTC: more than 128 uploads at a time on the GPU (AXRB_DIRECT_ASTC_BLOCKS=0 leaves those to the CPU)");
+        noteOnce(false, used_, "ASTC: more than 128 uploads at a time on the GPU (AXRB_DIRECT_ASTC_BLOCKS=0 leaves those to the CPU)");
         *unused = block;
         return unused;
     }
@@ -137,8 +139,8 @@ private:
         destroyDescriptorPool_(device_, block.sets, nullptr);
         block = {};
     }
-    static void note(int priority, bool& noted, const char* what) {
-        if (!noted) __android_log_print(priority, "AXRB.Textures", "%s", what);
+    void noteOnce(bool warning, bool& noted, const char* what) {
+        if (!noted) note_(warning, what);
         noted = true;
     }
     VkDevice device_;
@@ -200,6 +202,7 @@ private:
     VkPipeline pipeline_ = VK_NULL_HANDLE;
     VkDescriptorPool descriptorPool_ = VK_NULL_HANDLE;
     bool blocksAllowed_ = false, used_ = false, failed_ = false;
+    Note note_ = nullptr;
     Block blocks_[kMaxBlocks]; // those with used = 0 have no pools
     PFN_vkCreateDescriptorPool createDescriptorPool_ = nullptr;
     PFN_vkFreeCommandBuffers freeCommands_ = nullptr;

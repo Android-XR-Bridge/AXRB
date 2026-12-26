@@ -125,7 +125,9 @@ public:
         devices_[calls.device] = std::make_shared<DeviceState>(calls);
         bc7_settings(false);
         const auto& state = devices_[calls.device];
-        if (calls.astcBlocks && state->gpu) state->gpu->allow_blocks(calls.gdpa);
+        if (calls.astcBlocks && state->gpu)
+            state->gpu->allow_blocks(calls.gdpa, [](bool warning, const char* what) {
+                __android_log_print(warning ? ANDROID_LOG_WARN : ANDROID_LOG_INFO, tag, "%s", what); });
         __android_log_print(ANDROID_LOG_INFO, tag, "ASTC mode: %s",
                             state->gpu && state->gpu->ready() ? "GPU BC3 (CPU BC3 fallback)" : "CPU BC7");
         __android_log_print(ANDROID_LOG_INFO, tag, "ASTC/ETC2/EAC textures stored as native BC; %d transcoding worker(s) off the main thread",

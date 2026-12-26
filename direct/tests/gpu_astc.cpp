@@ -61,7 +61,7 @@ std::set<Pool*> g_pools;
 std::set<CommandPool*> g_command_pools;
 std::atomic<int> g_objects{0};     // everything else that has to be destroyed
 std::atomic<uint64_t> g_next{1};   // handles
-int g_notes = 0, g_warnings = 0;   // log lines
+int g_notes = 0, g_warnings = 0;   // what GpuAstc told
 
 // Calls that can fail do so where a test says so.
 bool g_no_pools = false, g_no_command_pools = false, g_no_commands = false, g_no_free = false;
@@ -328,7 +328,7 @@ struct Gpu {
         g_notes = g_warnings = 0;
         gpu = std::make_unique<GpuAstc>(reinterpret_cast<VkDevice>(uintptr_t(1)), &get_proc, &loader_data);
         CHECK(gpu->ready());
-        if (blocks) gpu->allow_blocks(&get_proc);
+        if (blocks) gpu->allow_blocks(&get_proc, [](bool warning, const char*) { ++(warning ? g_warnings : g_notes); });
         CHECK(g_pools.size() == 1 && g_command_pools.empty());
     }
     ~Gpu() {
@@ -518,8 +518,6 @@ void test_threads() {
 }
 
 }  // namespace
-
-int __android_log_print(int priority, const char*, const char*, ...) { ++(priority == ANDROID_LOG_WARN ? g_warnings : g_notes); return 0; }
 
 int main() {
     test_without();
