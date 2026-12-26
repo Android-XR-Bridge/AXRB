@@ -12,7 +12,12 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <mutex>
+
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 
 namespace axrb::hle::libc {
 using namespace linux_abi;
@@ -179,7 +184,17 @@ GuestMallinfo mallinfo_() {
     GuestMallinfo info{};
     size_t elapsed, user, sys, current_rss, peak_rss, current_commit, peak_commit, faults;
     mi_process_info(&elapsed, &user, &sys, &current_rss, &peak_rss, &current_commit, &peak_commit, &faults);
-    info.arena = info.hblkhd = info.usmblks = info.uordblks = std::min(current_commit, current_rss);
+    size_t used = std::min(current_commit, current_rss);
+#if defined(__APPLE__)  // elsewhere than on Windows `current_commit` is what mimalloc got from the system itself
+    used = current_rss;
+#elif defined(__linux__)  // and both numbers are that one
+    if (FILE* file = std::fopen("/proc/self/statm", "re")) {
+        size_t pages = 0;
+        if (std::fscanf(file, "%*u %zu", &pages) == 1) used = pages * static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+        std::fclose(file);
+    }
+#endif
+    info.arena = info.hblkhd = info.usmblks = info.uordblks = used;
     return info;
 }
 static_assert(sizeof(GuestMallinfo) == 80);
