@@ -19,6 +19,26 @@ namespace {
 
 constexpr u64 kAtFdcwd = static_cast<u64>(static_cast<i64>(AT_FDCWD_));
 
+}  // namespace
+
+i64 statfs_error(u64 number, u64 subject) {
+    // Parts of an Android device that exist there for every app, but not here or not whole.
+    constexpr const char* kDeviceOnly[] = {"/apex", "/cache", "/data/user", "/mnt", "/odm", "/product",
+                                           "/storage/self", "/system", "/system_ext", "/vendor"};
+    if (number == 44) return std::min<i64>(sys_raw(25, subject, F_GETFD_), 0);
+    kstat st;
+    const i64 found = sys_raw(79, kAtFdcwd, subject, reinterpret_cast<u64>(&st), 0);
+    if (found != -ENOENT_) return found;
+    const char* const path = reinterpret_cast<const char*>(subject);
+    const bool device_only = std::any_of(std::begin(kDeviceOnly), std::end(kDeviceOnly), [&](const char* folder) {
+        const size_t n = std::strlen(folder);
+        return !std::strncmp(path, folder, n) && (!path[n] || path[n] == '/');
+    });
+    return device_only ? 0 : found;
+}
+
+namespace {
+
 int open_(u64 path, int flags, VarArgs& rest) {
     const u64 mode = (flags & O_CREAT_) || (flags & O_TMPFILE_) == O_TMPFILE_ ? rest.next_int() : 0;
     return static_cast<int>(sys(56, kAtFdcwd, path, static_cast<u64>(flags | O_LARGEFILE_), mode));
@@ -381,31 +401,14 @@ void to_statvfs(const KStatfs& k, GuestStatvfs* v) {
     v->flag = static_cast<uint64_t>(k.flags);
     v->namemax = static_cast<uint64_t>(k.namelen);
 }
-// The system calls describe the drive with the app's data whatever they are asked
-// about. So look first whether the path or the descriptor is there at all.
-int statfs_(u64 path, u64 out) {
-    // Parts of an Android device that exist there for every app, but not here or not whole.
-    constexpr const char* kDeviceOnly[] = {"/apex", "/cache", "/data/user", "/mnt", "/odm", "/product",
-                                           "/storage/self", "/system", "/system_ext", "/vendor"};
-    kstat st;
-    const i64 found = sys_raw(79, kAtFdcwd, path, reinterpret_cast<u64>(&st), 0);
-    if (found < 0) {
-        const bool device_only = found == -ENOENT_ && std::any_of(std::begin(kDeviceOnly), std::end(kDeviceOnly), [&](const char* folder) {
-            const size_t n = std::strlen(folder);
-            const char* p = reinterpret_cast<const char*>(path);
-            return !std::strncmp(p, folder, n) && (!p[n] || p[n] == '/');
-        });
-        if (!device_only) {
-            set_errno(static_cast<int>(-found));
-            return -1;
-        }
-    }
-    return static_cast<int>(sys(43, path, out));
+int checked_statfs(u64 number, u64 subject, u64 out) {
+    const i64 error = statfs_error(number, subject);
+    if (!error) return static_cast<int>(sys(number, subject, out));
+    set_errno(static_cast<int>(-error));
+    return -1;
 }
-int fstatfs_(int fd, u64 out) {
-    const u64 file = static_cast<u64>(static_cast<i64>(fd));
-    return sys(25, file, F_GETFD_) < 0 ? -1 : static_cast<int>(sys(44, file, out));
-}
+int statfs_(u64 path, u64 out) { return checked_statfs(43, path, out); }
+int fstatfs_(int fd, u64 out) { return checked_statfs(44, static_cast<u64>(static_cast<i64>(fd)), out); }
 int statvfs_(u64 path, GuestStatvfs* out) {
     KStatfs k{};
     if (statfs_(path, reinterpret_cast<u64>(&k)) < 0) return -1;

@@ -368,6 +368,24 @@ public class MainActivity extends Activity {
         same(Os.getenv("AXRB_JAVA"), null);
         same(Os.getpid(), android.os.Process.myPid());
         same(Os.sysconf(OsConstants._SC_PAGESIZE) >= 4096, true);
+        same(Os.statvfs("/vendor").f_blocks > 0, true);  // on every device, not here
+        for (final String missing : new String[] {"/none", "/data/none", "none", ""}) {
+            try {
+                Os.statvfs(missing);
+                same(missing, "an error");
+            } catch (ErrnoException e) {
+                same(e.errno, OsConstants.ENOENT);
+            }
+        }
+        final FileDescriptor folder = Os.open("/data", OsConstants.O_RDONLY, 0);
+        same(Os.fstatvfs(folder).f_blocks > 0, true);
+        Os.close(folder);
+        try {
+            Os.fstatvfs(folder);
+            same("closed descriptor", "an error");
+        } catch (ErrnoException e) {
+            same(e.errno, OsConstants.EBADF);
+        }
         same(Os.uname().machine, "aarch64");
         same(Os.statvfs("/data").f_blocks > 0, true);
         // A pipe between Java's streams.
