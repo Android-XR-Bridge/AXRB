@@ -38,6 +38,10 @@ void* vulkan_host_get_instance_proc_addr();
 uint64_t vulkan_physical_device(uint64_t device);
 // The family and index of one of its queues; false: not one it was created with.
 bool vulkan_find_queue(uint64_t device, uint64_t queue, uint32_t* family, uint32_t* index);
+// The shader for ASTC textures is compiled on a thread instead of in
+// vkCreateDevice (vk_texture.h). Off unless this is called before the first
+// Vulkan call; AXRB_DIRECT_BACKGROUND_ASTC_SHADER=0 keeps it off.
+void use_background_astc_shader();
 // An extension that the caller of vulkan_call implements where the host does not.
 void emulate_vulkan_device_extension(const char* name, uint32_t version);
 // How vkCreateAndroidSurfaceKHR finds an ANativeWindow's size (HLE windows).

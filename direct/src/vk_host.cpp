@@ -687,6 +687,11 @@ uint64_t vulkan_physical_device(uint64_t device) {
     const auto it = g_physical_devices.find(device);
     return it == g_physical_devices.end() ? 0 : it->second;
 }
+void use_background_astc_shader() {
+#ifndef __APPLE__  // a std::thread has a stack of 512 KB there: not tried with MoltenVK
+    if (os::environment(L"AXRB_DIRECT_BACKGROUND_ASTC_SHADER") != L"0") vktex::compile_astc_shader_on_a_thread();
+#endif
+}
 bool vulkan_find_queue(uint64_t device, uint64_t queue, uint32_t* family, uint32_t* index) {
     const auto get = command<PFN_vkGetDeviceQueue>("vkGetDeviceQueue");
     std::lock_guard<std::mutex> lock(g_devices_lock);

@@ -77,6 +77,7 @@ void present_turn(uint64_t info) {
 void register_libvulkan() {
     vulkan_init();
     offer_hardware_buffers_in_vulkan();
+    use_background_astc_shader();
     set_android_window_lookup(&window_size);
     HostLibrary& lib = host_library("libvulkan.so");
     const uint32_t count = vulkan_command_count();

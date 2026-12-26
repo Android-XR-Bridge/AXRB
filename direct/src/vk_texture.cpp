@@ -657,6 +657,13 @@ void init(Lookup lookup) { g_lookup = lookup; }
 
 bool enabled() { return texture::astc_to_bc7_enabled(); }
 
+void compile_astc_shader_on_a_thread() {
+    texture::GpuAstc::on_a_thread = [](bool compiled, double milliseconds) {
+        if (compiled) LOGI("vulkan", "ASTC shader ready after %.0f ms in the background", milliseconds);
+        else LOGW("vulkan", "the ASTC shader could not be made; the CPU transcodes these textures");
+    };
+}
+
 std::vector<std::pair<const char*, Override>> overrides() {
     if (!enabled()) return {};
     return {

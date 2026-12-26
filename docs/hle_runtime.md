@@ -296,6 +296,17 @@ haptics, boundary and performance calls. Differences from a headset:
 - Functions of later SDKs without a public reference return 0. The log names
   them.
 
+### ASTC textures with Vulkan
+
+PC GPUs do not read ASTC. A compute shader turns such textures into BC3
+(`runtime/vulkan/texture/gpu_astc.h`). A driver that does not have this shader
+in its cache compiles it for about a second, so the HLE runtime has that done
+on a thread instead of in the app's `vkCreateDevice`. Until it is ready, or if
+it cannot be made, the CPU does the same work. The log says `ASTC shader ready
+after ... ms in the background`. `AXRB_DIRECT_BACKGROUND_ASTC_SHADER=0` has it
+compiled in `vkCreateDevice`, as in the ART-based mode, in the emulator and on
+macOS.
+
 ### Mixed reality
 
 A PC headset seldom shows its surroundings to programs. Passthrough layers
