@@ -302,6 +302,10 @@ int run(const HleOptions& o, const ContainerPlan& plan) {
     for (const auto& [name, value] : system_properties(plan.profile)) libc::set_property(name, value);
     for (const auto& [name, value] : o.props) libc::set_property(name, value);
 
+    // AXRB_DIRECT_LINUX_APPEND=0: the ART-based mode's O_APPEND, for system calls.
+    const char* append_setting = std::getenv("AXRB_DIRECT_LINUX_APPEND");
+    if (!append_setting || append_setting[0] != '0') use_linux_append();
+
     auto* thread = new GuestThread();
     thread->tid = proc.pid;
     thread->name = o.thread_name;

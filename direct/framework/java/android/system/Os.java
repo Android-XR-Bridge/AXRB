@@ -86,7 +86,9 @@ public final class Os {
     }
 
     public static int fcntlInt(FileDescriptor fd, int cmd, int arg) throws ErrnoException {
-        return (int) call("fcntl", 25, number(fd), (long) cmd, (long) arg);
+        final int result = (int) call("fcntl", 25, number(fd), (long) cmd, (long) arg);
+        if (cmd == OsConstants.F_SETFL) FileDescriptors.sync(fd);
+        return result;
     }
 
     public static int read(FileDescriptor fd, byte[] bytes, int byteOffset, int byteCount) throws ErrnoException, InterruptedIOException {

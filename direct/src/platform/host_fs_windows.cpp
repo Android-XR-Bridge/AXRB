@@ -64,7 +64,7 @@ int64_t transfer(HANDLE handle, bool write, void* buf, uint64_t len, uint64_t of
     uint64_t done = 0;
     while (done < len) {
         OVERLAPPED ov{};
-        uint64_t at = offset + done;
+        uint64_t at = offset == kFileEnd ? offset : offset + done;  // WriteFile has the same number for the end
         ov.Offset = static_cast<DWORD>(at);
         ov.OffsetHigh = static_cast<DWORD>(at >> 32);
         ov.hEvent = event.handle;

@@ -50,6 +50,8 @@ void file_close(File file);
 // than asked for only at the end of the file.
 int64_t file_read(File file, void* buffer, uint64_t bytes, uint64_t offset);
 int64_t file_write(File file, const void* buffer, uint64_t bytes, uint64_t offset);
+// As the offset of a write: behind what is in the file, whoever else writes there at the same time.
+inline constexpr uint64_t kFileEnd = ~0ull;
 int64_t file_size(File file);
 int64_t file_resize(File file, uint64_t bytes);
 void file_sync(File file);
