@@ -49,6 +49,9 @@ struct SocketBuffer {
 int64_t socket_receive(Socket socket, const SocketBuffer* buffers, size_t count, int host_flags, sockaddr_storage* from,
                        AddressLength* from_length, bool* truncated);
 int64_t socket_send(Socket socket, const SocketBuffer* buffers, size_t count, int host_flags, const sockaddr* to, AddressLength to_length);
+// Takes back the connect of a datagram socket, as Linux' connect() to an
+// address of the family AF_UNSPEC does.
+int64_t socket_disconnect(Socket socket, int host_family);
 int64_t socket_available(Socket socket);  // bytes to read
 struct SocketState {
     bool readable = false, writable = false, hung_up = false, failed = false;

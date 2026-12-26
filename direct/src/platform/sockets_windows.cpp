@@ -3,10 +3,12 @@
 #include "sockets.h"
 
 #include "../linux.h"
+#include "../linux_sockets.h"
 #include "../log.h"
 
 #include <iphlpapi.h>
 #include <mstcpip.h>
+#include <mswsock.h>
 
 #include <algorithm>
 #include <vector>
@@ -57,9 +59,24 @@ int64_t socket_errno(int error) {
     }
 }
 
+// Whether a UDP socket is told that nobody listens where it has sent to. Windows
+// tells each of them, Linux only one that is connected. (Fails for TCP.)
+static void tell_refused(Socket socket, bool tell) {
+    BOOL on = tell;
+    DWORD unused = 0;
+    WSAIoctl(socket, SIO_UDP_CONNRESET, &on, sizeof on, nullptr, 0, &unused, nullptr, nullptr);
+}
+
+static bool is_datagram(Socket socket) {
+    int type = 0, size = sizeof type;
+    return getsockopt(socket, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &size) == 0 && type == SOCK_DGRAM;
+}
+
 int64_t socket_open(int family, int type, int protocol, Socket& out) {
     out = ::socket(family, type, protocol);
-    return out == INVALID_SOCKET ? socket_errno() : 0;
+    if (out == INVALID_SOCKET) return socket_errno();
+    if (linux_sockets && type == SOCK_DGRAM) tell_refused(out, false);
+    return 0;
 }
 
 int64_t socket_accept(Socket listener, Socket& out, sockaddr_storage& from, AddressLength& from_length) {
@@ -78,9 +95,24 @@ int64_t socket_connect(Socket socket, const sockaddr* to, AddressLength length) 
         DWORD unused = 0;
         WSAIoctl(socket, SIO_TCP_INITIAL_RTO, &rto, sizeof rto, nullptr, 0, &unused, nullptr, nullptr);
     }
-    if (::connect(socket, to, length) == 0) return 0;
+    if (::connect(socket, to, length) == 0) {
+        if (linux_sockets && is_datagram(socket)) tell_refused(socket, true);
+        return 0;
+    }
     const int error = WSAGetLastError();
     return error == WSAEWOULDBLOCK ? -EINPROGRESS_ : socket_errno(error);
+}
+
+int64_t socket_disconnect(Socket socket, int family) {
+    sockaddr_storage peer, nobody{};
+    int length = sizeof peer;
+    if (getpeername(socket, reinterpret_cast<sockaddr*>(&peer), &length) != 0) return 0;  // it has none
+    // Windows wants a whole address of the socket's own family, of zeros.
+    set_address_family(nobody, family);
+    if (::connect(socket, reinterpret_cast<const sockaddr*>(&nobody), family == AF_INET6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in)) != 0)
+        return socket_errno();
+    tell_refused(socket, false);
+    return 0;
 }
 
 static std::vector<WSABUF> buffers_of(const SocketBuffer* buffers, size_t count) {
@@ -105,6 +137,7 @@ int64_t socket_receive(Socket socket, const SocketBuffer* buffers, size_t count,
         return static_cast<int64_t>(got);
     }
     if (error == WSAESHUTDOWN || error == WSAECONNABORTED) return 0;
+    if (error == WSAECONNRESET && linux_sockets && is_datagram(socket)) return -ECONNREFUSED_;
     return socket_errno(error);
 }
 

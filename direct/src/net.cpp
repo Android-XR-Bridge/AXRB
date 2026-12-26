@@ -3,6 +3,7 @@
 #include "net.h"
 
 #include "cpu.h"
+#include "linux_sockets.h"
 #include "log.h"
 #include "memory.h"
 
@@ -1059,6 +1060,8 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
                 uint32_t len = static_cast<uint32_t>(std::min<uint64_t>(a[2], 128));
                 std::vector<uint8_t> bytes(len);
                 if (!guest_read(a[1], bytes.data(), len)) return -EFAULT_;
+                if (linux_sockets && nr == 203 && s->type() == SOCK_DGRAM_ && len >= 2 && !bytes[0] && !bytes[1])  // AF_UNSPEC
+                    return os::socket_disconnect(s->socket(), s->family() == AF_INET6_ ? AF_INET6 : AF_INET);
                 sockaddr_storage address{};
                 os::AddressLength address_len = 0;
                 if (int64_t e = to_host_address(bytes.data(), len, address, address_len)) return e;
