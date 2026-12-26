@@ -253,7 +253,8 @@ export class HleRuntime extends Runtime {
     update('Preparing content files');
     const { obb, external } = hleGameFiles(game);
     for (const file of [...obb, ...external]) if (!await isFile(file.host)) throw new Error(`Content file is missing: ${file.host}. Download the game again.`);
-    // axrb-container takes the folder as it is. APFS clones make the staged copy free.
+    // axrb-container takes the folder as it is. The copy in it is free on APFS (a clone).
+    // No hard links on NTFS: a game that writes to its files would change the originals.
     const staging = obb.length ? path.join(this.resources.containers, '.axrb-launcher-staging', game.package) : null;
     try {
       if (staging) {
@@ -262,8 +263,6 @@ export class HleRuntime extends Runtime {
         for (const file of obb) {
           const target = path.join(staging, ...file.name.split('/'));
           await fs.mkdir(path.dirname(target), { recursive: true });
-          // On NTFS a hard link does it.
-          if (this.host === 'windows' && await fs.link(file.host, target).then(() => true, () => false)) continue;
           await fs.copyFile(file.host, target, constants.COPYFILE_FICLONE);
         }
       }

@@ -26,6 +26,8 @@ const record = { args: given, env: { RINCAST_BRIDGE_SOCKET: process.env.RINCAST_
 const obb = options['move-obb'];
 if (obb) {
   record.obb = fs.readdirSync(obb, { recursive: true }).sort().map(name => [name, fs.statSync(path.join(obb, name)).isFile() ? fs.readFileSync(path.join(obb, name), 'utf8') : null]);
+  const linked = record.obb.map(([name]) => path.join(obb, name)).find(file => fs.statSync(file).isFile() && fs.statSync(file).nlink > 1);
+  if (linked) { console.error(`axrb-container: cannot move ${linked}: it is a link; --obb copies it`); process.exit(1); }
   fs.rmSync(obb, { recursive: true });  // moved into the container
 }
 if (process.env.AXRB_JDK) record.env.AXRB_JDK = process.env.AXRB_JDK;
