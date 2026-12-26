@@ -373,6 +373,28 @@ mixed reality, text entry and dialogs, and an app that
 carries its own Khronos loader under another name (skipped without the loader's
 AAR, `AXRB_OPENXR_LOADER_AAR`).
 
+## Loader: `JNI_OnLoad`
+
+`System.loadLibrary` judges what `JNI_OnLoad` returns as ART does
+(`LoadNativeLibrary` in `java_vm_ext.cc`; `bind_library` in `hle/jvm.cpp`): only
+the JNI versions 1.2, 1.4 and 1.6 are good. After any other value it throws
+`UnsatisfiedLinkError`, and again for every later attempt; `JNI_OnLoad` runs only
+once. Before, only a negative value counted, and the second attempt went through.
+`AXRB_DIRECT_ONLOAD_CHECK=0` brings that back for an app that needs it; the log
+names the library when it matters ("JNI_OnLoad failed").
+
+Loads from Java wait for each other, `JNI_OnLoad` included, but the loader's own
+lock is free meanwhile. A `JNI_OnLoad` that starts a thread and waits for it
+used to hang, as every new thread needs that lock.
+
+Two differences from Android are on purpose. An exception that `JNI_OnLoad`
+leaves behind with a good version is logged and ignored; ART throws it from
+`System.loadLibrary`, but here it mostly means that the framework lacks a class or
+method, which the app may do without. And `NativeActivity` runs its library's
+`JNI_OnLoad`, which Android's does not, but ignores its failure. Test:
+`test_failed_jni_onload` of the container tests; the same calls on Android 16's
+own ART give the same texts.
+
 ## Native library cache
 
 The HLE loader maps extracted copies of the APK's arm64 libraries, kept per
