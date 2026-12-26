@@ -1,6 +1,8 @@
-// The macOS backend (core/hle.mjs) against a stand-in for axrb-container
-// (tests/fixtures/fake-axrb-container.mjs, started by a small shell script with
-// this Node binary, since the launcher runs the tool itself, not an interpreter).
+// The macOS and Windows backend (core/hle.mjs) against a stand-in for
+// axrb-container (tests/fixtures/fake-axrb-container.mjs, run by this Node
+// binary). The tests that start it run for the system they are on; what only
+// looks at files names its host and runs everywhere. hle-windows.test.mjs has
+// what only Windows does.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -8,10 +10,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HleCli, HleRuntime, HleSetup, findAngle, findJdk, hleGameFiles, hleResources } from '../core/hle.mjs';
+import { hleHost } from '../core/hle-deps.mjs';
 import { checkBackendRequest } from '../core/build-profile.mjs';
 import { hostVariant } from '../core/platform.mjs';
 
-const posix = process.platform !== 'win32';
+const macos = hleHost() === 'macos';
 const fixture = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'fake-axrb-container.mjs');
 
 async function setupFake(t, extraEnv = {}) {
@@ -20,12 +23,12 @@ async function setupFake(t, extraEnv = {}) {
   const bin = path.join(dir, 'bin'), containers = path.join(dir, 'containers'), log = path.join(dir, 'calls.log');
   await fs.mkdir(bin, { recursive: true });
   const container = path.join(bin, 'axrb-container');
-  await fs.writeFile(container, `#!/bin/sh\nexec "${process.execPath}" "${fixture}" "$@"\n`, { mode: 0o755 });
+  await fs.writeFile(container, '');
   const env = { ...process.env, FAKE_LOG: log, ...extraEnv };
-  const cli = new HleCli({ container, containers, env });
+  const cli = new HleCli({ container: process.execPath, prefix: [fixture], containers, env });
   const resources = { bin, container, runtime: path.join(bin, 'axrb-hle'), containers, sdk: path.join(dir, 'no-sdk'), socket: path.join(dir, 'rincast.sock') };
   const output = [];
-  const runtime = new HleRuntime(path.join(dir, 'root'), { downloadDir: dir }, text => output.push(text), { cli, resources, env });
+  const runtime = new HleRuntime(path.join(dir, 'root'), { downloadDir: dir, sdk: resources.sdk }, text => output.push(text), { cli, resources, env });
   const calls = async () => (await fs.readFile(log, 'utf8').catch(() => '')).split('\n').filter(Boolean).map(line => JSON.parse(line));
   const apk = async (name, identity) => { const file = path.join(dir, name); await fs.writeFile(file, JSON.stringify(identity)); return file; };
   return { dir, bin, containers, cli, runtime, resources, calls, apk, output };
@@ -42,22 +45,23 @@ test('platform: macOS is the hle backend, Windows and Linux keep theirs', () => 
   assert.throws(() => checkBackendRequest('play', ['id', 'direct'], false, { hle: true }), /macOS build/);
   assert.throws(() => checkBackendRequest('questDevices', [], false, { hle: true }), /macOS build/);
   assert.throws(() => checkBackendRequest('startAndroid', [], false, { hle: true }), /Emulator backend is disabled/);
-  // Windows is unchanged: direct mode, no install.
+  // A Windows build with the ART-based direct mode: that mode, no install.
   assert.doesNotThrow(() => checkBackendRequest('play', ['id', 'direct'], false, {}));
   assert.throws(() => checkBackendRequest('play', ['id', 'hle'], false, {}), /Emulator backend is disabled/);
 });
 
 test('resources follow the build, a packaged app and the variables', () => {
-  const source = hleResources({ root: '/src/AXRB', env: {}, home: '/Users/a' });
+  const host = 'macos';
+  const source = hleResources({ root: '/src/AXRB', env: {}, home: '/Users/a', host });
   assert.equal(source.container, path.normalize('/src/AXRB/build/macos/bin/axrb-container'));
   assert.equal(source.runtime, path.normalize('/src/AXRB/build/macos/bin/axrb-hle'));
   assert.equal(source.containers, path.normalize('/Users/a/Library/Application Support/AXRB/containers'));
   assert.equal(source.sdk, path.normalize('/Users/a/Library/Android/sdk'));
   assert.equal(source.socket, '/tmp/rincast-axrb-bridge.sock');
-  const packaged = hleResources({ packaged: true, resourcesPath: '/App/Resources', env: { AXRB_CONTAINERS: '/c', ANDROID_HOME: '/sdk', RINCAST_BRIDGE_SOCKET: '/tmp/x.sock' } });
+  const packaged = hleResources({ host, packaged: true, resourcesPath: '/App/Resources', env: { AXRB_CONTAINERS: '/c', ANDROID_HOME: '/sdk', RINCAST_BRIDGE_SOCKET: '/tmp/x.sock' } });
   assert.equal(packaged.container, path.normalize('/App/Resources/hle/bin/axrb-container'));
   assert.deepEqual([packaged.containers, packaged.sdk, packaged.socket], ['/c', '/sdk', '/tmp/x.sock']);
-  assert.equal(hleResources({ root: '/r', env: { AXRB_HLE_BIN: '/b' } }).container, path.normalize('/b/axrb-container'));
+  assert.equal(hleResources({ host, root: '/r', env: { AXRB_HLE_BIN: '/b' } }).container, path.normalize('/b/axrb-container'));
 });
 
 test('expansion files go to --obb, app storage files are seeded, foreign paths are refused', () => {
@@ -70,7 +74,7 @@ test('expansion files go to --obb, app storage files are seeded, foreign paths a
   assert.throws(() => hleGameFiles({ package: 'com.example.vr', files: [{ kind: 'asset', destination: 'Android/obb/com.other/x', path: '/x' }] }));
 });
 
-test('install, list, import and uninstall go through axrb-container', { skip: !posix }, async t => {
+test('install, list, import and uninstall go through axrb-container', async t => {
   const f = await setupFake(t);
   const base = await f.apk('base.apk', game);
   const obb = path.join(f.dir, 'main.obb'); await fs.writeFile(obb, 'expansion');
@@ -98,7 +102,7 @@ test('install, list, import and uninstall go through axrb-container', { skip: !p
   assert.deepEqual([...await f.runtime.installed()], []);
 });
 
-test('install refuses split APKs and missing files before calling the tool', { skip: !posix }, async t => {
+test('install refuses split APKs and missing files before calling the tool', async t => {
   const f = await setupFake(t);
   const base = await f.apk('base.apk', game);
   await assert.rejects(f.runtime.install({ package: game.package, apk: base, files: [{ kind: 'split', path: base }] }), /split APKs/);
@@ -107,7 +111,7 @@ test('install refuses split APKs and missing files before calling the tool', { s
   assert.equal((await f.calls()).filter(call => call.args.includes('install')).length, 0);
 });
 
-test('launch runs the container until it ends; stop asks it to end', { skip: !posix }, async t => {
+test('launch runs the container until it ends; stop asks it to end', async t => {
   const f = await setupFake(t);
   await f.runtime.install({ package: game.package, apk: await f.apk('base.apk', game) });
   f.runtime.settings.hleAngleDir = '/opt/angle';
@@ -124,12 +128,13 @@ test('launch runs the container until it ends; stop asks it to end', { skip: !po
   assert.equal(f.runtime.game, null);
   const run = (await f.calls()).find(call => call.args.includes('run'));
   assert.deepEqual(run.args, ['--root', f.containers, 'run', game.package]);
-  assert.deepEqual(run.env, { RINCAST_BRIDGE_SOCKET: f.resources.socket, AXRB_ANGLE_DIR: '/opt/angle', ANDROID_HOME: process.env.ANDROID_HOME || f.resources.sdk });
+  if (macos) assert.deepEqual(run.env, { RINCAST_BRIDGE_SOCKET: f.resources.socket, AXRB_ANGLE_DIR: '/opt/angle', ANDROID_HOME: process.env.ANDROID_HOME || f.resources.sdk });
+  else assert.deepEqual([run.env.RINCAST_BRIDGE_SOCKET, run.env.AXRB_ANGLE_DIR], [undefined, '/opt/angle']);
   assert.ok((await f.calls()).some(call => call.args.includes('stop')));
   assert.match(f.output.join(''), /quest3 device/);
 });
 
-test('the gameplay window is on unless the setting turns it off', { skip: !posix }, async t => {
+test('the gameplay window is on unless the setting turns it off', async t => {
   const f = await setupFake(t, { FAKE_RUN_MS: '50' });
   await f.runtime.install({ package: game.package, apk: await f.apk('base.apk', game) });
   for (const value of [undefined, true, false]) {
@@ -140,7 +145,7 @@ test('the gameplay window is on unless the setting turns it off', { skip: !posix
   assert.deepEqual(runs.map(call => call.env.AXRB_XR_GAMEPLAY_WINDOW), [undefined, undefined, '0']);
 });
 
-test('a game that fails reports its exit code and log tail', { skip: !posix }, async t => {
+test('a game that fails reports its exit code and log tail', async t => {
   const f = await setupFake(t, { FAKE_EXIT: '7', FAKE_RUN_MS: '50' });
   await f.runtime.install({ package: game.package, apk: await f.apk('base.apk', game) });
   const { code, detail } = await new Promise(resolve => f.runtime.launch({ id: 'g1', package: game.package }, (code, detail) => resolve({ code, detail })));
@@ -149,7 +154,7 @@ test('a game that fails reports its exit code and log tail', { skip: !posix }, a
   assert.throws(() => f.runtime.launch({ id: 'g1', package: '../evil' }, () => {}));
 });
 
-test('setup reports what the runtime needs and is ready only with all of it', { skip: !posix }, async t => {
+test('setup on macOS reports what the runtime needs and is ready only with all of it', { skip: !macos }, async t => {
   const f = await setupFake(t);
   const setup = new HleSetup({ directory: f.dir, runtime: f.runtime, resources: f.resources, env: {}, totalMemory: () => 8 * 1024 ** 3 });
   let status = await setup.check();

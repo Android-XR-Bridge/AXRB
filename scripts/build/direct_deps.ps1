@@ -47,9 +47,16 @@ if (!(Test-Path -LiteralPath (Join-Path $digitalis '.git'))) {
 if ((& git -C $digitalis rev-parse HEAD).Trim() -ne $digitalisCommit) {
     throw "third_party/digitalis must be at $digitalisCommit."
 }
+# Git says "patch failed" where a patch is not applied yet, as in every new
+# checkout. Windows PowerShell 5.1 makes an error of a redirected message, and
+# that error would end the script.
+function DigitalisHas([string]$Patch) {
+    $ErrorActionPreference = 'Continue'
+    & git -C $digitalis apply --reverse --check --ignore-whitespace $Patch 2>$null
+    return $LASTEXITCODE -eq 0
+}
 foreach ($patch in Get-ChildItem -LiteralPath (Join-Path $AxrbRoot 'direct/patches') -Filter 'digitalis-*.patch' | Sort-Object Name) {
-    & git -C $digitalis apply --reverse --check --ignore-whitespace $patch.FullName 2>$null
-    if ($LASTEXITCODE -eq 0) { continue }  # already applied
+    if (DigitalisHas $patch.FullName) { continue }
     Run git @('-C', $digitalis, 'apply', '--ignore-whitespace', $patch.FullName)
     Write-Output "Applied $($patch.Name)"
 }

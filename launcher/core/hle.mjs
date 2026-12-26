@@ -1,9 +1,11 @@
-// macOS game runtime: AXRB's HLE runtime (axrb-hle), driven through
-// axrb-container (docs/windows_container.md, docs/macos_build.md). There is no
-// emulator, no Android image and no ART: a game is installed into a container
-// of its own, and Play runs `axrb-container run <name>`, which returns when the
-// game ends, with the game's exit code. Quest games reach the headset through
-// RinCast's streamer on the same Mac (AXRB_XR_BACKEND=rincast, the default).
+// Game runtime of the macOS and the Windows launcher: AXRB's HLE runtime
+// (axrb-hle, axrb-direct.exe), driven through axrb-container
+// (docs/windows_container.md, docs/macos_build.md). There is no emulator, no
+// Android image and no ART: a game is installed into a container of its own, and
+// Play runs `axrb-container run <name>`, which returns when the game ends, with
+// the game's exit code. Quest games reach the headset through the PC's own OpenXR
+// runtime (SteamVR and others) on Windows, and through RinCast's streamer on the
+// same Mac on macOS (AXRB_XR_BACKEND=rincast, the default there).
 import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -15,7 +17,8 @@ import { safeName } from './download.mjs';
 import { seedExternalStorage } from './direct.mjs';
 import { buildProfile } from './build-profile.mjs';
 import { pythonCommand } from './platform.mjs';
-import { findSupportAngle, findSupportJdk, installAngle, installTemurin, isolateDeps, jdkHome, readReceipt, writeReceipt } from './hle-deps.mjs';
+import { HOST_FILES, findSupportAngle, findSupportJdk, hasAngle, hleHost, installAngle, installTemurin, isolateDeps, jdkHome, readReceipt, writeReceipt } from './hle-deps.mjs';
+import { checkedFolders, useFolders } from './setup-folders.mjs';
 
 const QUICK_TIMEOUT = 60 * 1000;
 // install copies the APK and its expansion files, which can be gigabytes.
@@ -25,9 +28,23 @@ const STOP_TIMEOUT = 40 * 1000;
 export const RINCAST_SOCKET = '/tmp/rincast-axrb-bridge.sock';
 
 // Where the HLE build is. A packaged launcher carries it in resources/hle; a
-// source checkout uses the CMake preset's output (build/macos). AXRB_HLE_BIN
-// points at another build's bin folder, for testing.
-export function hleResources({ packaged = false, resourcesPath = '', root = '', env = process.env, home = os.homedir() } = {}) {
+// source checkout uses the build's output (build/macos, or build/direct/Release
+// on Windows). AXRB_HLE_BIN points at another build's bin folder, for testing.
+// runtimeDirectory() is the folder chosen in setup: on Windows the containers,
+// which hold the games and their saves, are in it.
+export function hleResources({ packaged = false, resourcesPath = '', root = '', env = process.env, home = os.homedir(), host = hleHost(), runtimeDirectory = () => '' } = {}) {
+  if (host === 'windows') {
+    const bin = env.AXRB_HLE_BIN || (packaged ? path.join(resourcesPath, 'hle', 'bin') : path.join(root, 'build', 'direct', 'Release'));
+    return {
+      bin,
+      container: path.join(bin, HOST_FILES.windows.container),
+      runtime: path.join(bin, HOST_FILES.windows.runtime),
+      get containers() { return env.AXRB_CONTAINERS || path.join(runtimeDirectory(), 'containers'); },
+      // Taken when a package brings its Java along; then setup downloads none.
+      ...(packaged ? { bundledJdk: path.join(resourcesPath, 'hle', 'jdk') } : {}),
+      packaged,
+    };
+  }
   const bin = env.AXRB_HLE_BIN || (packaged ? path.join(resourcesPath, 'hle', 'bin') : path.join(root, 'build', 'macos', 'bin'));
   return {
     bin,
@@ -44,19 +61,27 @@ export function hleResources({ packaged = false, resourcesPath = '', root = '', 
 const isFile = async file => { try { return (await fs.stat(file)).isFile(); } catch { return false; } };
 const firstFile = async files => { for (const file of files) if (file && await isFile(file)) return file; return ''; };
 
-// The runtime's own search orders (docs/macos_build.md), so setup reports what
-// the runtime will find rather than guessing.
-export async function findJdk({ env = process.env, home = os.homedir(), roots, extras = [] } = {}) {
-  const usable = async directory => Boolean(await jdkHome(directory));
-  for (const name of ['AXRB_JDK', 'JAVA_HOME']) {
-    const found = await jdkHome(env[name]);
-    if (found) return found;
-  }
-  for (const extra of extras) {
-    const found = await jdkHome(extra);
+// The runtime's own search orders (docs/macos_build.md, docs/windows_container.md),
+// so setup reports what the runtime will find rather than guessing. built is the
+// Java a packaged Windows runtime was built with (builtJava): any other is passed
+// over, except the one a developer names with AXRB_JDK. The launcher sets that
+// variable too, and AXRB_LAUNCHER_JDK with it: an update starts the new launcher with
+// the old one's variables, and what that one found is not a developer's word.
+export async function findJdk({ env = process.env, home = os.homedir(), roots, extras = [], host = hleHost(), built = null } = {}) {
+  const usable = async directory => Boolean(await jdkHome(directory, host, built));
+  for (const [directory, wanted] of [[env.AXRB_JDK, env.AXRB_JDK === env.AXRB_LAUNCHER_JDK ? built : null], [env.JAVA_HOME, built], ...extras.map(extra => [extra, built])]) {
+    const found = await jdkHome(directory, host, wanted);
     if (found) return found;
   }
   if (isolateDeps(env)) return '';
+  if (host === 'windows') {
+    for (const vendor of ['Java', 'Eclipse Adoptium', 'Microsoft']) {
+      const parent = path.join(env.ProgramFiles || 'C:\\Program Files', vendor);
+      const names = (await fs.readdir(parent).catch(() => [])).filter(name => name.startsWith('jdk-21')).sort().reverse();
+      for (const name of names) if (await usable(path.join(parent, name))) return path.join(parent, name);
+    }
+    return '';
+  }
   for (const [parent, below] of roots ?? [['/Library/Java/JavaVirtualMachines', 'Contents/Home'], [path.join(home, 'Library/Java/JavaVirtualMachines'), 'Contents/Home'],
     ['/opt/homebrew/opt', 'libexec/openjdk.jdk/Contents/Home'], ['/usr/local/opt', 'libexec/openjdk.jdk/Contents/Home']]) {
     const entries = (await fs.readdir(parent).catch(() => [])).filter(name => name.includes('21')).sort().reverse();
@@ -70,16 +95,52 @@ export function findVulkan({ bin, sdk, env = process.env, extras = [] }) {
     : [bin, path.join(bin, '..', 'Frameworks'), env.VULKAN_SDK && path.join(env.VULKAN_SDK, 'lib'), '/opt/homebrew/lib', '/usr/local/lib', path.join(sdk, 'emulator', 'lib64', 'vulkan'), ...extras];
   return firstFile([env.AXRB_VULKAN_LIBRARY, ...places.filter(Boolean).map(p => path.join(p, 'libMoltenVK.dylib')), ...places.filter(Boolean).map(p => path.join(p, 'libvulkan.1.dylib'))]);
 }
-export async function findAngle({ bin, sdk, env = process.env, extras = [] }) {
+export async function findAngle({ bin, sdk, env = process.env, extras = [], host = hleHost() }) {
   const directories = isolateDeps(env)
     ? [env.AXRB_ANGLE_DIR, path.join(bin, 'angle'), ...extras]
+    : host === 'windows' ? [env.AXRB_ANGLE_DIR, path.join(bin, 'angle'), ...extras,
+      ...[env.ANDROID_SDK_ROOT, env.ANDROID_HOME, env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, 'Android', 'Sdk')]
+        .filter(Boolean).map(folder => path.join(folder, 'emulator', 'lib64', 'gles_angle'))]
     : [env.AXRB_ANGLE_DIR, path.join(bin, 'angle'), ...extras, path.join(sdk, 'emulator', 'lib64', 'gles_angle'),
       '/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/Current/Libraries',
       '/Applications/Microsoft Edge.app/Contents/Frameworks/Microsoft Edge Framework.framework/Versions/Current/Libraries'];
-  for (const directory of directories.filter(Boolean)) {
-    if (await isFile(path.join(directory, 'libEGL.dylib')) && await isFile(path.join(directory, 'libGLESv2.dylib'))) return directory;
-  }
+  for (const directory of directories.filter(Boolean)) if (await hasAngle(directory, host)) return directory;
   return '';
+}
+// Windows: the graphics driver's Vulkan loader.
+export function findVulkanLoader({ env = process.env } = {}) {
+  return firstFile([path.join(env.SystemRoot || env.windir || 'C:\\Windows', 'System32', 'vulkan-1.dll')]);
+}
+
+export const OPENXR_HELP = 'No OpenXR runtime is active on this PC. Start your headset\u2019s program (SteamVR, Meta Quest Link, Virtual Desktop) and set it as the active OpenXR runtime in its settings.';
+// The value the registry names as the PC's OpenXR runtime, '' without one. Asked
+// through Python (always there: the launcher reads APKs with it), because reg.exe
+// writes paths in the console's code page and loses characters of a user's name.
+const ACTIVE_RUNTIME = `import winreg
+try:
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\\Khronos\\OpenXR\\1', 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+        print(winreg.QueryValueEx(key, 'ActiveRuntime')[0])
+except FileNotFoundError:
+    pass`;
+const activeOpenXrRuntime = async () => (await run(pythonCommand(), ['-X', 'utf8', '-c', ACTIVE_RUNTIME], { timeout: 15000 })).trim();
+
+// The PC's OpenXR runtime as the Khronos loader finds it: the file named by
+// XR_RUNTIME_JSON, or else by the registry. VR games cannot start without one.
+// A question that could not be asked never counts as "none".
+export async function findOpenXr({ env = process.env, activeRuntime = activeOpenXrRuntime } = {}) {
+  let file;
+  try { file = env.XR_RUNTIME_JSON || await activeRuntime(); }
+  catch { return { found: true, detail: 'could not be checked' }; }
+  if (!file) return { found: false, detail: '' };
+  let manifest;
+  try { manifest = await fs.readFile(file, 'utf8'); } catch { return { found: false, detail: file }; }
+  let name = '';
+  try { name = JSON.parse(manifest.replace(/^\uFEFF/, '')).runtime?.name; } catch { /* The loader says what it thinks of it. */ }
+  return { found: true, detail: name ? `${name} (${file})` : file };
+}
+// The Java a packaged runtime was built with, null for a build in a source checkout.
+export async function builtJava(bin) {
+  try { return JSON.parse(await fs.readFile(path.join(bin, '..', 'distribution.json'), 'utf8')).java ?? null; } catch { return null; }
 }
 // axrb-container finds framework/ and guest/ beside its folder or one up.
 export async function findRuntimeFiles(bin) {
@@ -98,11 +159,15 @@ function checkedPath(value, label) {
 }
 
 export class HleCli {
-  // container/containers/env are injectable so tests can run a fake tool.
-  constructor({ container, containers, env = process.env, onOutput = () => {} } = {}) {
-    Object.assign(this, { container, containers, env, onOutput });
+  // containers is the folder, or a function that returns it where setup may still
+  // change it. container/prefix/env are injectable so tests can run a fake tool.
+  constructor({ container, prefix = [], containers, env = process.env, onOutput = () => {} } = {}) {
+    Object.assign(this, { container, prefix, containers, env, onOutput });
   }
-  args(args) { return [...(this.containers ? ['--root', this.containers] : []), ...args]; }
+  args(args) {
+    const root = typeof this.containers === 'function' ? this.containers() : this.containers;
+    return [...this.prefix, ...(root ? ['--root', root] : []), ...args];
+  }
   call(args, { timeout = QUICK_TIMEOUT, onOutput = this.onOutput, signal } = {}) {
     return run(this.container, this.args(args), { timeout, onOutput, signal, env: this.env, timeoutMessage: `axrb-container ${args[0]} did not finish in time.` });
   }
@@ -122,8 +187,9 @@ export class HleCli {
   stop(name, options = {}) { return this.call(['stop', validPackage(name)], { timeout: STOP_TIMEOUT, ...options }); }
   // A session: `run` stays until the game ends. The game's window and the
   // headset belong to it; the launcher only follows its output and exit.
+  // windowsHide: the tool is a console program, the game's window is its own.
   start(name, { env = {} } = {}) {
-    return spawn(this.container, this.args(['run', validPackage(name)]), { stdio: ['ignore', 'pipe', 'pipe'], env: { ...this.env, ...env } });
+    return spawn(this.container, this.args(['run', validPackage(name)]), { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: { ...this.env, ...env } });
   }
 }
 
@@ -141,13 +207,13 @@ export function hleGameFiles(game) {
   return { obb, external };
 }
 
-// Runtime for the macOS build. Everything the base class does through the
-// emulator's ADB goes through axrb-container, and the emulator backend stays
-// disabled exactly as in the Windows build.
+// Runtime of the macOS and Windows builds. Everything the base class does
+// through the emulator's ADB goes through axrb-container, and the emulator
+// backend stays disabled.
 export class HleRuntime extends Runtime {
-  constructor(root, settings, onOutput = () => {}, { cli, resources, env = process.env } = {}) {
+  constructor(root, settings, onOutput = () => {}, { cli, resources, env = process.env, host = hleHost() } = {}) {
     super(root, settings, onOutput, { emulatorEnabled: false });
-    Object.assign(this, { hle: cli, resources, env });
+    Object.assign(this, { hle: cli, resources, env, host });
     this.hlePackage = null;
   }
   // The launcher's APK reader (aapt2 from the Android SDK) gives the icon and
@@ -155,7 +221,7 @@ export class HleRuntime extends Runtime {
   // the identity, which is all Play needs.
   async inspect(apk, { allowSplit = false } = {}) {
     try {
-      const data = JSON.parse(await run(pythonCommand(), [path.join(this.root, 'launcher/inspect_apk.py'), '--apk', apk, '--sdk', this.resources.sdk, ...(allowSplit ? ['--allow-split'] : [])]));
+      const data = JSON.parse(await run(pythonCommand(), [path.join(this.root, 'launcher/inspect_apk.py'), '--apk', apk, '--sdk', this.host === 'windows' ? this.settings.sdk : this.resources.sdk, ...(allowSplit ? ['--allow-split'] : [])]));
       validPackage(data.package);
       return { ...data, apk: path.resolve(apk), source: 'local', id: `local:${data.package}` };
     } catch (error) {
@@ -196,6 +262,8 @@ export class HleRuntime extends Runtime {
         for (const file of obb) {
           const target = path.join(staging, ...file.name.split('/'));
           await fs.mkdir(path.dirname(target), { recursive: true });
+          // On NTFS a hard link does it.
+          if (this.host === 'windows' && await fs.link(file.host, target).then(() => true, () => false)) continue;
           await fs.copyFile(file.host, target, constants.COPYFILE_FICLONE);
         }
       }
@@ -220,7 +288,7 @@ export class HleRuntime extends Runtime {
     validPackage(game.package);
     const sessionId = options?.sessionId;
     if (sessionId !== undefined && !/^[a-f0-9]{8}$/.test(sessionId)) throw new Error('Invalid session identifier.');
-    const env = { ANDROID_HOME: this.env.ANDROID_HOME || this.resources.sdk, RINCAST_BRIDGE_SOCKET: this.resources.socket,
+    const env = { ...(this.host === 'windows' ? {} : { ANDROID_HOME: this.env.ANDROID_HOME || this.resources.sdk, RINCAST_BRIDGE_SOCKET: this.resources.socket }),
       ...(this.env.AXRB_JDK ? { AXRB_JDK: this.env.AXRB_JDK } : {}),
       ...(this.env.AXRB_VULKAN_LIBRARY ? { AXRB_VULKAN_LIBRARY: this.env.AXRB_VULKAN_LIBRARY } : {}),
       ...(this.env.AXRB_ANGLE_DIR ? { AXRB_ANGLE_DIR: this.env.AXRB_ANGLE_DIR } : {}),
@@ -256,7 +324,10 @@ export class HleRuntime extends Runtime {
     catch (error) { this.onOutput(`axrb-container stop failed: ${error.message}\n`, { tag: 'stop', level: 'E' }); }
     const deadline = Date.now() + 5000;
     while (this.child === child && child.exitCode === null && child.signalCode === null && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 100));
-    if (this.child === child && child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+    if (this.child !== child || child.exitCode !== null || child.signalCode !== null) return;
+    // On Windows ending axrb-container alone would leave the game running.
+    if (this.host === 'windows') await run('taskkill.exe', ['/PID', String(child.pid), '/T', '/F']).catch(error => this.onOutput(`taskkill failed: ${error.message}\n`, { tag: 'stop', level: 'E' }));
+    else child.kill('SIGTERM');
   }
   async setFpsHud(enabled) {
     if (typeof enabled !== 'boolean') throw new Error('Invalid FPS HUD setting.');
@@ -264,16 +335,19 @@ export class HleRuntime extends Runtime {
   }
 }
 
-// First-run setup of the macOS build. The app bundles the HLE runtime,
-// framework, guest libraries and MoltenVK. A JDK 21 and, for OpenGL ES games,
-// ANGLE are installed into the runtime folder on first launch when they are
-// not already on the Mac (docs/macos_dmg.md).
+// First-run setup of the macOS and Windows builds. The app bundles the HLE
+// runtime, framework and guest libraries (and MoltenVK on macOS). A JDK 21 and,
+// for OpenGL ES games, ANGLE are installed into the runtime folder on first
+// launch when they are not already on the computer (docs/macos_dmg.md).
+// Windows also asks for the folders, as DirectSetup does: the runtime folder
+// holds the installed games and their saves there. Once setup is complete the
+// receipt says `configured`, and the folder stays.
 export class HleSetup {
   constructor({ directory, runtime, resources, changed = () => {}, portableRoot, onOutput = () => {},
     recommendedDirectory = directory, recommendedDownloadDirectory = runtime?.settings?.downloadDir,
-    totalMemory = () => os.totalmem(), env = process.env }) {
-    Object.assign(this, { directory, runtime, resources, changed, portableRoot, onOutput, totalMemory, env });
-    this.status = { backend: 'hle', phase: 'checking', directory, recommendedDirectory, recommendedDownloadDirectory,
+    totalMemory = () => os.totalmem(), env = process.env, host = hleHost(), select, save, openXr = findOpenXr }) {
+    Object.assign(this, { directory, runtime, resources, changed, portableRoot, onOutput, totalMemory, env, host, select, save, openXr });
+    this.status = { backend: 'hle', host, phase: 'checking', directory, recommendedDirectory, recommendedDownloadDirectory,
       downloadDirectory: runtime?.settings?.downloadDir || recommendedDownloadDirectory,
       hle: null, emulatorDisabled: true, active: false, logs: [], received: 0, total: 0 };
     this.abort = null;
@@ -289,8 +363,11 @@ export class HleSetup {
     const jdk = hle.checks.find(check => check.id === 'jdk');
     const vulkan = hle.checks.find(check => check.id === 'vulkan');
     const angle = hle.checks.find(check => check.id === 'angle');
-    if (jdk?.ok) { this.env.AXRB_JDK = jdk.detail; process.env.AXRB_JDK = jdk.detail; }
-    if (vulkan?.ok) { this.env.AXRB_VULKAN_LIBRARY = vulkan.detail; process.env.AXRB_VULKAN_LIBRARY = vulkan.detail; }
+    if (jdk?.ok) {
+      if (this.host === 'windows' && jdk.detail !== this.env.AXRB_JDK) this.env.AXRB_LAUNCHER_JDK = process.env.AXRB_LAUNCHER_JDK = jdk.detail;
+      this.env.AXRB_JDK = jdk.detail; process.env.AXRB_JDK = jdk.detail;
+    }
+    if (vulkan?.ok && this.host !== 'windows') { this.env.AXRB_VULKAN_LIBRARY = vulkan.detail; process.env.AXRB_VULKAN_LIBRARY = vulkan.detail; }
     if (angle?.ok) { this.env.AXRB_ANGLE_DIR = angle.detail; process.env.AXRB_ANGLE_DIR = angle.detail; }
   }
   log(text) {
@@ -301,6 +378,7 @@ export class HleSetup {
   // What the runtime needs, each with where it was found. required: Play is
   // refused without it. The rest is reported but does not block.
   async inspectHle() {
+    if (this.host === 'windows') return this.inspectWindows();
     const { bin, sdk } = this.resources, env = this.env, extras = this.extras();
     const files = await findRuntimeFiles(bin);
     const supportJdk = await findSupportJdk(this.directory);
@@ -320,24 +398,57 @@ export class HleSetup {
       item('rincast', 'RinCast streamer', rincast, false, `listening on ${this.resources.socket}`, 'For VR in a headset: start rincast-streamer from Terminal before Play.'),
     ] };
   }
+  // The same for Windows. note: what an optional part is for.
+  async inspectWindows() {
+    const { bin, packaged } = this.resources, { env, host } = this, extras = this.extras();
+    const [files, built, supportAngle] = await Promise.all([findRuntimeFiles(bin), builtJava(bin), findSupportAngle(this.directory, host)]);
+    const loader = path.join(bin, 'openxr_loader.dll');
+    const [container, runtime, openxrLoader, jdk, vulkan, angle, openxr] = await Promise.all([isFile(this.resources.container), isFile(this.resources.runtime), isFile(loader),
+      findJdk({ env, host, extras: extras.jdks, built }), findVulkanLoader({ env }), findAngle({ bin, env, host, extras: [...extras.angles, supportAngle] }), this.openXr({ env })]);
+    const item = (id, label, found, detail, help, note) => ({ id, label, ok: Boolean(found), required: !note, detail: found ? detail || String(found) : '', help, ...(note ? { note } : {}) });
+    const incomplete = packaged ? 'This file belongs to AXRB-Emulatorless and is missing. Install AXRB-Emulatorless again; an antivirus program may have removed it.'
+      : 'Build it with scripts/build/build_direct.ps1.';
+    return { bin, containers: this.resources.containers, deps: path.join(this.directory, 'hle-deps'), checks: [
+      item('container', 'axrb-container', container, this.resources.container, incomplete),
+      item('runtime', 'HLE runtime (axrb-direct)', runtime, this.resources.runtime, incomplete),
+      item('framework', 'AXRB Android framework', files.framework, files.framework, incomplete),
+      item('guest', 'AXRB guest libraries', files.guest, files.guest, incomplete),
+      item('openxr-loader', 'OpenXR loader', openxrLoader, loader, incomplete),
+      item('jdk', 'Java 21', jdk, jdk, 'Games\u2019 Java code runs in it. Setup downloads Eclipse Temurin 21, in the version this AXRB was built with.'),
+      item('vulkan', 'Vulkan', vulkan, vulkan, 'Install the current driver of your graphics card (NVIDIA, AMD or Intel); Vulkan comes with it.', 'nearly every game needs it'),
+      item('angle', 'OpenGL ES (ANGLE)', angle, angle, 'Not installed. Games that draw with OpenGL ES start without a picture until it is.', 'for OpenGL ES games'),
+      item('openxr', 'OpenXR runtime', openxr.found, openxr.detail, openxr.detail ? `The active OpenXR runtime names a file that is not there: ${openxr.detail}. Set the runtime again in the settings of your headset\u2019s program.` : OPENXR_HELP, 'for VR games'),
+    ] };
+  }
   async inspect() { return { ready: (await this.check()).phase === 'ready' }; }
   async check() {
     const hle = await this.inspectHle();
     await this.applyRuntimeEnv(hle);
     const receipt = await readReceipt(this.directory);
     const memoryGB = this.totalMemory() / 1024 ** 3;
-    const missingRequired = hle.checks.some(check => check.required && !check.ok);
+    const missing = hle.checks.filter(check => check.required && !check.ok).map(check => check.id);
+    const missingRequired = missing.length > 0;
     const angle = hle.checks.find(check => check.id === 'angle');
     const needsAngleChoice = angle && !angle.ok && !receipt.angleSkipped;
-    const phase = memoryGB < buildProfile.minimumMemoryGB ? 'unsupported' : missingRequired ? 'missing' : needsAngleChoice ? 'deps' : 'ready';
-    this.status = { ...this.status, hle, memoryGB, phase, directory: this.directory, receipt };
+    // Windows: 'missing' is a part of the installation itself, which setup cannot
+    // bring; 'install' is what it can do, the folders and the JDK.
+    const windows = this.host === 'windows', configured = receipt.configured === true;
+    const phase = memoryGB < buildProfile.minimumMemoryGB ? 'unsupported'
+      : windows && missing.some(id => id !== 'jdk') ? 'missing' : windows && (missingRequired || !configured) ? 'install'
+      : missingRequired ? 'missing' : needsAngleChoice ? 'deps' : 'ready';
+    this.status = { ...this.status, hle, memoryGB, phase, directory: this.directory, receipt, ...(windows ? { configured } : {}) };
     this.changed();
     return this.status;
   }
-  async start({ accepted = false, skipAngle = false } = {}) {
+  async remember(values) { await writeReceipt(this.directory, { ...await readReceipt(this.directory), ...values, updated: new Date().toISOString() }); }
+  async start({ accepted = false, skipAngle = false, ...folders } = {}) {
     if (this.status.active) throw new Error('Setup is already running.');
     await this.check();
     if (this.status.phase === 'unsupported') return this.status;
+    if (this.host === 'windows') {
+      if (this.status.phase === 'missing') throw new Error('The installation of AXRB-Emulatorless is incomplete. Install it again.');
+      return this.startWindows({ accepted, skipAngle, folders });
+    }
     const jdkMissing = this.status.hle.checks.some(check => check.id === 'jdk' && !check.ok);
     const angleMissing = this.status.hle.checks.some(check => check.id === 'angle' && !check.ok);
     if (!jdkMissing && (!angleMissing || skipAngle || this.status.receipt?.angleSkipped)) {
@@ -370,6 +481,40 @@ export class HleSetup {
     }
     return this.check();
   }
+  // One go: the folders (until setup is complete once), then what is missing.
+  async startWindows({ accepted, skipAngle, folders }) {
+    const isMissing = id => this.status.hle.checks.some(check => check.id === id && !check.ok);
+    if (isMissing('angle') && !accepted && !skipAngle) throw new Error('Accept the Android SDK license to install OpenGL ES support, or leave it out for now.');
+    if (!this.status.configured) {
+      await useFolders(this, checkedFolders(this, folders));
+      this.runtime.settings.sdk = path.join(this.directory, 'sdk'); // adb for the Quest import
+      await this.check();
+    }
+    const jdk = isMissing('jdk'), angle = isMissing('angle') && accepted && !skipAngle;
+    this.abort = new AbortController();
+    this.status = { ...this.status, active: true, phase: 'installing', error: '', received: 0, total: 0 };
+    this.changed();
+    try {
+      const options = { runtimeDirectory: this.directory, host: this.host, signal: this.abort.signal, onOutput: text => this.log(text),
+        onProgress: ({ received, total }) => { this.status = { ...this.status, received, total }; this.changed(); } };
+      if (jdk) await this.remember({ jdk: await this.installers.jdk(options), jdkVersion: 'temurin-21' });
+      if (angle) await this.remember({ angle: await this.installers.angle(options), angleSkipped: false });
+      else if (skipAngle && isMissing('angle')) await this.remember({ angleSkipped: true });
+      await this.remember({ configured: true });
+    } catch (error) {
+      const text = this.abort.signal.aborted ? 'Cancelled.' : error.message;
+      this.status = { ...this.status, error: text, phase: 'install' };
+      this.log(`Setup failed: ${text}\n`);
+      throw new Error(text, { cause: error });
+    } finally {
+      this.status = { ...this.status, active: false };
+      this.abort = null;
+      this.changed();
+    }
+    return this.check();
+  }
+  // Replaceable in tests, which must not download half a gigabyte.
+  installers = { jdk: installTemurin, angle: installAngle };
   skipEmulator() { return this.start({ skipAngle: true }); }
   cancel() { this.abort?.abort(); }
 }

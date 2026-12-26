@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { buildProfile } from '../core/build-profile.mjs';
 
 // Exercise real IPC, ZIP writing, batch import and state updates. Only native
 // dialogs, APK inspection and the Android install boundary use fixtures.
@@ -48,8 +49,9 @@ export async function gameExportSmoke(window, { state, runtime, dialog, persist 
     const installed = [];
     runtime.install = async game => { installed.push(game.package); assert.ok((await fs.stat(game.apk)).isFile()); };
     await waitJob(await invoke('importZip'));
-    assert.deepEqual(installed, games.map(game => game.package));
-    for (const game of games) assert.equal(state.data.games.find(item => item.package === game.package)?.installed, true);
+    // Only the emulator installs what a ZIP brings; other builds import it.
+    assert.deepEqual(installed, buildProfile.emulatorEnabled ? games.map(game => game.package) : []);
+    for (const game of games) assert.equal(state.data.games.find(item => item.package === game.package)?.installed, buildProfile.emulatorEnabled);
     console.log('AXRB game export smoke passed: two games exported and reimported through production IPC.');
   } finally {
     dialog.showSaveDialog = original.save; dialog.showOpenDialog = original.open;

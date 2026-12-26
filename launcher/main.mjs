@@ -10,7 +10,7 @@ import { State } from './core/state.mjs';
 import { Runtime, run } from './core/runtime.mjs';
 import { prepareBridge } from './core/quest-bridge.mjs';
 import { checkDirectRuntime, directLaunchFiles, directPaths, directSystemReady, ensureDirectSystem, seedExternalStorage, writeAssetList } from './core/direct.mjs';
-import { buildProfile, checkBackendRequest, requireEmulator } from './core/build-profile.mjs';
+import { buildProfile, checkBackendRequest, requireEmulator, windowsUsesHle } from './core/build-profile.mjs';
 import { DirectSetup } from './core/direct-setup.mjs';
 import { Setup, identifyArchives, avdDirectory, parseStorageGB, planStorageChange, withStorageGB } from './core/setup.mjs';
 import { loadLibraryArtwork } from './core/artwork.mjs';
@@ -35,7 +35,7 @@ import { LauncherUpdates } from './core/updates.mjs';
 import { measureDirectoryBytes, parseAndroidDataUsage } from './core/storage-info.mjs';
 import { Debloat } from './core/debloat.mjs';
 import { frameHost, icoPngImages, linuxHost, localDataDirectory, macHost, waydroidHost } from './core/platform.mjs';
-import { HleCli, HleRuntime, HleSetup, hleResources, rincastListening } from './core/hle.mjs';
+import { HleCli, HleRuntime, HleSetup, OPENXR_HELP, findOpenXr, hleResources, rincastListening } from './core/hle.mjs';
 import { FrameRuntime, FrameSetup, FrameSteam, frameResources, withLauncherEntry } from './core/frame.mjs';
 import { WaydroidCli, WaydroidRuntime, checkResources, linuxResources, resourceProblem } from './core/waydroid.mjs';
 import { WaydroidSetup } from './core/waydroid-setup.mjs';
@@ -55,6 +55,9 @@ app.setName(buildProfile.productName);
 // Linux and the Steam Frame share the Unix conventions (PNG icon, XDG paths).
 // macOS shares them too, and runs games in the HLE runtime (core/hle.mjs).
 const unixHost = linuxHost || frameHost || macHost;
+// Windows runs games in the HLE runtime too, unless the build brings back an
+// older backend (core/build-profile.mjs).
+const windowsHle = !unixHost && windowsUsesHle(), hleHost = macHost || windowsHle;
 if (!unixHost) app.setAppUserModelId('org.axrb.emulatorless');
 const profile = app.commandLine.getSwitchValue('user-data-dir');
 const portable = app.isPackaged && existsSync(path.join(path.dirname(process.execPath), 'AXRB-Emulatorless.portable')) ? path.dirname(process.execPath) : '';
@@ -83,8 +86,9 @@ const linuxFiles = waydroidHost ? linuxResources({ packaged: app.isPackaged, res
 let waydroidCli;
 // Steam Frame (docs/steam_frame.md): games run in Lepton, installed as Steam shortcuts.
 const frameFiles = frameHost ? frameResources({ packaged: app.isPackaged, resourcesPath: process.resourcesPath, root }) : null;
-// macOS (docs/macos_build.md): the HLE build, axrb-container and its containers.
-const hleFiles = macHost ? hleResources({ packaged: app.isPackaged, resourcesPath: process.resourcesPath, root }) : null;
+// macOS (docs/macos_build.md) and Windows: the HLE build, axrb-container and its containers.
+const hleFiles = hleHost ? hleResources({ packaged: app.isPackaged, resourcesPath: process.resourcesPath, root,
+  runtimeDirectory: () => setup?.directory || state?.data.settings.managedDirectory || path.join(portable || localData, buildProfile.runtimeDirectory) }) : null;
 let compatibilityProfiles;
 const ovrport = new Ovrport(run, frameHost ? { java: frameResources({ packaged: app.isPackaged, resourcesPath: process.resourcesPath, root }).java } : {});
 // Quitting must not leave a half-copied portable import behind; aborting lets
@@ -160,7 +164,7 @@ const message = error => String(error?.message || error).replace(/(?:OC|FRL|EA)[
 const exists = async file => { try { await fs.access(file); return true; } catch { return false; } };
 function publicState() {
   return { ...state.data, build: buildProfile, setup: setup?.status, signedIn: Boolean(token), account, running: runtime.game, busy, portable: Boolean(portable),
-    ...(waydroidHost ? { platform: 'linux' } : frameHost ? { platform: 'frame' } : macHost ? { platform: 'macos' } : {}),
+    ...(waydroidHost ? { platform: 'linux' } : frameHost ? { platform: 'frame' } : macHost ? { platform: 'macos' } : windowsHle ? { platform: 'windows' } : {}),
     emulator: emulatorWatchdog?.snapshot() ?? null,
     // Credentials and signed CDN URLs never reach the renderer or library file.
     games: state.data.games.map(g => {
@@ -187,8 +191,8 @@ function handler(name, callback) {
     const started = Date.now(), trace = !name.startsWith('ai') && !['state', 'diagnosticsRead', 'diagnostics', 'copyText'].includes(name);
     if (trace) liveDiagnostics?.append('launcher', `${name} started`, { tag: 'operation' });
     try {
-      checkBackendRequest(name, args, buildProfile.emulatorEnabled, { waydroid: waydroidHost, frame: frameHost, hle: macHost });
-      if (name === 'play' && !args[1] && !buildProfile.emulatorEnabled) args[1] = frameHost ? 'frame' : waydroidHost ? 'waydroid' : macHost ? 'hle' : 'direct';
+      checkBackendRequest(name, args, buildProfile.emulatorEnabled, { waydroid: waydroidHost, frame: frameHost, hle: hleHost, windows: windowsHle });
+      if (name === 'play' && !args[1] && !buildProfile.emulatorEnabled) args[1] = frameHost ? 'frame' : waydroidHost ? 'waydroid' : hleHost ? 'hle' : 'direct';
       // A player who skipped the emulator's setup plays in direct mode only.
       if (setup?.status.directOnly && (['install', 'uninstall', 'startAndroid', 'stopAndroid', 'permissions', 'setPermission', 'storage'].includes(name) || (name === 'play' && args[1] !== 'direct'))) {
         throw new Error('The Android emulator is not set up. Play in direct mode, or set up the emulator in Settings.');
@@ -404,7 +408,7 @@ async function importTransfer(kind, input) {
           await persist();
         }
       }
-      job.status = 'complete'; job.stage = unixHost ? 'Ready to install' : !buildProfile.emulatorEnabled || setup?.status.directOnly ? 'Imported for direct mode' : kind === 'zip' ? 'Installed' : 'Ready to install';
+      job.status = 'complete'; job.stage = unixHost ? 'Ready to install' : windowsHle ? 'Imported, ready to install' : !buildProfile.emulatorEnabled || setup?.status.directOnly ? 'Imported for direct mode' : kind === 'zip' ? 'Installed' : 'Ready to install';
     } catch (error) { job.status = controller.signal.aborted ? 'cancelled' : 'failed'; job.error = message(error); }
     finally { controllers.delete(job.id); busy = false; await persist(); }
   })().catch(error => { console.error(message(error)); });
@@ -412,7 +416,9 @@ async function importTransfer(kind, input) {
 }
 
 async function bootstrap() {
-compatibilityProfiles = await loadCompatibilityProfiles(path.join(directory, 'core/game-compatibility.json'));
+// The profiles describe patches and switches of the older Windows backends; the
+// HLE runtime runs the store APK and knows none of them.
+compatibilityProfiles = windowsHle ? [] : await loadCompatibilityProfiles(path.join(directory, 'core/game-compatibility.json'));
 state = new State(app.getPath('userData')); await state.load({ portableRoot: portable });
 metaSession = new MetaSession(state.directory, { portable: Boolean(portable), safeStorage });
 const pendingRuntime = await state.pendingRuntime();
@@ -432,8 +438,8 @@ if (frameHost) {
 } else if (waydroidHost) {
   waydroidCli = new WaydroidCli({ cli: linuxFiles.cli, onOutput: (text, metadata) => liveDiagnostics?.write('launcher', text, { tag: 'waydroid', ...metadata }) });
   runtime = new WaydroidRuntime(root, state.data.settings, runtimeOutput, { cli: waydroidCli, resources: linuxFiles });
-} else if (macHost) {
-  runtime = new HleRuntime(root, state.data.settings, runtimeOutput, { cli: new HleCli({ container: hleFiles.container, containers: hleFiles.containers }), resources: hleFiles });
+} else if (hleHost) {
+  runtime = new HleRuntime(root, state.data.settings, runtimeOutput, { cli: new HleCli({ container: hleFiles.container, containers: () => hleFiles.containers }), resources: hleFiles });
 } else runtime = new Runtime(root, state.data.settings, runtimeOutput, { emulatorEnabled: buildProfile.emulatorEnabled });
 if (!smoke && (!buildProfile.emulatorEnabled || app.isPackaged || pendingRuntime || state.data.settings.managedDirectory || !await exists(path.join(state.data.settings.sdk, 'emulator/emulator.exe')))) {
   const managed = pendingRuntime?.directory || state.data.settings.managedDirectory || path.join(portable || localData, buildProfile.runtimeDirectory);
@@ -442,7 +448,7 @@ if (!smoke && (!buildProfile.emulatorEnabled || app.isPackaged || pendingRuntime
   // it on every launch so a previous install never falls back to the user's
   // unrelated default SDK, AVD or emulator port.
   Object.assign(runtime.settings, { sdk: path.join(managed, 'sdk'), avd: 'axrb-managed-api36', port: 5584 });
-  setup = new (frameHost ? FrameSetup : waydroidHost ? WaydroidSetup : macHost ? HleSetup : buildProfile.emulatorEnabled ? Setup : DirectSetup)({ root, portableRoot: portable, cli: waydroidCli, resources: macHost ? hleFiles : linuxFiles, java: frameFiles?.java, directory: managed, currentDirectory: state.data.settings.managedDirectory || managed,
+  setup = new (frameHost ? FrameSetup : waydroidHost ? WaydroidSetup : hleHost ? HleSetup : buildProfile.emulatorEnabled ? Setup : DirectSetup)({ root, portableRoot: portable, cli: waydroidCli, resources: hleHost ? hleFiles : linuxFiles, java: frameFiles?.java, directory: managed, currentDirectory: state.data.settings.managedDirectory || managed,
     recommendedDirectory: path.join(portable || localData, buildProfile.runtimeDirectory),
     recommendedDownloadDirectory: path.join(portable || app.getPath('downloads'), portable ? 'downloads' : buildProfile.productName),
     resumableDirectory: pendingRuntime?.directory || '', runtime, components,
@@ -653,6 +659,9 @@ handler('importAssets', id => exclusive(async () => {
   for (const file of carried) files.push({ path: file, name: safeName(path.basename(file)), kind: file.endsWith('.obb') ? 'obb' : 'asset', size: (await fs.stat(file)).size });
   game.files = [...(game.files || []).filter(f => !files.some(n => n.name === f.name)), ...files]; await persist();
 }));
+// The APK the HLE runtime gets. A game patched with OVRPort for the older ways
+// to play on Windows runs from its original, which the patch left where it was.
+const hleApk = game => windowsHle && game.patched && game.sourceApk && existsSync(game.sourceApk) ? game.sourceApk : game.apk;
 async function installGame(id) {
   const game = getGame(id);
   if (frameHost && (!game.framePatched || !game.patched)) {
@@ -668,13 +677,13 @@ async function installGame(id) {
   }
   const job = { id: randomUUID(), gameId: id, name: game.name, status: 'installing', stage: 'Preparing install' }; state.data.jobs.unshift(job); await persist();
   let result;
-  try { result = await runtime.install(game, (stage, progress) => { Object.assign(job, { stage, completed: 0, total: 0, progressUnit: 'bytes' }, progress); changed(); }); game.installed = true; job.status = 'complete'; job.stage = 'Installed';
+  try { result = await runtime.install(hleHost ? { ...game, apk: hleApk(game) } : game, (stage, progress) => { Object.assign(job, { stage, completed: 0, total: 0, progressUnit: 'bytes' }, progress); changed(); }); game.installed = true; job.status = 'complete'; job.stage = 'Installed';
     if (frameHost) Object.assign(game, { frameApk: game.apk, frameAppId: result.appid, frameInstalledAt: Date.now() });
     // Waydroid has no package query for the launcher, so the library remembers
     // which APK it installed; Play reinstalls after a new patch or download.
     if (waydroidHost) game.waydroidApk = game.apk;
-    // The same for macOS: Play reinstalls a container whose APK changed.
-    if (macHost) game.hleApk = game.apk; }
+    // The same for the HLE runtime: Play reinstalls a container whose APK changed.
+    if (hleHost) game.hleApk = hleApk(game); }
   catch (error) { job.status = 'failed'; job.error = message(error); throw error; }
   finally { await persist(); }
   if (frameHost && result?.steamRunning) await offerSteamRestart(`${game.name} was added to Steam.`);
@@ -718,7 +727,7 @@ handler('uninstall', id => exclusive(async () => {
     return job.status === 'complete';
   }
   const answer = await dialog.showMessageBox(window, { type: 'warning', title: 'Uninstall game',
-    message: `Uninstall ${game.name}?`, detail: waydroidHost ? 'Removes the game and its saved data from Waydroid. Downloaded APKs and assets stay on your PC.' : macHost ? 'Removes the game\u2019s container, including its saved data. Downloaded APKs and assets stay on your Mac.' : 'Removes the game and its saved data from AXRB’s Android emulator. Downloaded APKs and assets stay on your PC.',
+    message: `Uninstall ${game.name}?`, detail: waydroidHost ? 'Removes the game and its saved data from Waydroid. Downloaded APKs and assets stay on your PC.' : macHost ? 'Removes the game\u2019s container, including its saved data. Downloaded APKs and assets stay on your Mac.' : windowsHle ? 'Removes the installed game and its saved data. Downloaded APKs and assets stay on your PC.' : 'Removes the game and its saved data from AXRB’s Android emulator. Downloaded APKs and assets stay on your PC.',
     buttons: ['Cancel', 'Uninstall'], defaultId: 0, cancelId: 0, noLink: true });
   if (answer.response !== 1) return false;
   const job = { id: randomUUID(), kind: 'uninstall', gameId: id, name: game.name, status: 'uninstalling', stage: 'Preparing uninstall' };
@@ -741,11 +750,11 @@ handler('removeImported', id => exclusive(async () => {
     message: `Delete ${game.name}?`,
     detail: frameHost ? `${game.installed ? 'This removes the game from Lepton and Steam, including its saves, and deletes' : 'Deletes'} imported files copied into AXRB-Emulatorless storage. An original APK selected from outside AXRB will not be deleted.`
       : waydroidHost ? `${game.installed ? 'This uninstalls the app from Waydroid, including its Android app data and saves, and deletes' : 'Deletes'} imported files copied into AXRB-Emulatorless storage. An original APK selected from outside AXRB will not be deleted.`
-      : macHost ? `${game.installed ? 'This removes the app\u2019s container, including its saves, and deletes' : 'Deletes'} imported files copied into AXRB-Emulatorless storage. An original APK selected from outside AXRB will not be deleted.`
+      : hleHost ? `${game.installed ? 'This removes the app\u2019s container, including its saves, and deletes' : 'Deletes'} imported files copied into AXRB-Emulatorless storage. An original APK selected from outside AXRB will not be deleted.`
       : !buildProfile.emulatorEnabled ? 'Deletes imported files copied into AXRB-Emulatorless storage. Your Direct saves and original APK remain on your PC.' : 'This uninstalls the app from AXRB’s Android emulator and deletes imported files copied into AXRB-managed storage. Android app data and saves will be lost. An original APK selected from outside AXRB will not be deleted.',
     buttons: ['Cancel', 'Delete app'], defaultId: 0, cancelId: 0, noLink: true });
   if (answer.response !== 1) return false;
-  if ((buildProfile.emulatorEnabled || waydroidHost || frameHost || macHost) && game.installed) await runtime.uninstall(game, () => {}, { keepSaves: false });
+  if ((buildProfile.emulatorEnabled || waydroidHost || frameHost || hleHost) && game.installed) await runtime.uninstall(game, () => {}, { keepSaves: false });
   await removeManagedImportFiles(game, state.data.settings.downloadDir);
   state.data.games = state.data.games.filter(item => item !== game);
   await persist();
@@ -867,28 +876,35 @@ async function prepareFrame(game) {
   const viaSteam = Boolean(steamStarted) && steamStarted > Date.parse(record.installedAt);
   return { game: { ...getGame(game.id) }, ownsEmulator: false, frame: { appid: record.appid, viaSteam } };
 }
-// macOS plays the installed container; a game never installed, or patched or
+// The HLE runtime plays the installed container; a game never installed, or patched or
 // downloaded again since, is installed first. The HLE runtime implements VrApi
 // and OpenXR itself, so the store APK runs as it is: no ovrport patch needed.
-// A container found on this Mac without an APK in the library plays as it is.
+// A container found on this computer without an APK in the library plays as it is.
 async function prepareHle(game) {
   if (!game.apk && !game.installed) throw new Error('Download or import the APK first.');
   const problem = setup?.status?.hle?.checks?.filter(check => check.required && !check.ok).map(check => check.label);
   if (problem?.length) throw new Error(`The HLE runtime is missing ${problem.join(', ')}. See Settings.`);
-  if (game.apk && (!game.installed || game.hleApk !== game.apk)) await installGame(game.id);
+  if (game.apk && (!game.installed || game.hleApk !== hleApk(game))) await installGame(game.id);
   // A VR game waits AXRB_RINCAST_WAIT (10 s) for RinCast's streamer and then
   // goes on without a headset; say so now rather than after the wait.
   let notice = null;
   const modules = await runtime.hle.info(game.package).then(info => info.modules || [], () => []);
+  // On Windows the headset is the PC's OpenXR runtime's. Without one the game
+  // would end, or stay black, without saying why.
+  if (windowsHle) {
+    const openXr = modules.includes('xr') ? await findOpenXr() : { found: true };
+    if (!openXr.found) throw new Error(openXr.detail ? `This is a VR game, and the active OpenXR runtime names a file that is not there: ${openXr.detail}. Set the runtime again in the settings of your headset\u2019s program.` : `This is a VR game. ${OPENXR_HELP}`);
+    return { game: { ...getGame(game.id) }, ownsEmulator: false };
+  }
   if (modules.includes('xr') && !await rincastListening(hleFiles.socket)) {
     notice = 'RinCast\u2019s streamer is not running: start rincast-streamer from Terminal and connect the headset. The game waits 10 seconds for it.';
     liveDiagnostics.append('launcher', `${game.package}: no RinCast streamer on ${hleFiles.socket}`, { tag: 'game', level: 'W' });
   }
   return { game: { ...getGame(game.id) }, ownsEmulator: false, notice };
 }
-handler('play', (id, backend = buildProfile.emulatorEnabled ? 'android' : 'direct') => exclusive(async () => {
+handler('play', (id, backend = buildProfile.emulatorEnabled ? 'android' : hleHost ? 'hle' : 'direct') => exclusive(async () => {
   const game = getGame(id);
-  if (!['android', 'quest-bridge', 'direct', ...(waydroidHost ? ['waydroid'] : []), ...(frameHost ? ['frame'] : []), ...(macHost ? ['hle'] : [])].includes(backend)) throw new Error('Unknown runtime backend.');
+  if (!['android', 'quest-bridge', 'direct', ...(waydroidHost ? ['waydroid'] : []), ...(frameHost ? ['frame'] : []), ...(hleHost ? ['hle'] : [])].includes(backend)) throw new Error('Unknown runtime backend.');
   if (backend === 'android' && !game.installed) throw new Error('Install the game first.');
   if (runtime.child) throw new Error('A game is already running.');
   // Direct mode's compatibility decides which APK it accepts, so it is resolved first.
@@ -1116,7 +1132,7 @@ const aiHarness = new DiagnosticHarness({
       root, launcher:directory, downloadDir:runtime.settings.downloadDir, avdHome:process.env.ANDROID_AVD_HOME,
       games:state.data.games.map(g=>({name:g.title || g.name || g.package,package:g.package,installed:Boolean(g.installed)})),
       dataHome: process.env.AXRB_DATA_HOME || path.join(root, 'out'), game: game?.id || '', package: game?.package || '',
-      title: game?.name || game?.title || '', session: runtime.child?.pid || null, backend: frameHost ? 'frame' : waydroidHost ? 'waydroid' : macHost ? 'hle' : !buildProfile.emulatorEnabled || runtime.direct ? 'direct' : runtime.bridgeStopEvent ? 'quest-bridge' : 'android-emulator',
+      title: game?.name || game?.title || '', session: runtime.child?.pid || null, backend: frameHost ? 'frame' : waydroidHost ? 'waydroid' : hleHost ? 'hle' : !buildProfile.emulatorEnabled || runtime.direct ? 'direct' : runtime.bridgeStopEvent ? 'quest-bridge' : 'android-emulator',
       runningGame: runtime.game || '', watchdog: emulatorWatchdog?.snapshot(),
       memoryMB: runtime.settings.memoryMB, cpuCores: runtime.settings.cpuCores, hardware: setup?.status.hardware };
   },
@@ -1124,6 +1140,7 @@ const aiHarness = new DiagnosticHarness({
   live: () => `${liveDiagnostics.text()}\n${liveDiagnostics.perfText()}`,
   performance: async (seconds, signal) => {
     if (unixHost) throw new Error('The performance scan is not available in the Linux build.');
+    if (windowsHle) throw new Error('The performance scan does not measure the HLE runtime.');
     if (!runtime.child) throw new Error('No running AXRB game. Start the game and keep the headset active before measuring.');
     if (aiGameId && aiGameId !== runtime.game) throw new Error('Selected game is not the running game.');
     const game = state.data.games.find(g => g.id === runtime.game);
@@ -1210,6 +1227,7 @@ handler('aiReport', async ({ text, action } = {}) => {
 // game exited between the click and the call.
 handler('performanceScan', async ({ upload = false, seconds = 10 } = {}) => {
   if (unixHost) throw new Error('The performance scan is not available in the Linux build.');
+  if (windowsHle) throw new Error('The performance scan does not measure the HLE runtime.');
   if (!runtime.child) throw new Error('Start a game first: the scan samples a running session.');
   const game = state.data.games.find(g => g.id === runtime.game);
   const output = await run('powershell.exe', performanceScanArgs(root, state.data.settings,
@@ -1248,7 +1266,7 @@ if (smoke) {
   const { aiChatSmoke } = await import('./tests/ai-chat-smoke.mjs');
   window.webContents.send('axrb:changed', publicState());
   await aiChatSmoke(window, aiDiagnostics, chatgpt, path.join(root, 'out/launcher/smoke'));
-  const { libraryActionsSmoke } = await import(buildProfile.emulatorEnabled ? './tests/library-actions-smoke.mjs' : './tests/emulatorless-actions-smoke.mjs');
+  const { libraryActionsSmoke } = await import(buildProfile.emulatorEnabled ? './tests/library-actions-smoke.mjs' : windowsHle ? './tests/hle-actions-smoke.mjs' : './tests/emulatorless-actions-smoke.mjs');
   await libraryActionsSmoke(window, { state, runtime, dialog, persist, publicState, ovrport });
   const { gameExportSmoke } = await import('./tests/game-export-smoke.mjs');
   await gameExportSmoke(window, { state, runtime, dialog, persist });

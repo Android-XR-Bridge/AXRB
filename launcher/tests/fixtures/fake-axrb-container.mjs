@@ -4,8 +4,11 @@
 // list/info --json print JSON, failures go to stderr with exit code 1.
 // FAKE_EXIT: the exit code of `run` (default 0)
 // FAKE_RUN_MS: how long `run` lasts without a `stop` (default 30000)
+// FAKE_STUCK: `run` starts a second process, as the tool starts the game, writes
+//   its id into that file and does not listen to `stop`
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 
 const given = process.argv.slice(2);
 let root = '';
@@ -21,6 +24,7 @@ root = options.root;
 const [command, what] = words;
 const record = { args: given, env: { RINCAST_BRIDGE_SOCKET: process.env.RINCAST_BRIDGE_SOCKET, AXRB_ANGLE_DIR: process.env.AXRB_ANGLE_DIR, ANDROID_HOME: process.env.ANDROID_HOME, AXRB_XR_GAMEPLAY_WINDOW: process.env.AXRB_XR_GAMEPLAY_WINDOW } };
 if (options.obb) record.obb = fs.readdirSync(options.obb, { recursive: true }).sort().map(name => [name, fs.statSync(path.join(options.obb, name)).isFile() ? fs.readFileSync(path.join(options.obb, name), 'utf8') : null]);
+if (process.env.AXRB_JDK) record.env.AXRB_JDK = process.env.AXRB_JDK;
 fs.appendFileSync(process.env.FAKE_LOG, `${JSON.stringify(record)}\n`);
 const fail = text => { console.error(`axrb-container: ${text}`); process.exit(1); };
 const file = name => path.join(root, name, 'container.json');
@@ -54,9 +58,13 @@ if (command === 'list') {
   if (!read(what)) fail(`no container ${what}`);
   console.log(`I/hle: ${what}: quest3 device, modules: xr`);
   console.error('I/rincast: connected to RinCast: Simulator');
+  if (process.env.FAKE_STUCK) {
+    const game = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
+    fs.writeFileSync(process.env.FAKE_STUCK, String(game.pid));
+  }
   const stop = path.join(root, what, 'stop'), until = Date.now() + Number(process.env.FAKE_RUN_MS || 30000);
   const timer = setInterval(() => {
-    if (fs.existsSync(stop) || Date.now() > until) {
+    if ((fs.existsSync(stop) && !process.env.FAKE_STUCK) || Date.now() > until) {
       clearInterval(timer);
       fs.rmSync(stop, { force: true });
       process.exit(Number(process.env.FAKE_EXIT || 0));
