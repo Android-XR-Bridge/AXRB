@@ -310,6 +310,8 @@ public:
     int64_t send(GuestThread& t, const kiovec* iov, size_t count, int flags, const sockaddr* to, os::AddressLength to_len) {
         std::vector<os::SocketBuffer> buffers;
         if (int64_t e = host_buffers(iov, count, buffers)) return e;
+        sockaddr_storage mapped;
+        to = in_own_family(to, to_len, mapped);
         const int64_t r = block(t, (flags & MSG_DONTWAIT_) != 0, sndtimeo_ns_, POLLOUT_, [&] {
             return os::socket_send(socket_, buffers.data(), buffers.size(), host_msg_flags(flags), to, to_len);
         });
@@ -319,6 +321,8 @@ public:
 
     int64_t connect(GuestThread& t, const sockaddr* address, os::AddressLength len) {
         connect_error_ = 0;
+        sockaddr_storage mapped;
+        address = in_own_family(address, len, mapped);
         const int64_t r = os::socket_connect(socket_, address, len);
         if (r == 0) {
             state_ = State::Connected;
@@ -378,6 +382,22 @@ private:
             if (w == -EINTR_) return -EINTR_;
             if (w == -ETIMEDOUT_) return -EAGAIN_;
         }
+    }
+
+    // A UDP socket of IPv6 takes a plain IPv4 address on Linux. Windows wants
+    // it in the socket's own family, as ::ffff:a.b.c.d, which is the same peer.
+    const sockaddr* in_own_family(const sockaddr* address, os::AddressLength& length, sockaddr_storage& mapped) const {
+        if (!linux_sockets || !address || type_ != SOCK_DGRAM_ || family_ != AF_INET6_ || address->sa_family != AF_INET) return address;
+        const auto* v4 = reinterpret_cast<const sockaddr_in*>(address);
+        std::memset(&mapped, 0, sizeof mapped);
+        os::set_address_family(mapped, AF_INET6);
+        auto* v6 = reinterpret_cast<sockaddr_in6*>(&mapped);
+        v6->sin6_port = v4->sin_port;
+        uint8_t* bytes = reinterpret_cast<uint8_t*>(&v6->sin6_addr);
+        bytes[10] = bytes[11] = 0xff;
+        std::memcpy(bytes + 12, &v4->sin_addr, 4);
+        length = sizeof(sockaddr_in6);
+        return reinterpret_cast<const sockaddr*>(&mapped);
     }
 
     static int64_t host_buffers(const kiovec* iov, size_t count, std::vector<os::SocketBuffer>& out) {
@@ -1146,7 +1166,14 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
                 os::AddressLength len = sizeof address;
                 int rc = nr == 204 ? getsockname(s->socket(), reinterpret_cast<sockaddr*>(&address), &len)
                                    : getpeername(s->socket(), reinterpret_cast<sockaddr*>(&address), &len);
-                if (rc != 0) return os::socket_errno();
+                if (rc != 0) {
+                    const int64_t error = os::socket_errno();
+                    // Without a port yet: Windows has no name for it, Linux one of zeros.
+                    if (!linux_sockets || nr != 204 || error != -EINVAL_) return error;
+                    std::memset(&address, 0, sizeof address);
+                    os::set_address_family(address, s->family() == AF_INET6_ ? AF_INET6 : AF_INET);
+                    len = s->family() == AF_INET6_ ? sizeof(sockaddr_in6) : sizeof(sockaddr_in);
+                }
                 return put_address(a[1], a[2], to_guest_address(reinterpret_cast<sockaddr*>(&address), len));
             }
             if (auto* u = dynamic_cast<UnixSocketFile*>(file.get())) {

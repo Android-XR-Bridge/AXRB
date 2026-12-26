@@ -261,6 +261,19 @@ add_test(NAME dual-stack COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/d
   --hle "${_dual_stack_so}" --hle-entry axrb_dual_stack_test)
 set_tests_properties(dual-stack PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "dual stack test: 0 failure")
 
+# The addresses of sockets (tests/hle/socket_address_test.cpp).
+set(_socket_address_so "${CMAKE_BINARY_DIR}/tests/libaxrb_socket_address_test.so")
+add_custom_command(OUTPUT "${_socket_address_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -std=c++20 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_socket_address_test.so "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/socket_address_test.cpp" -o "${_socket_address_so}"
+  DEPENDS tests/hle/socket_address_test.cpp VERBATIM)
+add_custom_target(axrb-socket-address-test ALL DEPENDS "${_socket_address_so}")
+add_dependencies(axrb-socket-address-test axrb-direct)
+add_test(NAME socket-address COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/socket-address-data"
+  --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --hle "${_socket_address_so}" --hle-entry axrb_socket_address_test)
+set_tests_properties(socket-address PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "socket address test: 0 failure")
+
 # Direct2D drawing (render.h), shared with the managed framework host.
 target_include_directories(axrb-direct PRIVATE vm/framework-host/src)
 if(AXRB_HLE_XR)
