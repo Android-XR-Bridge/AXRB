@@ -548,6 +548,11 @@ transaction, a PRAGMA that changes what queries return), that database goes back
 to one connection for good and the log says `One connection for all threads that
 use <path>` and why. `AXRB_DIRECT_SQLITE_READERS=0` does so for all databases.
 
+What the runtime makes up when it is read (`/proc`, `/sys`) Java reads from
+files of the host, `axrb-<process>_proc_...` in its temporary directory. Windows
+deletes them when the process ends, in whatever way; elsewhere the next session
+does. `File.createTempFile()` uses the app's cache directory, as on Android.
+
 `WebView` exists, but every page fails to load as without a network. Services
 that ask for a process of their own run in the app's. Android's other apps and
 Google Play services do not exist.

@@ -163,6 +163,7 @@ uint32_t process_id();
 // (Windows 10, which does not do that either). Nothing to do on macOS, where
 // display_macos.mm keeps App Nap away, and on Linux.
 bool keep_timer_resolution_when_hidden();
+bool process_running(uint32_t id);  // or it cannot be told
 // Ends the process at once: no destructors, no atexit.
 [[noreturn]] void exit_process(int code);
 // What exit_process does first: set by a runtime that can have something left to

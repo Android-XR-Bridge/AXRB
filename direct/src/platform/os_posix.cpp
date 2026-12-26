@@ -303,6 +303,8 @@ void exit_process(int code) {
 
 uint32_t process_id() { return static_cast<uint32_t>(getpid()); }
 
+bool process_running(uint32_t id) { return kill(static_cast<pid_t>(id), 0) == 0 || errno != ESRCH; }
+
 ZoneOffsets zone_offsets() {
     // The offsets in the middle of this year's winter and summer: `timezone`
     // and `daylight` say whether the zone ever had summer time, not whether it has.

@@ -110,6 +110,7 @@ public final class Main {
         }
         if (args.length >= 2 && args[0].equals("--check")) {
             if (!check(Arrays.asList(args).subList(1, args.length))) System.exit(1);
+            SnapshotStreams.patch(Path.of(args[1]));
             return;
         }
         if (args.length != 2) {

@@ -67,6 +67,10 @@ int64_t file_info(File file, FileInfo& out);
 bool file_id(File file, FileId& out);
 // A new file that is gone when it is closed; `path` is where it was made.
 int64_t file_temporary(File& out, std::wstring& path);
+// A file to read and write under this name for as long as it is open here, at
+// most until this process ends. Whoever opens it as well has to share it for
+// deletion. Only Windows deletes it then; elsewhere it stays.
+int64_t file_until_exit(const std::wstring& path, File& out);
 
 int64_t path_info(const std::wstring& path, FileInfo& out);
 bool path_exists(const std::wstring& path, bool* directory = nullptr);

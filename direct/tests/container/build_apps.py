@@ -14,6 +14,7 @@
            services, broadcasts
   prefs    preferences that apply() leaves to be written later, and ways to end before that
   threads  Java threads that call native code, hundreds of them, and end
+  tempfiles  Java only: /proc and /sys, and what is left in the host's temporary directory
   buffers  native only: AHardwareBuffers, of video as well, in Vulkan
   glbuffers  native only: AHardwareBuffers and an ImageReader with OpenGL ES
   httpbody  Java only: the bodies HttpURLConnection gives, with servers of its own
@@ -54,6 +55,7 @@ APPS = {
     "platform": {"dir": "platform", "native": {"arm64-v8a": ["platform/configuration.cpp", "platform/native.cpp"]}, "lib": "platformtest", "flags": ["-landroid"], "plugin": "platform/plugin", "signed": True},
     "prefs": {"dir": "prefs", "native": {"arm64-v8a": ["prefs/native.cpp"]}, "lib": "prefstest", "flags": []},
     "threads": {"dir": "threads", "native": {"arm64-v8a": ["threads/native.cpp"]}, "lib": "threadstest", "flags": ["-landroid", "-llog"]},
+    "tempfiles": {"dir": "tempfiles", "native": {}, "flags": []},
     "buffers": {"dir": "buffers", "native": {"arm64-v8a": ["buffers/main.cpp"]}, "define": "BUFFERS", "assets": "media/assets",
                 "shaders": ["buffers/sample.comp"], "flags": ["-lvulkan", "-lmediandk", "-lnativewindow"]},
     "glbuffers": {"dir": "buffers", "native": {"arm64-v8a": ["buffers/gles.cpp"]}, "define": "GLBUFFERS",

@@ -26,6 +26,7 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 import unittest
 import xml.etree.ElementTree
@@ -132,7 +133,7 @@ def run_converter(jdk, *arguments, options=(), first=(), parallel=True):
 class Run:
     """One session of an app. `watch` is called with the process and its log's path while it runs."""
 
-    def __init__(self, app, script, label=None, options=(), env=None, fresh=True, limit=20, size="800x600", display=None, watch=None):
+    def __init__(self, app, script, label=None, options=(), env=None, fresh=True, limit=20, size="800x600", display=None, watch=None, kill_after=None):
         apk, jar, jdk = convert(app)
         self.dir = OPTIONS.work / "runs" / (label or app)
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -158,6 +159,11 @@ class Run:
             try:
                 if watch:
                     watch(process, self.dir / "log.txt")
+                deadline = time.monotonic() + limit
+                while kill_after and process.poll() is None and time.monotonic() < deadline:  # as the Task Manager does
+                    if f"RESULT {kill_after}=" in (self.dir / "log.txt").read_text(encoding="utf-8", errors="replace"):
+                        process.kill()
+                    time.sleep(0.05)
                 self.code = process.wait(limit + 40)
             except subprocess.TimeoutExpired:
                 self.code = "timeout"
@@ -709,6 +715,56 @@ class ContainerTest(unittest.TestCase):
             self.assertEqual("One connection" in run.log, not env)
             digests.append(run.results["digest"])
         self.assertEqual(digests[0], digests[1])
+
+    def temporary_files(self, label, end, temp, **options):
+        """A run of the app that reads /proc and /sys, with a temporary directory of the host for itself."""
+        run = Run("tempfiles", "wait 20000", label=f"tempfiles-{label}", options=["--env", f"END={end}"], env=dict.fromkeys(("TEMP", "TMP", "TMPDIR"), str(temp)), **options)
+        self.assertEqual(run.results.get("files"), ["ok"], run.log[-3000:])
+        kept = [p.name for p in (run.dir / "data").rglob("kept*")]
+        self.assertEqual(len(kept), 2, "the app's own temporary files are in its cache")
+        return run
+
+    def temporary_directory(self, name):
+        temp = (OPTIONS.work / "temp" / name).resolve()
+        shutil.rmtree(temp, ignore_errors=True)
+        temp.mkdir(parents=True)
+        return temp
+
+    @unittest.skipUnless(os.name == "nt", "elsewhere the next session removes them")
+    def test_no_temporary_files_are_left(self):
+        for end, code in (("finish", 0), ("exit", 3), ("crash", None), ("kill", None), ("wait", None)):
+            with self.subTest(end=end):
+                temp = self.temporary_directory(end)
+                run = self.temporary_files(end, end, temp, kill_after="waiting" if end == "wait" else None)
+                if code is None:
+                    self.assertNotEqual(run.code, 0)
+                else:
+                    self.assertEqual(run.code, code, run.log[-3000:])
+                self.assertEqual(sorted(p.name for p in temp.iterdir()), [])
+
+    def test_temporary_files_of_other_sessions(self):
+        temp = self.temporary_directory("shared")
+        ended = subprocess.Popen([sys.executable, "-c", ""], stdin=subprocess.DEVNULL)
+        ended.wait()
+        old = [f"axrb-{ended.pid}_proc_cpuinfo", f"axrb-{ended.pid}_proc_{ended.pid}_status", f"axrb-{ended.pid}_sys_devices_system_cpu_possible"]
+        others = [f"axrb-{os.getpid()}_proc_cpuinfo", f"axrb-{ended.pid}", f"axrb-{ended.pid}_process", "axrb-x_proc_stat", f"axrb-{ended.pid}x_proc_stat",
+                  f"my axrb-{ended.pid}_proc_stat", f"axrb-{ended.pid}_proc_stat.txt"]
+        for name in old + others:
+            (temp / name).write_text("x")
+        (temp / f"axrb-{ended.pid}_proc_folder").mkdir()
+        # Two apps: one that reads all the time, and one that starts and ends meanwhile.
+        runs = {}
+        first = threading.Thread(target=lambda: runs.update(first=self.temporary_files("first", "loop", temp, limit=40)))
+        first.start()
+        self.temporary_files("second", "finish", temp)
+        self.temporary_files("third", "wait", temp, kill_after="waiting")
+        first.join()
+        self.assertEqual(runs["first"].code, 0, runs["first"].log[-3000:])
+        left = {p.name for p in temp.iterdir()}
+        others.append(f"axrb-{ended.pid}_proc_folder")
+        self.assertEqual((left & set(old), set(others) - left), (set(), set()))
+        if os.name == "nt":
+            self.assertEqual(left, set(others))
 
     def test_hardware_buffers_in_vulkan(self):
         run = Run("buffers", "wait 15000", limit=20)
