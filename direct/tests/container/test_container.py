@@ -20,6 +20,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 import unittest
 import zlib
@@ -306,6 +307,48 @@ class ContainerTest(unittest.TestCase):
             self.near(image, width * 7 // 8, height * 3 // 4, blue, f"{name}, ES 1, the background")
 
     @needs_codecs
+    @unittest.skipUnless(os.name == "nt", "only Windows tells of the changes of others so far")
+    def test_file_observer(self):
+        log, data = OPTIONS.work / "runs" / "watch" / "log.txt", OPTIONS.work / "runs" / "watch" / "data"
+        log.unlink(missing_ok=True)
+
+        def outside():
+            # What another process does in a directory that the app watches.
+            place = None
+            while threading.main_thread().is_alive() and not place:
+                time.sleep(0.05)
+                place = log.exists() and re.search(r"RESULT outside_directory=/data/(\S+)", log.read_text(encoding="utf-8", errors="replace"))
+            directory = data / "data" / place[1]
+            time.sleep(0.3)
+            with open(directory / "file", "wb", buffering=0) as file:
+                file.write(b"one")
+                time.sleep(0.5)
+                file.write(b"two")
+            (directory / "file").rename(directory / "done")
+            time.sleep(0.3)
+            # Nothing is held: the directories above can be renamed, and these go as a whole.
+            # (Once a virus scanner has closed the new files, that is.)
+            for left in range(100, -1, -1):
+                try:
+                    directory.parent.rename(directory.parent.with_name("gone"))
+                    break
+                except PermissionError:
+                    if not left:
+                        raise
+                    time.sleep(0.1)
+            shutil.rmtree(directory.parent.with_name("gone"))
+            done.append(True)
+
+        done = []
+        other = threading.Thread(target=outside, daemon=True)
+        other.start()
+        run = Run("watch", "wait 40000", limit=60)
+        other.join(10)
+        self.finished(run)
+        areas = "java_files moves directories system_calls database many_at_once outside".split()
+        self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
+        self.assertEqual(done, [True])
+
     def test_media(self):
         run = Run("media", "\n".join(f"wait 600\nscreenshot {i:02}.png" for i in range(80)), limit=40, env={"AXRB_MICROPHONE": "tone"})
         self.finished(run)
