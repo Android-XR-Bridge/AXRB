@@ -3,7 +3,6 @@ package android.app;
 import android.content.DialogInterface;
 import android.os.Bundle;
 import android.view.LayoutInflater;
-import android.view.View;
 
 /** A fragment that owns a Dialog: created with the fragment, shown while started, dismissed on destroy. */
 @Deprecated
@@ -100,19 +99,30 @@ public class DialogFragment extends Fragment implements DialogInterface.OnCancel
     }
 
     @Override
-    public void onActivityCreated(Bundle savedInstanceState) {
-        super.onActivityCreated(savedInstanceState);
-        if (!mShowsDialog || mDialog != null) return;
+    public void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        mShowsDialog = mContainerId == 0;
+    }
+
+    /** The dialog is made here, before onCreateView, whose view is for the dialog and gets its theme. */
+    @Override
+    public LayoutInflater onGetLayoutInflater(Bundle savedInstanceState) {
+        if (!mShowsDialog) return super.onGetLayoutInflater(savedInstanceState);
         mDismissed = false;
         mViewDestroyed = false;
         mDialog = onCreateDialog(savedInstanceState);
-        if (mDialog == null) return;
+        if (mDialog == null) return super.onGetLayoutInflater(savedInstanceState);
         if (mStyle == STYLE_NO_TITLE || mStyle == STYLE_NO_FRAME || mStyle == STYLE_NO_INPUT) {
             mDialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
         }
-        // Fragments get no view hierarchy in this runtime; the dialog hosts the fragment's view instead.
-        View view = onCreateView(LayoutInflater.from(mDialog.getContext()), null, savedInstanceState);
-        if (view != null) mDialog.setContentView(view);
+        return LayoutInflater.from(mDialog.getContext());
+    }
+
+    @Override
+    public void onActivityCreated(Bundle savedInstanceState) {
+        super.onActivityCreated(savedInstanceState);
+        if (!mShowsDialog || mDialog == null) return;
+        if (getView() != null) mDialog.setContentView(getView());
         if (getActivity() != null) mDialog.setOwnerActivity(getActivity());
         mDialog.setCancelable(mCancelable);
         mDialog.setOnCancelListener(this);
@@ -135,8 +145,8 @@ public class DialogFragment extends Fragment implements DialogInterface.OnCancel
     }
 
     @Override
-    public void onDestroy() {
-        super.onDestroy();
+    public void onDestroyView() {
+        super.onDestroyView();
         if (mDialog != null) {
             mViewDestroyed = true;
             mDialog.dismiss();
