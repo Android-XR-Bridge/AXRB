@@ -67,6 +67,10 @@ add_test(NAME time-math COMMAND axrb-time-math-test)
 add_executable(axrb-sigmask-wait-test tests/sigmask_wait.cpp)
 target_include_directories(axrb-sigmask-wait-test PRIVATE src)
 add_test(NAME sigmask-wait COMMAND axrb-sigmask-wait-test)
+# The bytes waiting in a pipe, in a block and in a deque (src/pipe_bytes.h).
+add_executable(axrb-pipe-bytes-test tests/pipe_bytes.cpp)
+target_include_directories(axrb-pipe-bytes-test PRIVATE src)
+add_test(NAME pipe-bytes COMMAND axrb-pipe-bytes-test)
 # The asset cookies of an application's packages (src/hle/package_cookies.h).
 add_executable(axrb-package-cookies-test tests/hle/package_cookies.cpp)
 target_include_directories(axrb-package-cookies-test PRIVATE src)
@@ -322,7 +326,11 @@ add_dependencies(axrb-extra-libc-test axrb-direct)
 add_test(NAME extra-libc COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/extra-libc-data"
   --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
   --hle "${_extra_libc_so}" --hle-entry axrb_extra_libc_test)
-set_tests_properties(extra-libc PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "extra libc test: 0 failure")
+add_test(NAME extra-libc-pipe-deque COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/extra-libc-pipe-deque-data"
+  --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --hle "${_extra_libc_so}" --hle-entry axrb_extra_libc_test)
+set_tests_properties(extra-libc extra-libc-pipe-deque PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "extra libc test: 0 failure")
+set_tests_properties(extra-libc-pipe-deque PROPERTIES ENVIRONMENT "AXRB_DIRECT_PIPE_BLOCKS=0")
 
 # AXRB's OpenXR runtime (arm64, built with the NDK) and the host GPU-share layer,
 # installed beside the runner when they have been built.

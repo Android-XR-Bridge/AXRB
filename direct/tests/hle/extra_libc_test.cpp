@@ -32,8 +32,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/select.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
 #include <sys/timerfd.h>
@@ -43,8 +45,10 @@
 #include <wchar.h>
 #include <zlib.h>
 
+#include <algorithm>
 #include <atomic>
 #include <string>
+#include <vector>
 
 // <complex.h> and wcstoimax: libc++'s headers leave the C functions out.
 extern "C" {
@@ -363,6 +367,87 @@ void test_epoll_grows() {
     for (int fd : {early[0], early[1], late[0], late[1], state.epoll}) close(fd);
 }
 
+// Every byte of a stream has a value of its own place.
+uint8_t pipe_byte(size_t at) { return static_cast<uint8_t>(at * 167 + (at >> 8) * 13 + (at >> 16)); }
+
+// Pieces of all sizes through pipes and socket pairs, while the writer waits
+// for room and the reader for bytes.
+void test_pipes() {
+    struct Stream {
+        int fd;
+        size_t total;
+        uint32_t random;
+        bool ok = true;
+        size_t piece() {
+            random ^= random << 13, random ^= random >> 17, random ^= random << 5;
+            return 1 + (random >> 8) % (size_t{1} << (random >> 4) % 18);
+        }
+    };
+    const auto write_all = [](void* p) -> void* {
+        auto& s = *static_cast<Stream*>(p);
+        std::vector<uint8_t> data(1 << 17);
+        for (size_t at = 0; at < s.total && s.ok;) {
+            const size_t n = std::min(s.piece(), s.total - at);
+            for (size_t i = 0; i < n; ++i) data[i] = pipe_byte(at + i);
+            s.ok = write(s.fd, data.data(), n) == static_cast<ssize_t>(n);  // waits until all of it is in
+            at += n;
+        }
+        return nullptr;
+    };
+    const auto read_all = [](void* p) -> void* {
+        auto& s = *static_cast<Stream*>(p);
+        std::vector<uint8_t> data(1 << 17);
+        for (size_t at = 0; at < s.total && s.ok;) {
+            int waiting = -1;
+            s.ok = !ioctl(s.fd, FIONREAD, &waiting) && waiting >= 0 && waiting <= 65536;
+            const size_t n = s.piece();
+            const ssize_t got = read(s.fd, data.data(), n);
+            s.ok = s.ok && got > 0 && got <= static_cast<ssize_t>(n) && got >= std::min<ssize_t>(waiting, n);
+            for (ssize_t i = 0; s.ok && i < got; ++i) s.ok = data[i] == pipe_byte(at + i);
+            at += got;
+        }
+        return nullptr;
+    };
+    int fds[4][2];
+    CHECK(!pipe(fds[0]) && !pipe(fds[1]) && !socketpair(AF_UNIX, SOCK_STREAM, 0, fds[2]));
+    fds[3][0] = fds[2][1], fds[3][1] = fds[2][0];  // the other way
+    std::vector<Stream> streams;
+    for (uint32_t i = 0; i < 4; ++i) {
+        streams.push_back({fds[i][1], 3000000, 2 * i + 1});
+        streams.push_back({fds[i][0], 3000000, 2 * i + 2});
+    }
+    pthread_t threads[8];
+    for (int i = 0; i < 8; ++i) pthread_create(&threads[i], nullptr, i % 2 ? +read_all : +write_all, &streams[i]);
+    for (int i = 0; i < 8; ++i) {
+        pthread_join(threads[i], nullptr);
+        CHECK(streams[i].ok);
+    }
+
+    // A full one, one with bytes whose writer has gone, and one nobody reads.
+    const int to = fds[0][1], from = fds[0][0];
+    std::vector<uint8_t> data(100000);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = pipe_byte(i);
+    fcntl(to, F_SETFL, O_NONBLOCK);
+    CHECK(write(to, data.data(), 70) == 70 && read(from, data.data(), 60) == 60);
+    CHECK(write(to, data.data() + 70, 99930) == 65526);
+    errno = 0;
+    CHECK(write(to, "x", 1) == -1 && errno == EAGAIN);
+    pollfd ready[2] = {{to, POLLOUT, 0}, {from, POLLIN, 0}};
+    CHECK(poll(ready, 2, 0) == 1 && !ready[0].revents && ready[1].revents == POLLIN);
+    errno = 0;
+    CHECK(read(from, reinterpret_cast<void*>(8), 100) == -1 && errno == EFAULT);  // takes nothing out
+    close(to);
+    std::vector<uint8_t> got(100000);
+    CHECK(read(from, got.data(), 1) == 1 && read(from, got.data() + 1, 100000) == 65535);
+    CHECK(!memcmp(got.data(), data.data() + 60, 65536) && read(from, got.data(), 1) == 0);
+    signal(SIGPIPE, SIG_IGN);
+    close(fds[1][0]);
+    errno = 0;
+    CHECK(write(fds[1][1], "x", 1) == -1 && errno == EPIPE);
+    signal(SIGPIPE, SIG_DFL);
+    for (int fd : {from, fds[1][1], fds[2][0], fds[2][1]}) close(fd);
+}
+
 // A timer ends a wait without a timeout of its own, and nothing else does.
 void test_timer_wakes() {
     const int timer = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK), epoll = epoll_create1(0);
@@ -414,6 +499,7 @@ extern "C" __attribute__((visibility("default"))) int axrb_extra_libc_test() {
     test_zlib();
     test_configuration();
     test_epoll_grows();
+    test_pipes();
     test_timer_wakes();
     warnx("own");
     CHECK(own_warnings == 1);

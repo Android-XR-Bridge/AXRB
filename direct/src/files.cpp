@@ -390,6 +390,12 @@ int64_t ConsoleFile::ioctl(GuestThread&, uint64_t, uint64_t) { return -ENOTTY_; 
 // ---------------------------------------------------------------------------
 // Pipes
 
+namespace {
+bool g_pipe_blocks = false;
+}
+void use_pipe_blocks(bool on) { g_pipe_blocks = on; }
+bool pipe_blocks() { return g_pipe_blocks; }
+
 PipeFile::PipeFile(std::shared_ptr<PipeBuffer> in, std::shared_ptr<PipeBuffer> out, bool socket)
     : in_(std::move(in)), out_(std::move(out)), socket_(socket) {}
 
@@ -431,9 +437,9 @@ int64_t PipeFile::read(GuestThread& t, uint64_t buf, uint64_t len) {
             std::lock_guard<std::mutex> held(in_->lock);
             if (!in_->bytes.empty()) {
                 size_t n = static_cast<size_t>(std::min<uint64_t>(len, in_->bytes.size()));
-                std::vector<uint8_t> chunk(in_->bytes.begin(), in_->bytes.begin() + static_cast<ptrdiff_t>(n));
+                const std::vector<uint8_t> chunk = in_->bytes.front(n);
                 if (!guest_write(buf, chunk.data(), n)) return -EFAULT_;
-                in_->bytes.erase(in_->bytes.begin(), in_->bytes.begin() + static_cast<ptrdiff_t>(n));
+                in_->bytes.drop(n);
                 in_->waiters.wake_all();  // writers waiting for space
                 return static_cast<int64_t>(n);
             }
@@ -469,8 +475,7 @@ int64_t PipeFile::write(GuestThread& t, uint64_t buf, uint64_t len) {
             size_t space = out_->capacity > out_->bytes.size() ? out_->capacity - out_->bytes.size() : 0;
             if (space) {
                 size_t n = static_cast<size_t>(std::min<uint64_t>(space, len - done));
-                out_->bytes.insert(out_->bytes.end(), data.begin() + static_cast<ptrdiff_t>(done),
-                                   data.begin() + static_cast<ptrdiff_t>(done + n));
+                out_->bytes.append(data.data() + done, n);
                 done += n;
                 out_->waiters.wake_all();
                 continue;
