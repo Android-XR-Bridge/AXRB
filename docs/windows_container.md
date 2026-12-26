@@ -185,9 +185,10 @@ The translator, the loader and libc are the same code for both kinds of apps.
 ctest --test-dir build/direct -C Release            container-core and the runtime's own tests
 python direct/tests/container/test_container.py     apps, headless
 python direct/tests/container/test_container.py --display window
+python direct/tests/converter/test_NAME.py          code from D8 and R8, converted, against javac's
 ```
 
-`test_container.py` builds small apps (`build_apps.py`; it needs the Android
+`test_container.py` builds small apps (`build_apps.py`, one with R8; it needs the Android
 SDK, an NDK and a JDK), runs them with scripts and checks what they report and
 the pixels of their screenshots: views, dialogs and a second activity; a
 `SurfaceView`; native code with files, sockets and threads; `NativeActivity`

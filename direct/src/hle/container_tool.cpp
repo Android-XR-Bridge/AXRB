@@ -366,6 +366,8 @@ int run(const ContainerStore& store, const Arguments& a, Container c) {
         if (!convert(runtime, *jdk, store.apk(c.name), jar, store.directory(c.name) / "convert.log")) return kFailed;
         fs::rename(jar, store.jar(c.name), ec);
         c.converter = now;
+        std::error_code ignored;  // Code that the app loaded later (jvm.cpp) came from the old converter too.
+        fs::remove_all(store.jar(c.name).wstring() + L".loaded", ignored);
         if (ec || !store.save(c, error)) return fail(ec ? ec.message() : error);
     }
 

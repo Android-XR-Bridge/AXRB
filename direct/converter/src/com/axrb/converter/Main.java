@@ -1,6 +1,7 @@
 package com.axrb.converter;
 
 import com.googlecode.d2j.dex.Dex2jar;
+import com.googlecode.d2j.reader.MultiDexFileReader;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -82,7 +83,7 @@ public final class Main {
             in.readNBytes(magic, 0, 4);
         }
         if (new String(magic, java.nio.charset.StandardCharsets.ISO_8859_1).equals("dex\n")) {
-            Dex2jar.from(Files.readAllBytes(apk)).computeFrames(true).skipDebug(false).to(work.resolve("classes"));
+            Dex2jar.from(Constructors.marked(MultiDexFileReader.open(Files.readAllBytes(apk)))).computeFrames(true).skipDebug(false).to(work.resolve("classes"));
             ++dexCount;
         } else try (ZipFile zip = new ZipFile(apk.toFile())) {
             List<String> dexes = new ArrayList<>();
@@ -95,7 +96,7 @@ public final class Main {
             dexes.sort((a, b) -> Integer.compare(dexIndex(a), dexIndex(b)));
             for (String dex : dexes) {
                 Path classes = work.resolve(dex.replace(".dex", ""));
-                Dex2jar.from(readAll(zip.getInputStream(zip.getEntry(dex)))).computeFrames(true).skipDebug(false).to(classes);
+                Dex2jar.from(Constructors.marked(MultiDexFileReader.open(readAll(zip.getInputStream(zip.getEntry(dex)))))).computeFrames(true).skipDebug(false).to(classes);
                 ++dexCount;
             }
         }
@@ -138,7 +139,7 @@ public final class Main {
         Path temp = out.resolveSibling(out.getFileName() + ".part");
         try (ZipOutputStream jar = new ZipOutputStream(Files.newOutputStream(temp))) {
             for (Map.Entry<String, byte[]> e : classes.entrySet()) {
-                byte[] bytes = e.getValue();
+                byte[] bytes = Constructors.restore(e.getValue());
                 byte[] patched = rewrite(bytes);
                 if (patched != bytes) ++rewritten;
                 jar.putNextEntry(new ZipEntry(e.getKey()));
