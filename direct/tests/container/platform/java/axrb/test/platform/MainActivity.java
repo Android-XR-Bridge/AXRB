@@ -199,6 +199,7 @@ public class MainActivity extends Activity {
             test("package", this::packages);
             test("manifest_properties", () -> Properties.read(this));
             test("package_flags", () -> PackageFlags.getters(this));
+            test("intents_in_xml", () -> Links.run(this));
             test("web", this::web);
             test("bundles", () -> Bundles.run(this));
             test("plugin", this::plugin);
