@@ -1,7 +1,7 @@
 # AXRB-Emulatorless launcher
 
 This build uses a separate installation, profile, runtime and downloads folder.
-The release version is 2.0.0.
+The release version is 3.0.0.
 
 On Windows it plays games in AXRB's HLE runtime
 ([docs/windows_container.md](../docs/windows_container.md)). There is no emulator

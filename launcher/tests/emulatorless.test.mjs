@@ -13,7 +13,7 @@ test('Emulatorless identity and IPC capability cannot be enabled by settings', a
   assert.equal(buildProfile.productName, 'AXRB-Emulatorless');
   assert.equal(typeof buildProfile.emulatorEnabled, 'boolean');
   const pkg = JSON.parse(await fs.readFile(new URL('../package.json', import.meta.url)));
-  assert.equal(pkg.version, '2.0.0');
+  assert.equal(pkg.version, '3.0.0');
   assert.equal(pkg.build.appId, 'org.axrb.emulatorless');
   assert.equal(pkg.build.publish, null);
   assert.equal(pkg.build.nsis.oneClick, false);
