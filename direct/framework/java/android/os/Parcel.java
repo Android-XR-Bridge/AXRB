@@ -374,24 +374,28 @@ public final class Parcel {
         return clazz.cast(p);
     }
 
-    private static final HashMap<String, Parcelable.Creator<?>> sCreators = new HashMap<String, Parcelable.Creator<?>>();
+    private static final HashMap<ClassLoader, HashMap<String, Parcelable.Creator<?>>> sCreators = new HashMap<>();
 
     public final Parcelable.Creator<?> readParcelableCreator(String name, ClassLoader loader) {
+        // Without a loader Android finds the framework's classes only. But there a Bundle reads its values when somebody
+        // asks for one, after setClassLoader(); here it does at once. So null is the application's, which has both.
+        final ClassLoader l = loader != null ? loader : com.axrb.runtime.NativeLoader.appClassLoader();
         synchronized (sCreators) {
-            Parcelable.Creator<?> c = sCreators.get(name);
+            HashMap<String, Parcelable.Creator<?>> creators = sCreators.get(l);
+            Parcelable.Creator<?> c = creators != null ? creators.get(name) : null;
             if (c != null) return c;
         }
         try {
-            ClassLoader l = loader != null ? loader : Parcel.class.getClassLoader();
             Class<?> cls = Class.forName(name, false, l);
             Field f = cls.getField("CREATOR");
+            f.setAccessible(true);  // Android looks at the field only; the JDK also wants the class to be public
             Object creator = f.get(null);
             if (!(creator instanceof Parcelable.Creator)) {
                 throw new BadParcelableException("Parcelable protocol requires a Parcelable.Creator object called "
                         + "CREATOR on class " + name);
             }
             synchronized (sCreators) {
-                sCreators.put(name, (Parcelable.Creator<?>) creator);
+                sCreators.computeIfAbsent(l, k -> new HashMap<>()).put(name, (Parcelable.Creator<?>) creator);
             }
             return (Parcelable.Creator<?>) creator;
         } catch (ClassNotFoundException e) {

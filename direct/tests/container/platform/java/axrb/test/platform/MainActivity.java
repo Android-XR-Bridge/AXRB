@@ -133,6 +133,7 @@ public class MainActivity extends Activity {
             test("edit_keys", () -> EditKeys.run(this));
             test("package", this::packages);
             test("web", this::web);
+            test("bundles", () -> Bundles.run(this));
             test("plugin", this::plugin);
             recreated = true;
             runOnUiThread(this::recreate);
