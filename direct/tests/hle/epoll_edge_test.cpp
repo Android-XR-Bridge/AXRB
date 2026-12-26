@@ -765,6 +765,66 @@ void test_connecting() {
     close(ep);
 }
 
+// A thread that sleeps in epoll_wait does not keep a file open that another one
+// closes: the other end hears of it at once, not when the wait ends.
+enum How { kClosed, kRemoved, kCopied };
+template <typename Gone>
+void close_beside_level_wait(int fd, uint32_t events, How how, Gone&& gone) {
+    const int ep = epoll(), end = eventfd(0, 0);
+    CHECK(add(ep, fd, events) == 0 && add(ep, end, kIn) == 0);
+    int which = -1;
+    std::thread sleeper([&] { CHECK_EVENTS(next(ep, 3 * kLong, &which), kIn); });
+    pause_ms(50);
+    const int copy = how == kCopied ? dup(fd) : -1;
+    if (how == kRemoved) CHECK(epoll_ctl(ep, EPOLL_CTL_DEL, fd, nullptr) == 0);
+    close(fd);
+    if (how == kCopied) {
+        CHECK(!gone(kShort));
+        close(copy);
+    }
+    CHECK(gone(2000));
+    CHECK(eventfd_write(end, 1) == 0);
+    sleeper.join();
+    CHECK(which == end);
+    close(ep);
+    close(end);
+}
+
+void test_close_beside_level_wait() {
+    const auto has = [](int fd, short events, int ms) {
+        pollfd p{fd, events, 0};
+        return poll(&p, 1, ms) == 1;
+    };
+    for (const How how : {kClosed, kRemoved, kCopied}) {
+        char data;
+        for (const Kind k : {kTcp, kPair, kUnix}) {
+            int fd[2];
+            connected(k, fd);
+            close_beside_level_wait(fd[0], kIn, how, [&](int ms) { return has(fd[1], POLLIN, ms) && read(fd[1], &data, 1) == 0; });
+            close(fd[1]);
+        }
+        int p[2];
+        CHECK(pipe(p) == 0);
+        close_beside_level_wait(p[0], kIn, how, [&](int ms) { return has(p[1], 0, ms) && write(p[1], "x", 1) < 0 && errno == EPIPE; });
+        close(p[1]);
+        CHECK(pipe(p) == 0);
+        close_beside_level_wait(p[1], 0, how, [&](int ms) { return has(p[0], POLLIN, ms) && read(p[0], &data, 1) == 0; });
+        close(p[0]);
+        // The port of a listening socket is free again.
+        uint16_t port;
+        close_beside_level_wait(listener(port), kIn, how, [&](int ms) {
+            const sockaddr_in a = loopback(port);
+            const double give_up = now_ms() + ms;
+            for (;; pause_ms(5)) {
+                const int s = socket(AF_INET, SOCK_STREAM, 0);
+                const bool bound = bind(s, reinterpret_cast<const sockaddr*>(&a), sizeof a) == 0;
+                close(s);
+                if (bound || now_ms() > give_up) return bound;
+            }
+        });
+    }
+}
+
 // Entries without EPOLLET, or with `ignored`, where that changes nothing:
 // what is ready is reported at every call.
 void test_level(Kind k, uint32_t ignored) {
@@ -955,6 +1015,7 @@ int run(int argc, char** argv) {
     test("level", [] {
         for (const Kind k : {kTcp, kPair, kUnix}) test_level(k, 0);
     });
+    test("level, close beside wait", test_close_beside_level_wait);
     test("ignored", [] {
         for (const Kind k : {kTcp, kPair, kUnix}) test_level(k, kEdge);
         exchange(kTcp, false, 10000);
