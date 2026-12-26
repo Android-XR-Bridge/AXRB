@@ -54,6 +54,7 @@ uint64_t sigreturn_trampoline() {
 }
 
 [[noreturn]] void die_of(GuestThread& thread, int signal, const ksiginfo& info) {
+    crashing();
     static const char* names[] = {"?", "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS",
                                   "SIGFPE", "SIGKILL", "SIGUSR1", "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM"};
     char why[160];

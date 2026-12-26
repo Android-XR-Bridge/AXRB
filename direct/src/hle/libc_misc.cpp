@@ -4,6 +4,7 @@
 #include "libc.h"
 #include "lse_advertise.h"
 
+#include "../code_store.h"
 #include "../cpu.h"
 #include "../log.h"
 #include "../memory.h"
@@ -132,6 +133,7 @@ void run_atexit(GuestThread& t, uint64_t dso) {
 void cxa_finalize_(CallArg call, uint64_t dso) { run_atexit(call->thread(), dso); }
 
 [[noreturn]] void exit_(CallArg call, int code) {
+    if (code == 0) code_store_ended();
     if (!g_exiting.exchange(true)) {
         try {
             run_atexit(call->thread(), 0);
@@ -142,6 +144,7 @@ void cxa_finalize_(CallArg call, uint64_t dso) { run_atexit(call->thread(), dso)
 }
 [[noreturn]] void quick_exit_(int code) { process_exit(code); }
 [[noreturn]] void underscore_exit_(int code) {
+    if (code == 0) code_store_ended();
     log_flush();
     os::exit_process(code & 0xff);
 }
@@ -149,6 +152,7 @@ void cxa_finalize_(CallArg call, uint64_t dso) { run_atexit(call->thread(), dso)
 std::string g_abort_message;
 
 [[noreturn]] void abort_(CallArg call) {
+    crashing();
     LOGE("libc", "abort() called from %s%s%s", describe_guest_address(call->lr()).c_str(),
          g_abort_message.empty() ? "" : ": ", g_abort_message.c_str());
     dump_thread_state(call->thread(), "abort");
@@ -509,6 +513,8 @@ const char* env_get(const char* name) { return getenv_(name); }
 int env_set(const char* name, const char* value, bool overwrite) { return value ? setenv_(name, value, overwrite) : unsetenv_(name); }
 
 void process_exit(int code) {
+    if (code == 0) code_store_ended();
+    if (code == 134) crashing();
     flush_all_streams();
     LOGI("process", "exit(%d)", code);
     process().exiting = true;

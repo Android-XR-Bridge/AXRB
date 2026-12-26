@@ -145,8 +145,8 @@ add_subdirectory(vm)
 add_executable(axrb-jit-warm-test tests/jit_warm.cpp)
 target_include_directories(axrb-jit-warm-test PRIVATE src)
 add_test(NAME jit-warm COMMAND axrb-jit-warm-test)
-# The translator's tables of the code it made, in both layouts (compact_tables),
-# alone and under translated code (tests/jit_tables.cpp). Dynarmic's src
+# The translator's compact tables of the code it made (compact_tables), alone and
+# under translated code (tests/jit_tables.cpp). Dynarmic's src
 # directory and the libraries it keeps private, as for the test below.
 add_executable(axrb-jit-tables-test tests/jit_tables.cpp)
 target_include_directories(axrb-jit-tables-test PRIVATE "${DYNARMIC_SOURCE}/src")
@@ -176,6 +176,14 @@ set_tests_properties(jit-block-jumps PROPERTIES
   ENVIRONMENT_MODIFICATION "AXRB_DIRECT_BLOCK_JUMPS=unset:;JUMPS_CYCLES=unset:")
 set_tests_properties(jit-block-jumps-cycles PROPERTIES
   ENVIRONMENT_MODIFICATION "AXRB_DIRECT_BLOCK_JUMPS=unset:;JUMPS_CYCLES=set:1")
+# The decoder's table, built with copies and by reference (tests/jit_decoder.cpp).
+add_executable(axrb-jit-decoder-test tests/jit_decoder.cpp)
+target_include_directories(axrb-jit-decoder-test PRIVATE "${DYNARMIC_SOURCE}/src" "${Boost_INCLUDE_DIR}")
+target_compile_definitions(axrb-jit-decoder-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(axrb-jit-decoder-test PRIVATE /W3 /utf-8 /EHa)
+target_link_libraries(axrb-jit-decoder-test PRIVATE dynarmic fmt::fmt merry::mcl)
+add_test(NAME jit-decoder COMMAND axrb-jit-decoder-test)
+set_tests_properties(jit-decoder PROPERTIES TIMEOUT 300 PASS_REGULAR_EXPRESSION "JIT_DECODER_PASS")
 # The translator's calls of the memory callbacks for accesses that fault, made
 # when a block needs them (tests/jit_fallbacks.cpp).
 add_executable(axrb-jit-fallbacks-test tests/jit_fallbacks.cpp)

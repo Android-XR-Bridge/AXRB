@@ -12,15 +12,21 @@
 //                                 (lse: also RCPC accesses and counter reads;
 //                                 only when named: flags, lanes)
 //   FUZZ_LOOPS=1                  UserConfig::exclusive_loops_as_atomics
+//   FUZZ_FEATURES=mask            UserConfig::host_features: the processor's features
+//                                 that may be used (hexadecimal, HostFeature's bits)
 //   FUZZ_STATS=1                  on stderr: instructions the model executed
 //                                 and atomic memory callbacks taken
 //
 //   FUZZ_STORE=file               UserConfig::block_store: blocks that are in the
 //                                 file are taken from it instead of translated,
 //                                 whatever the command (run.py --store)
+//                                 (only one of the same build: it does not say)
 //   FUZZ_STORE_WRITE=1            and the file has the others afterwards
 //   FUZZ_STORE_CHECK=1            each block taken is translated and compared;
 //                                 exit code 5 if one differs
+//   FUZZ_STORE_SAMPLE=1           each block taken is given to StoredBlockCheck, as
+//                                 it is and with one bit changed; exit code 5 if it
+//                                 finds a difference in the first or none in the second
 //   jitfuzz stored-damage [SEED] [TIMES]   reads damaged copies of FUZZ_STORE's
 //                                 blocks, each at the end of accessible memory
 //
@@ -1154,13 +1160,44 @@ public:
         std::printf("stored-damage: %llu damaged blocks read, %llu refused\n", static_cast<unsigned long long>(tried), static_cast<unsigned long long>(noticed));
         return tried ? 0 : 1;
     }
+    // The blocks the last program took: StoredBlockCheck finds them unchanged, and
+    // finds one bit that is not as it was, unless the block would not be used.
+    void sample(const Dynarmic::A64::UserConfig& config) {
+        std::vector<uint64_t> locations;
+        {
+            std::lock_guard<std::mutex> held(lock_);
+            locations.swap(found_);
+        }
+        const uint64_t key = Dynarmic::A64::Jit::BlockStoreKey(config);
+        if (!check_) check_ = std::make_unique<Dynarmic::A64::StoredBlockCheck>(config);
+        for (const uint64_t location : locations) {
+            const auto stored = find(key, location, false);
+            std::vector<uint64_t> block(stored.size() / 8);
+            std::memcpy(block.data(), stored.data(), stored.size());
+            const std::span<const uint8_t> copy{reinterpret_cast<const uint8_t*>(block.data()), stored.size()};
+            if (const char* what = check_->Differs(location, copy)) return differs(location, what);
+            random_ ^= random_ << 13, random_ ^= random_ >> 7, random_ ^= random_ << 17;
+            const uint64_t bit = random_ % (block.size() * 64);
+            block[bit / 64] ^= 1ull << bit % 64;
+            const bool noticed = check_->Differs(location, copy) != nullptr;
+            const bool used = !Dynarmic::A64::Jit::FlawInStoredBlock(copy, program_size_, [](uint64_t, bool) { return false; },
+                                                                     [&](uint64_t first, const uint32_t* words, size_t count) { return code_is(first, words, count); });
+            if (used && !noticed) return differs(location, "a changed bit was not found");
+            ++sampled_;
+            sampled_used_ += used;
+        }
+    }
     // Writes the file; the exit code of the process.
     int finish(int code) {
         std::lock_guard<std::mutex> held(lock_);
         std::string refusals;
         for (const auto& [reason, count] : refused_) refusals += "; " + std::to_string(count) + " " + reason;
-        std::fprintf(stderr, "store: %llu blocks taken, %zu in it, %llu new, %llu not storable%s\n", static_cast<unsigned long long>(loaded.load()),
-                     blocks_.size(), static_cast<unsigned long long>(added_), static_cast<unsigned long long>(refusals_), refusals.c_str());
+        std::fprintf(stderr, "store: %llu blocks taken, %zu in it, %llu new, %llu not storable%s; program at %p\n", static_cast<unsigned long long>(loaded.load()),
+                     blocks_.size(), static_cast<unsigned long long>(added_), static_cast<unsigned long long>(refusals_), refusals.c_str(),
+                     static_cast<const void*>(program_));
+        if (sampled_)
+            std::fprintf(stderr, "store: %llu blocks translated again; a changed bit in each was found, %llu of them could have run\n",
+                         static_cast<unsigned long long>(sampled_), static_cast<unsigned long long>(sampled_used_));
         if (const char* write = std::getenv("FUZZ_STORE_WRITE"); write && write[0] == '1') {
             std::FILE* file = std::fopen(path_.c_str(), "wb");
             if (!file) return 3;
@@ -1206,10 +1243,12 @@ private:
         Store& store;
         uint64_t key;
     };
-    std::span<const uint8_t> find(uint64_t key, uint64_t location) {
+    std::span<const uint8_t> find(uint64_t key, uint64_t location, bool taken = true) {
         std::lock_guard<std::mutex> held(lock_);
         const auto at = blocks_.find({key, scope.load(), location});
         if (at == blocks_.end()) return {};
+        static const bool sampling = std::getenv("FUZZ_STORE_SAMPLE") != nullptr;
+        if (taken && sampling) found_.push_back(location);
         thread_local Block copy;  // another thread may replace it
         copy = at->second;
         return {reinterpret_cast<const uint8_t*>(copy.data()), copy.size() * 8};
@@ -1260,6 +1299,9 @@ private:
     std::map<std::tuple<uint64_t, uint64_t, uint64_t>, Block> blocks_;  // setting, scope, location
     std::map<std::string, uint64_t> refused_;
     uint64_t added_ = 0, refusals_ = 0;
+    std::vector<uint64_t> found_;  // by the program that runs, for sample()
+    std::unique_ptr<Dynarmic::A64::StoredBlockCheck> check_;
+    uint64_t random_ = 0x9e3779b97f4a7c15ull, sampled_ = 0, sampled_used_ = 0;
     std::atomic<bool> flaw_{false};
 };
 void Env::BlockLoaded(uint64_t, uint32_t, uint64_t) { Store::get()->loaded.fetch_add(1, std::memory_order_relaxed); }
@@ -1271,10 +1313,15 @@ int finish_store(int code) { return Store::get() ? Store::get()->finish(code) : 
 void store_scope(uint64_t scope) {
     if (Store* store = Store::get()) store->scope = scope;
 }
+void sample_store(const Dynarmic::A64::UserConfig& config) {
+    static const bool wanted = std::getenv("FUZZ_STORE_SAMPLE") != nullptr;
+    if (Store* store = Store::get(); store && wanted) store->sample(config);
+}
 #else
 void attach_store(Dynarmic::A64::UserConfig&) {}
 int finish_store(int code) { return code; }
 void store_scope(uint64_t) {}
+void sample_store(const Dynarmic::A64::UserConfig&) {}
 #endif
 
 struct State {
@@ -1367,7 +1414,13 @@ Dynarmic::A64::UserConfig make_config(Env& env, Dynarmic::ExclusiveMonitor& moni
     if (const char* sites = std::getenv("FUZZ_SITES"); sites && sites[0] == '1') config.indirect_branch_site_cache = true;
 #endif
 #ifdef JITFUZZ_HAS_COMPACT_TABLES
-    if (const char* tables = std::getenv("FUZZ_TABLES"); tables && tables[0] == '1') config.compact_tables = true;
+    if (const char* tables = std::getenv("FUZZ_TABLES"); tables && tables[0] != '0') {
+        config.compact_tables = true;
+        config.check_compact_tables = tables[0] == 'c';  // FUZZ_TABLES=check
+    }
+#endif
+#ifdef JITFUZZ_HAS_HOST_FEATURES
+    if (const char* features = std::getenv("FUZZ_FEATURES")) config.host_features = std::strtoull(features, nullptr, 16);
 #endif
     if (const char* none = std::getenv("FUZZ_NOOPT"); none && none[0] == '1') config.optimizations = Dynarmic::no_optimizations;
     return config;
@@ -2268,8 +2321,6 @@ void site_test_warm(SiteMode mode) {
 void site_test_cache_full(SiteMode mode) {
     write_chain_program();
     SiteGuest guest(mode, 8 << 20);
-    unsigned emptied = 0;
-    size_t used = guest.jit.CodeCacheUsed();
     for (uint32_t combination = 0; combination < 64; ++combination) {
         // FZ16, the rounding mode, FZ, DN, AHP: bits 19 and 22 to 26.
         const uint32_t fpcr = ((combination & 1) << 19) | ((combination >> 1) << 22);
@@ -2278,11 +2329,8 @@ void site_test_cache_full(SiteMode mode) {
         guest.x(1, 2);
         site_check(mode, "a full code cache", guest.run() ? 1 : 0, 1);
         site_check(mode, "a full code cache: stubs run", guest.x(0), 2ull * kChainStubs);
-        const size_t now = guest.jit.CodeCacheUsed();
-        if (now < used) ++emptied;
-        used = now;
     }
-    site_check(mode, "a full code cache: it was emptied", emptied ? 1 : 0, 1);
+    site_check(mode, "a full code cache: it was emptied", guest.env.cache_clears ? 1 : 0, 1);
 }
 
 // A code cache that is emptied while guest calls are in progress, their host
@@ -2329,6 +2377,10 @@ uint64_t eviction_expected(uint64_t rounds) {
 // FUZZ_EVICT_CACHE=<bytes> sets the cache's size instead.
 size_t eviction_cache_size(SiteMode mode, bool counted, size_t room) {
     if (const char* text = std::getenv("FUZZ_EVICT_CACHE")) return static_cast<size_t>(std::strtoull(text, nullptr, 0));
+#if defined(JITFUZZ_HAS_FALLBACKS_ON_DEMAND) && !defined(__aarch64__)
+    // And 4 MiB, 2 in each half, for the routines that blocks make.
+    if (const char* fallbacks = std::getenv("FUZZ_FALLBACKS"); fallbacks && fallbacks[0] == '1') room += 4u << 20;
+#endif
     return SiteGuest(mode, 0, counted).jit.CodeCacheUsed() + (1u << 20) + room;
 }
 void site_test_eviction(SiteMode mode, bool counted, size_t room) {
@@ -2888,6 +2940,8 @@ static int run(int argc, char** argv) {
             }
             continue;
         }
+
+        sample_store(with_store(make_config(env, monitor, 0)));
 
         State state{};
         state.x = jit.GetRegisters();

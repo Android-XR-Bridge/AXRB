@@ -55,6 +55,7 @@ std::string describe_host(void* address) {
 LPTOP_LEVEL_EXCEPTION_FILTER g_next_filter = nullptr;  // one installed before ours (the JVM's)
 
 LONG WINAPI unhandled(EXCEPTION_POINTERS* info) {
+    crashing();
     if (g_reporting.exchange(true)) return g_next_filter ? g_next_filter(info) : EXCEPTION_CONTINUE_SEARCH;
     const EXCEPTION_RECORD* r = info->ExceptionRecord;
     SymSetOptions(SYMOPT_UNDNAME | SYMOPT_LOAD_LINES | SYMOPT_DEFERRED_LOADS);
@@ -87,6 +88,7 @@ LONG WINAPI unhandled(EXCEPTION_POINTERS* info) {
 // An exception nothing caught: its type, and the host stack where terminate ran
 // (the thrower's frames are still on it: no unwinding happened yet).
 [[noreturn]] void terminated() {
+    crashing();
     SymSetOptions(SYMOPT_UNDNAME | SYMOPT_LOAD_LINES | SYMOPT_DEFERRED_LOADS);
     SymInitialize(GetCurrentProcess(), nullptr, TRUE);
     std::string what = "unknown";

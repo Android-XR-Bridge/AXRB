@@ -1,17 +1,19 @@
-// The translator's tables of the code it made (Dynarmic's
-// backend/x64/compact_tables.h), in both layouts: hash maps, and the compact one
-// of A64::UserConfig::compact_tables, which the HLE runtime uses.
+// The translator's compact tables of the code it made (Dynarmic's
+// backend/x64/compact_tables.h, A64::UserConfig::compact_tables), which the HLE
+// runtime uses instead of hash maps.
 //
-// 1. The tables alone: random operations, compared with std::map after each
-//    round. The blocks (added, resized, erased, found by an address in their
-//    code), the links to each block (added, removed, listed) and its stub, and
-//    the memory accesses that may fault, which come almost in the order of their
-//    addresses, or in none.
+// 1. The tables alone: random operations, compared with std::map. The blocks
+//    (added, resized, erased, found by an address in their code), the links to
+//    each block (added, removed, listed) and its stub, and the memory accesses
+//    that may fault, which come almost in the order of their addresses, or in
+//    none. Now and then there is no memory: the operation must throw, and have
+//    changed nothing.
 // 2. Translated code: programs with branches, calls, loops and accesses to
-//    memory that is not there run in both layouts and must end in the same
-//    state: undisturbed, with a code cache that is emptied on the way, with code
-//    that is replaced between runs, and while another thread invalidates ranges
-//    of it and translates ahead.
+//    memory that is not there run with the hash maps, with the compact tables,
+//    and with both, compared at every use (check_compact_tables), and must end
+//    in the same state: undisturbed, with a code cache that is emptied on the
+//    way, with code that is replaced between runs, and while another thread
+//    invalidates ranges of it and translates ahead.
 //
 // Prints JIT_TABLES_PASS.
 
@@ -26,14 +28,29 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
+#include <new>
 #include <optional>
 #include <set>
 #include <thread>
 #include <tuple>
 #include <vector>
+
+namespace {
+// The allocation of this thread that fails, counted from now; negative: none.
+thread_local int g_failing_allocation = -1;
+}  // namespace
+
+void* operator new(size_t size) {
+    if (g_failing_allocation >= 0 && g_failing_allocation-- == 0) throw std::bad_alloc{};
+    if (void* const memory = std::malloc(size ? size : 1)) return memory;
+    throw std::bad_alloc{};
+}
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, size_t) noexcept { std::free(memory); }
 
 namespace {
 
@@ -62,6 +79,23 @@ struct Rng {
 
 // ---- 1. The tables ---------------------------------------------------------
 
+// Does it, at times only after one or more attempts without memory.
+unsigned g_attempts_failed = 0;
+template<typename F>
+void attempt(Rng& rng, F operation) {
+    for (;;) {
+        g_failing_allocation = rng.below(2) ? static_cast<int>(rng.below(3)) : -1;
+        try {
+            operation();
+            g_failing_allocation = -1;
+            return;
+        } catch (const std::bad_alloc&) {
+            g_failing_allocation = -1;
+            ++g_attempts_failed;
+        }
+    }
+}
+
 // Only offsets from it are used; nothing is read or written there.
 const uint8_t* const kCodeBuffer = reinterpret_cast<const uint8_t*>(0x7ff612340000ull);
 const uint8_t* code_at(uint64_t offset) { return kCodeBuffer + offset; }
@@ -77,21 +111,21 @@ void test_map(unsigned locations, unsigned operations) {
     LocationMap<uint32_t> map;
     std::map<uint64_t, uint32_t> model;
     for (int round = 0; round < 3; ++round) {
-        std::map<uint64_t, uint32_t*> places;
         for (unsigned i = 0; i < operations; ++i) {
             const Location at = location(rng.below(locations));
             // Grows, then changes, then shrinks.
             if (rng.below(100) < (i < operations / 2 ? 80u : i < operations * 3 / 4 ? 50u : 20u)) {
                 const uint32_t value = rng.next();
-                uint32_t& place = map[at];
-                CHECK(place == (model.count(at.Value()) ? model[at.Value()] : 0));
-                place = model[at.Value()] = value;
-                const auto [known, added] = places.emplace(at.Value(), &place);
-                CHECK(added || known->second == &place);  // values never move
+                attempt(rng, [&] {
+                    const auto [place, added] = map.Insert(at);
+                    CHECK(added == !model.count(at.Value()));
+                    CHECK(*place == (added ? 0 : model[at.Value()]));
+                    *place = value;
+                });
+                model[at.Value()] = value;
             } else {
                 CHECK(map.Erase(at) == (model.erase(at.Value()) != 0));
                 CHECK(!map.Find(at));
-                places.erase(at.Value());
             }
         }
         CHECK(map.Size() == model.size());
@@ -101,10 +135,10 @@ void test_map(unsigned locations, unsigned operations) {
             CHECK(known == model.end() ? value == nullptr : value && *value == known->second);
         }
         std::map<uint64_t, uint32_t> listed;
-        CHECK(!map.FindIf([&](Location at, uint32_t value) {
+        map.ForEach([&](Location at, uint32_t value) {
             CHECK(listed.emplace(at.Value(), value).second);
             return false;
-        }));
+        });
         CHECK(listed == model);
         if (round == 1) {
             map.Clear();
@@ -132,9 +166,9 @@ struct Block {
     }
 };
 
-void test_blocks(bool compact) {
+void test_blocks() {
     Rng rng{99};
-    BlockTable<Block> table(compact ? kCodeBuffer : nullptr);
+    CompactBlocks<Block> table(kCodeBuffer);
     std::map<uint64_t, Block> model;
     uint64_t hot = 0x1000, cold = 0x2000'0000;  // cold code in the second half of 1 GiB
     for (unsigned i = 0; i < 60000; ++i) {
@@ -148,7 +182,8 @@ void test_blocks(bool compact) {
             const Block added{block.entrypoint, block.size, block.cold_begin, cold_size};
             hot += added.size;
             cold += cold_size;
-            table.Insert(at, added);
+            attempt(rng, [&] { table.Insert(at, added); });
+            table.Insert(at, {code_at(hot), 1, nullptr, 0});  // there is one: nothing happens
             model.emplace(at.Value(), added);
         } else if (rng.below(2)) {
             CHECK(table.Erase(at));
@@ -162,6 +197,7 @@ void test_blocks(bool compact) {
             known->second.size = size;
         }
         if (i % 1000 == 0) {
+            CHECK(table.Size() == model.size());
             for (const auto& [value, block] : model) {
                 if (rng.below(200)) continue;
                 const bool in_cold = block.cold_size && rng.below(2);
@@ -178,13 +214,13 @@ void test_blocks(bool compact) {
 
 using Place = std::tuple<int, const void*, int>;  // kind, location, condition code
 
-void test_links(bool compact) {
+void test_links() {
     Rng rng{4711};
     struct Target {
         std::multiset<Place> places;
         const void* stub = nullptr;
     };
-    PatchTable table(compact ? kCodeBuffer : nullptr);
+    CompactLinks table(kCodeBuffer);
     for (int round = 0; round < 2; ++round) {
         std::map<uint64_t, Target> model;
         std::vector<std::pair<uint64_t, PatchPlace>> added;
@@ -192,11 +228,12 @@ void test_links(bool compact) {
         for (unsigned i = 0; i < 120000; ++i) {
             // Most blocks are referred to once or twice, a few very often.
             const Location at = location(rng.below(3) ? rng.below(30000) : rng.below(10));
-            const unsigned what = rng.below(20);
+            // (Removals at the end: Clear also has to forget which entries are free.)
+            const unsigned what = i < 119000 ? rng.below(20) : 14;
             if (what < 14) {
                 PatchPlace place{static_cast<PatchKind>(rng.below(6)), code_at(code += 5 + rng.below(20))};
                 if (place.kind == PatchKind::Jcc) place.condition_code = static_cast<uint8_t>(rng.below(16));
-                table.Add(at, place);
+                attempt(rng, [&] { table.Add(at, place); });
                 model[at.Value()].places.emplace(static_cast<int>(place.kind), place.location, place.condition_code);
                 added.emplace_back(at.Value(), place);
             } else if (what < 17 && !added.empty()) {
@@ -210,29 +247,27 @@ void test_links(bool compact) {
                 table.Remove(Location{value}, place);
                 model[value].places.erase({static_cast<int>(place.kind), place.location, place.condition_code});
             } else {
-                bool made = false;
-                const void* const stub = code_at(code += 30);
-                const void* const result = table.StubOrMake(at, [&] {
-                    made = true;
-                    return stub;
-                });
                 Target& target = model[at.Value()];
-                CHECK(made == (target.stub == nullptr));
-                if (made) target.stub = stub;
-                CHECK(result == target.stub);
+                CHECK(table.Stub(at) == target.stub);
+                if (!target.stub) {
+                    target.stub = code_at(code += 30);
+                    attempt(rng, [&] { table.SetStub(at, target.stub); });
+                }
+                CHECK(table.Stub(at) == target.stub);
             }
         }
+        CHECK(table.Size() == added.size());
         for (unsigned i = 0; i < 30000; ++i) {
             const Location at = location(i);
             const auto known = model.find(at.Value());
             std::multiset<Place> places;
-            if (known != model.end() && (known->second.stub || !known->second.places.empty())) CHECK(table.Contains(at));
             CHECK(table.Stub(at) == (known == model.end() ? nullptr : known->second.stub));
             table.ForEach(at, [&](const PatchPlace& place) { places.emplace(static_cast<int>(place.kind), place.location, place.condition_code); });
             CHECK(places == (known == model.end() ? std::multiset<Place>{} : known->second.places));
         }
         table.Clear();
-        CHECK(!table.Contains(location(0)) && !table.Stub(location(1)));
+        CHECK(table.Size() == 0 && !table.Stub(location(1)));
+        table.ForEach(location(0), [](const PatchPlace&) { CHECK(!"no links"); });
     }
 }
 
@@ -245,7 +280,8 @@ struct Access {
 
 void test_accesses(bool compact, bool any_order, unsigned count) {
     Rng rng{31337};
-    FastmemPatchTable<Access> table(compact ? kCodeBuffer : nullptr);
+    FastmemPatchTable<Access> table;
+    if (compact) table.UseCompact(kCodeBuffer, false);
     for (int round = 0; round < 2; ++round) {
         std::map<uint64_t, Access> model;
         std::vector<uint64_t> addresses;
@@ -261,14 +297,14 @@ void test_accesses(bool compact, bool any_order, unsigned count) {
             const auto known = model.find(rip);
             CHECK(found.has_value() == (known != model.end()));
             if (found && known != model.end()) {
-                CHECK(found->resume_rip == known->second.resume_rip && found->callback == known->second.callback);
-                CHECK(found->marker == known->second.marker && found->recompile == known->second.recompile);
+                CHECK(found->first == rip && found->second.resume_rip == known->second.resume_rip && found->second.callback == known->second.callback);
+                CHECK(found->second.marker == known->second.marker && found->second.recompile == known->second.recompile);
             }
         };
         check(addresses[0]);
         for (size_t i = 0; i < addresses.size(); ++i) {
             const Access access{addresses[i] + 9, reinterpret_cast<uint64_t>(code_at(0x3FFF'0000 - i * 16)), {location(rng.below(100000)), rng.below(0x10000)}, rng.below(2) != 0};
-            table.emplace(addresses[i], access);
+            attempt(rng, [&] { table.emplace(addresses[i], access); });
             model.emplace(addresses[i], access);
             if (i % 50 == 0) {
                 check(addresses[rng.below(static_cast<unsigned>(addresses.size()))]);
@@ -401,7 +437,9 @@ void generate(std::vector<uint32_t>& code, size_t index, uint64_t seed) {
 
 enum class Case { Undisturbed, SmallCache, Replaced, OtherThread };
 
-uint64_t run(Case which, bool compact, bool recompile, bool counting) {
+enum class Tables { HashMaps, Compact, Both };
+
+uint64_t run(Case which, Tables tables, bool recompile, bool counting) {
     Env env;
     env.code.resize(kCodeWords);
     for (size_t i = 0; i < kPrograms; ++i) generate(env.code, i, 1);
@@ -420,7 +458,8 @@ uint64_t run(Case which, bool compact, bool recompile, bool counting) {
     config.guest_call_stack = true;
     config.omit_dead_flags = true;
     config.code_cache_size = 64 << 20;
-    config.compact_tables = compact;
+    config.compact_tables = tables != Tables::HashMaps;
+    config.check_compact_tables = tables == Tables::Both;
     if (which == Case::SmallCache) {
         // The cache is emptied when less than 1 MiB of it is free. How much the
         // translator's own routines take depends on the host.
@@ -485,21 +524,25 @@ uint64_t run(Case which, bool compact, bool recompile, bool counting) {
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     for (unsigned locations : {1u, 7u, 1000u, 200000u}) test_map(locations, locations < 1000 ? 5000 : locations * 4);
+    test_blocks();
+    test_links();
     for (bool compact : {false, true}) {
-        test_blocks(compact);
-        test_links(compact);
         test_accesses(compact, false, 300000);
         test_accesses(compact, true, 5000);
-        std::printf("tables, %s: %d failures\n", compact ? "compact" : "hash maps", g_failures);
     }
+    CHECK(g_attempts_failed > 100);
+    std::printf("the tables alone: %u attempts without memory, %d failures\n", g_attempts_failed, g_failures);
     for (bool counting : {false, true}) {
         for (bool recompile : {true, false}) {
-            const std::array<uint64_t, 2> expected{run(Case::Undisturbed, false, recompile, counting), run(Case::Replaced, false, recompile, counting)};
-            CHECK(run(Case::Undisturbed, true, recompile, counting) == expected[0]);
-            CHECK(run(Case::Replaced, true, recompile, counting) == expected[1]);
-            const uint64_t longer = run(Case::SmallCache, false, recompile, counting);
-            CHECK(run(Case::SmallCache, true, recompile, counting) == longer);
-            for (bool compact : {false, true}) CHECK(run(Case::OtherThread, compact, recompile, counting) == longer);
+            const auto expected = [&](Case which) { return run(which, Tables::HashMaps, recompile, counting); };
+            const uint64_t undisturbed = expected(Case::Undisturbed), longer = expected(Case::SmallCache), replaced = expected(Case::Replaced);
+            CHECK(expected(Case::OtherThread) == longer);
+            for (Tables tables : {Tables::Compact, Tables::Both}) {
+                CHECK(run(Case::Undisturbed, tables, recompile, counting) == undisturbed);
+                CHECK(run(Case::Replaced, tables, recompile, counting) == replaced);
+                CHECK(run(Case::SmallCache, tables, recompile, counting) == longer);
+                CHECK(run(Case::OtherThread, tables, recompile, counting) == longer);
+            }
             std::printf("translated code, %s, %s: %d failures\n", counting ? "counting cycles" : "not counting", recompile ? "compiled again after a fault" : "faulting every time", g_failures);
         }
     }

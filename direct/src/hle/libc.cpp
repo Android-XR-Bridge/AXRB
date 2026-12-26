@@ -173,6 +173,7 @@ int log_vprint_(int priority, const char* tag, const char* fmt, va_list_arg list
     return 1;
 }
 [[noreturn]] void log_assert_(CallArg call, const char* condition, const char* tag, const char* fmt, VarArgs& args) {
+    crashing();
     const std::string text = fmt ? format(fmt, args) : std::string("assertion failed: ") + (condition ? condition : "");
     write_log(7, tag, text);
     dump_thread_state(call->thread(), "__android_log_assert");

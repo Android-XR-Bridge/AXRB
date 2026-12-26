@@ -7,7 +7,8 @@
 // failure(s)". The parts that write code write different code in every run, to
 // the same addresses. CODE_STORE_TEST_FOLDER is the store's folder on the host,
 // which must be out of reach, and CODE_STORE_TEST_WAIT_MS how long to stay
-// before the end, for the store to be written.
+// before the end, for the store to be written. CODE_STORE_TEST_CRASH=1 has it
+// call address 16 after that.
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -154,6 +155,37 @@ void file_code(uint32_t run) {
     munmap(place, 65536);
 }
 
+// A file's code, the same in every run, so that it comes from the store; then
+// memory that the app writes takes its place, at first with the same code. No
+// block of the store may be used for that, or outlive the next change.
+void replaced_code(uint32_t run) {
+    char path[96];
+    snprintf(path, sizeof path, "/data/local/tmp/code_store_replaced-%d-%u.bin", getpid(), run);
+    const int file = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    uint32_t words[1024] = {};
+    write_function(words, 4711);
+    CHECK(file >= 0 && write(file, words, sizeof words) == static_cast<ssize_t>(sizeof words));
+    void* place = mmap(nullptr, 65536, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(place != MAP_FAILED);
+    const auto call = [&] { return reinterpret_cast<uint32_t (*)()>(place)(); };
+    for (uint32_t i = 0; i < 6; ++i) {
+        CHECK(mmap(place, 4096, PROT_READ | PROT_EXEC, (i % 3 == 2 ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED, file, 0) == place);
+        for (int again = 0; again < 3; ++again) CHECK(call() == 4712);
+        if (i % 2) CHECK(munmap(place, 4096) == 0);
+        CHECK(mmap(place, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == place);
+        for (uint32_t change = 0; change < 5; ++change) {
+            const uint32_t value = change % 2 ? (run * 7 + i * 8 + change) & 0xffff : 4711;
+            CHECK(mprotect(place, 4096, PROT_READ | PROT_WRITE) == 0);
+            write_function(static_cast<uint32_t*>(place), value);
+            CHECK(mprotect(place, 4096, PROT_READ | PROT_EXEC) == 0);
+            for (int again = 0; again < 2; ++again) CHECK(call() == value + 1);
+        }
+    }
+    close(file);
+    unlink(path);
+    munmap(place, 65536);
+}
+
 __attribute__((noinline, aligned(4096))) uint32_t patched() {
     uint32_t value;
     asm volatile("mov %w0, #1234" : "=r"(value));
@@ -254,11 +286,13 @@ extern "C" __attribute__((visibility("default"))) int axrb_code_store_test() {
     for (int i = 0; i < 3; ++i) {
         anonymous_code(run + i);
         file_code(run + i);
+        replaced_code(run + i);
         patched_library(run + i);
     }
     CHECK(run_all(1) == all);
     if (const char* folder = getenv("CODE_STORE_TEST_FOLDER")) out_of_reach(folder);
     if (const char* wait = getenv("CODE_STORE_TEST_WAIT_MS")) usleep(static_cast<useconds_t>(atoi(wait)) * 1000);
+    if (const char* crash = getenv("CODE_STORE_TEST_CRASH"); crash && *crash == '1') reinterpret_cast<void (*)()>(16)();
     printf("version %x\n", version());
     printf("hash %016llx\n", static_cast<unsigned long long>(all));
     printf("code store test: %d failure(s)\n", failures);

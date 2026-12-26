@@ -57,4 +57,9 @@ void code_store_count_loaded(uint64_t nanoseconds);
 // Logs what the store did in this run.
 void code_store_report();
 
+// The process ends in order. A run that does not within its first minutes, or
+// that crashes later (on_crash in log.h), makes the next one start another file;
+// after two in a row the next one goes without.
+void code_store_ended();
+
 }  // namespace axrb

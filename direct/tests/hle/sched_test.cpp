@@ -87,6 +87,7 @@ void log_write(LogLevel, const char* tag, const char* format, ...) {
 }
 bool trace_enabled(const char*) { return false; }
 void log_flush() {}
+void crashing() {}
 [[noreturn]] void fatal(const char* format, ...) {
     va_list args;
     va_start(args, format);
