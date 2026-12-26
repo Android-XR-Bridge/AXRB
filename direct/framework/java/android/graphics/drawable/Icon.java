@@ -29,13 +29,9 @@ public final class Icon implements Parcelable {
             Icon icon = new Icon(in.readInt());
             switch (icon.mType) {
                 case TYPE_BITMAP:
-                case TYPE_ADAPTIVE_BITMAP: {
-                    int w = in.readInt();
-                    int h = in.readInt();
-                    int[] pixels = in.createIntArray();
-                    icon.mBitmap = Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888);
+                case TYPE_ADAPTIVE_BITMAP:
+                    icon.mBitmap = Bitmap.CREATOR.createFromParcel(in);
                     break;
-                }
                 case TYPE_RESOURCE:
                     icon.mString = in.readString();
                     icon.mInt = in.readInt();
@@ -257,16 +253,9 @@ public final class Icon implements Parcelable {
         dest.writeInt(mType);
         switch (mType) {
             case TYPE_BITMAP:
-            case TYPE_ADAPTIVE_BITMAP: {
-                int w = mBitmap.getWidth();
-                int h = mBitmap.getHeight();
-                int[] pixels = new int[w * h];
-                mBitmap.getPixels(pixels, 0, w, 0, 0, w, h);
-                dest.writeInt(w);
-                dest.writeInt(h);
-                dest.writeIntArray(pixels);
+            case TYPE_ADAPTIVE_BITMAP:
+                mBitmap.writeToParcel(dest, flags);
                 break;
-            }
             case TYPE_RESOURCE:
                 dest.writeString(mString);
                 dest.writeInt(mInt);

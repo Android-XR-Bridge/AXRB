@@ -286,16 +286,16 @@ bool done_in_one_pass(NativeBitmap* b, int width, int height, bool write, const 
 }
 bool quick_read(NativeBitmap* b, int width, int height, uint8_t* to, int size = 4, Colours colours = Colours::kStored) {
     return done_in_one_pass(b, width, height, false, [&](int y, uint32_t* row, bool has_alpha) {
-        read_row(row, width, has_alpha, colours, to + static_cast<size_t>(y) * width * size, size);
+        read_row(row, width, has_alpha, colours, to + static_cast<size_t>(y) * width * bytes_of(size), size);
     });
 }
 bool quick_write(NativeBitmap* b, int width, int height, const uint8_t* from, int size = 4) {
     return done_in_one_pass(b, width, height, true, [&](int y, uint32_t* row, bool has_alpha) {
-        write_row(from + static_cast<size_t>(y) * width * size, width, has_alpha, row, size);
+        write_row(from + static_cast<size_t>(y) * width * bytes_of(size), width, has_alpha, row, size);
     });
 }
 
-// `memory` is a direct buffer or an array of numbers, `pixel` the bytes of a pixel there.
+// `memory` is a direct buffer or an array of numbers, `pixel` the layout there as in bitmap_pixels.h.
 jboolean JNICALL bitmap_copy_pixels(JNIEnv* env, jclass, jlong handle, jint width, jint height, jint pixel, jobject memory, jboolean array,
                                     jlong start, jboolean to_bitmap) {
     NativeBitmap* b = graphics() ? graphics()->Validate(handle) : nullptr;
@@ -305,7 +305,7 @@ jboolean JNICALL bitmap_copy_pixels(JNIEnv* env, jclass, jlong handle, jint widt
         return at && (to_bitmap ? quick_write(b, width, height, at + start, pixel) : quick_read(b, width, height, at + start, pixel));
     }
     // The collector may have to wait while the array is held, so nothing here waits for the canvas then.
-    const size_t size = static_cast<size_t>(width) * height * pixel;
+    const size_t size = static_cast<size_t>(width) * height * bytes_of(pixel);
     const PixelCopy copy(PixelMemory::take(size));
     if (!copy || (!to_bitmap && !quick_read(b, width, height, copy.get(), pixel))) return JNI_FALSE;
     auto* at = static_cast<uint8_t*>(env->GetPrimitiveArrayCritical(static_cast<jarray>(memory), nullptr));
@@ -330,8 +330,8 @@ jobject JNICALL glutils_pixels(JNIEnv* env, jclass, jlong handle, jint width, ji
 }
 void JNICALL glutils_done(JNIEnv* env, jclass, jobject buffer) { PixelMemory::give(env->GetDirectBufferAddress(buffer)); }
 
-// Bitmap.copyPixelsTo/FromBuffer: the bytes that Android has in memory, of which each pixel has
-// `size`: premultiplied R, G, B, A bytes for ARGB_8888.
+// Bitmap.copyPixelsTo/FromBuffer: the bytes that Android has in memory, for ARGB_8888 (`size` 4)
+// premultiplied R, G, B, A.
 void read_pixels(NativeBitmap* b, uint8_t* out, int size) {
     std::vector<uint32_t> argb;
     graphics()->CopyPixels(b, &argb);
@@ -348,7 +348,7 @@ void write_pixels(NativeBitmap* b, const uint8_t* in, int size) {
 void JNICALL bitmap_read_pixels(JNIEnv* env, jclass, jlong handle, jbyteArray out, jint size) {
     NativeBitmap* b = bitmap(env, handle);
     if (!b) return;
-    std::vector<uint8_t> pixels(static_cast<size_t>(graphics()->Width(b)) * graphics()->Height(b) * size);
+    std::vector<uint8_t> pixels(static_cast<size_t>(graphics()->Width(b)) * graphics()->Height(b) * bytes_of(size));
     const jsize bytes = static_cast<jsize>(pixels.size());
     if (!out || env->GetArrayLength(out) < bytes) return throw_new(env, "java/lang/ArrayIndexOutOfBoundsException", "pixels");
     read_pixels(b, pixels.data(), size);
@@ -357,7 +357,7 @@ void JNICALL bitmap_read_pixels(JNIEnv* env, jclass, jlong handle, jbyteArray ou
 void JNICALL bitmap_write_pixels(JNIEnv* env, jclass, jlong handle, jbyteArray in, jint size) {
     NativeBitmap* b = bitmap(env, handle);
     if (!b) return;
-    std::vector<uint8_t> pixels(static_cast<size_t>(graphics()->Width(b)) * graphics()->Height(b) * size);
+    std::vector<uint8_t> pixels(static_cast<size_t>(graphics()->Width(b)) * graphics()->Height(b) * bytes_of(size));
     const jsize bytes = static_cast<jsize>(pixels.size());
     if (!in || env->GetArrayLength(in) < bytes) return throw_new(env, "java/lang/ArrayIndexOutOfBoundsException", "pixels");
     env->GetByteArrayRegion(in, 0, bytes, reinterpret_cast<jbyte*>(pixels.data()));
@@ -492,14 +492,14 @@ struct Locked {
 };
 std::map<NativeBitmap*, Locked> g_locked;
 
-// `pixel` gets the bytes of a pixel.
+// `pixel` gets the layout of a pixel.
 NativeBitmap* bitmap_of(uint64_t object, int* pixel = nullptr) {
     if (!object || !graphics()) return nullptr;
     JNIEnv* env = jni::host_env();
     auto o = reinterpret_cast<jobject>(object);
     jclass cls = env->GetObjectClass(o);
     jfieldID field = env->GetFieldID(cls, "mNativePtr", "J");
-    jfieldID bytes = field ? env->GetFieldID(cls, "mPixelBytes", "I") : nullptr;
+    jfieldID bytes = field ? env->GetFieldID(cls, "mPixelFormat", "I") : nullptr;
     env->DeleteLocalRef(cls);
     if (!bytes) {
         env->ExceptionClear();
@@ -514,8 +514,8 @@ int AndroidBitmap_getInfo_(uint64_t, uint64_t object, BitmapInfo* info) {
     if (!b || !info) return kBitmapBadParameter;
     info->width = static_cast<uint32_t>(graphics()->Width(b));
     info->height = static_cast<uint32_t>(graphics()->Height(b));
-    info->stride = info->width * static_cast<uint32_t>(pixel);
-    info->format = pixel == 1 ? 8 : pixel == 2 ? 4 : pixel == 8 ? 9 : 1;  // A_8, RGB_565, RGBA_F16, RGBA_8888
+    info->stride = info->width * static_cast<uint32_t>(bytes_of(pixel));
+    info->format = pixel == 1 ? 8 : pixel == 2 ? 4 : pixel == 8 ? 9 : pixel == 10 ? 10 : 1;  // A_8, RGB_565, RGBA_F16, RGBA_1010102, RGBA_8888
     info->flags = graphics()->HasAlpha(b) ? 0 : 1;
     return 0;
 }
@@ -529,7 +529,7 @@ int AndroidBitmap_lockPixels_(uint64_t, uint64_t object, uint64_t* pixels) {
     if (l.count++ == 0) {
         const int width = graphics()->Width(b), height = graphics()->Height(b);
         l.width = width, l.height = height, l.pixel = pixel;
-        l.pixels.reset(PixelMemory::take(static_cast<size_t>(width) * height * pixel));
+        l.pixels.reset(PixelMemory::take(static_cast<size_t>(width) * height * bytes_of(pixel)));
         if (!l.pixels) {
             g_locked.erase(b);
             return kBitmapFailed;
