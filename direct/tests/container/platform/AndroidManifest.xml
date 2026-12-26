@@ -6,17 +6,24 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <property android:name="axrb.test.WORDS" android:value="the activity's" />
         </activity>
         <service android:name=".Counter" android:exported="false">
             <intent-filter>
                 <action android:name="axrb.test.COUNT" />
             </intent-filter>
         </service>
-        <service android:name=".Worker" android:process=":work" />
+        <service android:name=".Worker" android:process=":work">
+            <property android:name="axrb.test.NUMBER" android:value="12" />
+        </service>
         <receiver android:name=".Declared" android:exported="false">
             <intent-filter android:priority="5">
                 <action android:name="axrb.test.ORDERED" />
             </intent-filter>
         </receiver>
+        <property android:name="axrb.test.ON" android:value="true" />
+        <property android:name="axrb.test.HALF" android:value="0.5" />
+        <property android:name="axrb.test.WORDS" android:value="the application's" />
+        <property android:name="axrb.test.PICTURE" android:resource="@android:drawable/ic_menu_help" />
     </application>
 </manifest>
