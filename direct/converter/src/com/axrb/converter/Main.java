@@ -1,10 +1,12 @@
 package com.axrb.converter;
 
 import com.googlecode.d2j.dex.Dex2jar;
+import com.googlecode.d2j.node.DexClassNode;
 import com.googlecode.d2j.reader.MultiDexFileReader;
 import com.sun.management.OperatingSystemMXBean;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -55,14 +57,15 @@ import org.objectweb.asm.Type;
  * Each classes*.dex goes through dex2jar (with stack-map frames), then every
  * class is rewritten so Android-only calls reach AXRB's framework: native
  * library loading (System.loadLibrary would look for a library of the PC) and the
- * few java.* members that exist only in Android's core library. Java
+ * few java.* members that exist only in Android's core library, and calls of
+ * interface methods are marked (Interfaces). Java
  * resources from the APK (outside res/, assets/, lib/) are copied too.
  *
  * Several threads convert the classes (DexConverter). Should that fail, dex2jar
  * converts the files by itself, as it always does with AXRB_DIRECT_PARALLEL_DEX=0
  * in the environment. --check does both and compares every class.
  *
- * usage: Main <app.apk | code.dex> <out.jar>
+ * usage: Main <app.apk | code.dex> <out.jar> [<jar with other classes that the code uses>...]
  *        Main --check <app.apk | code.dex>...
  *        Main --patch-jdk <classes directory> [<JDK directory>]
  *        Main --patch-dex2jar <library.jar> <out.jar>
@@ -116,21 +119,59 @@ public final class Main {
             if (!check(Arrays.asList(args).subList(1, args.length))) System.exit(1);
             return;
         }
-        if (args.length != 2) {
-            System.err.println("usage: Main <app.apk> <out.jar>");
+        if (args.length < 2) {
+            System.err.println("usage: Main <app.apk> <out.jar> [<jar>...]");
             System.exit(2);
         }
-        if ("0".equals(System.getenv("AXRB_DIRECT_PARALLEL_DEX"))) convert(Path.of(args[0]), Path.of(args[1]), Main::oneByOne);
-        else convert(Path.of(args[0]), Path.of(args[1]), Main::parallel, Main::oneByOne);
+        final List<ZipFile> more = otherJars();
+        for (int i = 2; i < args.length; ++i) more.add(new ZipFile(args[i]));
+        if ("0".equals(System.getenv("AXRB_DIRECT_PARALLEL_DEX"))) convert(Path.of(args[0]), Path.of(args[1]), more, Main::oneByOne);
+        else convert(Path.of(args[0]), Path.of(args[1]), more, Main::parallel, Main::oneByOne);
     }
 
-    /** Writes the classes of the DEX files into the jar, adds their names to `classes` and returns how many were rewritten. */
+    /** The jars whose classes any app uses, which may refer to them: the framework's, if it is there. */
+    private static List<ZipFile> otherJars() throws Exception {
+        List<ZipFile> jars = new ArrayList<>();
+        File framework = Path.of(Main.class.getProtectionDomain().getCodeSource().getLocation().toURI()).resolveSibling("framework.jar").toFile();
+        if (framework.exists()) jars.add(new ZipFile(framework));
+        return jars;
+    }
+
+    /** What the classes of all the DEX files need to know of each other when they are rewritten. */
+    private static final class Program {
+        private final Interfaces interfaces;
+        private final Set<String> known = new HashSet<>();
+
+        Program(List<ZipFile> jars) {
+            interfaces = new Interfaces(jars);
+        }
+
+        /** Of each DEX file, in their order: earlier ones win for duplicate classes (Android's order). */
+        void add(List<DexClassNode> classes) {
+            for (DexClassNode c : classes) {
+                final String name = DexConverter.fileName(c.className);
+                if (!known.add(name)) continue;
+                interfaces.add(name, c.access, c.interfaceNames == null ? new String[0]
+                        : Arrays.stream(c.interfaceNames).map(DexConverter::fileName).toArray(String[]::new));
+            }
+        }
+
+        /** The class as the app loads it, or the same array if nothing changed. */
+        byte[] rewrite(byte[] converted) {
+            return Main.rewrite(converted, interfaces);
+        }
+    }
+
+    /**
+     * Writes the classes of the DEX files into the jar, adds their names to `classes` and returns how many were rewritten.
+     * `program` is new, and knows none of the classes yet.
+     */
     private interface Way {
-        int convert(List<Callable<byte[]>> dexes, Set<String> classes, ZipOutputStream jar) throws Exception;
+        int convert(List<Callable<byte[]>> dexes, Program program, Set<String> classes, ZipOutputStream jar) throws Exception;
     }
 
     /** Converts `apk` in the first of the ways that works. A jar that is at `out` stays until the new one is complete. */
-    private static void convert(Path apk, Path out, Way... ways) throws Exception {
+    private static void convert(Path apk, Path out, List<ZipFile> jars, Way... ways) throws Exception {
         final byte[] magic = new byte[4];
         try (InputStream in = Files.newInputStream(apk)) {
             in.readNBytes(magic, 0, 4);
@@ -155,7 +196,7 @@ public final class Main {
             }
             for (int i = 0;; ++i) {
                 try {
-                    write(ways[i], dexes, resources, temp, out);
+                    write(ways[i], dexes, new Program(jars), resources, temp, out);
                     break;
                 } catch (IOException e) {
                     throw e;  // The jar cannot be written, whoever converts.
@@ -170,12 +211,12 @@ public final class Main {
         }
     }
 
-    private static void write(Way way, List<Callable<byte[]>> dexes, Map<String, byte[]> resources, Path temp, Path out) throws Exception {
+    private static void write(Way way, List<Callable<byte[]>> dexes, Program program, Map<String, byte[]> resources, Path temp, Path out) throws Exception {
         Set<String> classes = new HashSet<>();
         final int rewritten;
         try (FileChannel file = FileChannel.open(temp, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
                 ZipOutputStream jar = new ZipOutputStream(new BufferedOutputStream(Channels.newOutputStream(file), 1 << 16))) {
-            rewritten = way.convert(dexes, classes, jar);
+            rewritten = way.convert(dexes, program, classes, jar);
             for (Map.Entry<String, byte[]> e : resources.entrySet())
                 if (!classes.contains(e.getKey())) write(jar, e.getKey(), e.getValue());
             jar.finish();
@@ -204,8 +245,9 @@ public final class Main {
     }
 
     /** dex2jar's own way: each DEX file at once, through a jar of its own. */
-    private static int oneByOne(List<Callable<byte[]>> dexes, Set<String> classes, ZipOutputStream jar) throws Exception {
+    private static int oneByOne(List<Callable<byte[]>> dexes, Program program, Set<String> classes, ZipOutputStream jar) throws Exception {
         int rewritten = 0;
+        for (Callable<byte[]> dex : dexes) program.add(DexConverter.headers(MultiDexFileReader.open(dex.call())));
         Path work = Files.createTempDirectory("axrb-dex2jar"), converted = work.resolve("classes.jar");
         try {
             for (Callable<byte[]> dex : dexes) {
@@ -215,7 +257,7 @@ public final class Main {
                         ZipEntry entry = e.nextElement();
                         // Earlier dex files win for duplicate classes (Android's order).
                         if (!entry.getName().endsWith(".class") || !classes.add(entry.getName())) continue;
-                        byte[] bytes = Constructors.restore(readAll(zip.getInputStream(entry))), patched = rewrite(bytes);
+                        byte[] bytes = Constructors.restore(readAll(zip.getInputStream(entry))), patched = program.rewrite(bytes);
                         write(jar, entry.getName(), patched);
                         if (patched != bytes) ++rewritten;
                     }
@@ -235,7 +277,7 @@ public final class Main {
      * Several threads convert the classes, and this one writes them in the order of the
      * files, so that the jar does not depend on which thread was faster.
      */
-    private static int parallel(List<Callable<byte[]>> dexes, Set<String> classes, ZipOutputStream jar) throws Exception {
+    private static int parallel(List<Callable<byte[]>> dexes, Program program, Set<String> classes, ZipOutputStream jar) throws Exception {
         // The few methods with thousands of instructions take hundreds of MB each, which a small PC does not have eight times.
         final long gigabytes = ((OperatingSystemMXBean) ManagementFactory.getOperatingSystemMXBean()).getTotalMemorySize() >> 30;
         final int threads = (int) Math.max(1, Math.min(gigabytes, Math.min(Runtime.getRuntime().availableProcessors(), MAX_THREADS)));
@@ -245,21 +287,27 @@ public final class Main {
             return thread;
         });
         try {
-            return parallel(dexes, classes, jar, pool, threads);
+            return parallel(dexes, program, classes, jar, pool, threads);
         } finally {
             pool.shutdownNow();  // After a failure, their memory is needed for the other way.
             pool.awaitTermination(1, TimeUnit.MINUTES);
         }
     }
 
-    private static int parallel(List<Callable<byte[]>> dexes, Set<String> classes, ZipOutputStream jar, ExecutorService pool, int threads)
+    private static int parallel(List<Callable<byte[]>> dexes, Program program, Set<String> classes, ZipOutputStream jar, ExecutorService pool, int threads)
             throws Exception {
-        Queue<Future<DexConverter>> files = new ArrayDeque<>();
-        for (Callable<byte[]> bytes : dexes) files.add(pool.submit(() -> new DexConverter(bytes.call())));
+        List<Future<DexConverter>> opened = new ArrayList<>();
+        for (Callable<byte[]> bytes : dexes) opened.add(pool.submit(() -> new DexConverter(bytes.call())));
+        Queue<DexConverter> files = new ArrayDeque<>();
+        for (Future<DexConverter> file : opened) {
+            files.add(file.get());
+            program.add(file.get().classes());
+        }
+        opened.clear();  // So each file is forgotten when its classes are converted.
         Queue<Future<List<Converted>>> parts = new ArrayDeque<>();
         int rewritten = 0;
         while (!files.isEmpty()) {
-            DexConverter dex = files.remove().get();
+            DexConverter dex = files.remove();
             // Earlier dex files win for duplicate classes (Android's order).
             Map<String, Integer> found = new LinkedHashMap<>();
             for (int i = 0; i < dex.names().size(); ++i)
@@ -273,7 +321,7 @@ public final class Main {
                     List<Converted> done = new ArrayList<>();
                     for (Map.Entry<String, Integer> e : part) {
                         if (Thread.interrupted()) throw new InterruptedException();
-                        byte[] converted = Constructors.restore(dex.convert(e.getValue())), patched = rewrite(converted);
+                        byte[] converted = Constructors.restore(dex.convert(e.getValue())), patched = program.rewrite(converted);
                         done.add(new Converted(e.getKey(), patched, patched != converted));
                     }
                     return done;
@@ -305,12 +353,13 @@ public final class Main {
     private static boolean check(List<String> files) throws Exception {
         Path work = Files.createTempDirectory("axrb-converter-check"), jar = work.resolve("app.jar");
         int same = 0, different = 0, broken = 0, saved = 0, lost = 0;
+        final List<ZipFile> others = otherJars();
         for (String file : files) {
             List<Map<String, String>> made = new ArrayList<>();
             for (Way way : List.<Way>of(Main::parallel, Main::oneByOne)) {
                 Map<String, String> content = null;
                 try {
-                    convert(Path.of(file), jar, way);
+                    convert(Path.of(file), jar, others, way);
                     content = new HashMap<>();
                     try (ZipFile zip = new ZipFile(jar.toFile())) {
                         for (ZipEntry entry : zip.stream().toList())
@@ -535,7 +584,7 @@ public final class Main {
     }
 
     /** The class with replaced calls, or the same array if nothing changed. */
-    static byte[] rewrite(byte[] bytes) {
+    static byte[] rewrite(byte[] bytes, Interfaces interfaces) {
         ClassReader reader = new ClassReader(bytes);
         boolean[] changed = {false};
         ClassWriter writer = new ClassWriter(reader, 0);
@@ -551,6 +600,16 @@ public final class Main {
                             changed[0] = true;
                             super.visitMethodInsn(Opcodes.INVOKESTATIC, target[0], target[1], target[2], false);
                             return;
+                        }
+                        if (!itf && (opcode == Opcodes.INVOKESTATIC || opcode == Opcodes.INVOKESPECIAL) && interfaces.contains(owner)) {
+                            changed[0] = itf = true;
+                            if (opcode == Opcodes.INVOKESPECIAL && !owner.equals(reader.getClassName())) {
+                                owner = interfaces.through(reader.getInterfaces(), owner);
+                                if (owner == null) {  // It comes from a superclass.
+                                    owner = reader.getSuperName();
+                                    itf = false;
+                                }
+                            }
                         }
                         super.visitMethodInsn(opcode, owner, mname, mdesc, itf);
                     }

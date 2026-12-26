@@ -53,6 +53,7 @@ final class DexConverter extends ExDex2Asm {
     private final Queue<BaseDexFileReader> readers = new ConcurrentLinkedQueue<>();
     private final int version;
     private final List<String> names;
+    private final List<DexClassNode> classes;
     private final Map<String, String> parents;
     private final Map<String, Clz> infos;
 
@@ -61,7 +62,17 @@ final class DexConverter extends ExDex2Asm {
         this.dex = dex;
         BaseDexFileReader reader = MultiDexFileReader.open(dex);
         version = reader.getDexVersion();
-        names = reader.getClassNames().stream().map(name -> internalName(name).replace('-', '_') + ".class").toList();
+        names = reader.getClassNames().stream().map(name -> fileName(name) + ".class").toList();
+        DexFileNode file = new DexFileNode();
+        file.clzs.addAll(classes = headers(reader));
+        parents = file.clzs.stream().filter(c -> c.superClass != null)
+                .collect(Collectors.toMap(c -> internalName(c.className), c -> internalName(c.superClass)));
+        infos = collectClzInfo(file);
+        readers.add(reader);
+    }
+
+    /** The classes of a DEX file without their fields and methods. */
+    static List<DexClassNode> headers(BaseDexFileReader reader) {
         DexFileNode file = new DexFileNode() {
             @Override
             public DexClassVisitor visit(int access, String name, String superName, String[] interfaces) {
@@ -80,17 +91,20 @@ final class DexConverter extends ExDex2Asm {
                 return node;
             }
         };
-        for (int i = 0; i < names.size(); ++i) {
+        final int count = reader.getClassNames().size();
+        for (int i = 0; i < count; ++i) {
             try {
                 reader.accept(file, i, DexFileReader.SKIP_CODE);
             } catch (EndOfHeader | RuntimeException e) {
                 // An unreadable class is reported when it is converted.
             }
         }
-        parents = file.clzs.stream().filter(c -> c.superClass != null)
-                .collect(Collectors.toMap(c -> internalName(c.className), c -> internalName(c.superClass)));
-        infos = collectClzInfo(file);
-        readers.add(reader);
+        return file.clzs;
+    }
+
+    /** The name of a class in its class file, where LambadaNameSafeClassAdapter leaves no hyphen. */
+    static String fileName(String descriptor) {
+        return internalName(descriptor).replace('-', '_');
     }
 
     private static String internalName(String descriptor) {
@@ -100,6 +114,11 @@ final class DexConverter extends ExDex2Asm {
     /** The class files' names, in the order of the DEX file. */
     List<String> names() {
         return names;
+    }
+
+    /** The headers of the classes. */
+    List<DexClassNode> classes() {
+        return classes;
     }
 
     /** Class `index` as a class file, with its constructor calls marked (Constructors.restore). */
