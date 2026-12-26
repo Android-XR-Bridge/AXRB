@@ -11,6 +11,7 @@
 #include "render.h"
 
 #include "../../src/hle/bitmap_pixels.h"
+#include "../../src/hle/color_filter.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1352,6 +1353,39 @@ static void test_text_shapes() {
 
 // --- threads --------------------------------------------------------------------------------------
 
+// Every word and colour that a filter gives, against its formula. All modes: tests/container/views/.../ColorFilters.java.
+static void test_color_filters() {
+    using axrb::hle::ColorFilter;
+    std::vector<uint32_t> all;
+    for (uint32_t a = 0; a < 256; ++a)
+        for (uint32_t v = 0; v <= a; ++v) all.push_back(a << 24 | v << 16 | (a - v) << 8 | v / 2);
+    auto filtered = [&](const std::vector<int32_t>& spec) {
+        std::vector<uint32_t> out = all;
+        ColorFilter(spec).words(out.data(), static_cast<int>(out.size()));
+        return out;
+    };
+    const auto part = [](uint32_t p, int shift) { return static_cast<double>(p >> shift & 255); };
+    // The same words come back from what changes nothing: no filter, DST, SRC_ATOP without a colour, the plain matrix.
+    std::vector<int32_t> plain(20);
+    const float one = 1;
+    for (const int i : {0, 6, 12, 18}) std::memcpy(&plain[static_cast<size_t>(i)], &one, 4);
+    CHECK(filtered({}) == all && filtered({2, -1}) == all && filtered({9, 0x00ffffff}) == all && filtered(plain) == all);
+    const uint32_t color = 0xc0ff8020;
+    const std::vector<uint32_t> in = filtered({5, static_cast<int32_t>(color)}), atop = filtered({9, static_cast<int32_t>(color)}),
+                                added = filtered({16, static_cast<int32_t>(color)});
+    for (size_t i = 0; i < all.size(); ++i) {
+        const double a = part(all[i], 24);
+        for (const int shift : {0, 8, 16, 24}) {
+            const double s = (shift == 24 ? 255 : part(color, shift)) * 0xc0 / 255.0, d = part(all[i], shift);
+            NEAR(part(in[i], shift), s * a / 255, 0.51);
+            NEAR(part(atop[i], shift), s * a / 255 + d * (255 - 0xc0) / 255.0, 0.51);
+            NEAR(part(added[i], shift), std::min({255.0, s + d}), 0.51);
+        }
+    }
+    CHECK(ColorFilter({5, static_cast<int32_t>(0xff123456)}).color(0x40ffffff) == 0x40123456);
+    CHECK(ColorFilter({2, 0}).color(0x01fe7f03) == 0x01fe7f03 && ColorFilter({0, 0}).color(kRed) == 0);
+}
+
 static void test_threads() {
     Canvas shared(64, 64, kWhite);
     std::vector<std::thread> threads;
@@ -1416,6 +1450,7 @@ int main(int argc, char** argv) {
         {"fonts", test_fonts, false},
         {"text-ink", test_text_ink, true},
         {"text-shapes", test_text_shapes, false},
+        {"color-filters", test_color_filters, true},
         {"threads", test_threads, true},
     };
     bool basic = false;

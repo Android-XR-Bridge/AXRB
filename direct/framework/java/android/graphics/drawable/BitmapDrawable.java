@@ -26,7 +26,6 @@ public class BitmapDrawable extends Drawable {
     private int mTargetDensity = DisplayMetrics.DENSITY_DEVICE_STABLE;
     private int mBitmapWidth = -1;
     private int mBitmapHeight = -1;
-    private ColorFilter mColorFilter;
     private final Rect mDstRect = new Rect();
     private Shader.TileMode mTileX, mTileY;
 
@@ -132,13 +131,13 @@ public class BitmapDrawable extends Drawable {
 
     @Override
     public void setColorFilter(ColorFilter colorFilter) {
-        mColorFilter = colorFilter;
+        mPaint.setColorFilter(colorFilter);
         invalidateSelf();
     }
 
     @Override
     public ColorFilter getColorFilter() {
-        return mColorFilter;
+        return mPaint.getColorFilter();
     }
 
     @Override
@@ -150,7 +149,10 @@ public class BitmapDrawable extends Drawable {
         } else {
             Gravity.apply(mGravity, mBitmapWidth, mBitmapHeight, bounds, mDstRect, getLayoutDirection());
         }
+        final boolean tinted = mTintFilter != null && mPaint.getColorFilter() == null;
+        if (tinted) mPaint.setColorFilter(mTintFilter);
         canvas.drawBitmap(mBitmap, null, mDstRect, mPaint);
+        if (tinted) mPaint.setColorFilter(null);
     }
 
     @Override
@@ -198,6 +200,8 @@ public class BitmapDrawable extends Drawable {
     public ConstantState getConstantState() {
         final Bitmap bitmap = mBitmap;
         final int gravity = mGravity;
+        final android.content.res.ColorStateList tint = mTintList;
+        final android.graphics.PorterDuff.Mode tintMode = mTintMode;
         return new ConstantState() {
             @Override
             public Drawable newDrawable() {
@@ -208,6 +212,8 @@ public class BitmapDrawable extends Drawable {
             public Drawable newDrawable(Resources res) {
                 BitmapDrawable d = new BitmapDrawable(res, bitmap);
                 d.mGravity = gravity;
+                d.mTintMode = tintMode;
+                if (tint != null) d.setTintList(tint);
                 return d;
             }
 

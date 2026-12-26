@@ -384,9 +384,9 @@ public class Paint {
         return typeface != null && typeface.isItalic();
     }
 
-    /** The color after the color filter. */
+    /** The color after the color filter. Of a shader's paint only the alpha counts, and the filter is in the shader's colors. */
     final int hostColor() {
-        return colorFilter != null ? colorFilter.filter(color) : color;
+        return colorFilter != null && (shader == null || shader.nativeSpec() == null) ? colorFilter.filter(color) : color;
     }
 
     final int hostFlags() {

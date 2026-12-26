@@ -6,6 +6,7 @@
 #include "jni_util.h"
 
 #include "bitmap_pixels.h"
+#include "color_filter.h"
 #include "hle.h"
 #include "jni_bridge.h"
 
@@ -363,29 +364,49 @@ void JNICALL bitmap_write_pixels(JNIEnv* env, jclass, jlong handle, jbyteArray i
     env->GetByteArrayRegion(in, 0, bytes, reinterpret_cast<jbyte*>(pixels.data()));
     write_pixels(b, pixels.data(), size);
 }
-// An ARGB_8888 bitmap with the alpha of a part of this one, all in `color`.
-jlong JNICALL bitmap_tinted(JNIEnv* env, jclass, jlong handle, jint color, jint x, jint y, jint w, jint h) {
+std::vector<int32_t> filter_spec(JNIEnv* env, jintArray filter) {
+    std::vector<int32_t> spec(filter ? static_cast<size_t>(env->GetArrayLength(filter)) : 0);
+    if (filter) env->GetIntArrayRegion(filter, 0, static_cast<jsize>(spec.size()), reinterpret_cast<jint*>(spec.data()));
+    return spec;
+}
+jint JNICALL color_filter(JNIEnv* env, jclass, jint color, jintArray filter) {
+    return static_cast<jint>(ColorFilter(filter_spec(env, filter)).color(static_cast<uint32_t>(color)));
+}
+// An ARGB_8888 bitmap of a part of this one: for a mask its alpha, all in `color`, otherwise its
+// pixels with the alpha of `color`; then through the filter, if there is one.
+jlong JNICALL bitmap_filtered(JNIEnv* env, jclass, jlong handle, jint x, jint y, jint w, jint h, jboolean mask, jint color, jintArray filter) {
     NativeBitmap* b = bitmap(env, handle);
     if (!b) return 0;
     const int width = graphics()->Width(b), height = graphics()->Height(b);
     if (x < 0 || y < 0 || w <= 0 || h <= 0 || x > width - w || y > height - h) return created(env, nullptr, "bitmap region out of range");
-    uint32_t of_alpha[256];
     const auto c = static_cast<uint32_t>(color);
-    for (uint32_t a = 0; a < 256; ++a) {
-        const uint32_t alpha = (a * (c >> 24) + 127) / 255;
-        auto channel = [&](int shift) { return ((c >> shift & 255) * alpha + 127) / 255 << shift; };
-        of_alpha[a] = alpha << 24 | channel(16) | channel(8) | channel(0);
-    }
+    const auto scaled = [](uint32_t p, uint32_t by) {
+        uint32_t out = 0;
+        for (const int shift : {0, 8, 16, 24}) out |= ((p >> shift & 255) * by + 127) / 255 << shift;
+        return out;
+    };
+    uint32_t of_alpha[256];
+    for (uint32_t a = 0; a < 256; ++a) of_alpha[a] = scaled(c | 0xff000000u, (a * (c >> 24) + 127) / 255);
+    const ColorFilter colors(filter_spec(env, filter));
     std::vector<uint32_t> pixels(static_cast<size_t>(w) * h);
     graphics()->ForEachRow(b, width, height, false, [&](int row, uint32_t* p, bool has_alpha) {
         if (row < y || row >= y + h) return;
-        uint32_t* to = pixels.data() + static_cast<size_t>(row - y) * w;
-        for (int i = 0; i < w; ++i) to[i] = of_alpha[has_alpha ? p[x + i] >> 24 : 255];
+        const int count = w;
+        const uint32_t *from = p + x, opaque = has_alpha ? 0 : 0xff000000u;
+        uint32_t* to = pixels.data() + static_cast<size_t>(row - y) * count;
+        if (mask) {
+            for (int i = 0; i < count; ++i) to[i] = of_alpha[(from[i] | opaque) >> 24];
+        } else {
+            for (int i = 0; i < count; ++i) to[i] = from[i] | opaque;
+            if (c >> 24 != 255)
+                for (int i = 0; i < count; ++i) to[i] = scaled(to[i], c >> 24);
+        }
+        if (filter) colors.words(to, count);
     });
     std::string error;
-    NativeBitmap* tinted = graphics()->CreateBitmap(w, h, true, &error);
-    if (tinted) graphics()->StorePixels(tinted, pixels.data(), w);
-    return created(env, tinted, error);
+    NativeBitmap* filtered = graphics()->CreateBitmap(w, h, true, &error);
+    if (filtered) graphics()->StorePixels(filtered, pixels.data(), w);
+    return created(env, filtered, error);
 }
 // Bitmap.reconfigure. The canvas has no bitmaps with room to spare, so another size means new pixels: Android
 // promises nothing about them. Whoever has the handle still has the bitmap.
@@ -569,7 +590,8 @@ void register_libjnigraphics() {
 
 bool register_graphics_natives(JNIEnv* env) {
     static const char kCanvas[] = "android/graphics/Canvas", kPaint[] = "android/graphics/Paint", kBitmap[] = "android/graphics/Bitmap",
-                      kFactory[] = "android/graphics/BitmapFactory", kGlUtils[] = "android/opengl/GLUtils";
+                      kFactory[] = "android/graphics/BitmapFactory", kGlUtils[] = "android/opengl/GLUtils",
+                      kColorFilter[] = "android/graphics/ColorFilter";
     const Native natives[] = {
         {kCanvas, "nativeClear", "(J[FIZ)V", (void*)&canvas_clear},
         {kCanvas, "nativeDrawRect", "(J[FFFFFFFIIFF[F)V", (void*)&canvas_rect},
@@ -592,7 +614,8 @@ bool register_graphics_natives(JNIEnv* env) {
         {kBitmap, "nativeReadPixels", "(J[BI)V", (void*)&bitmap_read_pixels},
         {kBitmap, "nativeWritePixels", "(J[BI)V", (void*)&bitmap_write_pixels},
         {kBitmap, "nativeCopyPixels", "(JIIILjava/lang/Object;ZJZ)Z", (void*)&bitmap_copy_pixels},
-        {kBitmap, "nativeTinted", "(JIIIII)J", (void*)&bitmap_tinted},
+        {kBitmap, "nativeFiltered", "(JIIIIZI[I)J", (void*)&bitmap_filtered},
+        {kColorFilter, "nativeFilter", "(I[I)I", (void*)&color_filter},
         {kGlUtils, "nativePixels", "(JIIIZ)Ljava/nio/ByteBuffer;", (void*)&glutils_pixels},
         {kGlUtils, "nativeDone", "(Ljava/nio/ByteBuffer;)V", (void*)&glutils_done},
         {kBitmap, "nativeErase", "(JI)V", (void*)&bitmap_erase},
