@@ -227,11 +227,24 @@ public class EditText extends TextView {
                 return move(offsetInLine(target, xOfOffset(line, cursor)), shift);
             }
             case KeyEvent.KEYCODE_MOVE_HOME:
-                move(control ? 0 : offsetInLine(lineOfOffset(cursor), Float.NEGATIVE_INFINITY), shift);
+                move(control ? 0 : lineStart(lineOfOffset(cursor)), shift);
                 return true;
             case KeyEvent.KEYCODE_MOVE_END:
-                move(control ? length() : offsetInLine(lineOfOffset(cursor), Float.POSITIVE_INFINITY), shift);
+                move(control ? length() : lineEnd(lineOfOffset(cursor)), shift);
                 return true;
+            case KeyEvent.KEYCODE_PAGE_UP:
+            case KeyEvent.KEYCODE_PAGE_DOWN: {
+                if (event.isCtrlPressed()) return super.onKeyDown(keyCode, event);
+                final boolean up = keyCode == KeyEvent.KEYCODE_PAGE_UP;
+                final Rect visible = new Rect();
+                final int page = getGlobalVisibleRect(visible) ? visible.height() : 0;
+                final int line = lineOfOffset(cursor);
+                // As many lines as there are in view, begun ones included. Alt, the first and the last line: to the text's end.
+                final int lines = (int) Math.ceil(page / (float) Math.max(1, getLineHeight()));
+                final int target = up ? line - lines : line + lines;
+                if (event.isAltPressed() || target < 0 || target >= lineCount()) return move(up ? 0 : length(), shift);
+                return move(offsetInLine(target, xOfOffset(line, cursor)), shift);
+            }
             case KeyEvent.KEYCODE_ENTER:
             case KeyEvent.KEYCODE_NUMPAD_ENTER:
                 if (event.getRepeatCount() > 0 && isSingleLine()) return true;
