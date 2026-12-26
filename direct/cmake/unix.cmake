@@ -320,6 +320,9 @@ foreach(_pair "syscall-gate;syscall gate test: 0 failure" "generated-code;genera
     set_tests_properties(${_name} PROPERTIES PASS_REGULAR_EXPRESSION "${_pass}")
   endif()
 endforeach()
+if(TEST extra-libc)  # as on Windows: what happens when no more threads can run
+  set_tests_properties(extra-libc PROPERTIES ENVIRONMENT "AXRB_DIRECT_THREAD_LIMIT=40")
+endif()
 axrb_guest_test(epoll-edge epoll_edge 29 -std=c++20)
 if(TEST epoll-edge)  # the ART-based mode's epoll, see epoll_edge_test.cpp
   add_test(NAME epoll-level COMMAND axrb-hle --data "${_tests}/epoll-level-data" --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
