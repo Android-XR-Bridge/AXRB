@@ -579,13 +579,6 @@ void JNICALL pfd_close(JNIEnv*, jclass, jint fd) {
     if (!t) t = libc::adopt_current_thread();
     do_syscall(*t, 57, static_cast<uint64_t>(fd), 0, 0, 0, 0, 0);
 }
-jlongArray JNICALL stat_fs(JNIEnv* env, jclass, jstring) {
-    const os::DiskSpace space = os::disk_space();
-    const jlong values[3] = {4096, static_cast<jlong>(space.total / 4096), static_cast<jlong>(space.available / 4096)};
-    jlongArray out = env->NewLongArray(3);
-    env->SetLongArrayRegion(out, 0, 3, values);
-    return out;
-}
 
 }  // namespace
 
@@ -648,7 +641,6 @@ bool register_framework_natives(JNIEnv* env) {
         {"com/axrb/runtime/FileDescriptors", "nativeHostHandle", "(I)J", (void*)&fd_host_handle},
         {"android/os/ParcelFileDescriptor", "nativeStatSize", "(I)J", (void*)&pfd_stat_size},
         {"android/os/ParcelFileDescriptor", "nativeClose", "(I)V", (void*)&pfd_close},
-        {"android/os/StatFs", "nativeStatFs", "(Ljava/lang/String;)[J", (void*)&stat_fs},
     };
     const bool core = register_natives(env, natives, std::size(natives));
     const bool graphics = register_graphics_natives(env);

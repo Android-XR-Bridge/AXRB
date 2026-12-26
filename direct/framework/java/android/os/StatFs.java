@@ -1,63 +1,67 @@
 package android.os;
 
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.StructStatVfs;
+
 /** File system capacity of a guest path. */
 public class StatFs {
-    // {blockSize, blockCount, freeBlocks, availableBlocks}
-    private long[] mStat;
+    private StructStatVfs mStat;
 
     public StatFs(String path) {
         restat(path);
     }
 
     public void restat(String path) {
-        long[] s = nativeStatFs(path);
-        if (s == null) throw new IllegalArgumentException("Invalid path: " + path);
-        mStat = s;
+        try {
+            Os.stat(path);  // statvfs answers for paths that do not exist as well
+            mStat = Os.statvfs(path);
+        } catch (ErrnoException e) {
+            throw new IllegalArgumentException("Invalid path: " + path, e);
+        }
     }
 
     public int getBlockSize() {
-        return (int) mStat[0];
+        return (int) mStat.f_frsize;
     }
 
     public long getBlockSizeLong() {
-        return mStat[0];
+        return mStat.f_frsize;
     }
 
     public int getBlockCount() {
-        return (int) mStat[1];
+        return (int) mStat.f_blocks;
     }
 
     public long getBlockCountLong() {
-        return mStat[1];
+        return mStat.f_blocks;
     }
 
     public int getFreeBlocks() {
-        return (int) mStat[2];
+        return (int) mStat.f_bfree;
     }
 
     public long getFreeBlocksLong() {
-        return mStat[2];
+        return mStat.f_bfree;
     }
 
     public int getAvailableBlocks() {
-        return (int) mStat[3];
+        return (int) mStat.f_bavail;
     }
 
     public long getAvailableBlocksLong() {
-        return mStat[3];
+        return mStat.f_bavail;
     }
 
     public long getFreeBytes() {
-        return mStat[2] * mStat[0];
+        return mStat.f_bfree * mStat.f_frsize;
     }
 
     public long getAvailableBytes() {
-        return mStat[3] * mStat[0];
+        return mStat.f_bavail * mStat.f_frsize;
     }
 
     public long getTotalBytes() {
-        return mStat[1] * mStat[0];
+        return mStat.f_blocks * mStat.f_frsize;
     }
-
-    private static native long[] nativeStatFs(String path);
 }
