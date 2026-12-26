@@ -8,6 +8,7 @@
             </intent-filter>
             <property android:name="axrb.test.WORDS" android:value="the activity's" />
         </activity>
+        <activity android:name=".Fragments" android:exported="false" android:theme="@android:style/Theme.NoTitleBar" />
         <service android:name=".Counter" android:exported="false">
             <intent-filter>
                 <action android:name="axrb.test.COUNT" />

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:orientation="vertical"
+    android:layout_width="match_parent" android:layout_height="match_parent">
+    <fragment android:id="@+id/header" android:tag="top" class="axrb.test.platform.Fragments$Part"
+        android:layout_width="match_parent" android:layout_height="30px" />
+    <FrameLayout android:id="@+id/holder" android:layout_width="match_parent" android:layout_height="40px" />
+    <FrameLayout android:id="@+id/named" android:layout_width="match_parent" android:layout_height="50px">
+        <!-- No id of its own: it goes by the one of its parent. -->
+        <fragment android:name="axrb.test.platform.Fragments$Part" android:layout_width="match_parent" android:layout_height="match_parent" />
+    </FrameLayout>
+</LinearLayout>
