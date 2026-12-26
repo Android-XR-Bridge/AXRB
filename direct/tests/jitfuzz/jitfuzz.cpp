@@ -10,8 +10,9 @@
 //   FUZZ_LENGTH=n                 instructions per program (default 40)
 //   FUZZ_ONLY=int,mem,branch,fp,simd,atomic,lse   instruction classes to use
 //                                 (lse: also RCPC accesses and counter reads;
-//                                 only when named: flags, lanes)
+//                                 only when named: flags, lanes, structures)
 //   FUZZ_LOOPS=1                  UserConfig::exclusive_loops_as_atomics
+//   FUZZ_STRUCTURES=1             UserConfig::whole_structure_accesses
 //   FUZZ_STATS=1                  on stderr: instructions the model executed
 //                                 and atomic memory callbacks taken
 //
@@ -148,7 +149,7 @@ uint64_t interesting_double(Rng& rng) {
 
 // --- program generation ---------------------------------------------------------
 
-constexpr uint32_t kIndexReg = 24, kDriftReg = 25, kBaseReg = 28, kLoopReg = 23, kDeviceReg = 27;
+constexpr uint32_t kIndexReg = 24, kDriftReg = 25, kAddressReg = 26, kBaseReg = 28, kLoopReg = 23, kDeviceReg = 27;
 
 struct Generator {
     Rng& rng;
@@ -743,6 +744,26 @@ struct Generator {
         }
     }
 
+    // LD1 to LD4 and ST1 to ST4 (multiple structures), at any address: after an
+    // ADD, or on the drifting pointer with write-back.
+    void structures() {
+        static const uint32_t opcodes[] = {0, 0, 0, 4, 4, 8, 8, 8, 2, 6, 7, 10};  // 4, 3 and 2 registers interleaved; LD1/ST1
+        const uint32_t opcode = rng.pick(opcodes), size = rng.below(4);
+        const uint32_t q = size == 3 && opcode != 2 && opcode != 6 && opcode != 7 && opcode != 10 ? 1 : rng.below(2);
+        const uint32_t word = 0x0c000000u | (q << 30) | (rng.below(2) << 22) | (opcode << 12) | (size << 10) | vreg();
+        if (rng.chance(30)) {  // on x25, by the size of the access or by x24
+            code.push_back(word | 0x00800000u | ((rng.chance(70) ? 31 : kIndexReg) << 16) | (kDriftReg << 5));
+            return;
+        }
+        const uint32_t base = rng.chance(12) ? 31 : rng.chance(15) ? kDeviceReg : kBaseReg;
+        if (rng.chance(80)) {
+            code.push_back(0x91000000u | (rng.below(320) << 10) | (base << 5) | kAddressReg);  // add x26, base, #n
+            code.push_back(word | (kAddressReg << 5));
+        } else {
+            code.push_back(word | (base << 5));
+        }
+    }
+
     void generate() {
         code.clear();
         targeted.assign(count + 16, false);
@@ -784,6 +805,10 @@ struct Generator {
                     continue;
                 }
                 code.push_back(lanes());
+                continue;
+            }
+            if ((classes & 0x400) && rng.chance(60) && !(loop && at + 2 >= loop_end && at <= loop_end + 1)) {
+                structures();
                 continue;
             }
             uint32_t kind;
@@ -1149,6 +1174,9 @@ Dynarmic::A64::UserConfig make_config(Env& env, Dynarmic::ExclusiveMonitor& moni
 #endif
 #ifdef JITFUZZ_HAS_ATOMIC_LOOPS
     if (const char* loops = std::getenv("FUZZ_LOOPS"); loops && loops[0] == '1') config.exclusive_loops_as_atomics = true;
+#endif
+#ifdef JITFUZZ_HAS_STRUCTURES
+    if (const char* structures = std::getenv("FUZZ_STRUCTURES"); structures && structures[0] == '1') config.whole_structure_accesses = true;
 #endif
 #ifdef JITFUZZ_HAS_CALL_STACK
     if (const char* calls = std::getenv("FUZZ_CALLS"); calls && calls[0] == '1') config.guest_call_stack = true;
@@ -2549,8 +2577,9 @@ int main(int argc, char** argv) {
         static const char* const names[] = {"int", "mem", "branch", "fp", "simd", "atomic", "lse", "flags", "lanes"};
         for (uint32_t i = 0; i < std::size(names); ++i)
             if (std::strstr(only, names[i])) classes |= 1u << i;
+        if (std::strstr(only, "structures")) classes |= 0x400;
     }
-    if (!(classes & 0x7f)) classes |= 0x7f;  // (flags, lanes: among all the others)
+    if (!(classes & 0x7f)) classes |= 0x7f;  // (flags, lanes, structures: among all the others)
 
     if (!VirtualAlloc(reinterpret_cast<void*>(kArena), kArenaSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) ||
         !VirtualAlloc(reinterpret_cast<void*>(kCode), kCodeSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) {
@@ -2617,6 +2646,7 @@ int main(int argc, char** argv) {
         x[kDriftReg] = kArena + 0x8000;
         x[kBaseReg] = kArena + 0x10000;
         x[kDeviceReg] = kDevice + 0x8000;
+        if (classes & 0x400) x[kAddressReg] = kArena + 0x10000 + program_rng.below(320);
         std::array<Dynarmic::A64::Vector, 32> v;
         for (auto& r : v) r = {program_rng.chance(50) ? interesting_double(program_rng) : interesting(program_rng), interesting(program_rng)};
         jit.SetRegisters(x);

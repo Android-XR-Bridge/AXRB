@@ -301,6 +301,15 @@ public:
             return !(v && v[0] == '0');
         }();
         config.exclusive_loops_as_atomics = g_hle_cpu.load() && atomic_loops;
+        // LD2 to LD4, ST2 and ST4 access memory in whole vectors (see
+        // UserConfig::whole_structure_accesses); where that faults, the
+        // callbacks below get the elements one by one, as without it.
+        // AXRB_DIRECT_STRUCTURES=0: off.
+        static const bool structures = [] {
+            const char* v = std::getenv("AXRB_DIRECT_STRUCTURES");
+            return !(v && v[0] == '0');
+        }();
+        config.whole_structure_accesses = g_hle_cpu.load() && structures;
         config.block_side_exits = side_exits;
         config.block_instruction_limit = block_size;
         config.recompile_on_exclusive_fastmem_failure = true;
