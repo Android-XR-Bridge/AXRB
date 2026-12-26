@@ -272,6 +272,20 @@ themselves, as ExoPlayer does, only need `MediaCodec`), metadata tags, and the
 rotation a file asks for. A changed playback speed changes the pitch. Formats
 depend on the codecs Windows has installed (HEVC and AV1 come from the Store).
 
+### Textures with Vulkan
+
+PC GPUs read neither ASTC nor ETC2 and EAC. Such textures become BC ones
+(`vk_texture.cpp`, `runtime/vulkan/texture`). For ETC2 and EAC a compute shader
+does it, in front of the app's command buffer (`gpu_etc2.h`). It is compiled in
+the background at the first such texture, and then has to make the CPU's blocks
+out of a small picture in every format. Until it has, and where it cannot be
+used, the CPU does it and the app waits at the submit.
+
+- The log says "ETC2/EAC mode: GPU (CPU fallback)", or "ETC2/EAC mode: CPU" and
+  why.
+- As on a headset, the GPU reads the app's upload buffer some time after the
+  submit. An app that overwrites it without waiting gets a mixed texture.
+
 ### OpenGL ES
 
 ANGLE runs on the Vulkan device the PC's OpenXR runtime asks for, and the

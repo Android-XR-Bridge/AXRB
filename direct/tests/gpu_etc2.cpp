@@ -1,7 +1,7 @@
 // Host test of ETC2 and EAC uploads (runtime/vulkan/texture/gpu_etc2.h and copy_on_gpu in astc_substitution.h) on this PC's
 // GPUs: textures go through the substitution as a game's do, and the BC blocks that end up in the image have to be the ones
 // etc2_to_bc.h makes on the CPU, bit for bit. For every format, kind of block and shape of upload, for what only the CPU
-// path takes, for errors, and with the HLE runtime's switch off.
+// path takes, for errors at any time, for a GPU that calculates wrongly, and with the HLE runtime's switch off.
 //
 //   axrb-gpu-etc2-test [seconds]     more random blocks for that long
 // Exits with 77 (skipped) without a GPU that has what is needed.
@@ -21,7 +21,19 @@
 #include <dlfcn.h>
 #endif
 
-int __android_log_print(int, const char*, const char*, ...) { return 0; }
+std::mutex g_log_lock;
+std::vector<std::string> g_warnings;  // since the last device was made
+int __android_log_print(int priority, const char*, const char* format, ...) {
+    if (priority < ANDROID_LOG_WARN) return 0;
+    char line[512];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(line, sizeof line, format, args);
+    va_end(args);
+    std::lock_guard lock(g_log_lock);
+    g_warnings.push_back(line);
+    return 0;
+}
 int __system_property_get(const char*, char* value) { *value = 0; return 0; }
 
 namespace {
@@ -58,17 +70,43 @@ bool load_vulkan() {
 
 // --- a device, wired to the substitution as vk_texture.cpp does it ---------------------------
 
-// Entry points that fail for the transcoder, by name.
+// One entry point of the transcoder's, by name, returns g_error while there is one. Those tried take at most six arguments.
 std::string g_broken;
+std::atomic<VkResult> g_error{VK_SUCCESS};
+std::atomic<int> g_broken_calls{0};
+using Any = VkResult(VKAPI_PTR*)(void*, void*, void*, void*, void*, void*);
+std::atomic<Any> g_whole{nullptr};
+VkResult VKAPI_CALL sometimes(void* a, void* b, void* c, void* d, void* e, void* f) {
+    const VkResult error = g_error;
+    if (error == VK_SUCCESS) return g_whole.load()(a, b, c, d, e, f);
+    ++g_broken_calls;
+    return error;
+}
+// Makes the transcoder's shader a wrong one: this constant is one more in it.
+uint32_t g_wrong_constant = 0;
+PFN_vkCreateShaderModule g_create_shader = nullptr;
+VkResult VKAPI_CALL wrong_shader(VkDevice device, const VkShaderModuleCreateInfo* info, const VkAllocationCallbacks* allocator, VkShaderModule* out) {
+    if (info->codeSize != sizeof axrb::shaders::kEtc2Bc) return g_create_shader(device, info, allocator, out);  // the one for ASTC
+    std::vector<uint32_t> code(info->pCode, info->pCode + info->codeSize / 4);
+    int changed = 0;
+    for (size_t at = 5; at < code.size() && code[at] >> 16; at += code[at] >> 16)
+        if (code[at] == (4u << 16 | 43u) && code[at + 3] == g_wrong_constant) { ++code[at + 3]; ++changed; }  // OpConstant
+    CHECK(changed);
+    VkShaderModuleCreateInfo wrong = *info;
+    wrong.pCode = code.data();
+    return g_create_shader(device, &wrong, allocator, out);
+}
 PFN_vkGetDeviceProcAddr g_gdpa = nullptr;
 PFN_vkVoidFunction VKAPI_CALL get_proc(VkDevice device, const char* name) {
-    if (g_broken == name) {
-        if (g_broken == "vkCmdCopyBuffer") return nullptr;  // a missing one
-        // All of those tried take at most six arguments and may return any error.
-        static const auto fail = +[](void*, void*, void*, void*, void*, void*) -> VkResult { return VK_ERROR_OUT_OF_DEVICE_MEMORY; };
-        return reinterpret_cast<PFN_vkVoidFunction>(fail);
+    const PFN_vkVoidFunction whole = g_gdpa(device, name);
+    if (g_wrong_constant && !std::strcmp(name, "vkCreateShaderModule")) {
+        g_create_shader = reinterpret_cast<PFN_vkCreateShaderModule>(whole);
+        return reinterpret_cast<PFN_vkVoidFunction>(wrong_shader);
     }
-    return g_gdpa(device, name);
+    if (g_broken != name) return whole;
+    if (g_broken == "vkCmdCopyBuffer") { ++g_broken_calls; return nullptr; }  // a missing one
+    g_whole = reinterpret_cast<Any>(whole);
+    return reinterpret_cast<PFN_vkVoidFunction>(sometimes);
 }
 VkResult VKAPI_CALL loader_data(VkDevice device, void* object) {
     *static_cast<void**>(object) = *reinterpret_cast<void**>(device);
@@ -82,6 +120,7 @@ struct Gpu {
     VkPhysicalDevice physical;
     VkDevice device = VK_NULL_HANDLE;
     std::vector<uint32_t> families;  // with compute
+    std::vector<uint32_t> copying;   // that can only copy
     DeviceCalls calls;
     AstcSubstitution& layer = astc_images();
 
@@ -100,9 +139,10 @@ struct Gpu {
         const float priority = 1;
         std::vector<VkDeviceQueueCreateInfo> queues;
         for (uint32_t i = 0; i < n && i < 32; ++i) {
-            if (!(properties[i].queueFlags & VK_QUEUE_COMPUTE_BIT)) continue;
-            families.push_back(i);
-            calls.computeFamilies |= 1u << i;
+            const bool compute = properties[i].queueFlags & VK_QUEUE_COMPUTE_BIT;
+            if (!compute && !(properties[i].queueFlags & VK_QUEUE_TRANSFER_BIT)) continue;
+            (compute ? families : copying).push_back(i);
+            if (compute) calls.computeFamilies |= 1u << i;
             queues.push_back({VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, i, 1, &priority});
         }
         VkPhysicalDeviceFeatures features{};
@@ -130,6 +170,7 @@ struct Gpu {
         LOAD(mapMemory, vkMapMemory); LOAD(unmapMemory, vkUnmapMemory); LOAD(copyBufferToImage, vkCmdCopyBufferToImage);
 #undef LOAD
         configure_hle_textures(hle);
+        { std::lock_guard lock(g_log_lock); g_warnings.clear(); }
         layer.add_device(calls);
     }
     ~Gpu() {
@@ -149,7 +190,7 @@ struct Gpu {
         layer.allocated_memory(device, &info, memory);
         return memory;
     }
-    Buffer buffer(VkDeviceSize size, bool map = true) {
+    Buffer buffer(VkDeviceSize size) {
         Buffer b{};
         VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         info.size = size;
@@ -166,12 +207,15 @@ struct Gpu {
         void* at;
         OK(calls.mapMemory(device, b.memory, 0, VK_WHOLE_SIZE, 0, &at));
         b.at = static_cast<uint8_t*>(at) + (offset > 4096 ? 0 : offset);
-        if (map) layer.mapped(b.memory, 0, at);
+        layer.mapped(b.memory, 0, at);
         return b;
     }
-    void destroy(const Buffer& b) {
+    void unmap(const Buffer& b) {
         layer.unmapped(b.memory);
         calls.unmapMemory(device, b.memory);
+    }
+    void destroy(const Buffer& b) {
+        if (b.at) unmap(b);
         layer.destroyed_buffer(b.handle);
         calls.destroyBuffer(device, b.handle, nullptr);
         layer.free_memory(b.memory);
@@ -233,11 +277,11 @@ struct Gpu {
     }
     // As the game's vkQueueSubmit; how many command buffers the transcoder put in front.
     size_t submit(uint32_t family, const std::vector<VkCommandBuffer>& game, bool wait = true) {
-        layer.before_submit(uint32_t(game.size()), game.data());
-        std::vector<VkCommandBuffer> all;
-        for (VkCommandBuffer c : game) { layer.gpu_commands(c, all); all.push_back(c); }
         VkQueue queue;
         vkGetDeviceQueue(device, family, 0, &queue);
+        layer.before_submit(uint32_t(game.size()), game.data());
+        std::vector<VkCommandBuffer> all;
+        for (VkCommandBuffer c : game) { layer.gpu_commands(c, all, queue); all.push_back(c); }
         VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         info.commandBufferCount = uint32_t(all.size());
         info.pCommandBuffers = all.data();
@@ -354,17 +398,19 @@ enum class Way { Gpu, Cpu, Either };
 struct Options {
     VkCommandBufferUsageFlags flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     bool secondary = false, map = true, rewrite = false;
-    uint32_t family = 0;  // index into Gpu::families
+    uint32_t family = 0;   // index into Gpu::families,
+    bool copying = false;  // or Gpu::copying
 };
 // One texture, one copy command with these regions; checks who transcoded it and the blocks in the image. True: the GPU.
 bool upload(Gpu& gpu, const Format& f, const VkImageCreateInfo& info, std::vector<VkBufferImageCopy> regions, Way way, const std::string& what, const Options& o = {}) {
     VkDeviceSize size = 0, packed = 0;
     for (auto& r : regions) { size = std::max(size, r.bufferOffset + source_bytes(f.codec, r)); packed += source_bytes(f.codec, r); }
     std::vector<uint8_t> game = blocks(f.codec, size_t(size));
-    const Buffer from = gpu.buffer(size, o.map), to = gpu.buffer(packed);
+    Buffer from = gpu.buffer(size);
+    const Buffer to = gpu.buffer(packed);
     std::memcpy(from.at, game.data(), game.size());
     const Texture t = gpu.texture(info);
-    const uint32_t family = gpu.families[o.family];
+    const uint32_t family = (o.copying ? gpu.copying : gpu.families)[o.family];
     const VkCommandPool pool = gpu.pool(family);
     const VkCommandBuffer c = gpu.commands(pool), inner = o.secondary ? gpu.commands(pool, false) : c;
     gpu.begin(c, o.flags);
@@ -384,6 +430,7 @@ bool upload(Gpu& gpu, const Format& f, const VkImageCreateInfo& info, std::vecto
         game = blocks(f.codec, size_t(size));
         std::memcpy(from.at, game.data(), game.size());
     }
+    if (!o.map) { gpu.unmap(from); from.at = nullptr; }
     const size_t extra = gpu.submit(family, {c});
     check(extra <= 1 && (way == Way::Either || extra == (way == Way::Gpu ? 1u : 0u)), what + ": transcoded by the wrong one", __LINE__);
     at = 0;
@@ -429,13 +476,16 @@ void test_shapes(Gpu& gpu, const Format& f, Way way) {
     upload(gpu, f, image_info(f, {124, 64, 1}, 1, 2), {b, a}, way, name + " parts");
 }
 
-// The CPU transcodes until the shader is compiled.
+// The CPU transcodes until the shader is compiled. That happens at a low priority, so the uploads leave it some time.
+constexpr auto kCompiled = std::chrono::minutes(3);
+void leave_time() { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
 bool warm_up(Gpu& gpu) {
     const auto begin = std::chrono::steady_clock::now();
     int uploads = 0;
     while (!upload(gpu, kRgba, image_info(kRgba, {64, 64, 1}), {region(0, {64, 64, 1})}, Way::Either, "while compiling")) {
         ++uploads;
-        if (std::chrono::steady_clock::now() - begin > std::chrono::minutes(1)) return false;
+        leave_time();
+        if (std::chrono::steady_clock::now() - begin > kCompiled) return false;
     }
     std::printf("  %d uploads by the CPU before the shader was compiled\n", uploads);
     return true;
@@ -452,8 +502,8 @@ void test_conditions(Gpu& gpu) {
         o.flags = 0;
         upload(gpu, *f, info, all, Way::Cpu, "written after recording, for several submits", o);
         o = {};
-        o.map = false;  // not by the game: the substitution cannot see that it is
-        upload(gpu, *f, info, all, Way::Gpu, "not mapped", o);
+        o.map = false;
+        upload(gpu, *f, info, all, Way::Gpu, "not mapped any more", o);
         o = {};
         o.flags = 0;
         upload(gpu, *f, info, all, Way::Cpu, "for several submits", o);
@@ -461,6 +511,8 @@ void test_conditions(Gpu& gpu) {
         o.secondary = true;
         upload(gpu, *f, info, all, Way::Cpu, "secondary command buffer", o);
         for (o = {}; o.family < gpu.families.size(); ++o.family) upload(gpu, *f, info, all, Way::Gpu, "every queue family", o);
+        o.copying = true;
+        for (o.family = 0; o.family < gpu.copying.size(); ++o.family) upload(gpu, *f, info, all, Way::Cpu, "queue without compute", o);
     }
 }
 
@@ -541,20 +593,144 @@ void test_many(Gpu& gpu) {
     for (const Buffer* b : {&sources[0], &sources[1], &to}) gpu.destroy(*b);
 }
 
-// Whatever the driver refuses the transcoder, the texture arrives; and the device can go at any time.
-void test_errors(VkPhysicalDevice physical) {
-    for (const char* broken : {"vkCreateShaderModule", "vkCreateDescriptorSetLayout", "vkCreatePipelineLayout", "vkCreateComputePipelines", "vkCmdCopyBuffer",
-                               "vkCreateDescriptorPool", "vkAllocateDescriptorSets", "vkCreateCommandPool", "vkAllocateCommandBuffers"}) {
-        // The ASTC transcoder is there: only the one for ETC2 runs into the error, made at the first texture or, for
-        // what each staging buffer needs, when the shader is compiled.
-        Gpu gpu(physical, true);
-        g_broken = broken;
-        upload(gpu, kRgba, image_info(kRgba, {64, 64, 1}), {region(0, {64, 64, 1})}, Way::Cpu, std::string("without ") + broken);
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        upload(gpu, kRgb, image_info(kRgb, {64, 64, 1}), {region(0, {64, 64, 1})}, Way::Cpu, std::string("still without ") + broken);
-        gpu.stop();  // and the compiling thread
-        g_broken.clear();
+const VkExtent3D kSmall = {64, 64, 1};
+bool small_upload(Gpu& gpu, const Format& f, Way way, const std::string& what, const Options& o = {}) {
+    return upload(gpu, f, image_info(f, kSmall), {region(0, kSmall)}, way, what, o);
+}
+// Uploads until `done`; all have to be the CPU's.
+void upload_until(Gpu& gpu, const std::string& what, const std::function<bool()>& done) {
+    const auto begin = std::chrono::steady_clock::now();
+    while (!done() && std::chrono::steady_clock::now() - begin < kCompiled) {
+        small_upload(gpu, kRgba, Way::Cpu, what);
+        leave_time();
     }
+    CHECK(done());
+    for (const Format* f : {&kRgb, &kRgba}) small_upload(gpu, *f, Way::Cpu, what);
+}
+size_t warnings() { std::lock_guard lock(g_log_lock); return g_warnings.size(); }
+
+// Whatever the driver refuses the transcoder, and whenever, the texture arrives; and the device can go at any time.
+void test_errors(VkPhysicalDevice physical) {
+    // From the start on: compiling, making what a staging buffer needs, and testing the GPU.
+    const std::pair<const char*, VkResult> errors[] = {
+        {"vkCreateShaderModule", VK_ERROR_OUT_OF_HOST_MEMORY}, {"vkCreateDescriptorSetLayout", VK_ERROR_OUT_OF_HOST_MEMORY},
+        {"vkCreatePipelineLayout", VK_ERROR_OUT_OF_HOST_MEMORY}, {"vkCreateComputePipelines", VK_ERROR_OUT_OF_DEVICE_MEMORY},
+        {"vkCmdCopyBuffer", VK_ERROR_UNKNOWN}, {"vkCreateDescriptorPool", VK_ERROR_OUT_OF_DEVICE_MEMORY},
+        {"vkAllocateDescriptorSets", VK_ERROR_OUT_OF_POOL_MEMORY}, {"vkCreateCommandPool", VK_ERROR_OUT_OF_HOST_MEMORY},
+        {"vkAllocateCommandBuffers", VK_ERROR_OUT_OF_DEVICE_MEMORY}, {"vkResetCommandPool", VK_ERROR_OUT_OF_DEVICE_MEMORY},
+        {"vkBeginCommandBuffer", VK_ERROR_OUT_OF_HOST_MEMORY}, {"vkEndCommandBuffer", VK_ERROR_OUT_OF_DEVICE_MEMORY},
+        {"vkCreateFence", VK_ERROR_OUT_OF_HOST_MEMORY}, {"vkQueueSubmit", VK_ERROR_OUT_OF_DEVICE_MEMORY},
+        {"vkQueueSubmit", VK_ERROR_DEVICE_LOST}, {"vkWaitForFences", VK_ERROR_DEVICE_LOST}};
+    for (const auto& [broken, error] : errors) {
+        g_broken = broken;
+        g_error = VK_SUCCESS;
+        Gpu gpu(physical, true);  // the ASTC transcoder is there: only the one for ETC2, made at the first texture, runs into the error
+        g_error = error;
+        g_broken_calls = 0;
+        upload_until(gpu, std::string("without ") + broken, [] { return g_broken_calls > 0; });
+        gpu.stop();  // and the compiling thread
+        CHECK(warnings() <= 1);
+    }
+    // Later on, in the middle of a submit, and then no more.
+    for (const char* broken : {"vkResetCommandPool", "vkBeginCommandBuffer", "vkEndCommandBuffer"}) {
+        g_broken = broken;
+        g_error = VK_SUCCESS;
+        Gpu gpu(physical, true);
+        CHECK(warm_up(gpu));
+        for (const Format* f : {&kRgb, &kRgba}) {
+            g_error = VK_ERROR_OUT_OF_HOST_MEMORY;
+            g_broken_calls = 0;
+            Options o;
+            o.rewrite = true;
+            small_upload(gpu, *f, Way::Cpu, std::string("in the middle: ") + broken, o);
+            o = {};
+            o.map = false;
+            small_upload(gpu, *f, Way::Cpu, std::string("not mapped, in the middle: ") + broken, o);
+            const auto info = image_info(*f, {60, 36, 1}, 3, 5);
+            upload(gpu, *f, info, all_mips(*f, {60, 36, 1}, 3, 5), Way::Cpu, std::string("mipmaps, in the middle: ") + broken);
+            CHECK(g_broken_calls == 3);
+            g_error = VK_SUCCESS;
+            small_upload(gpu, *f, Way::Gpu, std::string("after the error: ") + broken);
+        }
+    }
+    // The test of the GPU does not end at once, as behind a long frame.
+    {
+        g_broken = "vkWaitForFences";
+        g_error = VK_TIMEOUT;
+        g_broken_calls = 0;
+        Gpu gpu(physical, true);
+        upload_until(gpu, "while the GPU is busy", [] { return g_broken_calls > 3; });
+        g_error = VK_SUCCESS;
+        small_upload(gpu, kRgba, Way::Gpu, "when the GPU has done its test");
+        CHECK(warnings() == 0);
+    }
+    {
+        g_error = VK_TIMEOUT;
+        g_broken_calls = 0;
+        Gpu gpu(physical, true);
+        upload_until(gpu, "before the device goes", [] { return g_broken_calls > 0; });
+    }
+    g_broken.clear();
+    g_error = VK_SUCCESS;
+}
+
+// A GPU that makes other blocks than the CPU, by whatever fault: it is found out, and all textures are the CPU's.
+void test_wrong_gpu(VkPhysicalDevice physical) {
+    // A colour table's largest step; T and H mode's; planar mode's rounding (and more); R11's scale, unsigned and signed;
+    // the indices of a one-coloured block; the lowest bits of a pair of indices.
+    for (const uint32_t constant : {183u, 64u, 2u, 2047u, 1023u, 0xAAAAAAAAu, 0x55555555u}) {
+        g_wrong_constant = constant;
+        Gpu gpu(physical, true);
+        upload_until(gpu, "with " + std::to_string(constant) + " wrong in the shader", [] { return warnings() > 0; });
+        std::lock_guard lock(g_log_lock);
+        CHECK(g_warnings.size() == 1 && g_warnings[0].find("wrong blocks") != std::string::npos);
+    }
+    g_wrong_constant = 0;
+}
+
+// The first textures come from several threads, on every queue, while the shader is compiled and the GPU tested.
+void test_first(VkPhysicalDevice physical) {
+    for (int round = 0; round < 10; ++round) {
+        Gpu gpu(physical, true);
+        std::vector<std::mutex> queues(gpu.families.size());
+        std::atomic<int> wrong{0};
+        std::vector<std::thread> threads;
+        std::vector<Buffer> from, to;
+        std::vector<Texture> textures;
+        const std::vector<uint8_t> game = blocks(kRgba.codec, size_t(source_bytes(kRgba.codec, region(0, kSmall))));
+        const auto want = expected(kRgba.codec, game.data(), region(0, kSmall));
+        for (int n = 0; n < 4; ++n) {
+            from.push_back(gpu.buffer(game.size()));
+            to.push_back(gpu.buffer(game.size()));
+            std::memcpy(from[n].at, game.data(), game.size());
+            textures.push_back(gpu.texture(image_info(kRgba, kSmall)));
+        }
+        for (uint32_t n = 0; n < 4; ++n)
+            threads.emplace_back([&, n] {
+                const uint32_t queue = n % uint32_t(gpu.families.size());
+                const VkCommandPool pool = gpu.pool(gpu.families[queue]);
+                const VkCommandBuffer c = gpu.commands(pool);
+                for (int k = 0; k < 20; ++k) {
+                    gpu.begin(c);
+                    gpu.layout(c, textures[n], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+                    const VkBufferImageCopy r = region(0, kSmall);
+                    gpu.layer.copy_buffer_to_image(c, gpu.device, from[n].handle, textures[n].image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+                    gpu.layout(c, textures[n], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+                    read_back(gpu, c, textures[n], r, to[n], 0);
+                    gpu.vkEndCommandBuffer(c);
+                    std::memset(to[n].at, 0, want.size());
+                    { std::lock_guard lock(queues[queue]); gpu.submit(gpu.families[queue], {c}); }
+                    wrong += std::memcmp(to[n].at, want.data(), want.size()) != 0;
+                }
+                gpu.destroy(pool);
+            });
+        for (auto& thread : threads) thread.join();
+        CHECK(wrong == 0);
+        for (int n = 0; n < 4; ++n) { gpu.destroy(textures[n]); gpu.destroy(from[n]); gpu.destroy(to[n]); }
+    }
+}
+
+void test_end(VkPhysicalDevice physical) {
     // A command buffer that is still recorded when the device goes.
     Gpu gpu(physical, true);
     CHECK(warm_up(gpu));
@@ -618,6 +794,9 @@ int main(int argc, char** argv) {
             if (million) std::printf("%llu million more blocks\n", (unsigned long long)million);
         }
         test_errors(physical);
+        test_wrong_gpu(physical);
+        test_first(physical);
+        test_end(physical);
     }
     if (g_instance) VK(vkDestroyInstance)(g_instance, nullptr);
     if (!tested && !g_failures) std::printf("skipped: no Vulkan GPU with BC textures\n");

@@ -7,8 +7,13 @@
 // game's buffer, which a game may copy to an image from and so also to another
 // buffer. It does so when the game's own copy would, at the submit, so what the
 // game writes between recording the copy and submitting it counts.
+//
+// Nothing the GPU makes is used before it has shown that it makes the CPU's
+// blocks (trusted). Without that, and whenever Vulkan refuses something, the
+// CPU transcodes; which of them it is, is open up to the submit.
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
+#include <android/log.h>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -16,6 +21,7 @@
 #include <type_traits>
 #include <vector>
 #include "etc2_bc_spirv.h"
+#include "etc2_test_picture.h"
 #include "transcode_workers.h"
 
 namespace axrb::texture {
@@ -35,6 +41,7 @@ public:
     public:
         explicit Batch(const GpuEtc2& gpu) : gpu_(gpu) {}
         ~Batch() {
+            if (done_) gpu_.destroyFence_(gpu_.device_, done_, nullptr);
             if (commands_) gpu_.destroyCommandPool_(gpu_.device_, commands_, nullptr);
             if (sets_) gpu_.destroyDescriptorPool_(gpu_.device_, sets_, nullptr);
         }
@@ -101,6 +108,7 @@ public:
                 gpu_.dispatch_(command_, (p.blocksX + 7) / 8, (p.blocksY + 7) / 8, transcode.slices);
             }
             barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            if (done_) barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
             return gpu_.endCommands_(command_) == VK_SUCCESS;
         }
 
@@ -117,6 +125,7 @@ public:
         VkCommandBuffer command_ = VK_NULL_HANDLE;
         uint32_t family_ = 0;
         bool recorded_ = false;
+        VkFence done_ = VK_NULL_HANDLE;  // of the test, whose blocks the CPU reads
         std::vector<Source> sources_;
         std::vector<Transcode> transcodes_;
     };
@@ -140,6 +149,7 @@ public:
         compiler_ = std::thread([this] {
             Workers::background_thread();
             if (create()) ready_.store(true, std::memory_order_release);
+            else log(ANDROID_LOG_WARN, "ETC2/EAC mode: CPU (no shader for the GPU)");
         });
     }
     bool ready() const { return ready_.load(std::memory_order_acquire); }
@@ -169,6 +179,35 @@ public:
         return batch;
     }
 
+    // Whether the GPU makes the CPU's blocks. Until that is known, and if not,
+    // the CPU has to transcode. The first call begins the test, for which it has
+    // to come from inside the game's vkQueueSubmit: only there nobody else uses
+    // `queue`. Waits for the GPU for `limit` ns at most. The test has `memory`,
+    // kTestBytes in a buffer as for batch(), to itself from then on. Without a
+    // queue this only tells what is known.
+    struct Staging { VkBuffer buffer = VK_NULL_HANDLE; uint8_t* mapped = nullptr; };
+    static constexpr VkDeviceSize kTestBytes = 65536;
+    template <class Memory>
+    bool trusted(VkQueue queue, uint32_t family, uint64_t limit, Memory&& memory) {
+        const Verdict known = verdict_.load(std::memory_order_acquire);
+        if (known != Verdict::None || !queue) return known == Verdict::Right;
+        std::lock_guard lock(testing_);
+        if (verdict_ != Verdict::None) return verdict_ == Verdict::Right;
+        const bool begins = !test_;
+        VkResult result = begins ? begin_test(queue, family, memory()) : VK_SUCCESS;
+        if (result == VK_SUCCESS) result = waitForFences_(device_, 1, &test_->done_, VK_TRUE, limit);
+        if (result == VK_TIMEOUT) {
+            if (begins) log(ANDROID_LOG_INFO, "ETC2/EAC mode: CPU until the GPU has done its test");
+            return false;
+        }
+        const bool right = result == VK_SUCCESS && Etc2TestPicture::right(testOutput_);
+        if (right) log(ANDROID_LOG_INFO, "ETC2/EAC mode: GPU (CPU fallback)");
+        else log(ANDROID_LOG_WARN, result == VK_SUCCESS ? "ETC2/EAC mode: CPU (this GPU makes wrong blocks)" : "ETC2/EAC mode: CPU (the GPU's test failed)");
+        verdict_.store(right ? Verdict::Right : Verdict::Wrong, std::memory_order_release);
+        return right;
+    }
+    bool refused() const { return verdict_.load(std::memory_order_acquire) == Verdict::Wrong; }
+
 private:
     bool create() {
         auto load = [&](auto& fn, const char* name) {
@@ -189,7 +228,9 @@ private:
               load(beginCommands_, "vkBeginCommandBuffer") && load(endCommands_, "vkEndCommandBuffer") &&
               load(copyBuffer_, "vkCmdCopyBuffer") && load(barrier_, "vkCmdPipelineBarrier") &&
               load(bindPipeline_, "vkCmdBindPipeline") && load(bindSets_, "vkCmdBindDescriptorSets") &&
-              load(pushConstants_, "vkCmdPushConstants") && load(dispatch_, "vkCmdDispatch")))
+              load(pushConstants_, "vkCmdPushConstants") && load(dispatch_, "vkCmdDispatch") &&
+              load(createFence_, "vkCreateFence") && load(destroyFence_, "vkDestroyFence") &&
+              load(waitForFences_, "vkWaitForFences") && load(queueSubmit_, "vkQueueSubmit")))
             return false;
         const VkDescriptorSetLayoutBinding bindings[2] = {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
                                                           {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
@@ -212,6 +253,31 @@ private:
         destroyShader(device_, shader, nullptr);
         if (result != VK_SUCCESS) pipeline_ = VK_NULL_HANDLE;
         return result == VK_SUCCESS;
+    }
+
+    static void log(int priority, const char* what) { __android_log_print(priority, "AXRB.Textures", "%s", what); }
+
+    // The picture takes the way of a game's texture: fetched from a buffer,
+    // transcoded, and then read, here by the CPU.
+    VkResult begin_test(VkQueue queue, uint32_t family, const Staging& staging) {
+        using Picture = Etc2TestPicture;
+        constexpr uint32_t output = (Picture::kFormats + 1) * Picture::kBytes;  // behind the picture and a copy for each format
+        const VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if (staging.buffer) test_ = batch(staging.buffer, kTestBytes);
+        if (!test_ || !test_->use(family) || createFence_(device_, &info, nullptr, &test_->done_) != VK_SUCCESS) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        std::memcpy(staging.mapped, Picture::make().data(), Picture::kBytes);
+        std::memset(staging.mapped + output, 0xA5, size_t(kTestBytes) - output);
+        testOutput_ = staging.mapped + output;
+        for (uint32_t codec = 1, to = output; codec <= Picture::kFormats; ++codec) {
+            const uint32_t from = codec * Picture::kBytes, bytes = block_bytes(Codec(codec)), row = Picture::kRow * bytes / 4;
+            test_->add(staging.buffer, {0, from, Picture::kBytes}, {from / 4, to / 4, row, Picture::kRows * row, Picture::kAcross, Picture::kDown, codec},
+                       Picture::kSlices);
+            to += Picture::kAcross * Picture::kDown * Picture::kSlices * bytes;
+        }
+        const VkCommandBuffer commands = test_->finish();
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submit.commandBufferCount = 1; submit.pCommandBuffers = &commands;
+        return commands ? queueSubmit_(queue, 1, &submit, test_->done_) : VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
 
     VkDevice device_;
@@ -242,6 +308,16 @@ private:
     PFN_vkCmdBindDescriptorSets bindSets_ = nullptr;
     PFN_vkCmdPushConstants pushConstants_ = nullptr;
     PFN_vkCmdDispatch dispatch_ = nullptr;
+    PFN_vkCreateFence createFence_ = nullptr;
+    PFN_vkDestroyFence destroyFence_ = nullptr;
+    PFN_vkWaitForFences waitForFences_ = nullptr;
+    PFN_vkQueueSubmit queueSubmit_ = nullptr;
+
+    enum class Verdict { None, Right, Wrong };
+    std::atomic<Verdict> verdict_{Verdict::None};
+    std::mutex testing_;  // of the test
+    const uint8_t* testOutput_ = nullptr;
+    std::shared_ptr<Batch> test_;  // the last member: its end uses the functions above
 };
 
 } // namespace axrb::texture
