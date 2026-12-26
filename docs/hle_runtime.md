@@ -187,10 +187,12 @@ that call native code become guest threads on first use.
 (`LinuxEpollFile`, `files.cpp`), so that event loops such as Boost.Asio's sleep.
 Edges of sockets come from the host's signals. Should one be missing, the wait
 finds the event by looking, 100 ms after the last one and then less often; if
-that goes on, the log says "a socket's signals are missing". An epoll without
-any `EPOLLET` or epoll among its entries polls them all instead, and so does the
-ART-based mode, which ignores `EPOLLET`; `AXRB_DIRECT_LINUX_EPOLL=0` does the
-same in the HLE runtime.
+that goes on, the log says "a socket's signals are missing". An epoll with more
+than 64 entries has a list of those that may be ready, and a wait asks only them;
+the same look asks all, and "epoll events are missing" is the line then. A smaller
+one without any `EPOLLET` or epoll among its entries polls them all instead, and
+so does the ART-based mode, which ignores `EPOLLET`; `AXRB_DIRECT_LINUX_EPOLL=0`
+does the same in the HLE runtime.
 `tests/hle/epoll_random_test.cpp` compares it with a model of Linux's, which
 the same program checks on Linux.
 

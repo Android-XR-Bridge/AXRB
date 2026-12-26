@@ -52,7 +52,7 @@ constexpr int kLong = 20000;  // ms, for what must come
 bool lost = false;
 
 std::atomic<int> failures{0};
-std::atomic<long> steps{0}, looks{0}, events_seen{0}, sleeps{0}, repeats{0};
+std::atomic<long> steps{0}, looks{0}, events_seen{0}, sleeps{0}, repeats{0}, slow{0};
 
 double now_ms() {
     timespec t;
@@ -335,7 +335,29 @@ private:
         open(fd[1], y);
     }
 
-    void make_epoll() { open(epoll_create1(0), make(Kind::Epoll)); }
+    // In every other sequence with many entries of which nothing is heard: from
+    // 65 on the runtime has a list of those that are ready.
+    void make_epoll() {
+        File* f = make(Kind::Epoll);
+        open(epoll_create1(0), f);
+        if (number_ % 2) return;
+        static const std::vector<int> quiet = [] {
+            std::vector<int> fds;
+            for (int i = 0; i < 65; ++i) {
+                const int one = eventfd(0, 0);
+                fds.push_back(fcntl(one, F_DUPFD, 600));  // out of the way, see control()
+                close(one);
+            }
+            return fds;
+        }();
+        for (int fd : quiet) {
+            epoll_event event{};
+            event.events = EPOLLIN;
+            event.data.u64 = ~0u;
+            if (epoll_ctl(slots_.back().fd, EPOLL_CTL_ADD, fd, &event)) return fail("epoll_ctl: %s", strerror(errno));
+        }
+        f->plain = false;
+    }
     // One that sends at once; what accept makes of it does so, too.
     static int tcp_socket() {
         const int s = socket(AF_INET, SOCK_STREAM, 0), on = 1;
@@ -928,7 +950,7 @@ private:
             if (missing(false)) return fail("a wait for %d leaves some out", most);
         }
         // All of them, at once unless the network is slow.
-        const double end = now_ms() + kLong;
+        const double start = now_ms(), end = start + kLong;
         for (bool first = true; (first || missing(true)) && !failed_; first = false) {
             wait(32, first ? 0 : 50);
             if (!missing(false) && now_ms() < end) continue;
@@ -937,6 +959,7 @@ private:
                     fail("%s %d (data %u) should report %x, and %s %x", kNames[static_cast<int>(e.item->file->kind)], e.item->fd, data, e.bits,
                          e.reports ? "reports" : "does not:", e.last);
         }
+        slow += now_ms() - start > 80;
         for (auto& [data, e] : all) {
             e.item->unsure = false;
             e.item->linked = e.reports && !(e.item->events & (EPOLLET | EPOLLONESHOT)) ? e.place : 0;
@@ -1038,10 +1061,16 @@ int run(int argc, char** argv) {
         });
     for (std::thread& t : threads) t.join();
     if (lost) Sequence::without_signals();
-    printf("%u sequences, %ld steps, %ld waits (%ld asleep), %ld events, %ld of them late repeats, %.1f s\n", count, steps.load(), looks.load(), sleeps.load(),
-           events_seen.load(), repeats.load(), (now_ms() - start) / 1000);
+    printf("%u sequences, %ld steps, %ld waits (%ld asleep, %ld slow), %ld events, %ld of them late repeats, %.1f s\n", count, steps.load(), looks.load(),
+           sleeps.load(), slow.load(), events_seen.load(), repeats.load(), (now_ms() - start) / 1000);
     if (!lost && repeats > 5 + events_seen / 50) {
         printf("FAILED: too many repeats\n");
+        ++failures;
+    }
+    // More than a busy computer explains: what a wait should have reported at
+    // once was only found when it looked at all entries.
+    if (!lost && slow > 5 + looks / 200) {
+        printf("FAILED: too many slow waits\n");
         ++failures;
     }
     printf("epoll random test: %d failure(s)\n", failures.load());

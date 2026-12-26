@@ -12,7 +12,11 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
+#include <span>
 #include <string>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace axrb {
@@ -48,6 +52,9 @@ public:
     virtual void wait_queues(uint32_t events, std::vector<WaitQueue>& out) {
         if (auto* q = wait_queue()) out.push_back(*q);
     }
+    // Whether these queues, always the same ones, are woken for everything that
+    // makes it ready: then an epoll with many entries need not ask it.
+    virtual bool tells() const { return false; }
     // Changes when one of `events` becomes ready anew (see WaitQueue::edges):
     // more data counts, data that is still there does not.
     virtual uint64_t edges(uint32_t events) {
@@ -202,6 +209,7 @@ public:
     uint32_t poll_mask() override;
     WaitQueue* wait_queue() override;
     void wait_queues(uint32_t events, std::vector<WaitQueue>& out) override;
+    bool tells() const override { return true; }
     uint64_t edges(uint32_t events) override;
     void shutdown(int how);
     bool is_socket() const { return socket_; }
@@ -222,6 +230,7 @@ public:
     int64_t stat(linux_abi::kstat& st) override;
     uint32_t poll_mask() override;
     WaitQueue* wait_queue() override { return &waiters_; }
+    bool tells() const override { return true; }
 
 private:
     std::mutex lock_;
@@ -268,6 +277,7 @@ public:
         bool armed = true;
         uint64_t seen = 0;
         uint64_t counted = 0;  // the file's edges() that this epoll's own edges() counted
+        std::vector<WaitQueue> heard;  // the queues where LinuxEpollFile's list listens for it
     };
     virtual int64_t ctl(int op, int fd, const linux_abi::kepoll_event* event);
     virtual int64_t wait(GuestThread& t, uint64_t events, int max, int64_t deadline_ticks);
@@ -284,10 +294,11 @@ protected:
 
 // What epoll_create1 makes after use_linux_epoll(): EPOLLET reports an entry
 // once for each edge, and a waiting thread does not keep the files open. That
-// is for an epoll with an entry that asks for it or is an epoll itself; any
-// other one waits as EpollFile does.
+// is for an epoll with an entry that asks for it or is an epoll itself, or with
+// many entries; any other one waits as EpollFile does.
 class LinuxEpollFile final : public EpollFile {
 public:
+    ~LinuxEpollFile() override;
     int64_t ctl(int op, int fd, const linux_abi::kepoll_event* event) override;
     int64_t wait(GuestThread& t, uint64_t events, int max, int64_t deadline_ticks) override;
     uint32_t poll_mask() override;
@@ -300,9 +311,42 @@ public:
 private:
     void look_locked(bool thorough);
     void count(Interest& interest, OpenFile& file);
+    // An epoll with many entries has a list as Linux has: their queues put them
+    // on it, and a wait asks only who is there. A look(true) puts all on it.
+    struct List final : WaitQueue::Listener {
+        explicit List(WaitQueue queue) : waiters(std::move(queue)) {}
+        void changed(int fd) override {
+            add({&fd, 1});
+            waiters.wake_all(0);
+        }
+        void add(std::span<const int> more) {
+            std::lock_guard<std::mutex> held(lock);
+            for (int fd : more)
+                if (known.insert(fd).second) fds.push_back(fd);
+        }
+        bool has(int fd) {
+            std::lock_guard<std::mutex> held(lock);
+            return known.count(fd) != 0;
+        }
+        std::vector<int> take() {
+            std::lock_guard<std::mutex> held(lock);
+            known.clear();
+            return std::exchange(fds, {});
+        }
+        std::mutex lock;
+        std::vector<int> fds;           // in the order in which they have their turn
+        std::unordered_set<int> known;  // the same
+        WaitQueue waiters;              // the epoll's
+    };
+    void listen(int fd, Interest& interest);
+    void unlisten(int fd, Interest& interest);
+    std::shared_ptr<List> list_;
+    std::set<int> asked_;  // the entries that every wait puts there: those that do not tell()
+    int strays_ = 0;       // how often a look(true) found one that was not there, since the last that was
+
     std::atomic<bool> edge_{false}, once_{false};  // had an entry for wait(), or one with EPOLLONESHOT
     uint64_t edges_ = 0;  // of the interests, see edges()
-    int first_ = 0;       // where wait() begins: the entry there was no room for
+    int first_ = 0;       // where wait() begins without a list_: the entry there was no room for
     // The next look(true) of a wait(), in monotonic_ns(), the time to the one
     // after it, and the least one.
     int64_t look_ns_ = 0, pause_ns_ = 0, least_pause_ns_ = 100'000'000;

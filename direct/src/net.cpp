@@ -290,6 +290,7 @@ public:
         return mask;
     }
     WaitQueue* wait_queue() override { return &waiters_; }
+    bool tells() const override { return true; }
     uint64_t edges(uint32_t events) override {
         if (!edge_watched_) {
             std::lock_guard<std::mutex> held(receive_lock_);

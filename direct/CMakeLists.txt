@@ -340,7 +340,7 @@ add_test(NAME epoll-level COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/
   --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
   --hle "${_epoll_edge_so}" --hle-entry axrb_epoll_edge_test -- level ignored)
 set_tests_properties(epoll-edge epoll-level PROPERTIES TIMEOUT 300 PASS_REGULAR_EXPRESSION "epoll edge test: 0 failure"
-  FAIL_REGULAR_EXPRESSION "signals are missing")
+  FAIL_REGULAR_EXPRESSION "(signals|events) are missing")
 set_tests_properties(epoll-level PROPERTIES ENVIRONMENT "AXRB_DIRECT_LINUX_EPOLL=0")
 
 # Random use of epoll against a model of Linux's (tests/hle/epoll_random_test.cpp),
@@ -359,7 +359,7 @@ add_test(NAME epoll-random-lost COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/
   --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
   --hle "${_epoll_random_so}" --hle-entry axrb_epoll_random_test -- 60 1 lost)
 set_tests_properties(epoll-random PROPERTIES TIMEOUT 300 PASS_REGULAR_EXPRESSION "epoll random test: 0 failure"
-  FAIL_REGULAR_EXPRESSION "signals are missing")
+  FAIL_REGULAR_EXPRESSION "(signals|events) are missing")
 set_tests_properties(epoll-random-lost PROPERTIES TIMEOUT 300 PASS_REGULAR_EXPRESSION "signals are missing.*epoll random test: 0 failure"
   ENVIRONMENT "AXRB_TEST_LOSE_SOCKET_SIGNALS=1")
 

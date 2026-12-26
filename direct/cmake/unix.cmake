@@ -279,11 +279,11 @@ if(TEST epoll-edge)  # the ART-based mode's epoll, see epoll_edge_test.cpp
     --hle "${_tests}/libaxrb_epoll_edge_test.so" --hle-entry axrb_epoll_edge_test -- level ignored)
   set_tests_properties(epoll-level PROPERTIES TIMEOUT 300 ENVIRONMENT "AXRB_DIRECT_LINUX_EPOLL=0")
   set_tests_properties(epoll-edge epoll-level PROPERTIES PASS_REGULAR_EXPRESSION "epoll edge test: 0 failure"
-    FAIL_REGULAR_EXPRESSION "signals are missing")
+    FAIL_REGULAR_EXPRESSION "(signals|events) are missing")
 endif()
 axrb_guest_test(epoll-random epoll_random 29 -std=c++20)
 if(TEST epoll-random)  # and with every signal of the host's sockets lost
-  set_tests_properties(epoll-random PROPERTIES PASS_REGULAR_EXPRESSION "epoll random test: 0 failure" FAIL_REGULAR_EXPRESSION "signals are missing")
+  set_tests_properties(epoll-random PROPERTIES PASS_REGULAR_EXPRESSION "epoll random test: 0 failure" FAIL_REGULAR_EXPRESSION "(signals|events) are missing")
   add_test(NAME epoll-random-lost COMMAND axrb-hle --data "${_tests}/epoll-random-lost-data" --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
     --hle "${_tests}/libaxrb_epoll_random_test.so" --hle-entry axrb_epoll_random_test -- 60 1 lost)
   set_tests_properties(epoll-random-lost PROPERTIES TIMEOUT 300 ENVIRONMENT "AXRB_TEST_LOSE_SOCKET_SIGNALS=1"
