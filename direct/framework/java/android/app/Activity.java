@@ -8,6 +8,7 @@ import android.content.res.Configuration;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.AttributeSet;
 import android.util.SuperNotCalledException;
 import android.view.ContextThemeWrapper;
 import android.view.MotionEvent;
@@ -17,7 +18,8 @@ import android.view.Window;
 import com.android.internal.policy.PhoneWindow;
 
 public class Activity extends ContextThemeWrapper
-        implements Window.Callback, android.view.KeyEvent.Callback, android.content.ComponentCallbacks2 {
+        implements android.view.LayoutInflater.Factory2, Window.Callback, android.view.KeyEvent.Callback,
+                android.content.ComponentCallbacks2 {
     public static final int RESULT_CANCELED = 0;
     public static final int RESULT_OK = -1;
     public static final int RESULT_FIRST_USER = 1;
@@ -76,6 +78,7 @@ public class Activity extends ContextThemeWrapper
         if (LAYOUT_INFLATER_SERVICE.equals(name)) {
             if (mInflater == null) {
                 mInflater = ((android.view.LayoutInflater) super.getSystemService(name)).cloneInContext(this);
+                mInflater.setPrivateFactory(this);
             }
             return mInflater;
         }
@@ -360,6 +363,22 @@ public class Activity extends ContextThemeWrapper
 
     public boolean hasWindowFocus() {
         return mResumed && !mFinished;
+    }
+
+    // --- LayoutInflater.Factory2 ----------------------------------------------------
+
+    /**
+     * Asked for every tag of the layouts this activity inflates that no factory
+     * of the application makes a view for; null leaves the tag to the inflater.
+     */
+    @Override
+    public View onCreateView(View parent, String name, Context context, AttributeSet attrs) {
+        return onCreateView(name, context, attrs);
+    }
+
+    @Override
+    public View onCreateView(String name, Context context, AttributeSet attrs) {
+        return null;
     }
 
     // --- window and content ---------------------------------------------------------
