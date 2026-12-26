@@ -116,6 +116,7 @@ public class MainActivity extends Activity {
         }
         new Thread(() -> {
             test("json", this::json);
+            test("xml_text", () -> XmlText.run(this));
             test("sqlite", this::sqlite);
             test("sqlite_helper", this::helper);
             test("sqlite_threads", this::threads);
