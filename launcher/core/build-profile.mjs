@@ -3,12 +3,13 @@
 //   artDirectEnabled   the ART-based direct mode (docs/direct_mode.md)
 //   emulatorEnabled    the Android Emulator, with that direct mode beside it
 // This is deliberately independent of user settings and environment variables.
-// artDirectEnabled stays on until the packaged launcher carries the HLE runtime.
+// The flags also choose what the packaged launcher carries (prepare-release.mjs,
+// scripts/build/installer.ps1): a release has the files of one way only.
 export const buildProfile = Object.freeze({
   productName: 'AXRB-Emulatorless',
   runtimeDirectory: 'AXRB-Emulatorless Runtime',
   emulatorEnabled: false,
-  artDirectEnabled: true,
+  artDirectEnabled: false,
   updatesEnabled: false,
   minimumMemoryGB: 6,
 });

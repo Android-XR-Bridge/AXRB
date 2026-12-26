@@ -82,25 +82,24 @@ it; the translator does not confine it. Run only apps you trust.
 
 ### The launcher
 
-`launcher/` plays games through `axrb-container` when both flags of
-`launcher/core/build-profile.mjs` (`emulatorEnabled`, `artDirectEnabled`) are
-off. The code is the macOS launcher's (`launcher/core/hle.mjs`,
+`launcher/` plays games through `axrb-container`, unless a flag of
+`launcher/core/build-profile.mjs` (`emulatorEnabled`, `artDirectEnabled`) brings
+back an older way. The code is the macOS launcher's (`launcher/core/hle.mjs`,
 `hle-deps.mjs`); what differs on Windows:
 
-- First-run setup asks for the runtime data folder and the downloads folder. It
-  downloads Eclipse Temurin 21 (205 MB) if that Java is not there, and, if
-  the user wants OpenGL ES and accepts Google's license, the Android Emulator
-  package (420 MB), of which it keeps ANGLE. Both are pinned by SHA-256 and go
-  to `hle-deps` in the runtime data folder.
+- First-run setup asks for the runtime data folder and the downloads folder. If
+  the user wants OpenGL ES and accepts Google's license, it downloads the Android
+  Emulator package (420 MB, pinned by SHA-256) and keeps its ANGLE in `hle-deps`
+  in the runtime data folder.
 - Containers are in `containers` in that folder, not in this tool's default
   place, so that games and saves are on the drive the user chose and a portable
   launcher keeps them in its folder. `AXRB_CONTAINERS` names another place.
-- It looks for a JDK in `AXRB_JDK`, `JAVA_HOME`, its own folder and Program
-  Files, takes only a 64-bit 21, and hands it to `axrb-container` as `AXRB_JDK`;
-  the same for ANGLE and `AXRB_ANGLE_DIR`. A packaged launcher takes only the
-  Java its runtime was built with (`java` in `resources\hle\distribution.json`:
-  version and vendor), or what a developer names with `AXRB_JDK`: the classes in
-  `java-base-patch.jar` replace that Java's own and may not fit another update.
+- A packaged launcher brings its Java along, the one its runtime was built with:
+  the classes in `java-base-patch.jar` replace that Java's own, and beside the
+  others of another update of Java 21 it may not even start. Only `AXRB_JDK` goes
+  before it. In a source checkout the launcher looks in `AXRB_JDK`, `JAVA_HOME`
+  and Program Files and takes only a 64-bit 21. It hands `axrb-container` what it
+  found as `AXRB_JDK`; the same for ANGLE and `AXRB_ANGLE_DIR`.
 - ANGLE needs `vulkan-1.dll` of the emulator package beside its two libraries,
   because it looks for a Vulkan loader only there. Without it the runtime takes
   ANGLE's Direct3D 11 backend, which has OpenGL ES 3.0 only and left the test apps
@@ -110,6 +109,20 @@ off. The code is the macOS launcher's (`launcher/core/hle.mjs`,
   so and does not start the game.
 - The store APK is installed as it is. Of a game that was patched with OVRPort
   for the older ways, the original is installed if it is still there.
+
+A packaged launcher carries the runtime in `resources\hle`:
+
+```
+bin\           axrb-container.exe, axrb-direct.exe, openxr_loader.dll
+framework\     framework.jar, framework-res.apk, java-base-patch.jar,
+               axrb-converter.jar and its libraries in lib\
+guest\lib64\   libaxrb_libc.so, libaxrb_extra.so, libaxrb_nativeactivity.so,
+               libaaudio.so, libOpenSLES.so
+jdk\           Java 21 without the JDK's tools (jlink)
+```
+
+`scripts/build/build_hle.ps1` builds and stages it in `out\hle`, and
+`scripts/build/build-launcher.ps1 -Setup` makes the installer.
 
 `npm start` in `launcher/` uses `build/direct/Release`; `AXRB_HLE_BIN` names
 another build. `AXRB_HLE_ISOLATE_DEPS=1` ignores what is installed on the PC, to

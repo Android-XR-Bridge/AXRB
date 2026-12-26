@@ -40,8 +40,7 @@ export function hleResources({ packaged = false, resourcesPath = '', root = '', 
       container: path.join(bin, HOST_FILES.windows.container),
       runtime: path.join(bin, HOST_FILES.windows.runtime),
       get containers() { return env.AXRB_CONTAINERS || path.join(runtimeDirectory(), 'containers'); },
-      // Taken when a package brings its Java along; then setup downloads none.
-      ...(packaged ? { bundledJdk: path.join(resourcesPath, 'hle', 'jdk') } : {}),
+      bundledJdk: packaged ? path.join(resourcesPath, 'hle', 'jdk') : '',
       packaged,
     };
   }
@@ -62,15 +61,17 @@ const isFile = async file => { try { return (await fs.stat(file)).isFile(); } ca
 const firstFile = async files => { for (const file of files) if (file && await isFile(file)) return file; return ''; };
 
 // The runtime's own search orders (docs/macos_build.md, docs/windows_container.md),
-// so setup reports what the runtime will find rather than guessing. built is the
-// Java a packaged Windows runtime was built with (builtJava): any other is passed
-// over, except the one a developer names with AXRB_JDK. The launcher sets that
+// so setup reports what the runtime will find rather than guessing. bundled is the
+// Java of a Windows package: java-base-patch.jar replaces classes of that Java, and
+// beside the other classes of another update they may not even let it start. So only
+// the one a developer names with AXRB_JDK goes before it. The launcher sets that
 // variable too, and AXRB_LAUNCHER_JDK with it: an update starts the new launcher with
 // the old one's variables, and what that one found is not a developer's word.
-export async function findJdk({ env = process.env, home = os.homedir(), roots, extras = [], host = hleHost(), built = null } = {}) {
-  const usable = async directory => Boolean(await jdkHome(directory, host, built));
-  for (const [directory, wanted] of [[env.AXRB_JDK, env.AXRB_JDK === env.AXRB_LAUNCHER_JDK ? built : null], [env.JAVA_HOME, built], ...extras.map(extra => [extra, built])]) {
-    const found = await jdkHome(directory, host, wanted);
+export async function findJdk({ env = process.env, home = os.homedir(), roots, extras = [], host = hleHost(), bundled = '' } = {}) {
+  if (bundled) return (env.AXRB_JDK !== env.AXRB_LAUNCHER_JDK && await jdkHome(env.AXRB_JDK, host)) || jdkHome(bundled, host);
+  const usable = async directory => Boolean(await jdkHome(directory, host));
+  for (const directory of [env.AXRB_JDK, env.JAVA_HOME, ...extras]) {
+    const found = await jdkHome(directory, host);
     if (found) return found;
   }
   if (isolateDeps(env)) return '';
@@ -137,10 +138,6 @@ export async function findOpenXr({ env = process.env, activeRuntime = activeOpen
   let name = '';
   try { name = JSON.parse(manifest.replace(/^\uFEFF/, '')).runtime?.name; } catch { /* The loader says what it thinks of it. */ }
   return { found: true, detail: name ? `${name} (${file})` : file };
-}
-// The Java a packaged runtime was built with, null for a build in a source checkout.
-export async function builtJava(bin) {
-  try { return JSON.parse(await fs.readFile(path.join(bin, '..', 'distribution.json'), 'utf8')).java ?? null; } catch { return null; }
 }
 // axrb-container finds framework/ and guest/ beside its folder or one up.
 export async function findRuntimeFiles(bin) {
@@ -337,9 +334,9 @@ export class HleRuntime extends Runtime {
 }
 
 // First-run setup of the macOS and Windows builds. The app bundles the HLE
-// runtime, framework and guest libraries (and MoltenVK on macOS). A JDK 21 and,
-// for OpenGL ES games, ANGLE are installed into the runtime folder on first
-// launch when they are not already on the computer (docs/macos_dmg.md).
+// runtime, framework and guest libraries (and MoltenVK on macOS, Java on Windows).
+// ANGLE for OpenGL ES games and, on macOS, a JDK 21 are installed into the runtime
+// folder on first launch when they are not already on the computer (docs/macos_dmg.md).
 // Windows also asks for the folders, as DirectSetup does: the runtime folder
 // holds the installed games and their saves there. Once setup is complete the
 // receipt says `configured`, and the folder stays.
@@ -401,11 +398,11 @@ export class HleSetup {
   }
   // The same for Windows. note: what an optional part is for.
   async inspectWindows() {
-    const { bin, packaged } = this.resources, { env, host } = this, extras = this.extras();
-    const [files, built, supportAngle] = await Promise.all([findRuntimeFiles(bin), builtJava(bin), findSupportAngle(this.directory, host)]);
+    const { bin, packaged, bundledJdk } = this.resources, { env, host } = this, extras = this.extras();
+    const [files, supportAngle] = await Promise.all([findRuntimeFiles(bin), findSupportAngle(this.directory, host)]);
     const loader = path.join(bin, 'openxr_loader.dll');
     const [container, runtime, openxrLoader, jdk, vulkan, angle, openxr] = await Promise.all([isFile(this.resources.container), isFile(this.resources.runtime), isFile(loader),
-      findJdk({ env, host, extras: extras.jdks, built }), findVulkanLoader({ env }), findAngle({ bin, env, host, extras: [...extras.angles, supportAngle] }), this.openXr({ env })]);
+      findJdk({ env, host, bundled: bundledJdk }), findVulkanLoader({ env }), findAngle({ bin, env, host, extras: [...extras.angles, supportAngle] }), this.openXr({ env })]);
     const item = (id, label, found, detail, help, note) => ({ id, label, ok: Boolean(found), required: !note, detail: found ? detail || String(found) : '', help, ...(note ? { note } : {}) });
     const incomplete = packaged ? 'This file belongs to AXRB-Emulatorless and is missing. Install AXRB-Emulatorless again; an antivirus program may have removed it.'
       : 'Build it with scripts/build/build_direct.ps1.';
@@ -415,7 +412,7 @@ export class HleSetup {
       item('framework', 'AXRB Android framework', files.framework, files.framework, incomplete),
       item('guest', 'AXRB guest libraries', files.guest, files.guest, incomplete),
       item('openxr-loader', 'OpenXR loader', openxrLoader, loader, incomplete),
-      item('jdk', 'Java 21', jdk, jdk, 'Games\u2019 Java code runs in it. Setup downloads Eclipse Temurin 21, in the version this AXRB was built with.'),
+      item('jdk', 'Java 21', jdk, jdk, packaged ? incomplete : 'Set AXRB_JDK or JAVA_HOME to a 64-bit JDK 21.'),
       item('vulkan', 'Vulkan', vulkan, vulkan, 'Install the current driver of your graphics card (NVIDIA, AMD or Intel); Vulkan comes with it.', 'nearly every game needs it'),
       item('angle', 'OpenGL ES (ANGLE)', angle, angle, 'Not installed. Games that draw with OpenGL ES start without a picture until it is.', 'for OpenGL ES games'),
       item('openxr', 'OpenXR runtime', openxr.found, openxr.detail, openxr.detail ? `The active OpenXR runtime names a file that is not there: ${openxr.detail}. Set the runtime again in the settings of your headset\u2019s program.` : OPENXR_HELP, 'for VR games'),
@@ -432,11 +429,11 @@ export class HleSetup {
     const angle = hle.checks.find(check => check.id === 'angle');
     const needsAngleChoice = angle && !angle.ok && !receipt.angleSkipped;
     // Windows: 'missing' is a part of the installation itself, which setup cannot
-    // bring; 'install' is what it can do, the folders and the JDK.
+    // bring; 'install' asks for the folders.
     const windows = this.host === 'windows', configured = receipt.configured === true;
     const phase = memoryGB < buildProfile.minimumMemoryGB ? 'unsupported'
-      : windows && missing.some(id => id !== 'jdk') ? 'missing' : windows && (missingRequired || !configured) ? 'install'
-      : missingRequired ? 'missing' : needsAngleChoice ? 'deps' : 'ready';
+      : missingRequired ? 'missing' : windows && !configured ? 'install'
+      : needsAngleChoice ? 'deps' : 'ready';
     this.status = { ...this.status, hle, memoryGB, phase, directory: this.directory, receipt, ...(windows ? { configured } : {}) };
     this.changed();
     return this.status;
@@ -491,14 +488,13 @@ export class HleSetup {
       this.runtime.settings.sdk = path.join(this.directory, 'sdk'); // adb for the Quest import
       await this.check();
     }
-    const jdk = isMissing('jdk'), angle = isMissing('angle') && accepted && !skipAngle;
+    const angle = isMissing('angle') && accepted && !skipAngle;
     this.abort = new AbortController();
     this.status = { ...this.status, active: true, phase: 'installing', error: '', received: 0, total: 0 };
     this.changed();
     try {
       const options = { runtimeDirectory: this.directory, host: this.host, signal: this.abort.signal, onOutput: text => this.log(text),
         onProgress: ({ received, total }) => { this.status = { ...this.status, received, total }; this.changed(); } };
-      if (jdk) await this.remember({ jdk: await this.installers.jdk(options), jdkVersion: 'temurin-21' });
       if (angle) await this.remember({ angle: await this.installers.angle(options), angleSkipped: false });
       else if (skipAngle && isMissing('angle')) await this.remember({ angleSkipped: true });
       await this.remember({ configured: true });
@@ -515,7 +511,7 @@ export class HleSetup {
     return this.check();
   }
   // Replaceable in tests, which must not download half a gigabyte.
-  installers = { jdk: installTemurin, angle: installAngle };
+  installers = { angle: installAngle };
   skipEmulator() { return this.start({ skipAngle: true }); }
   cancel() { this.abort?.abort(); }
 }

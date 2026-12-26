@@ -113,7 +113,7 @@ function HleWindowsSetupScreen({ setup }) {
     try { await call(name, options); } catch (e) { setError(e.message); } finally { setBusy(false); }
   };
   const absent = id => setup.hle?.checks.some(check => check.id === id && !check.ok);
-  const jdkMissing = absent('jdk'), angleMissing = absent('angle');
+  const angleMissing = absent('angle');
   const working = busy || setup.active, asking = ['install', 'deps'].includes(setup.phase);
   const folders = !setup.configured;
   const start = () => attempt('setupStart', { ...(folders ? { runtimeDirectory: directory, downloadDirectory: downloads } : {}), accepted, skipAngle: !accepted });
@@ -125,7 +125,7 @@ function HleWindowsSetupScreen({ setup }) {
     {setup.phase === 'checking' && <div className="flex items-center gap-3" role="status"><Loader2 className="size-4 animate-spin" />Checking this PC…</div>}
     {setup.phase === 'unsupported' && <p role="alert">At least {buildProfile.minimumMemoryGB} GB of system RAM is required. This PC reports {Number(setup.memoryGB).toFixed(1)} GB.</p>}
     {setup.phase === 'missing' && <><p role="alert" className="font-medium">This installation of AXRB-Emulatorless is incomplete.</p>
-      <HleFacts hle={setup.hle} only={check => check.required && check.id !== 'jdk' && !check.ok} /></>}
+      <HleFacts hle={setup.hle} only={check => check.required && !check.ok} /></>}
     {setup.phase === 'installing' && <div className="space-y-2" role="status">
       <div className="flex items-center gap-3"><Loader2 className="size-4 animate-spin" />{setup.logs?.at(-1)?.trim() || 'Installing…'}</div>
       {setup.total > 0 && setup.received < setup.total && <><progress className="w-full" max={setup.total} value={setup.received} aria-label="Download progress" />
@@ -135,18 +135,17 @@ function HleWindowsSetupScreen({ setup }) {
     {asking && <>
       {folders && <>
         <FolderField id="runtime-directory" label="Runtime data folder" value={directory} setValue={setDirectory} recommended={setup.recommendedDirectory || setup.directory} disabled={working} setError={setError}
-          description="Installed games with their saves, and Java. Each installed game needs its full size here. The exact folder shown will be used." />
+          description="Installed games with their saves. Each installed game needs its full size here. The exact folder shown will be used." />
         <FolderField id="download-directory" label="Game downloads folder" value={downloads} setValue={setDownloads} recommended={setup.recommendedDownloadDirectory} disabled={working} setError={setError}
           description="Downloaded games and imported ZIPs." />
       </>}
-      {jdkMissing && <p className="text-sm" data-jdk-download>Setup downloads Java 21 (Eclipse Temurin, 205 MB, 345 MB unpacked) from Adoptium into the runtime data folder. AXRB needs exactly the version it was built with; another Java on this PC is left alone.</p>}
       {angleMissing && <AngleChoice accepted={accepted} setAccepted={setAccepted} disabled={working} />}
       {angleMissing && !accepted && <p className="text-xs text-muted-foreground">You can also add OpenGL ES support later in Settings.</p>}
-      <HleFacts hle={setup.hle} only={check => !check.ok && !['jdk', 'angle'].includes(check.id)} />
+      <HleFacts hle={setup.hle} only={check => !check.ok && check.id !== 'angle'} />
     </>}
     {(error || setup.error) && !setup.active && <p role="alert" className="break-words text-sm text-destructive">{error || setup.error}</p>}
     <div className="flex flex-wrap gap-2">
-      {asking && <Button data-setup-start disabled={working || (folders && (!directory.trim() || !downloads.trim()))} onClick={start}>{jdkMissing || accepted ? 'Download and continue' : 'Continue'}</Button>}
+      {asking && <Button data-setup-start disabled={working || (folders && (!directory.trim() || !downloads.trim()))} onClick={start}>{accepted ? 'Download and continue' : 'Continue'}</Button>}
       {!['checking', 'installing'].includes(setup.phase) && <Button variant="outline" disabled={working} onClick={() => attempt('setupCheck')}>Check again</Button>}
     </div>
   </section></main>;

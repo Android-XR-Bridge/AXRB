@@ -178,17 +178,17 @@ export async function uiSmoke(window, directory, snapshot, errors) {
   if (hle) {
     const fact = (id, ok, note) => ({ id, label: id, ok, required: !note, detail: ok ? `C:\\${id}` : '', help: `help for ${id}`, ...(note ? { note } : {}) });
     const status = { backend: 'hle', host: 'windows', phase: 'install', configured: false, directory: 'C:\\AXRB-Emulatorless Runtime', recommendedDirectory: 'C:\\AXRB-Emulatorless Runtime', recommendedDownloadDirectory: 'C:\\Downloads',
-      hle: { containers: 'C:\\containers', checks: [fact('runtime', true), fact('jdk', false), fact('angle', false, 'for OpenGL ES games'), fact('openxr', false, 'for VR games')] } };
+      hle: { containers: 'C:\\containers', checks: [fact('runtime', true), fact('jdk', true), fact('angle', false, 'for OpenGL ES games'), fact('openxr', false, 'for VR games')] } };
     const button = text => `Array.from(document.querySelectorAll('button')).find(b => b.textContent === '${text}')`;
     wc.send('axrb:changed', { ...snapshot(), setup: status });
     await check(`Boolean(document.querySelector('[aria-label="HLE runtime setup"]'))`, 'HLE onboarding missing');
     await check(`!/Hypervisor|macOS|this Mac|RinCast|ovrport/i.test(document.querySelector('[aria-label="HLE runtime setup"]').textContent)`, 'Texts of another build in the HLE onboarding');
-    await check(`document.querySelector('#runtime-directory')?.value === 'C:\\\\AXRB-Emulatorless Runtime' && Boolean(document.querySelector('[data-jdk-download]')) && Boolean(document.querySelector('[data-check="openxr"]'))`, 'HLE onboarding does not say what is missing');
-    await check(`${button('Download and continue')}?.disabled === false`, 'HLE onboarding cannot start');
+    await check(`document.querySelector('#runtime-directory')?.value === 'C:\\\\AXRB-Emulatorless Runtime' && Boolean(document.querySelector('[data-angle-choice]')) && Boolean(document.querySelector('[data-check="openxr"]'))`, 'HLE onboarding does not say what is missing');
+    await check(`${button('Continue')}?.disabled === false`, 'HLE onboarding cannot start');
     await capture('setup-hle');
     // Complete but for OpenGL ES: no folders, and the license is a choice.
-    wc.send('axrb:changed', { ...snapshot(), setup: { ...status, configured: true, phase: 'deps', hle: { ...status.hle, checks: status.hle.checks.map(item => item.id === 'jdk' ? { ...item, ok: true } : item) } } });
-    await check(`!document.querySelector('#runtime-directory') && !document.querySelector('[data-jdk-download]') && Boolean(${button('Continue')})`, 'HLE onboarding asks for folders again');
+    wc.send('axrb:changed', { ...snapshot(), setup: { ...status, configured: true, phase: 'deps' } });
+    await check(`!document.querySelector('#runtime-directory') && Boolean(${button('Continue')})`, 'HLE onboarding asks for folders again');
     await click('#hle-sdk-license');
     await check(`Boolean(${button('Download and continue')})`, 'OpenGL ES choice did not change the button');
     wc.send('axrb:changed', { ...snapshot(), setup: { ...status, phase: 'installing', active: true, received: 50e6, total: 200e6, logs: ['Downloading\n'] } });

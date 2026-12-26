@@ -1,7 +1,8 @@
 // First-launch downloads for the HLE runtime on macOS and Windows. MoltenVK is
 // Apache-2.0 and is bundled with the macOS app; Windows has Vulkan from the
 // graphics driver. The JDK is Eclipse Temurin 21 (GPLv2 with Classpath
-// Exception). ANGLE comes from Google's Android Emulator package: the user
+// Exception); the Windows package brings its Java along instead, made from the JDK
+// pinned here (scripts/build/build_hle.ps1). ANGLE comes from Google's Android Emulator package: the user
 // downloads it from Google after accepting the Android SDK license, and AXRB
 // keeps only libEGL and libGLESv2. Receipts live in the runtime folder so a
 // later launch does not download again.
@@ -46,6 +47,12 @@ export const TEMURIN_21 = {
       size: 205447663,
       sha256: 'bbebea1469996b276683c9299c227b294f85c847039c82633218186a4ad4fbf2',
     },
+  },
+  // Published beside a setup that contains this Java (GPLv2, section 3).
+  sources: {
+    url: 'https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk-sources_21.0.13.1_2.tar.gz',
+    size: 115300994,
+    sha256: '427e3eaec042f61c93258b5a42c86f3ddbad45a2ba95132dd4a3e3c07414bc8c',
   },
 };
 
@@ -113,23 +120,19 @@ export async function javaRelease(home) {
   return { version: value('JAVA_RUNTIME_VERSION').replace(/-LTS.*$/, ''), vendor: value('IMPLEMENTOR'),
     feature: value('JAVA_VERSION').split('.')[0], x64: ['x86_64', 'amd64'].includes(value('OS_ARCH')) };
 }
-// java-base-patch.jar replaces classes of Java itself with changed ones of the Java
-// it was built with. Beside the inner classes of another update of Java 21 they may
-// not even let it start, so a release runs with that one version and no other.
 export const sameJava = (one, other) => Boolean(one?.version) && one.version === other?.version && one.vendor === other?.vendor;
 
 // The home of a Java 21, '' if there is none in the folder. The Windows launcher
 // hands it to axrb-container, which does not ask its version, and JAVA_HOME often
-// names another one there (Java 8 or 17 of another program). built: the only Java
-// that will do, as { version, vendor }.
-export async function jdkHome(directory, host = hleHost(), built = null) {
+// names another one there (Java 8 or 17 of another program).
+export async function jdkHome(directory, host = hleHost()) {
   if (!directory) return '';
   const { jvm, java } = HOST_FILES[host];
   for (const home of host === 'windows' ? [directory] : [directory, path.join(directory, 'Contents', 'Home')]) {
     if (!await isFile(path.join(home, ...jvm)) || !await isFile(path.join(home, ...java))) continue;
     if (host !== 'windows') return home;
     const found = await javaRelease(home);
-    if (found.feature === '21' && found.x64 && (!built || sameJava(found, built))) return home;
+    if (found.feature === '21' && found.x64) return home;
   }
   return '';
 }

@@ -1,5 +1,11 @@
 # Direct mode
 
+Releases of the launcher do not contain this mode. On Windows they play games
+through its replacement, the HLE runtime (`hle_runtime.md`, `windows_container.md`).
+This mode stays in the source for development and is packaged only when
+`artDirectEnabled` in `launcher/core/build-profile.mjs` is set. What this page
+says about the launcher applies to such a build.
+
 Direct mode runs an Android VR game in `axrb-direct.exe` on Windows, without an
 Android emulator or guest kernel. Dynarmic translates the game's ARM64 code and
 the real AOSP ART runtime. Java executes against the matched Android framework,
@@ -178,16 +184,17 @@ claim that every title, online feature or gameplay path works.
 
 `scripts/build/build_direct.ps1` builds and stages `out/direct/axrb-direct.exe`,
 `art/axrb-bootstrap.dex`, `art/lib64` and `guest/lib64`. Build machines need an
-NDK, `build-tools;35.0.0`, `platforms;android-36` and a JDK. The script downloads
+NDK, `build-tools;35.0.0`, `platforms;android-36` and a JDK 21. The script downloads
 and verifies the matched AOSP image for its NDK forwarding adapter, or accepts
 `-ArtSysroot` pointing to a developer extraction of that image. Build the ARM64
 OpenXR runtime first with `runtime/apk/build_apk.ps1 -Abi arm64-v8a`.
-`scripts/build/installer.ps1` includes these files in launcher builds.
+`scripts/build/installer.ps1` includes these files in launcher builds with
+`artDirectEnabled` or `emulatorEnabled`.
 
 The older managed interpreter remains in the source tree; its boot DEX is an
 optional developer target (`AXRB_BUILD_LEGACY_BOOT=ON`) and is not the launcher
-execution path. `direct_deps.ps1` supplies the pinned Dynarmic sources and Boost
-headers. bc7e uses the prebuilt Windows objects in
+execution path. `direct_deps.ps1` supplies the pinned sources of Digitalis,
+Dynarmic, mimalloc and zlib and the Boost and OpenXR headers. bc7e uses the prebuilt Windows objects in
 `runtime/vulkan/texture/bc7e/win64` (`scripts/build/build_bc7e.py` regenerates them).
 
 Run `direct/tools/test_art.py --help` for the native Linux/Binder, real ART/JNI
@@ -213,8 +220,32 @@ application ID `org.axrb.emulatorless`, independently of AXRB:
 - Runtime and Android app data: `%LOCALAPPDATA%\AXRB-Emulatorless Runtime` by default.
 - Downloads: `Downloads\AXRB-Emulatorless`.
 
-The installer allows a custom program folder. The first-run screen accepts the
-system-library license and lets users browse for exact runtime-data and
+The installer allows a custom program folder.
+
+`launcher/core/build-profile.mjs` contains two build-time flags, both false in a
+release, which then plays games through the HLE runtime. Installed user settings
+and IPC requests cannot change them.
+
+| Flag | What the build plays games with |
+|---|---|
+| none | the HLE runtime |
+| `artDirectEnabled` | this direct mode |
+| `emulatorEnabled` | the Android Emulator, with this direct mode beside it; adds its setup, UI, launch scripts and clock helpers |
+
+Set one and rebuild with `scripts/build/installer.ps1 -Setup`. A package has the
+files of one way only: a release contains no part of the ART-based mode, and
+`launcher/core/hle-release-files.cjs` makes the build fail if one gets in. All
+configurations keep the independent AXRB-Emulatorless identity. Automatic updates
+from the original AXRB repository are disabled; configure a separate release
+channel before enabling updates.
+
+Someone who used a build with this mode and then installs a release keeps the
+library and the downloads. The games have to be installed once, into containers.
+Saves are not taken over: they stay in `direct\data` and `direct\sdcard` of the
+runtime data folder, and the system root beside them can be deleted by hand.
+
+The rest of this section describes a build with `artDirectEnabled`. Its first-run
+screen accepts the system-library license and lets users browse for exact runtime-data and
 game-download folders, prefilled with recommended defaults and reset controls.
 It performs no emulator, SDK, AVD or hypervisor setup.
 The Direct setup requires at least 6 GB of system RAM and states the GPU
@@ -225,16 +256,6 @@ The existing AXRB profile and saves are not migrated automatically. Direct APK
 launches retain the existing patch/import and Windows graphics integration.
 The Android system libraries still download on first launch; no developer SDK,
 JDK or system Python installation is needed to run the packaged launcher.
-
-`launcher/core/build-profile.mjs` contains the build-time `emulatorEnabled`
-flag. It is false for this build. To restore the old Android Emulator backend
-in a future build, set it to true and rebuild with
-`scripts/build/installer.ps1 -Setup`. This restores legacy setup/UI and packages
-the emulator launch scripts and clock helpers. Installed user settings and
-IPC requests cannot enable it in an Emulatorless build. Both configurations
-keep the independent AXRB-Emulatorless identity. Automatic updates from the
-original AXRB repository are disabled; configure a separate release channel
-before enabling updates.
 
 The developer storage regression is `direct/tools/test_storage.py`. It builds
 a small APK, launches it through the production AOSP bootstrap, then launches
