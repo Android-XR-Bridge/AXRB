@@ -281,12 +281,16 @@ public class PropertyValuesHolder implements Cloneable {
         } catch (NoSuchMethodException e) {
             final boolean number = types.length == 1 && (types[0] == float.class || types[0] == int.class);
             for (Class c = target; number && found == null && c != null; c = c.getSuperclass()) {
-                for (Method m : c.getDeclaredMethods()) {
-                    if (m.getName().equals(name) && m.getReturnType() == void.class && java.util.Arrays.equals(m.getParameterTypes(), types)) found = m;
+                try {
+                    for (Method m : c.getDeclaredMethods()) {
+                        if (m.getName().equals(name) && m.getReturnType() == void.class && java.util.Arrays.equals(m.getParameterTypes(), types)) found = m;
+                    }
+                } catch (LinkageError missing) {
+                    // Another of its hidden methods names a class that the app does not contain: only public setters count.
                 }
             }
         }
-        if (found != null) found.setAccessible(true);
+        if (found != null) found.trySetAccessible();
         return found;
     }
 
