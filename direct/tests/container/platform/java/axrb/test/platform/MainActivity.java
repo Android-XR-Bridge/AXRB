@@ -120,6 +120,8 @@ public class MainActivity extends Activity {
             test("xml_pull", XmlPull::run);
             test("preferences", () -> SmallClasses.preferences(this));
             test("uri_matcher", SmallClasses::uris);
+            test("colors", Colors::values);
+            test("color_spaces", Colors::spaces);
             test("sqlite", this::sqlite);
             test("sqlite_helper", this::helper);
             test("sqlite_threads", this::threads);
