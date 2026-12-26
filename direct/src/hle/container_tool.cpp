@@ -93,13 +93,14 @@ std::optional<fs::path> find_jdk(const std::wstring& asked) {
     return std::nullopt;
 }
 
-// Another converter makes other code from the same APK.
+// Another converter makes other code from the same APK, and so does this switch (LockedMethods.java).
 std::string converter_version(const Runtime& r) {
     std::error_code ec;
     const fs::path jar = r.framework / "axrb-converter.jar";
     const auto size = fs::file_size(jar, ec);
     const auto time = static_cast<int64_t>(fs::last_write_time(jar, ec).time_since_epoch().count());  // 128 bits in libc++
-    return ec ? std::string() : std::to_string(size) + "-" + std::to_string(time);
+    const char* const locks = host::environment(L"AXRB_DIRECT_DEX_LOCKS") == L"0" ? "-locks=0" : "";
+    return ec ? std::string() : std::to_string(size) + "-" + std::to_string(time) + locks;
 }
 
 // --- sessions -------------------------------------------------------------------------------------
@@ -366,6 +367,8 @@ int run(const ContainerStore& store, const Arguments& a, Container c) {
         if (!convert(runtime, *jdk, store.apk(c.name), jar, store.directory(c.name) / "convert.log")) return kFailed;
         fs::rename(jar, store.jar(c.name), ec);
         c.converter = now;
+        std::error_code ignored;  // Code that the app loaded later (jvm.cpp) came from the old converter too.
+        fs::remove_all(store.jar(c.name).wstring() + L".loaded", ignored);
         if (ec || !store.save(c, error)) return fail(ec ? ec.message() : error);
     }
 
