@@ -1288,6 +1288,15 @@ uint64_t count_ended(uint64_t value) {
     if (value == 100) throw ThreadExit{0};  // pthread_exit in a destructor
     return 0;
 }
+std::atomic<bool> g_gate_open{false};
+std::atomic<uint64_t> g_exit_self{0};
+std::atomic<int> g_exit_tid{0};
+uint64_t wait_for_gate(uint64_t) {
+    while (!g_gate_open) os::sleep_ms(1);
+    g_exit_self = pthread_self_();
+    g_exit_tid = self().tid;
+    return 0;
+}
 uint64_t routine_release(uint64_t arg) {
     release_adopted_thread();  // of no concern to a thread of pthread_create
     return current_thread() ? arg : 0;
@@ -1325,10 +1334,41 @@ void test_adopted_threads() {
         CHECK(pthread_detach_(thread) == EINVAL_);
         go = true;
         host.join();
+        // On a busy machine the destructors may end later than the host thread.
+        CHECK(settles(baseline));
         CHECK(do_syscall(self(), 131, static_cast<u64>(process().pid), static_cast<u64>(tid.load()), 0, 0, 0, 0) == -ESRCH_);
-        CHECK(live_records() == baseline);
+        // Its pthread_t points to nothing now, and is not followed.
+        CHECK(pthread_kill_(thread, 0) == ESRCH_);
+        CHECK(pthread_gettid_np_(thread) == -1);
     }
     CHECK(g_ended.load() == 599 * 3 + 102);
+
+    // The host thread does not wait for a destructor that waits for others. The
+    // thread is there until then, for signals too, and is the same to the destructor.
+    {
+        int32_t waits = 0;
+        CHECK(pthread_key_create_(&waits, reinterpret_cast<uint64_t>(&wait_for_gate)) == 0);
+        g_gate_open = false;
+        g_exit_self = 0;
+        uint64_t thread = 0;
+        int tid = 0;
+        std::thread([&] {
+            GuestThread* t = adopt_current_thread();
+            CHECK(pthread_setspecific_(waits, 1) == 0);
+            thread = pthread_self_();
+            tid = t->tid;
+            release_adopted_thread();
+            CHECK(!current_thread());
+        }).join();
+        CHECK(pthread_kill_(thread, 0) == 0);
+        CHECK(pthread_gettid_np_(thread) == tid);
+        CHECK(live_records() > baseline);
+        g_gate_open = true;
+        CHECK(settles(baseline));
+        CHECK(g_exit_self == thread && g_exit_tid == tid);
+        CHECK(pthread_kill_(thread, 0) == ESRCH_);
+        CHECK(pthread_key_delete_(waits) == 0);
+    }
     CHECK(pthread_key_delete_(key) == 0);
     CHECK(g_double_frees == 0);
 

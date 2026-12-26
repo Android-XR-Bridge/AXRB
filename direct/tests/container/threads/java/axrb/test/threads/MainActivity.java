@@ -5,6 +5,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.util.Log;
+import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -19,7 +20,13 @@ public class MainActivity extends Activity {
 
     static native int use(Object object);
 
+    static native void work(int microseconds);
+
+    static native void lock(boolean on);
+
     static native void attach(int rounds);
+
+    static native void exiting();
 
     static native long self();
 
@@ -28,6 +35,10 @@ public class MainActivity extends Activity {
     static native void sleep();
 
     static native void signalAll(boolean on);
+
+    static native void collect(boolean on);
+
+    static native int stops();
 
     static native void addPipe();
 
@@ -56,12 +67,23 @@ public class MainActivity extends Activity {
         });
     }
 
+    /** What the threads left, once the last one beyond `before` has gone: sometimes a little after its join. */
+    private static String settled(int before) throws InterruptedException {
+        for (int i = 0; i < 1000 && count() > before; i++) Thread.sleep(10);
+        return left() + ", " + (count() - before) + " more threads";
+    }
+
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         new Thread(() -> {
             try {
                 left();
+                if (System.getenv("EXIT") != null) {
+                    use(this);
+                    exiting();
+                    System.exit(5);
+                }
                 test();
             } catch (Throwable e) {
                 result("error", e);
@@ -74,14 +96,24 @@ public class MainActivity extends Activity {
     private static void test() throws Exception {
         final int before = count();
 
-        // More, one after the other, than there may be at a time (512). What
-        // native code left on each is gone when join returns.
+        // More, one after the other, than there may be at a time (512).
         for (int i = 0; i < 600; i++) {
             Thread t = worker(null);
             t.start();
             t.join();
         }
-        result("one_by_one", left() + ", " + (count() - before) + " more threads");
+        Log.i("ContainerTest", (count() - before) + " of 600 threads still ending");
+        result("one_by_one", settled(before));
+
+        // The native code that runs last may need a lock of whoever joins.
+        Thread locked = worker(null);
+        lock(true);
+        locked.start();
+        locked.join(5000);
+        String joined = locked.isAlive() ? "join waits for a destructor" : "joined";
+        lock(false);
+        locked.join();
+        result("locked", joined + ", " + settled(before));
 
         // An uncaught exception ends the thread as well.
         AtomicInteger caught = new AtomicInteger();
@@ -95,20 +127,20 @@ public class MainActivity extends Activity {
             t.start();
             t.join();
         }
-        result("exception", left() + ", " + caught + " caught, " + (count() - before) + " more threads");
+        result("exception", settled(before) + ", " + caught + " caught");
 
         // Threads of native code end once, however often they detach.
         attach(20);
-        result("attached", left() + ", " + sCalled + " calls, " + (count() - before) + " more threads");
+        result("attached", settled(before) + ", " + sCalled + " calls");
 
         // Nobody can join a thread that Java made.
-        CountDownLatch known = new CountDownLatch(1), joined = new CountDownLatch(1);
+        CountDownLatch known = new CountDownLatch(1), tried = new CountDownLatch(1);
         long[] thread = new long[1];
         Thread waiting = worker(() -> {
             thread[0] = self();
             known.countDown();
             try {
-                joined.await();
+                tried.await();
             } catch (InterruptedException e) {
                 sWrong.incrementAndGet();
             }
@@ -116,9 +148,9 @@ public class MainActivity extends Activity {
         waiting.start();
         known.await();
         result("join", join(thread[0]) == 22 ? "EINVAL" : "wrong");
-        joined.countDown();
+        tried.countDown();
         waiting.join();
-        left();
+        settled(before);
 
         // Threads with a message loop that also serves a native descriptor.
         for (int i = 0; i < 10; i++) {
@@ -129,31 +161,36 @@ public class MainActivity extends Activity {
             loop.quitSafely();
             loop.join();
         }
-        // The runtime's own thread behind each loop ends a little later.
-        for (int i = 0; i < 200 && count() > before; i++) Thread.sleep(10);
+        settled(before);
         result("looper", pipes() + " pipes, " + (count() - before) + " more threads");
 
-        // Bursts on a pool whose threads end in between, all of them signalled.
+        // Bursts on a pool whose threads end in between, all of them signalled
+        // and stopped by a garbage collector.
+        String bursts = System.getenv("BURSTS");
         signalAll(true);
+        collect(true);
+        Random random = new Random(1);
         ThreadPoolExecutor pool = new ThreadPoolExecutor(0, 64, 1, TimeUnit.MILLISECONDS, new SynchronousQueue<>());
-        for (int i = 0; i < 25; i++) {
+        for (int i = 0; i < (bursts == null ? 25 : Integer.parseInt(bursts)); i++) {
             CountDownLatch tasks = new CountDownLatch(8);
             for (int k = 0; k < 8; k++) {
+                final int time = random.nextInt(2000);
                 pool.execute(() -> {
                     use(tasks);
+                    work(time);
                     tasks.countDown();
                 });
             }
             tasks.await();
-            Thread.sleep(5);
+            Thread.sleep(random.nextInt(8));
         }
         pool.shutdown();
         if (!pool.awaitTermination(10, TimeUnit.SECONDS)) sWrong.incrementAndGet();
-        int signals = signals();
+        collect(false);
         signalAll(false);
-        // The pool is done before its last threads are.
-        for (int i = 0; i < 200 && count() > before; i++) Thread.sleep(10);
-        result("pool", (left().matches("(\\d+) keys, \\1 locals, 0 wrong") ? "ok, " : "wrong, ") + (count() - before) + " more threads, " + (signals > 0 ? "signalled" : "no signals"));
+        String end = settled(before);
+        result("pool", (end.matches("(\\d+) keys, \\1 locals, 0 wrong, 0 more threads") ? "ok" : end) + ", " + (signals() > 0 ? "signalled" : "no signals") + ", " + (stops() > 0 ? "stopped" : "never stopped"));
+        Log.i("ContainerTest", signals() + " signals, " + stops() + " stops");
 
         // Still in native code when the process ends.
         for (int i = 0; i < 4; i++) {

@@ -236,5 +236,6 @@ extern "C" JNIEXPORT void JNICALL Java_axrb_test_media_MainActivity_ndk(JNIEnv*,
     AMediaFormat_delete(format);
     AMediaExtractor_delete(extractor);
     asynchronous(fd, offset, length);
+    for (int i = 0; i < 500 && g_ended < 2; ++i) usleep(10000);
     REPORT("ndk_threads_ended", "%d", g_ended.load());
 }

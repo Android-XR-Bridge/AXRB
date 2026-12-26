@@ -113,7 +113,7 @@ add_test(NAME host-abi COMMAND axrb-host-abi-test)
 # to threads. Built as the test's header says (the DLL runtime).
 add_executable(axrb-sched-test tests/hle/sched_test.cpp src/threads.cpp src/signals.cpp ${AXRB_PLATFORM_SOURCES})
 target_include_directories(axrb-sched-test PRIVATE src)
-target_compile_definitions(axrb-sched-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_definitions(axrb-sched-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
 target_compile_options(axrb-sched-test PRIVATE /W3 /utf-8 /EHa)
 set_target_properties(axrb-sched-test PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 target_link_libraries(axrb-sched-test PRIVATE bcrypt psapi iphlpapi ws2_32 advapi32)

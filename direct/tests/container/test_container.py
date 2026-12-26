@@ -379,12 +379,16 @@ class ContainerTest(unittest.TestCase):
         r = run.results
         self.assertNotIn("error", r)
         self.assertEqual(r["one_by_one"], ["600 keys, 600 locals, 0 wrong, 0 more threads"])
-        self.assertEqual(r["exception"], ["20 keys, 20 locals, 0 wrong, 20 caught, 0 more threads"])
-        self.assertEqual(r["attached"], ["1 keys, 1 locals, 0 wrong, 20 calls, 0 more threads"])
+        self.assertEqual(r["locked"], ["joined, 1 keys, 1 locals, 0 wrong, 0 more threads"])
+        self.assertEqual(r["exception"], ["20 keys, 20 locals, 0 wrong, 0 more threads, 20 caught"])
+        self.assertEqual(r["attached"], ["1 keys, 1 locals, 0 wrong, 0 more threads, 20 calls"])
         self.assertEqual(r["join"], ["EINVAL"])
         self.assertEqual(r["looper"], ["10 pipes, 0 more threads"])
-        self.assertEqual(r["pool"], ["ok, 0 more threads, signalled"])
+        self.assertEqual(r["pool"], ["ok, signalled, stopped"])
         self.assertEqual(r["done"], ["0 wrong"])
+        # A thread that ends the app has not ended itself.
+        run = Run("threads", "wait 15000", label="threads-exit", env={"EXIT": "1"})
+        self.assertEqual(run.code, 5, run.log[-3000:])
 
     def test_hardware_buffers_in_vulkan(self):
         run = Run("buffers", "wait 15000", limit=20)
