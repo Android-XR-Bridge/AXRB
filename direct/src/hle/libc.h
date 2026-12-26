@@ -103,6 +103,7 @@ void set_property(const std::string& name, const std::string& value);
 std::string get_property(const std::string& name);
 u64 getauxval_hwcap();
 u64 getauxval_hwcap2();
+std::vector<u64> auxiliary_vector();
 
 // strftime for wcsftime (tm is a guest struct tm).
 size_t strftime_for_wide(char* out, size_t max, const char* fmt, u64 tm);
