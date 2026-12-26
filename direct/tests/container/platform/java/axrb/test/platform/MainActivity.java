@@ -129,6 +129,7 @@ public class MainActivity extends Activity {
             test("package", this::packages);
             test("web", this::web);
             test("plugin", this::plugin);
+            test("large_method", this::largeMethod);
             recreated = true;
             runOnUiThread(this::recreate);
         }).start();
@@ -532,6 +533,21 @@ public class MainActivity extends Activity {
         fails(PackageManager.NameNotFoundException.class, () -> pm.getServiceInfo(new ComponentName(this, "No"), 0));
         fails(PackageManager.NameNotFoundException.class, () -> pm.getPackageInfo("com.oculus.nothing", 0));
         same(pm.queryIntentServices(new Intent("axrb.test.COUNT"), 0).size(), 1);
+    }
+
+    /** Large.run() (build_apps.py) must do what these few lines do. */
+    private void largeMethod() {
+        final int rounds = 400000;
+        int a = 1, b = 2, c = 3;
+        final int[] m = new int[256];
+        for (int i = 0; i < rounds; ++i) {
+            final int step = (a >>> 5 ^ i) % 300;
+            a = b * (2 * step + 3) + c;
+            b ^= m[a >>> 3 & 255];
+            m[b + step & 255] = a;
+            c += a;
+        }
+        same(Large.run(rounds), a + 31 * b + c);
     }
 
     @SuppressWarnings("unchecked")
