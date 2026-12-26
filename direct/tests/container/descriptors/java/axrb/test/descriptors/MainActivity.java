@@ -606,6 +606,38 @@ public class MainActivity extends Activity {
         same(text(d), "new 012");
     }
 
+    /** Every way in which an app gets a descriptor that appends. */
+    private void append(File d) throws Exception {
+        final File file = new File(d, "file");
+        final Uri provided = Uri.parse("content://axrb.test.descriptors/" + d.getName() + "/file");
+        for (int flags : new int[] {OsConstants.O_WRONLY, OsConstants.O_RDWR}) {
+            final FileDescriptor fd = Os.open(file.getPath(), flags | OsConstants.O_APPEND, 0);
+            Appending.appends(file, fd);
+            Os.close(fd);
+            write(file, TEXT);
+        }
+        for (int way = 0; way < 5; way++) {
+            final int mode = way == 0 ? ParcelFileDescriptor.MODE_WRITE_ONLY : ParcelFileDescriptor.MODE_READ_WRITE;
+            final ParcelFileDescriptor p = way < 2 ? ParcelFileDescriptor.open(file, mode | ParcelFileDescriptor.MODE_APPEND)
+                    : way == 2 ? getContentResolver().openFileDescriptor(Uri.fromFile(file), "wa")
+                    : way == 3 ? getContentResolver().openFileDescriptor(provided, "wa")
+                    : ParcelFileDescriptor.dup(ParcelFileDescriptor.open(file, mode | ParcelFileDescriptor.MODE_APPEND).getFileDescriptor());
+            Appending.appends(file, p.getFileDescriptor());
+            p.close();
+            write(file, TEXT);
+        }
+        for (Uri uri : new Uri[] {Uri.fromFile(file), provided}) {
+            for (int i = 0; i < 2; i++) {
+                try (OutputStream out = getContentResolver().openOutputStream(uri, "wa")) {
+                    out.write('x');
+                    out.write("yz".getBytes());
+                }
+            }
+        }
+        same(text(d), TEXT + "xyzxyzxyzxyz");
+        System.gc();  // the one that was copied above
+    }
+
     private void provider(File d) throws Exception {
         final Uri uri = Uri.parse("content://axrb.test.descriptors/" + d.getName() + "/file");
         try (OutputStream out = getContentResolver().openOutputStream(uri)) {
@@ -752,6 +784,10 @@ public class MainActivity extends Activity {
             test("positions", this::positions);
             test("any_positions", this::anyPositions);
             test("rewritten", this::rewritten);
+            test("append", this::append);
+            test("append_switched", d -> Appending.switched(new File(d, "file")));
+            test("append_any", d -> Appending.any(new File(d, "file"), 68, 200));
+            test("append_at_once", d -> Appending.atOnce(new File(d, "file")));
             test("provider", this::provider);
             test("media", this::media);
             test("two_close", this::twoClose);

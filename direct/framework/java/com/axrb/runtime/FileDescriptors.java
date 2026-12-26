@@ -26,9 +26,11 @@ public final class FileDescriptors {
     // FileDescriptor's lock: whoever comes second closes nothing.
     private static final Method CLOSE;
     // For Streams: whether the JDK's streams have closed the FileDescriptor already,
-    // those made from it, and a stream's position. All or none.
+    // those made from it, whether they and channels write at the end of the file,
+    // and a stream's position. All or none.
     private static final Field CLOSED;
     private static final Field STREAMS;
+    private static final Field APPEND;
     private static final Method POSITION;
 
     static {
@@ -48,7 +50,7 @@ public final class FileDescriptors {
             // the host's descriptors stay open
         }
         CLOSE = close;
-        Field closed = field("closed"), streams = field("otherParents");
+        Field closed = field("closed"), streams = field("otherParents"), append = field("append");
         Method position = null;
         try {
             position = FileInputStream.class.getDeclaredMethod("position0");
@@ -56,9 +58,10 @@ public final class FileDescriptors {
         } catch (ReflectiveOperationException | RuntimeException e) {
             // a stream closes the descriptor it was made from, as the JDK's do
         }
-        final boolean all = closed != null && streams != null && position != null;
+        final boolean all = closed != null && streams != null && append != null && position != null;
         CLOSED = all ? closed : null;
         STREAMS = all ? streams : null;
+        APPEND = all ? append : null;
         POSITION = all ? position : null;
     }
 
@@ -66,8 +69,9 @@ public final class FileDescriptors {
      * On Android a stream made from a FileDescriptor does not own it: closing the stream leaves it open for the next
      * one. The JDK closes it with the first stream, but not when it takes it for closed already.
      *
-     * Android's streams and system calls also move one and the same position. Here each side has its own. This is in
-     * place of the FileDescriptor's list of streams, so it hears of each new one, and brings the two together.
+     * Android's streams and system calls also move one and the same position, and both write at the end of the file
+     * after O_APPEND. Here each side has its own of these. This is in place of the FileDescriptor's list of streams, so
+     * it hears of each new one, and brings the two together.
      */
     private static final class Streams extends AbstractList<Closeable> {
         private final FileDescriptor fd;
@@ -79,6 +83,7 @@ public final class FileDescriptors {
             java = new FileInputStream(fd);
             STREAMS.set(fd, this);
             CLOSED.setBoolean(fd, true);
+            APPEND.setBoolean(fd, false);
         }
 
         /** The JDK, for a new stream. Not kept: there can be any number. */
@@ -103,11 +108,13 @@ public final class FileDescriptors {
             return 0;
         }
 
-        /** The side that has moved is right. */
+        /** The side that has moved is right. O_APPEND is the system calls'. */
         void sync() {
             if (last < 0 || !isFile(fd)) return;
             try {
                 final int number = FileDescriptors.get(fd);
+                final boolean append = APPEND.getBoolean(fd);
+                if (nativeAppends(number, HOST.getLong(fd), append) != append) APPEND.setBoolean(fd, !append);
                 final long streams = (long) POSITION.invoke(java), calls = OsHost.call(62, (long) number, 0L, 1L);  // lseek, SEEK_CUR
                 if (streams != last) {
                     OsHost.call(62, (long) number, streams, 0L);  // SEEK_SET
@@ -122,7 +129,10 @@ public final class FileDescriptors {
         }
     }
 
-    /** Before and after a system call that uses or moves the position: Java's streams may have moved it, and see it moved. */
+    /**
+     * Before and after a system call that uses or moves the position, and after one that changes O_APPEND: Java's streams
+     * may have moved it, and see what has changed.
+     */
     public static void sync(FileDescriptor fd) {
         if (STREAMS == null || fd == null) return;
         try {
@@ -147,6 +157,8 @@ public final class FileDescriptors {
     }
 
     private static native long nativeHostHandle(int fd);
+
+    private static native boolean nativeAppends(int fd, long host, boolean known);
 
     private FileDescriptors() {}
 
