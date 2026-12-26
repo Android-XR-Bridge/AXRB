@@ -192,6 +192,7 @@ class ContainerTest(unittest.TestCase):
         r = run.results
         self.assertEqual(r["application"], ["true"])
         self.assertEqual(r["title"], ["Container test"])
+        self.assertEqual(r["clipped_children"], ["ok"])
         self.assertEqual(r["model"], ["AXRB/AXRB Container"])
         self.assertEqual(r["xr_feature"], ["false"])
         self.assertEqual(r["touch_feature"], ["true"])

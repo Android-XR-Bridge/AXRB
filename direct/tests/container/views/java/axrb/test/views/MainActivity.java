@@ -43,6 +43,7 @@ public class MainActivity extends Activity {
         setContentView(R.layout.main);
         Report.result("application", TestApplication.sCreated);
         Report.result("title", getTitle());
+        Report.result("clipped_children", ClippedChildren.check(this));
         Report.result("model", Build.MANUFACTURER + "/" + Build.MODEL);
         Report.result("xr_feature", getPackageManager().hasSystemFeature("android.hardware.vr.headtracking"));
         Report.result("touch_feature", getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN));
