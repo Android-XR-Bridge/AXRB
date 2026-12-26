@@ -8,6 +8,7 @@ import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
 import android.graphics.Insets;
+import android.graphics.Outline;
 import android.graphics.PixelFormat;
 import android.graphics.PorterDuff;
 import android.graphics.PorterDuffColorFilter;
@@ -321,6 +322,11 @@ public abstract class Drawable {
 
     public Drawable mutate() {
         return this;
+    }
+
+    public void getOutline(Outline outline) {
+        outline.setRect(getBounds());
+        outline.setAlpha(0);
     }
 
     public ConstantState getConstantState() {

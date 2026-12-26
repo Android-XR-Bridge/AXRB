@@ -5,6 +5,7 @@ import android.content.res.Resources;
 import android.content.res.TypedArray;
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
+import android.graphics.Outline;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.util.AttributeSet;
@@ -154,5 +155,10 @@ public abstract class DrawableWrapper extends Drawable implements Drawable.Callb
     @Override
     public void unscheduleDrawable(Drawable who, Runnable what) {
         unscheduleSelf(what);
+    }
+
+    @Override
+    public void getOutline(Outline outline) {
+        if (mDrawable != null) mDrawable.getOutline(outline); else super.getOutline(outline);
     }
 }

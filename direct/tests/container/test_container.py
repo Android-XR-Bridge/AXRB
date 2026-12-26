@@ -207,7 +207,7 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual(r["jnigraphics"], ["4:ff112233"])
         self.assertEqual([r[name] for name in ("bitmap_configs", "bitmap_reuse", "bitmap_parcels", "color_filters")], [["ok"]] * 4)
         if os.name == "nt":  # the other renderers paint a plain colour, and that of Linux leaves out some shapes
-            self.assertEqual((r["bitmap_shaders"], r["xfermodes"]), (["ok"], ["ok"]))
+            self.assertEqual((r["bitmap_shaders"], r["xfermodes"], r["clip_paths"]), (["ok"],) * 3)
         self.assertEqual(r["native"], ["ok"])
         self.assertEqual((r["looper"], r["frames"]), (["ping"], ["ok"]))
         self.assertEqual((r["runs"], r["external"], r["asset"]), (["1"], ["1"], ["asset text"]))
@@ -229,6 +229,7 @@ class ContainerTest(unittest.TestCase):
         self.near(surface, 100, 150, (0, 0, 255), "the view above the surface")
         self.near(surface, 610, 210, (255, 0, 0), "a small window")
         self.near(surface, 640, 240, (255, 255, 255), "what a hole in that window shows")
+        if os.name == "nt": self.near(surface, 602, 202, (255, 255, 255), "outside of its round corners")
         self.assertNotEqual(run.image("dialog.png")[2](20, 80), (255, 255, 255), "a dialog dims what is behind it")
         self.assertEqual(run.image("small.png")[:2], (640, 480))
 
@@ -238,6 +239,14 @@ class ContainerTest(unittest.TestCase):
         self.finished(run)
         self.assertEqual(run.results["xfermodes"], ["ok"])
         self.near(run.image("surface.png"), 400, 350, (255, 0, 0), "the surface through its hole")
+
+    @unittest.skipUnless(os.name == "nt", "only the canvas of Windows is checked this closely")
+    def test_clip_paths(self):
+        """Without them, and in the way of the systems whose canvas leaves them out."""
+        for setting in ("0", "pixels"):
+            run = Run("views", "wait 300\nclose", label=f"views-clip-{setting}", env={"AXRB_DIRECT_CLIP_PATHS": setting})
+            self.finished(run)
+            self.assertEqual((run.results["clip_paths"], run.results["xfermodes"]), (["ok"], ["ok"]))
 
     def test_pixels_in_one_pass(self):
         """Bitmaps copied the quick way and the old one: the same bytes in buffers, in native code and in textures."""

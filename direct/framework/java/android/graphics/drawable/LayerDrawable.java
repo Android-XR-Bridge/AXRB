@@ -4,6 +4,7 @@ import android.content.res.Resources;
 import android.content.res.TypedArray;
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
+import android.graphics.Outline;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.util.AttributeSet;
@@ -344,5 +345,18 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
             dr.setCallback(this);
             mLayers.add(layer);
         }
+    }
+
+    @Override
+    public void getOutline(Outline outline) {
+        for (Layer l : mLayers) {
+            if (l.drawable == null || !hasOutline(l)) continue;
+            l.drawable.getOutline(outline);
+            if (!outline.isEmpty()) return;
+        }
+    }
+
+    boolean hasOutline(Layer layer) {
+        return true;
     }
 }

@@ -1585,6 +1585,7 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         if (mClipChildren) canvas.clipRect(0, 0, width, height);
         Rect clipBounds = new Rect();
         if (child.getClipBounds(clipBounds)) canvas.clipRect(clipBounds);
+        child.clipToOutline(canvas);
         canvas.translate(-child.mScrollX, -child.mScrollY);
         child.draw(canvas, alpha, false);
         canvas.restoreToCount(save);

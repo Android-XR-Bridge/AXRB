@@ -1427,6 +1427,125 @@ static void test_bitmap_shaders() {
     e.rect(0, 0, 4, 4, p);
     PIXEL(e, 1, 1, kRed, 0);
 }
+
+// DrawState::paths. A pixel that a path covers in part gets that much of what all calls under it draw together.
+static void test_clip_paths() {
+    constexpr int kSize = 32;
+    const std::vector<float> star = {0, 16, 1, 1, 25, 30, 1, 2, 12, 1, 30, 12, 1, 7, 30, 4}, kite = {0, 3, 28, 1, 6, 9, 1, 29, 5, 1, 26, 21, 4};
+    const auto entry = [](int flags, const std::vector<float>& path) {
+        std::vector<float> out = {static_cast<float>(flags), 0, 0, kSize, kSize, static_cast<float>(path.size())};
+        out.insert(out.end(), path.begin(), path.end());
+        return out;
+    };
+    const auto shares = [&](int flags, const std::vector<float>& path) {
+        Canvas c(kSize, kSize);
+        g->DrawPath(c.b, c.s, path, (flags & kClipEvenOdd) != 0, paint(kBlack, flags & kClipHard ? 0 : kPaintAntiAlias));
+        std::vector<uint32_t> covered = c.stored();
+        for (uint32_t& p : covered) p = flags & kClipOut ? 255 - (p >> 24) : p >> 24;
+        return covered;
+    };
+    // `one` with that much of `other` over it. No curves, of which a shape is up to a quarter of a pixel off, and in the edges Direct2D finds a little more or less for a layer than for a shape.
+    const auto check = [&](int line, const char* what, const Canvas& c, uint32_t one, uint32_t other, const std::vector<uint32_t>& share, uint32_t by = 255) {
+        const std::vector<uint32_t> got = c.stored();
+        for (int i = 0; i < kSize * kSize; ++i) {
+            const double part = share[i] * by / 65025.0;
+            for (int shift = 0; shift < 32; shift += 8) {
+                const double expected = (one >> shift & 255) * (1 - part) + (other >> shift & 255) * part;
+                if (std::abs(expected - static_cast<double>(got[i] >> shift & 255)) <= (share[i] % 255 ? 20 : 5)) continue;
+                ++failures;
+                std::printf("FAILED line %d, %s at %d,%d: %08x, not %.0f of 255\n", line, what, i % kSize, i / kSize, got[i], expected);
+                return;
+            }
+        }
+    };
+    for (int flags = 0; flags < 8; ++flags) {
+        const std::vector<float> path = entry(flags, star);
+        std::vector<uint32_t> share = shares(flags, star);
+        const auto halves = [&](const Canvas& on) {  // without smooth edges either is right where a line meets the centre of a pixel
+            const std::vector<uint32_t> smooth = shares(flags & ~kClipHard, star), got = on.stored();
+            for (int i = 0; i < kSize * kSize; ++i)
+                if (flags & kClipHard && smooth[i] > 96 && smooth[i] < 160) share[i] = 255 - (got[i] >> 16 & 255);
+        };
+        Canvas c(kSize, kSize, kWhite);
+        c.s.paths = path;
+        for (int i = 0; i < 8; ++i) c.rect(static_cast<float>(4 * i), 0, static_cast<float>(4 * i + 4), kSize, paint(kBlue, 0));  // one layer for all
+        halves(c);
+        check(__LINE__, "in pieces", c, kWhite, kBlue, share);
+        // The same shape elsewhere, by moving it.
+        Canvas d(kSize, kSize, kWhite);
+        std::vector<float> moved = path;
+        for (size_t i : {1, 3}) moved[i] += 100;
+        for (size_t i = 7; i < moved.size(); i += 3) moved[i] += 100;  // x follows its verb
+        d.s.paths = moved;
+        d.s.paths_at[0] = -100;
+        g->Clear(d.b, d.s, kBlue, false);
+        halves(d);
+        check(__LINE__, "moved", d, kWhite, kBlue, share);
+    }
+    // Without a look in between: another path of the same length, and the same one moved.
+    std::vector<float> upside_down = star;
+    for (size_t i = 2; i < star.size(); i += 3) upside_down[i] = kSize - star[i];
+    const std::vector<float> star_path = entry(0, star), other_path = entry(0, upside_down);
+    for (const bool other : {true, false}) {
+        Canvas c(kSize, kSize, kWhite);
+        c.s.paths = star_path;
+        c.rect(0, 0, 16, kSize, paint(kBlue, 0));
+        if (other) c.s.paths = other_path; else c.s.paths_at[0] = 5;
+        c.rect(16, 0, kSize, kSize, paint(kBlue, 0));
+        std::vector<uint32_t> share = shares(0, star);
+        const std::vector<uint32_t> right = other ? shares(0, upside_down) : share;
+        for (int i = 0; i < kSize * kSize; ++i)
+            if (i % kSize >= 16) share[i] = right[other ? i : i - 5];
+        check(__LINE__, other ? "another path" : "the same path moved", c, kWhite, kBlue, share);
+    }
+    const std::vector<float> outer = entry(0, star), inner = entry(kClipOut, kite);
+    std::vector<float> nested = outer;
+    nested.insert(nested.end(), inner.begin(), inner.end());
+    std::vector<uint32_t> outer_share = shares(0, star), share = shares(kClipOut, kite);
+    for (int i = 0; i < kSize * kSize; ++i) share[i] = (share[i] * outer_share[i] + 127) / 255;
+    // Into the second path and out of it again; a look at the pixels in between ends the layers, and they come back.
+    Canvas c(kSize, kSize, kWhite), d(kSize, kSize, kWhite), e(kSize, kSize, kWhite);
+    for (Canvas* on : {&c, &d}) {
+        const auto look = [&] { if (on == &d) d.at(0, 0); };
+        on->s.paths = outer;
+        on->rect(0, 0, kSize, 16, paint(kBlue, 0));
+        look();
+        on->rect(0, 16, kSize, kSize, paint(kBlue, 0));
+        check(__LINE__, "outer", *on, kWhite, kBlue, outer_share);
+        on->s.paths = {};
+        on->rect(0, 0, kSize, kSize, paint(kWhite, 0));
+        on->s.paths = nested;
+        on->rect(0, 0, 16, kSize, paint(kBlue, 0));
+        look();
+        on->rect(16, 0, kSize, kSize, paint(kBlue, 0));
+        check(__LINE__, "nested", *on, kWhite, kBlue, share);
+        on->s.paths = inner;
+        on->rect(0, 0, kSize, kSize, paint(kWhite, 0));
+        on->s.paths = {};
+        on->rect(0, 0, kSize, kSize, paint(kWhite, 0));
+        check(__LINE__, "none", *on, kWhite, kWhite, share);
+    }
+    // Half of it, and a picture that is itself drawn into between two uses.
+    Canvas picture(kSize, kSize, kRed);
+    e.s.paths = outer;
+    e.s.alpha = 0.5f;
+    const float all[4] = {0, 0, kSize, kSize};
+    g->DrawBitmap(e.b, e.s, picture.b, all, all, 255, true);
+    check(__LINE__, "half a picture", e, kWhite, kRed, outer_share, 128);
+    picture.rect(0, 0, kSize, kSize, paint(kBlue, 0));
+    e.s.alpha = 1;
+    g->DrawBitmap(e.b, e.s, picture.b, all, all, 255, true);
+    PIXEL(e, 16, 14, kBlue, 0);
+    // What is cut short or no path clips no further than the rectangles.
+    const std::vector<float> broken = {0, 4, 4, 8, 8, 9, 0, 1};
+    e.s.paths = broken;
+    e.rect(0, 0, kSize, kSize, paint(kGreen, 0));
+    PIXEL(e, 20, 20, kGreen, 0);
+    const std::vector<float> none = {0, 0, 0, 4, 4, 2, 9, 1};
+    e.s.paths = none;
+    e.rect(0, 0, 4, 4, paint(kRed, 0));
+    PIXEL(e, 1, 1, kRed, 0);
+}
 #endif
 
 static void test_threads() {
@@ -1496,6 +1615,7 @@ int main(int argc, char** argv) {
         {"color-filters", test_color_filters, true},
 #ifdef _WIN32  // the other renderers paint the plain colour
         {"bitmap-shaders", test_bitmap_shaders, false},
+        {"clip-paths", test_clip_paths, false},
 #endif
         {"threads", test_threads, true},
     };

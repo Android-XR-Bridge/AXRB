@@ -2,11 +2,12 @@ package android.graphics;
 
 import android.util.DisplayMetrics;
 import java.util.ArrayList;
+import java.util.Arrays;
 
 /**
  * Draws into a host pixel buffer: a window surface or a Bitmap. The matrix is
- * a full affine transform; clipping is to device-space rectangles (a clip in a
- * rotated space clips to its bounding box). A Canvas without a target
+ * a full affine transform; clipping is to device-space rectangles (a clipRect()
+ * in a rotated space clips to its bounding box) and to paths. A Canvas without a target
  * discards what is drawn, as a Canvas without a Bitmap does on Android.
  * A layer is a Bitmap of its own, which restore() draws.
  */
@@ -30,6 +31,12 @@ public class Canvas {
         static final boolean ON = nativeBlends();
     }
 
+    /** Whether paths clip as they are, and not to their bounds. */
+    private static final class ClipPaths {
+        static final boolean ON = nativeClipsPaths();
+        static final int EVEN_ODD = 1, OUT = 2, HARD = 4;  // render.h: kClip...
+    }
+
     private long mTarget;
     private Bitmap mBitmap;
     private int mWidth;
@@ -40,7 +47,10 @@ public class Canvas {
     private float mClipL, mClipT, mClipR, mClipB;
     private float mAlpha = 1f;
     private final ArrayList<float[]> mSaves = new ArrayList<float[]>();
-    private final float[] mState = new float[12];
+    private static final int STATE = 14;
+    /** What state() fills, and then the paths of the clip, which no one changes: a further one makes a new array. */
+    private float[] mState = new float[STATE];
+    private final ArrayList<float[]> mStates = new ArrayList<float[]>();  // of mSaves
 
     /** Where saveLayer() draws to, and what the canvas had before. */
     private static final class Layer {
@@ -49,6 +59,7 @@ public class Canvas {
         int saves;
         long target;
         int left, top, blends;
+        float[] state;
     }
 
     private final ArrayList<Layer> mLayers = new ArrayList<Layer>();
@@ -94,6 +105,8 @@ public class Canvas {
         mDensity = bitmap != null ? bitmap.getDensity() : Bitmap.DENSITY_NONE;
         mMatrix.reset();
         mSaves.clear();
+        mStates.clear();
+        mState = new float[STATE];
         for (Layer l : mLayers) l.bitmap.recycle();
         mLayers.clear();
         mLeft = mTop = mBlends = 0;
@@ -144,6 +157,7 @@ public class Canvas {
         s[12] = mClipB;
         s[13] = mAlpha;
         mSaves.add(s);
+        mStates.add(mState);
         return mSaves.size();
     }
 
@@ -182,12 +196,14 @@ public class Canvas {
         l.left = mLeft;
         l.top = mTop;
         l.blends = mBlends;
+        l.state = mState;
         mLayers.add(l);
         mTarget = l.bitmap.mNativePtr;
         mLeft = (int) mClipL;
         mTop = (int) mClipT;
         mBlends = 0;
         mAlpha = 1f;
+        mState = new float[STATE];  // the paths clip the layer
     }
 
     /** With the matrix, clip and alpha from before the layer. */
@@ -249,6 +265,7 @@ public class Canvas {
         mClipR = s[11];
         mClipB = s[12];
         mAlpha = s[13];
+        mState = mStates.remove(saves - 1);
         if (layers > 0 && mLayers.get(layers - 1).saves == saves) drawLayer(mLayers.remove(layers - 1));
     }
 
@@ -331,42 +348,156 @@ public class Canvas {
     }
 
     public boolean clipRect(RectF rect, Region.Op op) {
-        if (op == Region.Op.INTERSECT) return clipRect(rect);
-        return !isClipEmpty();
+        return clipRect(rect.left, rect.top, rect.right, rect.bottom, op);
     }
 
     public boolean clipRect(Rect rect, Region.Op op) {
-        if (op == Region.Op.INTERSECT) return clipRect(rect);
+        return clipRect(rect.left, rect.top, rect.right, rect.bottom, op);
+    }
+
+    /** Only INTERSECT and DIFFERENCE clip: Android has thrown for the others since API 28. */
+    public boolean clipRect(float left, float top, float right, float bottom, Region.Op op) {
+        if (op == Region.Op.INTERSECT) return clipRect(left, top, right, bottom);
+        if (op == Region.Op.DIFFERENCE) return clipOutRect(left, top, right, bottom);
         return !isClipEmpty();
     }
 
-    public boolean clipRect(float left, float top, float right, float bottom, Region.Op op) {
-        if (op == Region.Op.INTERSECT) return clipRect(left, top, right, bottom);
-        return !isClipEmpty();
+    /** To all but the rectangle, without smooth edges (SkiaCanvas::clipRect). */
+    public boolean clipOutRect(float left, float top, float right, float bottom) {
+        if (!ClipPaths.ON || isClipEmpty()) return !isClipEmpty();
+        final RectF r = new RectF(left, top, right, bottom);
+        if (keepsRects()) {
+            mMatrix.mapRect(r);
+            return clipOutPixels(r);
+        }
+        final Path path = new Path();
+        path.addRect(r, Path.Direction.CW);
+        return addPath(path, mMatrix, ClipPaths.OUT | ClipPaths.HARD);
+    }
+
+    public boolean clipOutRect(int left, int top, int right, int bottom) {
+        return clipOutRect((float) left, (float) top, (float) right, (float) bottom);
     }
 
     public boolean clipOutRect(RectF rect) {
-        return !isClipEmpty();
+        return clipOutRect(rect.left, rect.top, rect.right, rect.bottom);
     }
 
     public boolean clipOutRect(Rect rect) {
-        return !isClipEmpty();
+        return clipOutRect(rect.left, rect.top, rect.right, rect.bottom);
     }
 
-    /** Clips to the path's bounds (no non-rectangular clipping yet). */
     public boolean clipPath(Path path) {
-        RectF b = new RectF();
-        path.computeBounds(b, true);
-        return clipRect(b);
+        return clipPath(path, false);
     }
 
     public boolean clipPath(Path path, Region.Op op) {
         if (op == Region.Op.INTERSECT) return clipPath(path);
+        if (op == Region.Op.DIFFERENCE) return clipOutPath(path);
         return !isClipEmpty();
     }
 
     public boolean clipOutPath(Path path) {
+        return clipPath(path, true);
+    }
+
+    /** Runtime-internal: whether paths clip as they are (AXRB_DIRECT_CLIP_PATHS). */
+    public static boolean clipsPaths() {
+        return ClipPaths.ON;
+    }
+
+    /**
+     * Runtime-internal: to the outline of a view, if that is a rectangle, with or without round corners. Android ignores others:
+     * clipOutline() in RenderNodeDrawable.cpp.
+     */
+    public void clipOutline(Outline outline) {
+        final Rect r = outline.mRect;
+        if (r == null) return;
+        clipRect(r);
+        if (!(outline.mRadius > 0) || isClipEmpty()) return;
+        final Path path = new Path();
+        path.addRoundRect(new RectF(r), outline.mRadius, outline.mRadius, Path.Direction.CW);
+        clipPath(path);
+    }
+
+    /** With smooth edges (SkiaCanvas::clipPath), and with `out` to all but the path. */
+    private boolean clipPath(Path path, boolean out) {
+        final RectF b = new RectF();
+        path.computeBounds(b, true);
+        if (!ClipPaths.ON) return out ? !isClipEmpty() : clipRect(b);
+        if (isClipEmpty()) return false;
+        if (path.isInverseFillType()) {
+            out = !out;
+        } else if (keepsRects() && path.isRect(b)) {
+            // SkRasterClip::op: near enough to whole pixels a rectangle has no smooth edges.
+            final RectF r = new RectF(b);
+            mMatrix.mapRect(r);
+            if (nearlyWhole(r.left) && nearlyWhole(r.top) && nearlyWhole(r.right) && nearlyWhole(r.bottom)) {
+                if (out) return clipOutPixels(r);
+                mClipL = Math.max(mClipL, Math.round(r.left));
+                mClipT = Math.max(mClipT, Math.round(r.top));
+                mClipR = Math.min(mClipR, Math.round(r.right));
+                mClipB = Math.min(mClipB, Math.round(r.bottom));
+                return !isClipEmpty();
+            }
+        }
+        if (out) {
+            final RectF r = new RectF(b);
+            mMatrix.mapRect(r);
+            if (r.right <= mClipL || r.left >= mClipR || r.bottom <= mClipT || r.top >= mClipB) return true;
+        } else if (!clipRect(b)) {
+            return false;
+        }
+        final Path.FillType type = path.getFillType();
+        final boolean evenOdd = type == Path.FillType.EVEN_ODD || type == Path.FillType.INVERSE_EVEN_ODD;
+        return addPath(path, mMatrix, (evenOdd ? ClipPaths.EVEN_ODD : 0) | (out ? ClipPaths.OUT : 0));
+    }
+
+    private static boolean nearlyWhole(float x) {
+        return Math.abs(x - Math.round(x)) < 0.125f;
+    }
+
+    /** Whether a rectangle is still one with this matrix: scaled, moved, turned by 90 degrees. */
+    private boolean keepsRects() {
+        final float[] m = mMatrix.m;
+        return (m[Matrix.MSKEW_X] == 0 && m[Matrix.MSKEW_Y] == 0) || (m[Matrix.MSCALE_X] == 0 && m[Matrix.MSCALE_Y] == 0);
+    }
+
+    /** To all but a rectangle of the target. If that leaves a rectangle, it is one like any other. */
+    private boolean clipOutPixels(RectF rect) {
+        final float l = Math.round(rect.left), t = Math.round(rect.top), r = Math.round(rect.right), b = Math.round(rect.bottom);
+        if (Math.max(l, mClipL) >= Math.min(r, mClipR) || Math.max(t, mClipT) >= Math.min(b, mClipB)) return true;
+        final boolean wide = l <= mClipL && r >= mClipR, high = t <= mClipT && b >= mClipB;
+        if (wide && t <= mClipT) {
+            mClipT = b;
+        } else if (wide && b >= mClipB) {
+            mClipB = t;
+        } else if (high && l <= mClipL) {
+            mClipL = r;
+        } else if (high && r >= mClipR) {
+            mClipR = l;
+        } else {
+            final Path path = new Path();
+            path.addRect(l, t, r, b, Path.Direction.CW);
+            return addPath(path, null, ClipPaths.OUT | ClipPaths.HARD);
+        }
         return !isClipEmpty();
+    }
+
+    private boolean addPath(Path path, Matrix matrix, int flags) {
+        final Path p = new Path();
+        p.addPath(path, matrix);
+        final float[] state = Arrays.copyOf(mState, mState.length + 6 + p.mCount);
+        int at = mState.length;
+        state[at++] = flags;
+        state[at++] = mClipL;
+        state[at++] = mClipT;
+        state[at++] = mClipR;
+        state[at++] = mClipB;
+        state[at++] = p.mCount;
+        System.arraycopy(p.mOps, 0, state, at, p.mCount);
+        mState = state;
+        return true;
     }
 
     public boolean isClipEmpty() {
@@ -429,6 +560,8 @@ public class Canvas {
         mState[9] = mClipB - mTop;
         mState[10] = mAlpha;
         mState[11] = mode;
+        mState[12] = -mLeft;
+        mState[13] = -mTop;
         if (mode != SRC_OVER && Blends.ON) mBlends++;
         return mState;
     }
@@ -463,6 +596,7 @@ public class Canvas {
     public void punchHole() {
         if (skip()) return;
         final int blends = mBlends, left = mLeft, top = mTop;
+        final float[] state = mState;
         long target = mTarget;
         for (int i = mLayers.size() - 1; ; i--) {
             nativeClear(target, state(PorterDuff.Mode.CLEAR.ordinal()), 0);
@@ -470,9 +604,14 @@ public class Canvas {
             target = mLayers.get(i).target;
             mLeft = mLayers.get(i).left;
             mTop = mLayers.get(i).top;
+            // The paths from before the layer, and those in it.
+            final float[] outer = mLayers.get(i).state, inner = mState;
+            mState = Arrays.copyOf(outer, outer.length + inner.length - STATE);
+            System.arraycopy(inner, STATE, mState, outer.length, inner.length - STATE);
         }
         mLeft = left;
         mTop = top;
+        mState = state;
         mBlends = blends;
     }
 
@@ -728,9 +867,11 @@ public class Canvas {
     }
 
     // --- natives ---------------------------------------------------------------------------------
-    // state = {m11 m12 m21 m22 dx dy, clipL clipT clipR clipB, alpha, mode}
+    // state = {m11 m12 m21 m22 dx dy, clipL clipT clipR clipB, alpha, mode, dx dy of the clip paths, those: addPath()}
 
     private static native boolean nativeBlends();
+
+    private static native boolean nativeClipsPaths();
 
     private static native void nativeClear(long target, float[] state, int color);
 
