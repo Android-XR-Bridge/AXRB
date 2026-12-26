@@ -310,7 +310,8 @@ void SocketWatch::on_connect() {
     // An attempt that was under way when the guest gave up: the server sees
     // the end at once, as when Linux is told in the same moment.
     if (outcome && !error && given_up_) ::shutdown(socket_, SD_BOTH);
-    changed_(0);
+    const long told = events.lNetworkEvents;
+    changed_(0, told & ~(FD_READ | FD_WRITE) ? ~0u : (told & FD_READ ? POLLIN_ : 0) | (told & FD_WRITE ? POLLOUT_ : 0));
 }
 
 // The outcome: 0 or Winsock's error. False: another one was told already.
