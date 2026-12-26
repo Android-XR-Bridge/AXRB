@@ -41,6 +41,7 @@ public class AudioManager {
 
     private static final int[] sVolume = {5, 7, 7, 10, 7, 7};
     private static final int[] sMaxVolume = {5, 7, 7, 15, 7, 7};
+    private static final String[] STREAM_NAMES = {"voice", "system", "ring", "music", "alarm", "notification"};
     private int mMode = MODE_NORMAL;
 
     public AudioManager(Context context) {}
@@ -59,7 +60,13 @@ public class AudioManager {
 
     public void setStreamVolume(int streamType, int index, int flags) {
         if (streamType >= 0 && streamType < sVolume.length) {
-            sVolume[streamType] = Math.max(0, Math.min(index, sMaxVolume[streamType]));
+            final int old = sVolume[streamType], now = Math.max(0, Math.min(index, sMaxVolume[streamType]));
+            sVolume[streamType] = now;
+            // Android keeps the volumes in its settings; watching those is the usual way to hear of a change.
+            if (now != old) {
+                com.axrb.runtime.ContentObservers.changed(java.util.Collections.singletonList(
+                        android.provider.Settings.System.getUriFor("volume_" + STREAM_NAMES[streamType] + "_speaker")), null, 0);
+            }
         }
     }
 
