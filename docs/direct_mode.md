@@ -215,7 +215,7 @@ and system Python removed from PATH. Launcher version is **2.0.0**.
 The launcher is version 2.0.0. It installs as **AXRB-Emulatorless** with
 application ID `org.axrb.emulatorless`, independently of AXRB:
 
-- Program: `%LOCALAPPDATA%\Programs\axrb-emulatorless-launcher` (per-user installer).
+- Program: `%LOCALAPPDATA%\Programs\AXRB-Emulatorless`, or `Program Files` when installed for all users.
 - Launcher profile/library: `%APPDATA%\AXRB-Emulatorless`.
 - Runtime and Android app data: `%LOCALAPPDATA%\AXRB-Emulatorless Runtime` by default.
 - Downloads: `Downloads\AXRB-Emulatorless`.
@@ -235,9 +235,7 @@ and IPC requests cannot change them.
 Set one and rebuild with `scripts/build/installer.ps1 -Setup`. A package has the
 files of one way only: a release contains no part of the ART-based mode, and
 `launcher/core/hle-release-files.cjs` makes the build fail if one gets in. All
-configurations keep the independent AXRB-Emulatorless identity. Automatic updates
-from the original AXRB repository are disabled; configure a separate release
-channel before enabling updates.
+configurations keep the independent AXRB-Emulatorless identity.
 
 Someone who used a build with this mode and then installs a release keeps the
 library and the downloads. The games have to be installed once, into containers.

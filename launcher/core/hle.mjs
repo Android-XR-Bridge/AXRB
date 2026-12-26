@@ -235,6 +235,8 @@ export class HleRuntime extends Runtime {
   async installed() {
     try { return new Set((await this.hle.list()).map(item => item.package).filter(Boolean)); } catch { return null; }
   }
+  // The games that run now, also of an earlier launcher that was closed without them.
+  async running() { return (await this.hle.list()).filter(item => item.running).map(item => item.package); }
   async importInstalled(packageName) {
     validPackage(packageName);
     const info = await this.hle.info(packageName);
@@ -341,10 +343,10 @@ export class HleRuntime extends Runtime {
 // holds the installed games and their saves there. Once setup is complete the
 // receipt says `configured`, and the folder stays.
 export class HleSetup {
-  constructor({ directory, runtime, resources, changed = () => {}, portableRoot, onOutput = () => {},
+  constructor({ directory, runtime, resources, changed = () => {}, portableRoot, programRoot = '', onOutput = () => {},
     recommendedDirectory = directory, recommendedDownloadDirectory = runtime?.settings?.downloadDir,
     totalMemory = () => os.totalmem(), env = process.env, host = hleHost(), select, save, openXr = findOpenXr }) {
-    Object.assign(this, { directory, runtime, resources, changed, portableRoot, onOutput, totalMemory, env, host, select, save, openXr });
+    Object.assign(this, { directory, runtime, resources, changed, portableRoot, programRoot, onOutput, totalMemory, env, host, select, save, openXr });
     this.status = { backend: 'hle', host, phase: 'checking', directory, recommendedDirectory, recommendedDownloadDirectory,
       downloadDirectory: runtime?.settings?.downloadDir || recommendedDownloadDirectory,
       hle: null, emulatorDisabled: true, active: false, logs: [], received: 0, total: 0 };

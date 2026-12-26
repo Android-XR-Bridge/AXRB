@@ -21,6 +21,13 @@ most games need. For games and apps on OpenGL ES, setup can also download ANGLE,
 of Google's Android Emulator package: 420 MB, of which 14 MB stay. This is optional
 and also possible later in Settings.
 
+The installed launcher looks for a new release once at each start and asks before
+it downloads anything. The update replaces the program folder and keeps games,
+saves, library and settings, which is why setup refuses folders inside the program
+folder. It waits while a game runs or something is downloaded or installed. The
+portable build, the EXE without setup and the macOS and Linux builds do not update
+themselves.
+
 What the installed app does not do:
 
 - Games that come as split APKs cannot be installed.
@@ -198,6 +205,10 @@ another update. The build downloads the JDK once into `out/hle-deps`, unless
 Java is another one. To move to a newer Java, change `TEMURIN_21`. Its source archive
 has to be published beside the setup, as `release.yml` does
 (`node launcher/release-java.mjs --sources DIR`).
+Beside the setup the build writes `latest.yml` and a `.blockmap`. Installed launchers
+read `latest.yml` of the newest release on GitHub, so a release has to contain
+both (`release.yml` uploads them). `verify-update-feed.cjs` checks them against the
+setup. The build itself uploads nothing.
 Each build finalizes the shared source ZIP, then refreshes checksum manifests for
 both package modes present in `out/releases`. Build both packages from the same
 source checkout before publishing; refreshing a manifest does not rebuild its package.

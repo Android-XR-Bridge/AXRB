@@ -119,8 +119,7 @@ jobs:
             out/releases/*-source.zip
             out/releases/OpenJDK21U-jdk-sources_*.tar.gz
             out/releases/*-setup.txt
-            out/releases/*.yml
-            !out/releases/builder-debug.yml
+            out/releases/latest.yml
       - name: Remove signing material
         if: always()
         shell: pwsh

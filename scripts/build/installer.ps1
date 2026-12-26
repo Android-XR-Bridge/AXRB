@@ -53,7 +53,11 @@ try {
         }
         # The installed app keeps its profile in %APPDATA%, so the direct-launch
         # marker has to stay out of an installed copy as much as a packed one.
-        elseif ($Setup) { Run npm.cmd @('exec', '--', 'electron-builder', '--win', 'nsis', '--x64', '--publish', 'never') }
+        # Beside it comes latest.yml, with which installed launchers find a release.
+        elseif ($Setup) {
+            Run npm.cmd @('exec', '--', 'electron-builder', '--win', 'nsis', '--x64', '--publish', 'never')
+            Run node @('verify-update-feed.cjs')
+        }
         else { Run npm.cmd @('exec', '--', 'electron-builder', '--win', 'portable', '--x64', '--publish', 'never') }
     } finally { Pop-Location }
     Run python @('scripts/build/source_archive.py')

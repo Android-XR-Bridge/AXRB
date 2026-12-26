@@ -12,12 +12,17 @@ function resolvedDestination(file) {
     return path.join(resolvedDestination(parent), path.basename(file));
   }
 }
-function inside(root, file) {
+export function insideFolder(root, file) {
   const relative = path.relative(realpathSync(root), resolvedDestination(path.resolve(file)));
   return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 export function portableOutput(root, file) {
-  if (root && (!path.isAbsolute(file) || !inside(root, file))) throw new Error('Portable mode keeps output inside its folder. Choose a location within the portable folder.');
+  if (root && (!path.isAbsolute(file) || !insideFolder(root, file))) throw new Error('Portable mode keeps output inside its folder. Choose a location within the portable folder.');
+  return file;
+}
+// root: the folder an installed launcher runs from, '' without an installation.
+export function outsideProgram(root, file) {
+  if (root && insideFolder(root, file)) throw new Error('Choose a folder outside the AXRB program folder. Updating or uninstalling AXRB deletes everything in there.');
   return file;
 }
 
@@ -75,7 +80,7 @@ export async function sweepPortableTemp(root, maxAgeMs = 7 * 24 * 60 * 60 * 1000
 export async function carryPortableFiles(root, downloadDir, files, signal) {
   if (!root) return files;
   portableOutput(root, downloadDir);
-  const external = files.filter(file => !inside(root, file));
+  const external = files.filter(file => !insideFolder(root, file));
   if (!external.length) return files;
   const sizes = await Promise.all(external.map(async file => (await fs.stat(file)).size));
   await checkSpace(downloadDir, sizes.reduce((total, size) => total + size, 0));

@@ -4,7 +4,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { buildProfile } from './build-profile.mjs';
-import { portableOutput } from './portable.mjs';
+import { outsideProgram, portableOutput } from './portable.mjs';
 
 export function checkedFolders(setup, { directory, runtimeDirectory, downloadDirectory } = {}) {
   let selected = setup.directory;
@@ -19,6 +19,7 @@ export function checkedFolders(setup, { directory, runtimeDirectory, downloadDir
     if (typeof value !== 'string' || !path.isAbsolute(value) || /[\r\n\0]/.test(value))
       throw new Error(`Choose an absolute ${label} folder.`);
     portableOutput(setup.portableRoot, value);
+    outsideProgram(setup.programRoot, value);
   }
   return { selected, downloads };
 }

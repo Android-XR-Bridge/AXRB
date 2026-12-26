@@ -25,13 +25,13 @@ import { migrateClockPolicy } from './core/clock-policy.mjs';
 import { loadCompatibilityProfiles, resolveCompatibility, compatibilityPatchArgs, compatibilityRuntimeOptions } from './core/compatibility.mjs';
 import { Ovrport, selectedPatchArgs } from './core/ovrport.mjs';
 import { MetaSession } from './core/session.mjs';
-import { carryPortableFiles, configurePortable, portableOutput, removeManagedImportFiles, sweepPortableTemp } from './core/portable.mjs';
+import { carryPortableFiles, configurePortable, outsideProgram, portableOutput, removeManagedImportFiles, sweepPortableTemp } from './core/portable.mjs';
 import { performanceScanArgs, performanceScanTimeout } from './core/performance.mjs';
 import { ChatGPTAuth } from './core/chatgpt-auth.mjs';
 import { AiDiagnostics, cleanEvidence, checkedText, MAX_EVIDENCE } from './core/ai-diagnostics.mjs';
 import { DiagnosticHarness } from './core/ai-tools.mjs';
 import electronUpdater from 'electron-updater';
-import { LauncherUpdates } from './core/updates.mjs';
+import { LauncherUpdates, updateBlocker, updatesItself } from './core/updates.mjs';
 import { measureDirectoryBytes, parseAndroidDataUsage } from './core/storage-info.mjs';
 import { Debloat } from './core/debloat.mjs';
 import { frameHost, icoPngImages, linuxHost, localDataDirectory, macHost, waydroidHost } from './core/platform.mjs';
@@ -61,6 +61,8 @@ const windowsHle = !unixHost && windowsUsesHle(), hleHost = macHost || windowsHl
 if (!unixHost) app.setAppUserModelId('org.axrb.emulatorless');
 const profile = app.commandLine.getSwitchValue('user-data-dir');
 const portable = app.isPackaged && existsSync(path.join(path.dirname(process.execPath), 'AXRB-Emulatorless.portable')) ? path.dirname(process.execPath) : '';
+// Where the setup installed the launcher. Updates replace that folder.
+const programRoot = app.isPackaged && !unixHost && !portable ? path.dirname(process.execPath) : '';
 if (portable) configurePortable(app, portable);
 else if (profile) app.setPath('userData', path.resolve(profile));
 else if (smoke) app.setPath('userData', path.join(root, 'out/launcher/smoke'));
@@ -103,7 +105,7 @@ const requestClose = createCloseRequest({
   getStatus: () => !buildProfile.emulatorEnabled ? Promise.resolve({ running: Boolean(runtime?.child) }) : runtime ? runtime.status() : Promise.resolve({ running: false }),
   prompt: async () => {
     if (installUpdateOnQuit) {
-      const {response}=await dialog.showMessageBox(window,{type:'question',title:'Install AXRB update?',message:'Stop the emulator and install the update?',detail:'The running game will close. Save your progress first.',buttons:['Stop emulator and install','Later'],defaultId:1,cancelId:1,noLink:true});
+      const {response}=await dialog.showMessageBox(window,{type:'question',title:'Install AXRB update?',message:`Stop the ${buildProfile.emulatorEnabled?'emulator':'game'} and install the update?`,detail:'The running game will close. Save your progress first.',buttons:[`Stop ${buildProfile.emulatorEnabled?'emulator':'game'} and install`,'Later'],defaultId:1,cancelId:1,noLink:true});
       return response===0?'stop':'cancel';
     }
     const { response } = await dialog.showMessageBox(window, {
@@ -448,7 +450,7 @@ if (!smoke && (!buildProfile.emulatorEnabled || app.isPackaged || pendingRuntime
   // it on every launch so a previous install never falls back to the user's
   // unrelated default SDK, AVD or emulator port.
   Object.assign(runtime.settings, { sdk: path.join(managed, 'sdk'), avd: 'axrb-managed-api36', port: 5584 });
-  setup = new (frameHost ? FrameSetup : waydroidHost ? WaydroidSetup : hleHost ? HleSetup : buildProfile.emulatorEnabled ? Setup : DirectSetup)({ root, portableRoot: portable, cli: waydroidCli, resources: hleHost ? hleFiles : linuxFiles, java: frameFiles?.java, directory: managed, currentDirectory: state.data.settings.managedDirectory || managed,
+  setup = new (frameHost ? FrameSetup : waydroidHost ? WaydroidSetup : hleHost ? HleSetup : buildProfile.emulatorEnabled ? Setup : DirectSetup)({ root, portableRoot: portable, programRoot, cli: waydroidCli, resources: hleHost ? hleFiles : linuxFiles, java: frameFiles?.java, directory: managed, currentDirectory: state.data.settings.managedDirectory || managed,
     recommendedDirectory: path.join(portable || localData, buildProfile.runtimeDirectory),
     recommendedDownloadDirectory: path.join(portable || app.getPath('downloads'), portable ? 'downloads' : buildProfile.productName),
     resumableDirectory: pendingRuntime?.directory || '', runtime, components,
@@ -1016,6 +1018,7 @@ handler('settings', async values => {
   if (typeof settings.directGles !== 'boolean') throw new Error('Choose whether direct mode provides OpenGL ES.');
   for (const key of ['sdk', 'downloadDir']) if (typeof settings[key] !== 'string' || !path.isAbsolute(settings[key])) throw new Error(unixHost ? 'Select absolute paths.' : 'Select absolute Windows paths.');
   portableOutput(portable, settings.downloadDir);
+  if (settings.downloadDir !== state.data.settings.downloadDir) outsideProgram(programRoot, settings.downloadDir);
   if (settings.ovrportCli) portableOutput(portable, settings.ovrportCli);
   // Empty keeps the default paste service; anything else must be a self-hosted
   // HTTPS endpoint, so logs cannot be redirected to a plaintext collector.
@@ -1244,12 +1247,13 @@ if (smoke) window.webContents.on('console-message', details => { if (details.lev
 await window.loadFile(uiPath);
 window.show();
 window.focus();
-if (buildProfile.updatesEnabled && app.isPackaged && !smoke && !portable && !process.env.PORTABLE_EXECUTABLE_FILE && existsSync(path.join(process.resourcesPath,'app-update.yml'))) {
+if (updatesItself({ packaged: app.isPackaged, smoke, portable, resources: process.resourcesPath })) {
   launcherUpdates=new LauncherUpdates({updater:electronUpdater.autoUpdater,
     prompt:options=>dialog.showMessageBox(window,options),
     progress:value=>{if(!window.isDestroyed())window.setProgressBar(value);},
     log:text=>liveDiagnostics?.append('launcher',text,{tag:'update'}),
-    canInstall:()=>!busy && !setup?.status?.active && !aiDiagnostics?.controller,
+    blocker:()=>updateBlocker({ busy: busy || controllers.size > 0 || setup?.status?.active || aiDiagnostics?.controller, runtime, appFolder: programRoot,
+      folders: [setup?.directory, state.data.settings.downloadDir] }),
     install:async()=>{
       installUpdateOnQuit=true;
       try {await requestClose();} finally {if(!quitting)installUpdateOnQuit=false;}
