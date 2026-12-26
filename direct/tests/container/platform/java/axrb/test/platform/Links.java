@@ -36,7 +36,7 @@ final class Links {
             to(xml, "extras");
             final Bundle bundle = new Bundle();
             resources.parseBundleExtras(xml, bundle);
-            same(bundle.size() + " " + bundle.getInt("a") + " " + bundle.getCharSequence("b"), "2 1 x");
+            same(bundle.size() + " " + bundle.getInt("a") + " " + bundle.getCharSequence("b"), "2 1 4dp");  // text there, as the attribute takes no sizes
 
             for (int i = 0; i < 3; i++) {  // without a name, without a value, with a size
                 to(xml, "extra");

@@ -14,9 +14,9 @@
     <intent android:targetPackage="com.example" />
     <extras>
         <extra android:name="a" android:value="1" />
-        <extra android:name="b" android:value="x" />
+        <extra android:name="b" android:value="4dp" />
     </extras>
     <extra android:value="1" />
     <extra android:name="a" />
-    <extra android:name="a" android:value="4dp" />
+    <extra android:name="a" android:value="@dimen/link_size" />
 </links>
