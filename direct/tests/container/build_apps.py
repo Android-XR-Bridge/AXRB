@@ -63,7 +63,7 @@ APPS = {
     "watch": {"dir": "watch", "native": {}, "flags": []},
     "libraries": {"dir": "libraries", "native": {"arm64-v8a": ["libraries/native.cpp"]}, "lib": "librariestest", "flags": ["-Wl,--no-as-needed", "-landroid"]},
     "media": {"dir": "media", "native": {"arm64-v8a": ["media/native.cpp", "media/microphone.cpp"]}, "lib": "mediatest", "flags": ["-lmediandk", "-landroid", "-llog", "-laaudio", "-lOpenSLES"]},
-    "platform": {"dir": "platform", "native": {"arm64-v8a": ["platform/configuration.cpp", "platform/native.cpp"]}, "lib": "platformtest", "flags": ["-landroid"], "plugin": "platform/plugin", "signed": True},
+    "platform": {"dir": "platform", "native": {"arm64-v8a": ["platform/configuration.cpp", "platform/native.cpp"]}, "lib": "platformtest", "flags": ["-landroid"], "plugin": "platform/plugin", "signed": True, "large_method": "axrb.test.platform.Large"},
     "prefs": {"dir": "prefs", "native": {"arm64-v8a": ["prefs/native.cpp"]}, "lib": "prefstest", "flags": []},
     "threads": {"dir": "threads", "native": {"arm64-v8a": ["threads/native.cpp"]}, "lib": "threadstest", "flags": ["-landroid", "-llog"]},
     "tempfiles": {"dir": "tempfiles", "native": {}, "flags": []},
@@ -116,6 +116,15 @@ def write_numbers(apk):
     apk.write_bytes(data)
 
 
+def large_method(name):
+    """The source of a class whose run() has over 8,000 bytes of bytecode: a loop around a switch, as interpreters are written."""
+    package, _, simple = name.rpartition(".")
+    cases = "".join(f"            case {i}: a = b * {2 * i + 3} + c; b ^= m[a >>> 3 & 255]; m[b + {i} & 255] = a; break;\n" for i in range(300))
+    return (f"package {package};\n\nfinal class {simple} {{\n    static int run(int rounds) {{\n        int a = 1, b = 2, c = 3;\n"
+            "        final int[] m = new int[256];\n        for (int i = 0; i < rounds; ++i) {\n            switch ((a >>> 5 ^ i) % 300) {\n"
+            f"{cases}            }}\n            c += a;\n        }}\n        return a + 31 * b + c;\n    }}\n}}\n")
+
+
 def build(name, out, jdk):
     app = APPS[name]
     sdk = sdk_home()
@@ -150,6 +159,10 @@ def build(name, out, jdk):
         link.append(work / "res.zip")
     run(link)
 
+    if "large_method" in app:
+        file = work / "gen" / (app["large_method"].replace(".", "/") + ".java")
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(large_method(app["large_method"]), encoding="utf-8")
     java = sorted((source / "java").rglob("*.java")) if (source / "java").is_dir() else []
     if java:
         java += sorted((work / "gen").rglob("*.java"))

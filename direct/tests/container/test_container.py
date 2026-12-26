@@ -688,12 +688,18 @@ class ContainerTest(unittest.TestCase):
                 self.assertEqual(run.log.count("video goes through the CPU") > 1, setting == "fail:37*")
 
     def test_platform(self):
-        run = Run("platform", "wait 80000", limit=90, env={"AXRB_DIRECT_THREAD_LIMIT": "60"})
+        # HotSpot waits for the compilers of this method, and writes a line when it starts one of them.
+        large = "axrb.test.platform.Large::run"
+        options = f"-XX:CompileCommand=PrintCompilation,{large} -XX:CompileCommand=BackgroundCompilation,{large},false"
+        run = Run("platform", "wait 80000", limit=90, env={"AXRB_DIRECT_THREAD_LIMIT": "60", "JAVA_TOOL_OPTIONS": options})
         self.finished(run)
+        compiled = re.findall(re.escape(large) + r" .*?\((\d+) bytes\)", run.log)
+        self.assertTrue(compiled, "HotSpot never compiled a method of over 8,000 bytes")
+        self.assertGreater(int(compiled[0]), 8000)
         areas = ("json sqlite sqlite_helper sqlite_threads sqlite_errors sqlite_wal sqlite_wal_own "
                  "sqlite_wal_one_connection sqlite_wal_statistics sqlite_wal_schema sqlite_wal_cancel sqlite_wal_modes "
                  "sqlite_wal_stress sqlite_wal_log sqlite_wal_failures os_files java_files expansion os_sockets text "
-                 "services broadcasts managers memory package web plugin many_threads public_members").split()
+                 "services broadcasts managers memory package web plugin many_threads public_members large_method").split()
         self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
         self.assertEqual({name: got for name, got in run.results.items() if got != ["ok"] and name not in ("recreated", "retained")}, {})
         self.assertEqual((run.results["recreated"], run.results["retained"]), (["yes"], ["object"]))
@@ -866,7 +872,7 @@ class ContainerTest(unittest.TestCase):
             self.assertEqual(left, set(others))
 
     def test_app_shrunk_with_r8(self):
-        run = Run("shrunk", "wait 20000", limit=40)
+        run = Run("shrunk", "wait 80000", limit=90, env={"AXRB_DIRECT_THREAD_LIMIT": "60"})
         self.finished(run)
         self.assertEqual({name: result for name, result in run.results.items() if result != ["ok"]}, {"recreated": ["yes"], "retained": ["object"]})
         self.assertIn("objects", run.results)

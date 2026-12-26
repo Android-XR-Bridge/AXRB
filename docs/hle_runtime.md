@@ -606,6 +606,12 @@ files of the host, `axrb-<process>_proc_...` in its temporary directory. Windows
 deletes them when the process ends, in whatever way; elsewhere the next session
 does. `File.createTempFile()` uses the app's cache directory, as on Android.
 
+HotSpot compiles methods of any size here (`-XX:-DontCompileHugeMethods`, set in
+`hle/jvm.cpp`). By default it leaves those over 8,000 bytes to its interpreter
+for good, and conversion makes some methods longer than javac does. Java options
+in `_JAVA_OPTIONS` override the runtime's:
+`_JAVA_OPTIONS=-XX:+DontCompileHugeMethods` brings the limit back.
+
 `WebView` exists, but every page fails to load as without a network. Services
 that ask for a process of their own run in the app's. Android's other apps and
 Google Play services do not exist.
