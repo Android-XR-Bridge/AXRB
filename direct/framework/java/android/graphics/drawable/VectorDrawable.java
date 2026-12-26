@@ -9,12 +9,14 @@ import android.graphics.ColorFilter;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.PathMeasure;
 import android.graphics.PixelFormat;
 import android.graphics.RadialGradient;
 import android.graphics.Rect;
 import android.graphics.Shader;
 import android.util.AttributeSet;
 import android.util.PathParser;
+import android.util.Property;
 import android.util.TypedValue;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -23,27 +25,109 @@ import org.xmlpull.v1.XmlPullParserException;
 
 /**
  * A vector graphic: XML <vector> with groups, paths and clip paths, drawn with
- * the renderer's path support. <animated-vector> is drawn as its static target.
+ * the renderer's path support.
  */
 public class VectorDrawable extends Drawable {
     private float mViewportWidth = 0, mViewportHeight = 0;
     private int mBaseWidth = 0, mBaseHeight = 0;
-    private float mRootAlpha = 1.0f;
     private boolean mAutoMirrored;
     private ColorFilter mColorFilter;
     private int mAlpha = 255;
-    private final Group mRoot = new Group();
+    Group mRoot = new Group();
 
-    static class Node {}
+    /** A group or path. AnimatedVectorDrawable moves copies of them, the others never change. */
+    abstract static class Node implements Cloneable {
+        String name;
+
+        abstract Object get(String property);
+
+        abstract void set(String property, Object value);
+
+        Node copy() {
+            try {
+                return (Node) clone();
+            } catch (CloneNotSupportedException e) {
+                throw new AssertionError(e);
+            }
+        }
+
+        Node find(String wanted) {
+            return wanted != null && wanted.equals(name) ? this : null;
+        }
+    }
+
+    /** A property by its name in XML. What a group or path does not have is ignored. */
+    static final class PartProperty extends Property<Node, Object> {
+        PartProperty(String name) {
+            super(Object.class, name);
+        }
+
+        @Override
+        public Object get(Node part) {
+            return part.get(getName());
+        }
+
+        @Override
+        public void set(Node part, Object value) {
+            part.set(getName(), value);
+        }
+    }
 
     static final class Group extends Node {
-        final ArrayList<Node> children = new ArrayList<Node>();
+        ArrayList<Node> children = new ArrayList<Node>();
         float rotate, pivotX, pivotY, scaleX = 1, scaleY = 1, translateX, translateY;
-        String name;
+        float alpha = 1;  // the root's
+
+        @Override
+        Node copy() {
+            final Group g = (Group) super.copy();
+            g.children = new ArrayList<Node>();
+            for (Node n : children) g.children.add(n.copy());
+            return g;
+        }
+
+        @Override
+        Node find(String wanted) {
+            Node found = super.find(wanted);
+            for (int i = 0; found == null && i < children.size(); i++) found = children.get(i).find(wanted);
+            return found;
+        }
+
+        @Override
+        Object get(String property) {
+            return switch (property) {
+                case "rotation" -> rotate;
+                case "pivotX" -> pivotX;
+                case "pivotY" -> pivotY;
+                case "scaleX" -> scaleX;
+                case "scaleY" -> scaleY;
+                case "translateX" -> translateX;
+                case "translateY" -> translateY;
+                case "alpha" -> alpha;
+                default -> null;
+            };
+        }
+
+        @Override
+        void set(String property, Object value) {
+            switch (property) {
+                case "rotation" -> rotate = (Float) value;
+                case "pivotX" -> pivotX = (Float) value;
+                case "pivotY" -> pivotY = (Float) value;
+                case "scaleX" -> scaleX = (Float) value;
+                case "scaleY" -> scaleY = (Float) value;
+                case "translateX" -> translateX = (Float) value;
+                case "translateY" -> translateY = (Float) value;
+                case "alpha" -> alpha = (Float) value;
+                default -> { }
+            }
+        }
     }
 
     static final class VPath extends Node {
         Path path;
+        float trimStart, trimEnd = 1, trimOffset;
+        Path trimmed;  // the part to draw, or null: all of it
         boolean clip;
         ColorStateList fillColor;
         Shader fillShader;
@@ -55,7 +139,44 @@ public class VectorDrawable extends Drawable {
         Paint.Join join = Paint.Join.MITER;
         float miter = 4;
         boolean evenOdd;
-        String name;
+
+
+        void trim() {
+            trimmed = VectorDrawable.trim(path, trimStart, trimEnd, trimOffset);
+        }
+
+        @Override
+        Object get(String property) {
+            return switch (property) {
+
+                case "fillColor" -> fillColor != null ? fillColor.getDefaultColor() : 0;
+                case "fillAlpha" -> fillAlpha;
+                case "strokeColor" -> strokeColor != null ? strokeColor.getDefaultColor() : 0;
+                case "strokeAlpha" -> strokeAlpha;
+                case "strokeWidth" -> strokeWidth;
+                case "trimPathStart" -> trimStart;
+                case "trimPathEnd" -> trimEnd;
+                case "trimPathOffset" -> trimOffset;
+                default -> null;
+            };
+        }
+
+        @Override
+        void set(String property, Object value) {
+            switch (property) {
+
+                case "fillColor" -> fillColor = ColorStateList.valueOf((Integer) value);
+                case "fillAlpha" -> fillAlpha = (Float) value;
+                case "strokeColor" -> strokeColor = ColorStateList.valueOf((Integer) value);
+                case "strokeAlpha" -> strokeAlpha = (Float) value;
+                case "strokeWidth" -> strokeWidth = (Float) value;
+                case "trimPathStart" -> trimStart = (Float) value;
+                case "trimPathEnd" -> trimEnd = (Float) value;
+                case "trimPathOffset" -> trimOffset = (Float) value;
+                default -> { }
+            }
+            if (property.startsWith("trim")) trim();
+        }
     }
 
     public VectorDrawable() {}
@@ -148,7 +269,7 @@ public class VectorDrawable extends Drawable {
         canvas.clipRect(0, 0, b.width(), b.height());
         canvas.scale(b.width() / mViewportWidth, b.height() / mViewportHeight);
         final ColorFilter filter = mColorFilter != null ? mColorFilter : mTintFilter;
-        final float alpha = mRootAlpha * (mAlpha / 255f);
+        final float alpha = mRoot.alpha * (mAlpha / 255f);
         drawGroup(canvas, mRoot, filter, alpha, getState());
         canvas.restoreToCount(save);
     }
@@ -168,6 +289,7 @@ public class VectorDrawable extends Drawable {
                     canvas.clipPath(p.path);
                     continue;
                 }
+                final Path path = p.trimmed != null ? p.trimmed : p.path;
                 if (p.fillColor != null || p.fillShader != null) {
                     int color = p.fillColor != null ? p.fillColor.getColorForState(state, p.fillColor.getDefaultColor())
                             : 0xFF000000;
@@ -175,8 +297,8 @@ public class VectorDrawable extends Drawable {
                     mFill.setShader(p.fillShader);
                     mFill.setColor(applyAlpha(color, p.fillAlpha * alpha));
                     mFill.setColorFilter(filter);
-                    p.path.setFillType(p.evenOdd ? Path.FillType.EVEN_ODD : Path.FillType.WINDING);
-                    if ((mFill.getColor() >>> 24) != 0) canvas.drawPath(p.path, mFill);
+                    path.setFillType(p.evenOdd ? Path.FillType.EVEN_ODD : Path.FillType.WINDING);
+                    if ((mFill.getColor() >>> 24) != 0) canvas.drawPath(path, mFill);
                 }
                 if ((p.strokeColor != null || p.strokeShader != null) && p.strokeWidth > 0) {
                     int color = p.strokeColor != null
@@ -189,7 +311,7 @@ public class VectorDrawable extends Drawable {
                     mStroke.setStrokeJoin(p.join);
                     mStroke.setStrokeMiter(p.miter);
                     mStroke.setColorFilter(filter);
-                    if ((mStroke.getColor() >>> 24) != 0) canvas.drawPath(p.path, mStroke);
+                    if ((mStroke.getColor() >>> 24) != 0) canvas.drawPath(path, mStroke);
                 }
             }
         }
@@ -206,10 +328,6 @@ public class VectorDrawable extends Drawable {
     @Override
     public void inflate(Resources r, XmlPullParser parser, AttributeSet attrs, Resources.Theme theme)
             throws XmlPullParserException, IOException {
-        if ("animated-vector".equals(parser.getName())) {
-            inflateAnimated(r, parser, attrs, theme);
-            return;
-        }
         final TypedArray a = obtainAttributes(r, theme, attrs, android.R.styleable.VectorDrawable);
         mViewportWidth = a.getFloat(android.R.styleable.VectorDrawable_viewportWidth, mViewportWidth);
         mViewportHeight = a.getFloat(android.R.styleable.VectorDrawable_viewportHeight, mViewportHeight);
@@ -225,7 +343,8 @@ public class VectorDrawable extends Drawable {
             throw new XmlPullParserException(a.getPositionDescription()
                     + "<vector> tag requires width and height > 0");
         }
-        mRootAlpha = a.getFloat(android.R.styleable.VectorDrawable_alpha, mRootAlpha);
+        mRoot.name = a.getString(android.R.styleable.VectorDrawable_name);
+        mRoot.alpha = a.getFloat(android.R.styleable.VectorDrawable_alpha, mRoot.alpha);
         mAutoMirrored = a.getBoolean(android.R.styleable.VectorDrawable_autoMirrored, mAutoMirrored);
         readTint(a, android.R.styleable.VectorDrawable_tint, android.R.styleable.VectorDrawable_tintMode);
         a.recycle();
@@ -252,30 +371,6 @@ public class VectorDrawable extends Drawable {
                 stack.remove(stack.size() - 1);
             }
         }
-    }
-
-    /** <animated-vector android:drawable="@drawable/v">: draw the target vector as is. */
-    private void inflateAnimated(Resources r, XmlPullParser parser, AttributeSet attrs, Resources.Theme theme)
-            throws XmlPullParserException, IOException {
-        final TypedArray a = obtainAttributes(r, theme, attrs, android.R.styleable.AnimatedVectorDrawable);
-        final int res = a.getResourceId(android.R.styleable.AnimatedVectorDrawable_drawable, 0);
-        a.recycle();
-        if (res == 0) throw new XmlPullParserException(parser.getPositionDescription() + ": missing drawable");
-        Drawable target = r.getDrawable(res, theme);
-        if (!(target instanceof VectorDrawable)) {
-            throw new XmlPullParserException(parser.getPositionDescription() + ": target is not a vector");
-        }
-        VectorDrawable v = (VectorDrawable) target;
-        mViewportWidth = v.mViewportWidth;
-        mViewportHeight = v.mViewportHeight;
-        mBaseWidth = v.mBaseWidth;
-        mBaseHeight = v.mBaseHeight;
-        mRootAlpha = v.mRootAlpha;
-        mAutoMirrored = v.mAutoMirrored;
-        mRoot.children.addAll(v.mRoot.children);
-        mTintList = v.mTintList;
-        mTintMode = v.mTintMode;
-        mTintFilter = v.mTintFilter;
     }
 
     private Group inflateGroup(Resources r, AttributeSet attrs, Resources.Theme theme) {
@@ -319,8 +414,26 @@ public class VectorDrawable extends Drawable {
         p.join = join == 1 ? Paint.Join.ROUND : join == 2 ? Paint.Join.BEVEL : Paint.Join.MITER;
         p.miter = a.getFloat(android.R.styleable.VectorDrawablePath_strokeMiterLimit, 4);
         p.evenOdd = a.getInt(android.R.styleable.VectorDrawablePath_fillType, 0) == 1;
+        p.trimStart = a.getFloat(android.R.styleable.VectorDrawablePath_trimPathStart, 0);
+        p.trimEnd = a.getFloat(android.R.styleable.VectorDrawablePath_trimPathEnd, 1);
+        p.trimOffset = a.getFloat(android.R.styleable.VectorDrawablePath_trimPathOffset, 0);
+        p.trim();
         a.recycle();
         return p;
+    }
+
+    /** The part between two shares of its length, moved on by an offset; past the end it starts again. Only the first outline counts, as on Android. */
+    private static Path trim(Path path, float start, float end, float offset) {
+        if (start == 0 && end == 1) return null;
+        final Path part = new Path();
+        if (start == end) return part;
+        final PathMeasure measure = new PathMeasure(path, false);
+        final float length = measure.getLength();
+        final float from = (start + offset) % 1 * length;
+        final float to = (end + offset) % 1 * length;
+        measure.getSegment(from, from > to ? length : to, part, true);
+        if (from > to && to > 0) measure.getSegment(0, to, part, true);
+        return part;
     }
 
     /** A color, color state list, or gradient (<gradient> color resource) as a Shader; null if absent. */
@@ -405,24 +518,32 @@ public class VectorDrawable extends Drawable {
         }
     }
 
+    /** The same picture in d, which shares the groups and paths. */
+    final void copyTo(VectorDrawable d) {
+        d.mViewportWidth = mViewportWidth;
+        d.mViewportHeight = mViewportHeight;
+        d.mBaseWidth = mBaseWidth;
+        d.mBaseHeight = mBaseHeight;
+        d.mAutoMirrored = mAutoMirrored;
+        d.mRoot = mRoot;
+        d.mTintList = mTintList;
+        d.mTintMode = mTintMode;
+        d.mTintFilter = mTintFilter;
+    }
+
+    VectorDrawable copy() {
+        final VectorDrawable d = new VectorDrawable();
+        copyTo(d);
+        return d;
+    }
+
     @Override
     public ConstantState getConstantState() {
         final VectorDrawable self = this;
         return new ConstantState() {
             @Override
             public Drawable newDrawable() {
-                VectorDrawable d = new VectorDrawable();
-                d.mViewportWidth = self.mViewportWidth;
-                d.mViewportHeight = self.mViewportHeight;
-                d.mBaseWidth = self.mBaseWidth;
-                d.mBaseHeight = self.mBaseHeight;
-                d.mRootAlpha = self.mRootAlpha;
-                d.mAutoMirrored = self.mAutoMirrored;
-                d.mRoot.children.addAll(self.mRoot.children);
-                d.mTintList = self.mTintList;
-                d.mTintMode = self.mTintMode;
-                d.mTintFilter = self.mTintFilter;
-                return d;
+                return self.copy();
             }
 
             @Override

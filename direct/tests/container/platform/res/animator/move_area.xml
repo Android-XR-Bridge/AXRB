@@ -1,0 +1,2 @@
+<?xml version="1.0" encoding="utf-8"?>
+<objectAnimator xmlns:android="http://schemas.android.com/apk/res/android" android:duration="60" android:propertyName="fillColor" android:valueFrom="#00ff00" android:valueTo="#0000ff" />

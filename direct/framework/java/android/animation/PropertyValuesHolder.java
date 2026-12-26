@@ -339,7 +339,7 @@ public class PropertyValuesHolder implements Cloneable {
         }
     }
 
-    private boolean asksTarget() {
+    boolean asksTarget() {
         if (mKeyframes != null) {
             for (Keyframe k : mKeyframes) if (!k.hasValue() || k.mFromTarget) return true;
         }

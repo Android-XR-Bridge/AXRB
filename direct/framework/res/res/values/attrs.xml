@@ -743,6 +743,11 @@
     <attr name="drawable" />
   </declare-styleable>
 
+  <declare-styleable name="AnimatedVectorDrawableTarget">
+    <attr name="name" />
+    <attr name="animation" />
+  </declare-styleable>
+
   <declare-styleable name="GradientColor">
     <attr name="startColor" />
     <attr name="centerColor" />

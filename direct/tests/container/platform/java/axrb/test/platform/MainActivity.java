@@ -121,6 +121,8 @@ public class MainActivity extends Activity {
             test("sqlite_threads", this::threads);
             test("sqlite_errors", this::errors);
             test("os_files", this::files);
+            test("path_measure", Measures::run);
+            test("path_trim", () -> Trims.run(this));
             test("os_sockets", this::sockets);
             test("text", this::text);
             test("services", this::services);
@@ -135,6 +137,7 @@ public class MainActivity extends Activity {
             test("animator_starts", () -> AnimatorStarts.run(this));
             test("state_animators", () -> StateAnimators.run(this));
             test("hidden_setters", HiddenSetters::run);
+            test("moving_vectors", () -> MovingVectors.run(this));
             test("web", this::web);
             test("plugin", this::plugin);
             recreated = true;
