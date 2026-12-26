@@ -4,8 +4,10 @@ import android.os.Bundle;
 import android.os.Parcel;
 import android.os.Parcelable;
 import android.os.SystemClock;
+import java.text.DecimalFormat;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.StringTokenizer;
 
 /**
  * A place with what else is known about it. There are no location providers
@@ -335,6 +337,99 @@ public class Location implements Parcelable {
 
     public void setExtras(Bundle extras) {
         mExtras = extras == null ? null : new Bundle(extras);
+    }
+
+    // --- distances and directions ----------------------------------------------------------
+
+    /** In metres, the shortest way over the ground. */
+    public float distanceTo(Location dest) {
+        return (float) way(mLatitude, mLongitude, dest.mLatitude, dest.mLongitude)[0];
+    }
+
+    /** In degrees east of north, from -180 to 180: where the shortest way begins. */
+    public float bearingTo(Location dest) {
+        return (float) way(mLatitude, mLongitude, dest.mLatitude, dest.mLongitude)[1];
+    }
+
+    /** results: the distance and, if there is room, the direction at the start and at the end. */
+    public static void distanceBetween(double startLatitude, double startLongitude, double endLatitude, double endLongitude, float[] results) {
+        if (results == null || results.length < 1) throw new IllegalArgumentException("results is null or has length < 1");
+        final double[] way = way(startLatitude, startLongitude, endLatitude, endLongitude);
+        for (int i = 0; i < Math.min(results.length, way.length); i++) results[i] = (float) way[i];
+    }
+
+    /**
+     * The inverse formula of T. Vincenty (1975) for the shortest line between two points on the ellipsoid WGS84. It comes nearer to
+     * the result in each round. For points that are nearly opposite it may not get there, so it ends after 20 rounds as on Android.
+     */
+    private static double[] way(double lat1, double lon1, double lat2, double lon2) {
+        final double a = 6378137.0, b = 6356752.3142, f = (a - b) / a;
+        final double l = Math.toRadians(lon2) - Math.toRadians(lon1);
+        final double u1 = Math.atan((1 - f) * Math.tan(Math.toRadians(lat1))), u2 = Math.atan((1 - f) * Math.tan(Math.toRadians(lat2)));
+        final double sinU1 = Math.sin(u1), cosU1 = Math.cos(u1), sinU2 = Math.sin(u2), cosU2 = Math.cos(u2);
+        double lambda = l, sin = 0, cos = 0, sigma = 0, deltaSigma = 0, scale = 0;
+        for (int round = 0; round < 20; round++) {
+            sin = Math.sin(lambda);
+            cos = Math.cos(lambda);
+            final double sinSigma = Math.hypot(cosU2 * sin, cosU1 * sinU2 - sinU1 * cosU2 * cos);
+            final double cosSigma = sinU1 * sinU2 + cosU1 * cosU2 * cos;
+            sigma = Math.atan2(sinSigma, cosSigma);
+            final double sinAlpha = sinSigma == 0 ? 0 : cosU1 * cosU2 * sin / sinSigma;
+            final double cosSqAlpha = 1 - sinAlpha * sinAlpha;
+            final double cos2Sm = cosSqAlpha == 0 ? 0 : cosSigma - 2 * sinU1 * sinU2 / cosSqAlpha;
+            final double square = 2 * cos2Sm * cos2Sm - 1;
+            final double uSq = cosSqAlpha * (a * a - b * b) / (b * b);
+            scale = 1 + uSq / 16384 * (4096 + uSq * (-768 + uSq * (320 - 175 * uSq)));
+            final double bB = uSq / 1024 * (256 + uSq * (-128 + uSq * (74 - 47 * uSq)));
+            deltaSigma = bB * sinSigma * (cos2Sm + bB / 4 * (cosSigma * square
+                    - bB / 6 * cos2Sm * (4 * sinSigma * sinSigma - 3) * (4 * cos2Sm * cos2Sm - 3)));
+            final double c = f / 16 * cosSqAlpha * (4 + f * (4 - 3 * cosSqAlpha));
+            final double before = lambda;
+            lambda = l + (1 - c) * f * sinAlpha * (sigma + c * sinSigma * (cos2Sm + c * cosSigma * square));
+            if (Math.abs((lambda - before) / lambda) < 1.0e-12) break;
+        }
+        return new double[] {b * scale * (sigma - deltaSigma), Math.toDegrees(Math.atan2(cosU2 * sin, cosU1 * sinU2 - sinU1 * cosU2 * cos)),
+                Math.toDegrees(Math.atan2(cosU1 * sin, cosU1 * sinU2 * cos - sinU1 * cosU2))};
+    }
+
+    /** "-105.5", "-105:30" or "-105:30:0", with the decimal point of the default language. */
+    public static String convert(double coordinate, int outputType) {
+        if (!(coordinate >= -180 && coordinate <= 180)) throw new IllegalArgumentException("coordinate=" + coordinate);
+        if (outputType < 0 || outputType > 2) throw new IllegalArgumentException(outputType + " is an unrecognized format");
+        final StringBuilder out = new StringBuilder(coordinate < 0 ? "-" : "");
+        double rest = Math.abs(coordinate);
+        for (int i = 0; i < outputType; i++) {
+            final int whole = (int) rest;
+            out.append(whole).append(':');
+            rest = (rest - whole) * 60;
+        }
+        return out.append(new DecimalFormat("###.#####").format(rest)).toString();
+    }
+
+    /** The other way round. */
+    public static double convert(String coordinate) {
+        final boolean negative = coordinate.startsWith("-");
+        final StringTokenizer parts = new StringTokenizer(negative ? coordinate.substring(1) : coordinate, ":");
+        final int count = parts.countTokens();
+        try {
+            if (count == 1) {
+                final double value = Double.parseDouble(parts.nextToken());
+                return negative ? -value : value;
+            }
+            if (count > 1) {
+                final int degrees = Integer.parseInt(parts.nextToken());
+                final double minutes = count == 2 ? Double.parseDouble(parts.nextToken()) : Integer.parseInt(parts.nextToken());
+                final double seconds = count == 2 ? 0 : Double.parseDouble(parts.nextToken());
+                final boolean last = negative && degrees == 180 && minutes == 0 && seconds == 0;
+                if (degrees >= 0 && (degrees < 180 || last) && minutes >= 0 && minutes < 60 && seconds >= 0 && seconds < 60) {
+                    final double value = (degrees * 3600.0 + minutes * 60 + seconds) / 3600;
+                    return negative ? -value : value;
+                }
+            }
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("coordinate=" + coordinate, e);
+        }
+        throw new IllegalArgumentException("coordinate=" + coordinate);
     }
 
     @Override
