@@ -1,11 +1,15 @@
 package android.os;
 
 import android.text.TextUtils;
+import android.util.Size;
+import android.util.SizeF;
 import android.util.SparseArray;
 import android.util.SparseBooleanArray;
 import java.io.Serializable;
+import java.lang.reflect.Array;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -371,7 +375,7 @@ public final class Parcel {
 
     public final <T> T readParcelable(ClassLoader loader, Class<T> clazz) {
         Object p = readParcelable(loader);
-        return clazz.cast(p);
+        return checked(p, clazz);
     }
 
     private static final HashMap<String, Parcelable.Creator<?>> sCreators = new HashMap<String, Parcelable.Creator<?>>();
@@ -835,6 +839,234 @@ public final class Parcel {
     public final void readException() {
         int code = readInt();
         if (code != 0) throw new RuntimeException(readString());
+    }
+
+    // --- reading with the class that is expected ----------------------------------------
+
+    private static <T> T checked(Object value, Class<T> clazz) {
+        if (value != null && !clazz.isInstance(value)) {
+            throw new BadParcelableException("a " + value.getClass().getName() + " is not a subclass of required class " + clazz.getName()
+                    + " provided in the parameter");
+        }
+        return clazz.cast(value);
+    }
+
+    public <T> T readSerializable(ClassLoader loader, Class<T> clazz) {
+        return checked(readSerializable(), clazz);
+    }
+
+    @SuppressWarnings("unchecked")
+    public <T> T[] readParcelableArray(ClassLoader loader, Class<T> clazz) {
+        final int n = readInt();
+        if (n < 0) return null;
+        final T[] array = (T[]) Array.newInstance(clazz, n);
+        for (int i = 0; i < n; i++) array[i] = checked(readParcelable(loader), clazz);
+        return array;
+    }
+
+    @SuppressWarnings("unchecked")
+    public <T> T[] readArray(ClassLoader loader, Class<T> clazz) {
+        final int n = readInt();
+        if (n < 0) return null;
+        final T[] array = (T[]) Array.newInstance(clazz, n);
+        for (int i = 0; i < n; i++) array[i] = checked(readValue(loader), clazz);
+        return array;
+    }
+
+    public <T> void readList(List<? super T> outVal, ClassLoader loader, Class<T> clazz) {
+        final int n = readInt();
+        for (int i = 0; i < n; i++) outVal.add(checked(readValue(loader), clazz));
+    }
+
+    public <T> ArrayList<T> readArrayList(ClassLoader loader, Class<? extends T> clazz) {
+        final int n = readInt();
+        if (n < 0) return null;
+        final ArrayList<T> list = new ArrayList<T>(n);
+        for (int i = 0; i < n; i++) list.add(checked(readValue(loader), clazz));
+        return list;
+    }
+
+    public <T> SparseArray<T> readSparseArray(ClassLoader loader, Class<? extends T> clazz) {
+        final int n = readInt();
+        if (n < 0) return null;
+        final SparseArray<T> array = new SparseArray<T>(n);
+        for (int i = 0; i < n; i++) {
+            final int key = readInt();
+            array.append(key, checked(readValue(loader), clazz));
+        }
+        return array;
+    }
+
+    public <K, V> void readMap(Map<? super K, ? super V> outVal, ClassLoader loader, Class<K> clazzKey, Class<V> clazzValue) {
+        final int n = readInt();
+        for (int i = 0; i < n; i++) {
+            final K key = checked(readValue(loader), clazzKey);
+            outVal.put(key, checked(readValue(loader), clazzValue));
+        }
+    }
+
+    public <K, V> HashMap<K, V> readHashMap(ClassLoader loader, Class<? extends K> clazzKey, Class<? extends V> clazzValue) {
+        final int n = readInt();
+        if (n < 0) return null;
+        final HashMap<K, V> map = new HashMap<K, V>();
+        for (int i = 0; i < n; i++) {
+            final K key = checked(readValue(loader), clazzKey);
+            map.put(key, checked(readValue(loader), clazzValue));
+        }
+        return map;
+    }
+
+    public Parcelable.Creator<?> readParcelableCreator(ClassLoader loader) {
+        final String name = readString();
+        return name == null ? null : readParcelableCreator(name, loader);
+    }
+
+    @SuppressWarnings("unchecked")
+    public <T> Parcelable.Creator<T> readParcelableCreator(ClassLoader loader, Class<T> clazz) {
+        final Parcelable.Creator<?> creator = readParcelableCreator(loader);
+        // What it creates is told by the arrays it makes.
+        final Object[] made = creator == null ? null : creator.newArray(0);
+        if (made != null && !clazz.isAssignableFrom(made.getClass().getComponentType())) {
+            throw new BadParcelableException("a " + made.getClass().getComponentType().getName() + " is not a subclass of required class " + clazz.getName()
+                    + " provided in the parameter");
+        }
+        return (Parcelable.Creator<T>) creator;
+    }
+
+    // --- what only had its signature ---------------------------------------------------
+
+    public void writeParcelableCreator(Parcelable p) {
+        writeString(p.getClass().getName());
+    }
+
+    public <T extends Parcelable> void writeParcelableList(List<T> val, int flags) {
+        writeParcelableArray(val == null ? null : val.toArray(new Parcelable[0]), flags);
+    }
+
+    public <T extends Parcelable> List<T> readParcelableList(List<T> list, ClassLoader cl) {
+        final int n = readInt();
+        list.clear();
+        for (int i = 0; i < n; i++) list.add(this.<T>readParcelable(cl));
+        return list;
+    }
+
+    public <T> List<T> readParcelableList(List<T> list, ClassLoader cl, Class<? extends T> clazz) {
+        final int n = readInt();
+        list.clear();
+        for (int i = 0; i < n; i++) list.add(checked(readParcelable(cl), clazz));
+        return list;
+    }
+
+    public void writeArray(Object[] val) {
+        if (val == null) {
+            writeInt(-1);
+            return;
+        }
+        writeInt(val.length);
+        for (Object o : val) writeValue(o);
+    }
+
+    public Object[] readArray(ClassLoader loader) {
+        return readArray(loader, Object.class);
+    }
+
+    public <T> void readTypedArray(T[] val, Parcelable.Creator<T> c) {
+        if (readInt() != val.length) throw new RuntimeException("bad array lengths");
+        for (int i = 0; i < val.length; i++) val[i] = readTypedObject(c);
+    }
+
+    public <T extends Parcelable> void writeTypedSparseArray(SparseArray<T> val, int parcelableFlags) {
+        final int n = val == null ? -1 : val.size();
+        writeInt(n);
+        for (int i = 0; i < n; i++) {
+            writeInt(val.keyAt(i));
+            writeTypedObject(val.valueAt(i), parcelableFlags);
+        }
+    }
+
+    public <T extends Parcelable> SparseArray<T> createTypedSparseArray(Parcelable.Creator<T> creator) {
+        final int n = readInt();
+        if (n < 0) return null;
+        final SparseArray<T> array = new SparseArray<T>(n);
+        for (int i = 0; i < n; i++) {
+            final int key = readInt();
+            array.append(key, readTypedObject(creator));
+        }
+        return array;
+    }
+
+    public void writeStrongInterface(IInterface val) {
+        writeStrongBinder(val == null ? null : val.asBinder());
+    }
+
+    public void writeBinderArray(IBinder[] val) {
+        writeBinderList(val == null ? null : Arrays.asList(val));
+    }
+
+    public IBinder[] createBinderArray() {
+        final ArrayList<IBinder> list = createBinderArrayList();
+        return list == null ? null : list.toArray(new IBinder[0]);
+    }
+
+    public void writeBinderList(List<IBinder> val) {
+        writeInt(val == null ? -1 : val.size());
+        if (val != null) for (IBinder b : val) writeStrongBinder(b);
+    }
+
+    public ArrayList<IBinder> createBinderArrayList() {
+        final int n = readInt();
+        if (n < 0) return null;
+        final ArrayList<IBinder> list = new ArrayList<IBinder>(n);
+        for (int i = 0; i < n; i++) list.add(readStrongBinder());
+        return list;
+    }
+
+    public void readDoubleArray(double[] val) {
+        final double[] a = createDoubleArray();
+        if (a == null || a.length != val.length) throw new RuntimeException("bad array lengths");
+        System.arraycopy(a, 0, val, 0, a.length);
+    }
+
+    public void readCharArray(char[] val) {
+        final char[] a = createCharArray();
+        if (a == null || a.length != val.length) throw new RuntimeException("bad array lengths");
+        System.arraycopy(a, 0, val, 0, a.length);
+    }
+
+    public void writeBlob(byte[] b, int offset, int len) {
+        writeByteArray(b, offset, len);
+    }
+
+    public void writeSize(Size val) {
+        writeInt(val.getWidth());
+        writeInt(val.getHeight());
+    }
+
+    public Size readSize() {
+        final int width = readInt();
+        return new Size(width, readInt());
+    }
+
+    public void writeSizeF(SizeF val) {
+        writeFloat(val.getWidth());
+        writeFloat(val.getHeight());
+    }
+
+    public SizeF readSizeF() {
+        final float width = readFloat();
+        return new SizeF(width, readFloat());
+    }
+
+    public void writePersistableBundle(PersistableBundle val) {
+        writeTypedObject(val, 0);
+    }
+
+    public PersistableBundle readPersistableBundle() {
+        return readTypedObject(PersistableBundle.CREATOR);
+    }
+
+    public PersistableBundle readPersistableBundle(ClassLoader loader) {
+        return readPersistableBundle();
     }
 
     @Override
