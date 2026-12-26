@@ -801,6 +801,12 @@ int pthread_create_(uint64_t* out, const Attr* attr, uint64_t routine, uint64_t 
     Attr defaults;
     pthread_attr_init_(&defaults);
     if (!attr) attr = &defaults;
+    auto* t = new_guest_thread(routine);
+    if (!reserve_cpu(*t)) {
+        LOGW("thread", "pthread_create: too many threads");
+        end_guest_thread(*t, routine);
+        return EAGAIN_;
+    }
     auto* info = new ThreadInfo();
     if (attr->flags & 1) info->lifecycle.store(kDetached);
     info->guard_size = page_up(attr->guard_size);
@@ -812,6 +818,7 @@ int pthread_create_(uint64_t* out, const Attr* attr, uint64_t routine, uint64_t 
         const int64_t at = address_space().mmap(0, info->stack_size + info->guard_size, PROT_READ_ | PROT_WRITE_,
                                                 MAP_PRIVATE_ | MAP_ANONYMOUS_ | MAP_STACK_, nullptr, 0, "[anon:thread stack]");
         if (at < 0) {
+            end_guest_thread(*t, routine);
             delete info;
             return EAGAIN_;
         }
@@ -824,7 +831,6 @@ int pthread_create_(uint64_t* out, const Attr* attr, uint64_t routine, uint64_t 
     info->done = os::event_create(true);
     info->done_signal = os::event_duplicate(info->done);
 
-    auto* t = new_guest_thread(routine);
     t->tid = process().next_tid.fetch_add(1);
     t->name = self().name;
     t->sigmask = self().sigmask;
@@ -1058,8 +1064,12 @@ void init_main_thread(GuestThread& t, u64 stack_base, u64 stack_size) {
 
 u64 first_sigmask() { return linux_sockets ? 1ull << (SIGPIPE_ - 1) : 0; }
 
-GuestThread* adopt_current_thread() {
+GuestThread* adopt_current_thread(bool for_java) {
     auto* t = new_guest_thread(0);
+    if (for_java && !reserve_cpu(*t, true)) {
+        end_guest_thread(*t, 0);
+        return nullptr;
+    }
     t->tid = process().next_tid.fetch_add(1);
     t->name = "java";
     t->sigmask = first_sigmask();

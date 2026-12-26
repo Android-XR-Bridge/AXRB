@@ -33,6 +33,11 @@ JavaVM* host_vm();
 void set_app_class_loader(void* loader);
 // The calling thread's HotSpot JNIEnv (attached on first use).
 JNIEnv* host_env();
+// The calling Java thread as a guest thread. Null, with an OutOfMemoryError
+// thrown, if there are too many threads: Android throws it when the thread is
+// started (art/runtime/thread.cc, CreateNativeThread), here a Java thread needs
+// a guest thread from its first call of native code.
+GuestThread* java_guest_thread(JNIEnv* env);
 // An x64 function HotSpot can call for a guest native method with this JNI
 // signature.
 void* native_stub(uint64_t guest_function, const char* signature, bool is_static);

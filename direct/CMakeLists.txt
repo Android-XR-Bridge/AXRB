@@ -808,7 +808,8 @@ add_test(NAME extra-libc-pipe-deque COMMAND axrb-direct --data "${CMAKE_BINARY_D
   --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
   --hle "${_extra_libc_so}" --hle-entry axrb_extra_libc_test)
 set_tests_properties(extra-libc extra-libc-pipe-deque PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "extra libc test: 0 failure")
-set_tests_properties(extra-libc-pipe-deque PROPERTIES ENVIRONMENT "AXRB_DIRECT_PIPE_BLOCKS=0")
+set_tests_properties(extra-libc PROPERTIES ENVIRONMENT "AXRB_DIRECT_THREAD_LIMIT=40")
+set_tests_properties(extra-libc-pipe-deque PROPERTIES ENVIRONMENT "AXRB_DIRECT_PIPE_BLOCKS=0;AXRB_DIRECT_THREAD_LIMIT=40")
 
 # Edge-triggered epoll, for every kind of descriptor (tests/hle/epoll_edge_test.cpp),
 # and the epoll of the ART-based mode, which has none.
