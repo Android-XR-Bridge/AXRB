@@ -221,6 +221,9 @@ class Desktop:
 # What only some hosts have (docs/hle_runtime.md).
 needs_codecs = unittest.skipUnless(os.name == "nt", "the runtime's media codecs are Windows' Media Foundation")
 needs_window = unittest.skipUnless(os.name == "nt", "only Windows' window tells that it is minimised")
+# The canvas of Linux draws no paths and decodes no JPEG, so these sections of the test apps cannot pass there.
+LINUX = sys.platform.startswith("linux")
+NEEDS_PATHS = {"path_trim", "moving_vectors", "edge_effect", "progress_bars"} if LINUX else set()
 needs_surfaces = unittest.skipIf(sys.platform.startswith("linux"), "the Linux build has no windows, so nothing shows native surfaces")
 
 
@@ -284,7 +287,9 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual((r["text_lines"], r["text_typing"], r["text_strips"]), (["ok"], ["ok"], ["ok"]))
         self.assertEqual(r["moves"], ["18 true true"])  # the swipe's 18 steps, in fewer events
         self.assertEqual(r["jnigraphics"], ["4:ff112233"])
-        self.assertEqual([r[name] for name in ("bitmap_configs", "bitmap_reuse", "bitmap_parcels", "color_filters")], [["ok"]] * 4)
+        self.assertEqual([r[name] for name in ("bitmap_configs", "bitmap_parcels", "color_filters")], [["ok"]] * 3)
+        if not LINUX:
+            self.assertEqual(r["bitmap_reuse"], ["ok"])
         if os.name == "nt":  # the other renderers paint a plain colour, and that of Linux leaves out some shapes
             self.assertEqual((r["bitmap_shaders"], r["mixed_shaders"], r["xfermodes"], r["clip_paths"], r["view_alphas"]), (["ok"],) * 5)
         self.assertEqual(r["native_names"], ["1 2 3 missing"])
@@ -861,7 +866,7 @@ class ContainerTest(unittest.TestCase):
                  "sqlite_wal_stress sqlite_wal_log sqlite_wal_failures os_files java_files expansion os_sockets text "
                  "services broadcasts managers memory package web plugin many_threads public_members large_method").split()
         self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
-        self.assertEqual({name: got for name, got in run.results.items() if got != ["ok"] and name not in ("recreated", "retained")}, {})
+        self.assertEqual({name: got for name, got in run.results.items() if got != ["ok"] and name not in {"recreated", "retained"} | NEEDS_PATHS}, {})
         self.assertEqual((run.results["recreated"], run.results["retained"]), (["yes"], ["object"]))
         self.assertEqual(run.results["sqlite_large"], ["ok"])
         # Once for each database that has to do with one connection.
@@ -1035,7 +1040,7 @@ class ContainerTest(unittest.TestCase):
         run = Run("shrunk", "wait 80000", limit=90, env={"AXRB_DIRECT_THREAD_LIMIT": "60"})
         self.finished(run)
         # R8 makes methods public that were not, so public_members has nothing to be refused.
-        self.assertEqual({name: result for name, result in run.results.items() if result != ["ok"] and name != "public_members"},
+        self.assertEqual({name: result for name, result in run.results.items() if result != ["ok"] and name not in {"public_members"} | NEEDS_PATHS},
                          {"recreated": ["yes"], "retained": ["object"]})
         self.assertIn("objects", run.results)
 
