@@ -365,6 +365,11 @@ static int32_t on_input(android_app* app, AInputEvent* event) {
     return code == AKEYCODE_BACK ? 0 : 1;  // Android then leaves the activity
 }
 
+#if APP_SOFTWARE
+// Android's NativeActivity does not call it, so its failure must not matter.
+extern "C" JNIEXPORT jint JNI_OnLoad(JavaVM*, void*) { return JNI_ERR; }
+#endif
+
 void android_main(android_app* app) {
     State state;
     app->userData = &state;

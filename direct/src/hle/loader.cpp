@@ -788,8 +788,6 @@ void loader_set_startup(uint64_t argc, uint64_t argv, uint64_t envp, uint64_t hw
     l.hwcap2 = hwcap2;
 }
 
-std::recursive_mutex& loader_lock() { return loader().lock; }
-
 Library* load_library(GuestThread& thread, const std::string& name, int flags, std::string& error) {
     Loader& l = loader();
     std::lock_guard<std::recursive_mutex> held(l.lock);

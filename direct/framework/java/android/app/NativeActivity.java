@@ -119,7 +119,13 @@ public class NativeActivity extends Activity
 
         // Loading through the class loader first runs JNI_OnLoad and finds the
         // library in the app's native directory; dlopen by soname then returns it.
-        com.axrb.runtime.NativeLoader.loadLibrary(libname);
+        // A JNI_OnLoad that fails does not matter: Android does not even call it here.
+        try {
+            com.axrb.runtime.NativeLoader.loadLibrary(libname);
+        } catch (UnsatisfiedLinkError e) {
+            if (e.getMessage().startsWith("dlopen failed")) throw e;
+            android.util.Log.w("NativeActivity", e.getMessage());
+        }
         String path = "lib" + libname + ".so";
         byte[] nativeSavedState = savedInstanceState != null
                 ? savedInstanceState.getByteArray(KEY_NATIVE_SAVED_STATE) : null;

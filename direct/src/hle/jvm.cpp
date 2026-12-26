@@ -22,6 +22,7 @@
 #endif
 
 #include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -89,11 +90,16 @@ bool decode_jni_name(const std::string& symbol, std::string& cls, std::string& m
     return true;
 }
 
+// One System.load or loadLibrary at a time, each with its JNI_OnLoad, as Runtime's
+// synchronized methods have it on Android. The loader's own lock is free while
+// JNI_OnLoad runs: it may start threads, which need that lock, and wait for them.
+std::recursive_mutex g_load_lock;
+
 jstring JNICALL native_load(JNIEnv* env, jclass, jstring name_text, jobject loader) {
     const std::string name = utf8(env, name_text);
     GuestThread& t = calling_thread();
     std::string error;
-    std::lock_guard<std::recursive_mutex> held(loader_lock());
+    std::lock_guard<std::recursive_mutex> held(g_load_lock);
     Library* library = load_library(t, name, kRtldNow, error);
     if (!library) return env->NewStringUTF(error.c_str());
     error = bind_library(t, library, loader);
@@ -107,7 +113,8 @@ jstring JNICALL native_find_library(JNIEnv* env, jclass, jstring name) {
     return library ? env->NewStringUTF(n.c_str()) : nullptr;
 }
 
-std::map<Library*, bool> g_bound;
+enum class OnLoad { Running, Good, Failed };
+std::map<Library*, OnLoad> g_bound;  // the libraries Java has loaded, under g_load_lock
 
 jboolean JNICALL native_guest_file_exists(JNIEnv* env, jclass, jstring path) {
     Resolved out;
@@ -208,8 +215,21 @@ jstring JNICALL native_host_path(JNIEnv* env, jclass, jstring path) {
 }  // namespace
 
 std::string bind_library(GuestThread& thread, Library* library, void* loader_object) {
-    if (g_bound[library]) return {};
-    g_bound[library] = true;
+    // What counts as a failure and the texts are those of LoadNativeLibrary in ART's
+    // java_vm_ext.cc. AXRB_DIRECT_ONLOAD_CHECK=0: only a negative version, only once.
+    static const bool check = [] {
+        const char* setting = std::getenv("AXRB_DIRECT_ONLOAD_CHECK");
+        return !setting || std::strcmp(setting, "0") != 0;
+    }();
+    const uint64_t text = library_path_string(library);  // 0 for the runtime's own
+    const std::string path = text ? reinterpret_cast<const char*>(text) : "";
+    const auto [entry, first] = g_bound.try_emplace(library, OnLoad::Running);
+    OnLoad& state = entry->second;
+    if (!first) {  // Running: this thread's JNI_OnLoad loads its own library, which is fine
+        if (state != OnLoad::Failed) return {};
+        LOGW("jni", "%s: loaded again after its JNI_OnLoad failed (AXRB_DIRECT_ONLOAD_CHECK=0 allows that)", path.c_str());
+        return "JNI_OnLoad failed on a previous attempt to load \"" + path + "\"";
+    }
     JNIEnv* env = jni::host_env();
     auto loader = static_cast<jobject>(loader_object);
     jclass loader_class = env->FindClass("java/lang/ClassLoader");
@@ -259,12 +279,23 @@ std::string bind_library(GuestThread& thread, Library* library, void* loader_obj
     // JNI_OnLoad(JavaVM*, void* reserved)
     if (const uint64_t on_load = find_symbol(library, "JNI_OnLoad")) {
         const int version = static_cast<int>(call_guest(thread, on_load, {jni::guest_vm(), 0}));
+        const bool known = version == JNI_VERSION_1_2 || version == JNI_VERSION_1_4 || version == JNI_VERSION_1_6;
+        const bool failed = check ? !known : version < 0;
         if (env->ExceptionCheck()) {
+            // Android throws it from System.loadLibrary if the version is good. Here it
+            // mostly means that the framework lacks something, so the app goes on.
+            if (!failed) LOGW("jni", "%s: JNI_OnLoad left an exception, which is ignored:", path.c_str());
             env->ExceptionDescribe();
             env->ExceptionClear();
         }
-        if (version < 0) return "JNI_OnLoad failed";
+        if (failed) {
+            if (check) state = OnLoad::Failed;
+            LOGW("jni", "%s: JNI_OnLoad failed, it returned %d%s", path.c_str(), version, version < 0 ? "" : " (AXRB_DIRECT_ONLOAD_CHECK=0 allows that)");
+            return version == JNI_ERR ? "JNI_ERR returned from JNI_OnLoad in \"" + path + "\""
+                                      : "Bad JNI version returned from JNI_OnLoad in \"" + path + "\": " + std::to_string(version);
+        }
     }
+    state = OnLoad::Good;
     return {};
 }
 

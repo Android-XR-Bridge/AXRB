@@ -263,6 +263,25 @@ class ContainerTest(unittest.TestCase):
     def test_native_software(self):
         self.drawing("software")
 
+    def test_failed_jni_onload(self):
+        run = Run("onload", "wait 10000")
+        self.finished(run)
+        r = run.results
+        self.assertNotIn("failed", r, r.get("failed"))
+        # The texts are ART's (LoadNativeLibrary in java_vm_ext.cc).
+        error = 'UnsatisfiedLinkError: JNI_ERR returned from JNI_OnLoad in "PATH"'
+        bad = 'UnsatisfiedLinkError: Bad JNI version returned from JNI_OnLoad in "PATH": '
+        again = ' | UnsatisfiedLinkError: JNI_OnLoad failed on a previous attempt to load "PATH"'
+        good = "loaded | loaded"
+        # ART throws library 5's exception the first time (docs/hle_runtime.md).
+        expected = {"library1": error + again, "library2": bad + "0" + again, "library3": bad + "65544" + again, "library4": error + again,
+                    "library5": good, "failing": error + again, "working": good, "inside": good, "library6": good, "library7": good}
+        self.assertEqual({name: r.get(name) for name in expected}, {name: [text] for name, text in expected.items()})
+        self.assertEqual(r["calls"], [str([1] * 10)])
+        lenient = Run("onload", "wait 10000", label="onload-lenient", env={"AXRB_DIRECT_ONLOAD_CHECK": "0"}).results
+        self.assertEqual(lenient["library1"], [error + " | loaded"])
+        self.assertEqual(lenient["library2"], [good])
+
     def test_native_code_finishes_the_activity(self):
         run = Run("software", "wait 300\nkey F", label="software-finish")
         self.finished(run)

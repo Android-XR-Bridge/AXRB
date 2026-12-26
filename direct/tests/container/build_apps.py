@@ -12,6 +12,7 @@
   buffers  native only: AHardwareBuffers, of video as well, in Vulkan
   glbuffers  native only: AHardwareBuffers and an ImageReader with OpenGL ES
   x86      a copy of views with x86_64 code only, which must be refused
+  onload   libraries whose JNI_OnLoad fails
 
 usage: build_apps.py --out DIR [--only NAME]...
 Needs the Android SDK (platform, build-tools), an NDK and a JDK, as the
@@ -36,6 +37,7 @@ NDK_HOST = "windows-x86_64" if WINDOWS else "darwin-x86_64" if MACOS else "linux
 APPS = {
     "views": {"dir": "views", "native": {"arm64-v8a": ["views/native.cpp"]}, "lib": "viewstest", "flags": ["-ljnigraphics", "-landroid", "-llog"]},
     "software": {"dir": "native", "define": "SOFTWARE", "flags": []},
+    "onload": {"dir": "onload", "native": {"arm64-v8a": ["onload/native.cpp"]}, "lib": "onloadtest0", "flags": []},
     "gles": {"dir": "native", "define": "GLES", "flags": ["-lEGL", "-lGLESv3"]},
     "vulkan": {"dir": "native", "define": "VULKAN", "flags": ["-lvulkan"]},
     "glview": {"dir": "glview", "native": {}, "flags": []},

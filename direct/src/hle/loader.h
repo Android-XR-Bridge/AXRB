@@ -29,9 +29,6 @@ constexpr int kRtldLazy = 1, kRtldNow = 2, kRtldNoLoad = 4, kRtldLocal = 0, kRtl
 // dlopen: null with `error` set on failure. Runs constructors (so it needs the
 // calling thread's cpu, from the run loop).
 Library* load_library(GuestThread& thread, const std::string& name, int flags, std::string& error);
-// The loader's (recursive) lock: held across a load and its JNI_OnLoad, so
-// another thread's dlopen of the same library waits for both, as on Android.
-std::recursive_mutex& loader_lock();
 // dlsym. `handle` null: the default (global) scope; `next_after`: RTLD_NEXT
 // from the library containing that address.
 uint64_t find_symbol(Library* handle, const std::string& name, uint64_t next_after = 0);
