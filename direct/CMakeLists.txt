@@ -212,6 +212,19 @@ target_include_directories(axrb-container-core PUBLIC src)
 target_compile_definitions(axrb-container-core PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
 target_compile_options(axrb-container-core PRIVATE /W3 /utf-8 /EHsc)
 target_link_libraries(axrb-container-core PUBLIC arun_manifest arun_resources arun_package)
+# connect(2) with AF_UNSPEC (tests/hle/udp_disconnect_test.cpp).
+set(_udp_disconnect_so "${CMAKE_BINARY_DIR}/tests/libaxrb_udp_disconnect_test.so")
+add_custom_command(OUTPUT "${_udp_disconnect_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -std=c++20 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_udp_disconnect_test.so "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/udp_disconnect_test.cpp" -o "${_udp_disconnect_so}"
+  DEPENDS tests/hle/udp_disconnect_test.cpp VERBATIM)
+add_custom_target(axrb-udp-disconnect-test ALL DEPENDS "${_udp_disconnect_so}")
+add_dependencies(axrb-udp-disconnect-test axrb-direct)
+add_test(NAME udp-disconnect COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/udp-disconnect-data"
+  --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --hle "${_udp_disconnect_so}" --hle-entry axrb_udp_disconnect_test)
+set_tests_properties(udp-disconnect PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "udp disconnect test: 0 failure")
+
 # The command line for people and the launcher: install, run, stop (container_tool.cpp).
 add_executable(axrb-container src/hle/container_tool.cpp src/hle/container_host_windows.cpp)
 target_compile_definitions(axrb-container PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)

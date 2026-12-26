@@ -103,6 +103,18 @@ int64_t socket_connect(Socket socket, const sockaddr* to, AddressLength length) 
     return error == WSAEWOULDBLOCK ? -EINPROGRESS_ : socket_errno(error);
 }
 
+int64_t socket_disconnect(Socket socket, int family) {
+    sockaddr_storage peer, nobody{};
+    int length = sizeof peer;
+    if (getpeername(socket, reinterpret_cast<sockaddr*>(&peer), &length) != 0) return 0;  // it has none
+    // Windows wants a whole address of the socket's own family, of zeros.
+    set_address_family(nobody, family);
+    if (::connect(socket, reinterpret_cast<const sockaddr*>(&nobody), family == AF_INET6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in)) != 0)
+        return socket_errno();
+    tell_refused(socket, false);
+    return 0;
+}
+
 static std::vector<WSABUF> buffers_of(const SocketBuffer* buffers, size_t count) {
     std::vector<WSABUF> out;
     for (size_t i = 0; i < count; ++i)
