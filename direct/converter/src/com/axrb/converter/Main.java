@@ -33,7 +33,8 @@ import org.objectweb.asm.Opcodes;
  * Each classes*.dex goes through dex2jar (with stack-map frames), then every
  * class is rewritten so Android-only calls reach AXRB's framework: native
  * library loading (System.loadLibrary would look for a library of the PC) and the
- * few java.* members that exist only in Android's core library. Java
+ * few java.* members that exist only in Android's core library. Methods that
+ * hold a lock are written so that HotSpot compiles them (LockedMethods). Java
  * resources from the APK (outside res/, assets/, lib/) are copied too.
  *
  * usage: Main <app.apk | code.dex> <out.jar>
@@ -64,6 +65,7 @@ public final class Main {
     }
 
     public static void main(String[] args) throws Exception {
+        LockedMethods.dex2jarErrors();
         if ((args.length == 2 || args.length == 3) && args[0].equals("--patch-jdk")) {
             patchJdk(Path.of(args[1]), args.length == 3 ? args[2] : null);
             return;
@@ -135,11 +137,13 @@ public final class Main {
                 }
             }
         }
+        Map<String, String> parents = LockedMethods.parents(classes.values());
         Path temp = out.resolveSibling(out.getFileName() + ".part");
         try (ZipOutputStream jar = new ZipOutputStream(Files.newOutputStream(temp))) {
             for (Map.Entry<String, byte[]> e : classes.entrySet()) {
                 byte[] bytes = e.getValue();
                 byte[] patched = rewrite(bytes);
+                patched = LockedMethods.fix(patched, parents);
                 if (patched != bytes) ++rewritten;
                 jar.putNextEntry(new ZipEntry(e.getKey()));
                 jar.write(patched);

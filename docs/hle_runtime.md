@@ -340,6 +340,19 @@ when a game misses something.**
 that ask for a process of their own run in the app's. Android's other apps and
 Google Play services do not exist.
 
+HotSpot compiles a method that holds a lock only if the exception table proves
+that the lock is released whatever happens. Any other stays in its interpreter
+for good, 10 to 400 times slower. `LockedMethods.java` in `direct/converter`
+corrects what dex2jar leaves open there, and with it array accesses and `%`
+whose exceptions the app catches. `AXRB_DIRECT_DEX_LOCKS=0` converts without it;
+`axrb-container` converts an app again when this or the converter changes. To
+see what HotSpot refuses and why, set
+`_JAVA_OPTIONS="-XX:+PrintCompilation -Xlog:monitormismatch=info"` and look for
+`COMPILE SKIPPED`. `direct/tests/converter/test_locks.py` compares random
+programs with javac's code (`--seeds 20` for more of them), and
+`locks/Handlers.java` beside it compares the exception handlers of any converted
+app with those of its DEX file.
+
 Tools: `direct/converter/tools/FrameworkGaps.java` lists what a converted app
 refers to and the framework lacks; `direct/framework/tools/VerifyClasses.java`
 loads every class of `framework.jar`.
