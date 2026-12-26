@@ -173,7 +173,7 @@ index 6b38c410..04f1c224 100644
 +
  }  // namespace Dynarmic::A32
 diff --git a/src/dynarmic/backend/arm64/a64_address_space.cpp b/src/dynarmic/backend/arm64/a64_address_space.cpp
-index d4fe9a9c..ee4cf7d1 100644
+index 1a56baf9..6d8dc4a0 100644
 --- a/src/dynarmic/backend/arm64/a64_address_space.cpp
 +++ b/src/dynarmic/backend/arm64/a64_address_space.cpp
 @@ -5,11 +5,14 @@
