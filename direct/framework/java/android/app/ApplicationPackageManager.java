@@ -6,15 +6,22 @@ import android.content.IntentFilter;
 import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.FeatureInfo;
+import android.content.pm.InstallSourceInfo;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageInstaller;
 import android.content.pm.PackageItemInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.content.pm.Signature;
 import android.content.res.Resources;
 import android.graphics.drawable.Drawable;
 import android.util.Log;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+
 import java.util.HashMap;
 import java.util.List;
 
@@ -287,10 +294,47 @@ final class ApplicationPackageManager extends PackageManager {
     }
 
     @Override
+    public boolean hasSigningCertificate(String packageName, byte[] certificate, int type) {
+        if (type != CERT_INPUT_RAW_X509 && type != CERT_INPUT_SHA256) return false;
+        try {
+            // With several signers no single one is the app's certificate: the history is null, as on Android.
+            final Signature[] signers = getPackageInfo(packageName, GET_SIGNING_CERTIFICATES).signingInfo.getSigningCertificateHistory();
+            if (signers == null) return false;
+            final MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
+            for (Signature signer : signers) {
+                final byte[] known = signer.toByteArray();
+                if (Arrays.equals(type == CERT_INPUT_RAW_X509 ? known : sha256.digest(known), certificate)) return true;
+            }
+            return false;
+        } catch (NameNotFoundException e) {
+            return false;
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    @Override
+    public boolean hasSigningCertificate(int uid, byte[] certificate, int type) {
+        return uid == android.os.Process.myUid() && hasSigningCertificate(mManifest.packageName, certificate, type);
+    }
+
+    @Override
     public String getInstallerPackageName(String packageName) {
         if (!isSelf(packageName)) throw new IllegalArgumentException("Unknown package: " + packageName);
         return null;
     }
+
+    @Override
+    public InstallSourceInfo getInstallSourceInfo(String packageName) throws NameNotFoundException {
+        if (!isSelf(packageName)) throw new NameNotFoundException(packageName);
+        return new InstallSourceInfo(null, null, getInstallerPackageName(packageName));
+    }
+
+    @Override
+    public PackageInstaller getPackageInstaller() {
+        return new PackageInstaller();
+    }
+
 
     @Override
     public String[] getPackagesForUid(int uid) {

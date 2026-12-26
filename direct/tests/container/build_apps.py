@@ -40,7 +40,7 @@ APPS = {
     "vulkan": {"dir": "native", "define": "VULKAN", "flags": ["-lvulkan"]},
     "glview": {"dir": "glview", "native": {}, "flags": []},
     "media": {"dir": "media", "native": {"arm64-v8a": ["media/native.cpp", "media/microphone.cpp"]}, "lib": "mediatest", "flags": ["-lmediandk", "-landroid", "-llog", "-laaudio", "-lOpenSLES"]},
-    "platform": {"dir": "platform", "native": {}, "flags": [], "plugin": "platform/plugin"},
+    "platform": {"dir": "platform", "native": {}, "flags": [], "plugin": "platform/plugin", "signed": True},
     "buffers": {"dir": "buffers", "native": {"arm64-v8a": ["buffers/main.cpp"]}, "define": "BUFFERS", "assets": "media/assets",
                 "shaders": ["buffers/sample.comp"], "flags": ["-lvulkan", "-lmediandk", "-lnativewindow"]},
     "glbuffers": {"dir": "buffers", "native": {"arm64-v8a": ["buffers/gles.cpp"]}, "define": "GLBUFFERS",
@@ -147,6 +147,11 @@ def build(name, out, jdk):
             z.write(library, f"lib/{abi}/{library.name}", zipfile.ZIP_STORED)
         for file_name, library in prebuilt.items():
             z.write(library, f"lib/arm64-v8a/{file_name}", zipfile.ZIP_STORED)
+    if app.get("signed"):  # with a key of its own, made now
+        key_store = work / "test.keystore"
+        run([jdk / "bin" / f"keytool{EXE}", "-genkeypair", "-keystore", key_store, "-storepass", "android", "-alias", "test", "-keyalg", "EC",
+             "-validity", "10000", "-dname", "CN=AXRB container tests"])
+        run([jdk / "bin" / f"java{EXE}", "-jar", tools / "lib" / "apksigner.jar", "sign", "--ks", key_store, "--ks-pass", "pass:android", work / "base.apk"])
     shutil.copyfile(work / "base.apk", apk)
     stamp.write_text(key)
     return apk

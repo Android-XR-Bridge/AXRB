@@ -167,7 +167,25 @@ public abstract class PackageManager {
 
     public abstract int checkSignatures(String packageName1, String packageName2);
 
+    public static final int CERT_INPUT_RAW_X509 = 0;
+    public static final int CERT_INPUT_SHA256 = 1;
+
+    public boolean hasSigningCertificate(String packageName, byte[] certificate, int type) {
+        throw new UnsupportedOperationException("hasSigningCertificate not implemented in subclass");
+    }
+
+    public boolean hasSigningCertificate(int uid, byte[] certificate, int type) {
+        throw new UnsupportedOperationException("hasSigningCertificate not implemented in subclass");
+    }
+
     public abstract String getInstallerPackageName(String packageName);
+
+    public InstallSourceInfo getInstallSourceInfo(String packageName) throws NameNotFoundException {
+        throw new UnsupportedOperationException("getInstallSourceInfo not implemented");
+    }
+
+    public abstract PackageInstaller getPackageInstaller();
+
 
     public abstract String[] getPackagesForUid(int uid);
 

@@ -135,6 +135,7 @@ public class MainActivity extends Activity {
             test("provider_client", () -> Providers.run(this));
             test("path_interpolator", () -> Easings.run(this));
             test("path_animation", () -> PathAnimations.run(this));
+            test("package_getters", () -> Packages.run(this));
             test("web", this::web);
             test("plugin", this::plugin);
             recreated = true;
@@ -535,7 +536,7 @@ public class MainActivity extends Activity {
         final PackageInfo info = pm.getPackageInfo(getPackageName(),
                 PackageManager.GET_SERVICES | PackageManager.GET_RECEIVERS | PackageManager.GET_SIGNING_CERTIFICATES);
         same(info.services.length + " " + info.receivers.length, "2 1");
-        same(info.signingInfo.getApkContentsSigners().length, 0);  // The test's APK is not signed.
+        same(info.signingInfo.getApkContentsSigners().length, 1);
         same(pm.getServiceInfo(new ComponentName(this, Counter.class), 0).name, Counter.class.getName());
         fails(PackageManager.NameNotFoundException.class, () -> pm.getServiceInfo(new ComponentName(this, "No"), 0));
         fails(PackageManager.NameNotFoundException.class, () -> pm.getPackageInfo("com.oculus.nothing", 0));
