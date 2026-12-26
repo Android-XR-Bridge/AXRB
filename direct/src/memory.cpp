@@ -185,6 +185,16 @@ bool AddressSpace::view_locked(Vma& vma, uint64_t page) {
     return false;
 }
 
+uint64_t AddressSpace::place_in_file(uint64_t addr) const {
+    std::shared_lock<std::shared_mutex> held(lock_);
+    const auto it = vmas_.upper_bound(addr);
+    if (it == vmas_.begin()) return addr;
+    const Vma& vma = std::prev(it)->second;
+    const uint64_t offset = vma.offset + (addr - vma.start);
+    if (addr >= vma.end || !vma.view || offset >> 40 || vma.number >> 23) return addr;
+    return 1ull << 63 | uint64_t{vma.number} << 40 | offset;
+}
+
 int64_t AddressSpace::resize_file(os::File file, const os::FileId& id, uint64_t bytes) {
     std::unique_lock<std::shared_mutex> held(lock_);
     // Windows does not shorten a file while there are views of it. They come
@@ -475,6 +485,8 @@ int64_t AddressSpace::mmap(uint64_t addr, uint64_t length, uint32_t prot, uint32
         Vma& vma = vmas_.at(static_cast<uint64_t>(result));
         vma.view = true;
         vma.id = id;
+        vma.number = numbers_.try_emplace(id, static_cast<uint32_t>(numbers_.size() + 1)).first->second;
+        shared_numbers_.store(static_cast<uint32_t>(numbers_.size()), std::memory_order_release);
         if (prot & PROT_EXEC_) has_executable_views_.store(true, std::memory_order_relaxed);
     }
     held.unlock();

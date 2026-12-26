@@ -41,6 +41,7 @@ struct Vma {
     // the file itself, not copies that go back to it. `id` is that file.
     bool view = false;
     os::FileId id;
+    uint32_t number = 0;    // of that file, for futex_key()
 };
 
 class AddressSpace {
@@ -72,6 +73,10 @@ public:
     // while share_files is off.
     bool has_file_views() const { return has_file_views_.load(std::memory_order_relaxed); }
     bool has_executable_views() const { return has_executable_views_.load(std::memory_order_relaxed); }
+    // What a futex without FUTEX_PRIVATE_FLAG goes by: in a shared mapping of a
+    // file the place in the file, the same for all mappings of it and never an
+    // address; elsewhere the address.
+    uint64_t futex_key(uint64_t addr) const { return shared_numbers_.load(std::memory_order_acquire) ? place_in_file(addr) : addr; }
     // Of a file that may have views.
     int64_t resize_file(os::File file, const os::FileId& id, uint64_t bytes);
     // The executable views of the bytes in [addr, addr+len), which lies on a
@@ -106,6 +111,7 @@ private:
     uint64_t find_free_locked(uint64_t length, uint64_t hint) const;
     bool range_free_locked(uint64_t start, uint64_t end) const;
     void split_locked(uint64_t at);
+    uint64_t place_in_file(uint64_t addr) const;
     // Whether some mapping lets the guest use a page of [start, end).
     bool usable_locked(uint64_t start, uint64_t end) const;
     // Whether absent pages of `vma` become a view of its file.
@@ -148,6 +154,8 @@ private:
     std::map<uint64_t, Vma> vmas_;  // keyed by start
     bool share_files_ = false;
     std::atomic<bool> has_file_views_{false}, has_executable_views_{false};
+    std::map<os::FileId, uint32_t> numbers_;  // files that had shared mappings, from 1
+    std::atomic<uint32_t> shared_numbers_{0};  // how many
 };
 
 AddressSpace& address_space();

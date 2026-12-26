@@ -192,8 +192,8 @@ bool fast_syscall(uint64_t* x) {
         case 98: {  // futex wakes never block
             const int cmd = static_cast<int>(x[1]) & 127;
             if (!plain(x[0])) return false;
-            if (cmd == FUTEX_WAKE_) result = wake_futex_bitset(x[0], static_cast<int>(x[2]), ~0u);
-            else if (cmd == FUTEX_WAKE_BITSET_ && static_cast<uint32_t>(x[5])) result = wake_futex_bitset(x[0], static_cast<int>(x[2]), static_cast<uint32_t>(x[5]));
+            if (cmd == FUTEX_WAKE_) result = wake_futex_bitset(futex_key(x[0], static_cast<int>(x[1])), static_cast<int>(x[2]), ~0u);
+            else if (cmd == FUTEX_WAKE_BITSET_ && static_cast<uint32_t>(x[5])) result = wake_futex_bitset(futex_key(x[0], static_cast<int>(x[1])), static_cast<int>(x[2]), static_cast<uint32_t>(x[5]));
             else return false;
             if (result < 0) return false;
             break;

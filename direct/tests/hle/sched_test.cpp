@@ -180,6 +180,7 @@ int64_t AddressSpace::mprotect(uint64_t, uint64_t, uint32_t) { return 0; }
 bool AddressSpace::populate(uint64_t, uint64_t) { return true; }
 bool AddressSpace::overlaps_guest(uint64_t, uint64_t) const { return false; }
 void AddressSpace::for_each(const std::function<void(const Vma&)>&) const {}
+uint64_t AddressSpace::place_in_file(uint64_t addr) const { return addr; }
 
 // The system calls the pthread layer and the tests make: futex and the signal
 // calls (the real ones), clock_gettime.

@@ -90,7 +90,7 @@ namespace {
 // needs and sets `woken` last: from then on the waiter may return and the
 // record is gone.
 struct FutexWaiter {
-    std::atomic<uint64_t> address;  // changes (requeue) only under both buckets' locks
+    std::atomic<uint64_t> key;  // futex_key(); changes (requeue) only under both buckets' locks
     uint32_t bitset;
     os::Event event;
     std::atomic<bool> woken{false};
@@ -120,7 +120,7 @@ struct alignas(64) Bucket {
 };
 
 Bucket g_buckets[1024];
-Bucket& bucket_for(uint64_t address) { return g_buckets[(address >> 2) % 1024]; }
+Bucket& bucket_for(uint64_t key) { return g_buckets[(key >> 2) % 1024]; }
 
 // Threads are woken after the bucket's lock is released (a thread woken under
 // it would run straight into the lock). That leaves a moment in which the
@@ -180,11 +180,11 @@ private:
     os::Event events_[kCapacity];
 };
 
-int wake_locked(Bucket& b, uint64_t address, int count, uint32_t bitset, WakeBatch& batch) {
+int wake_locked(Bucket& b, uint64_t key, int count, uint32_t bitset, WakeBatch& batch) {
     int woken = 0;
     for (FutexWaiter* w = b.head; w && woken < count;) {
         FutexWaiter* next = w->next;
-        if (w->address.load(std::memory_order_relaxed) == address && (w->bitset & bitset)) {
+        if (w->key.load(std::memory_order_relaxed) == key && (w->bitset & bitset)) {
             batch.add(w->event);
             b.unlink(w);
             b.waiting.fetch_sub(1, std::memory_order_relaxed);
@@ -196,7 +196,7 @@ int wake_locked(Bucket& b, uint64_t address, int count, uint32_t bitset, WakeBat
     return woken;
 }
 
-int64_t futex_wait(GuestThread& t, uint64_t address, uint32_t expected, int64_t deadline, uint32_t bitset) {
+int64_t futex_wait(GuestThread& t, uint64_t address, uint64_t key, uint32_t expected, int64_t deadline, uint32_t bitset) {
     if (!bitset) return -EINVAL_;
     if (address & 3) return -EINVAL_;
     if (deadline == -1) {  // expired already: the comparison still comes first
@@ -205,11 +205,11 @@ int64_t futex_wait(GuestThread& t, uint64_t address, uint32_t expected, int64_t 
         return current != expected ? -EAGAIN_ : -ETIMEDOUT_;
     }
     FutexWaiter waiter;
-    waiter.address.store(address, std::memory_order_relaxed);
+    waiter.key.store(key, std::memory_order_relaxed);
     waiter.bitset = bitset;
     waiter.event = t.event;
     {
-        Bucket& b = bucket_for(address);
+        Bucket& b = bucket_for(key);
         std::lock_guard<std::mutex> held(b.lock);
         // Announced (with a full barrier) before the word is read: a waker
         // that changed the word and then sees no waiter here did so before
@@ -232,22 +232,22 @@ int64_t futex_wait(GuestThread& t, uint64_t address, uint32_t expected, int64_t 
     // A timeout or a signal. The record is still queued unless a wake (which
     // then counts) or a requeue to another bucket got there first.
     for (;;) {
-        const uint64_t at = waiter.address.load(std::memory_order_acquire);
+        const uint64_t at = waiter.key.load(std::memory_order_acquire);
         Bucket& b = bucket_for(at);
         std::lock_guard<std::mutex> held(b.lock);
         if (waiter.woken.load(std::memory_order_acquire)) return 0;
-        if (waiter.address.load(std::memory_order_relaxed) != at) continue;
+        if (waiter.key.load(std::memory_order_relaxed) != at) continue;
         b.unlink(&waiter);
         b.waiting.fetch_sub(1, std::memory_order_relaxed);
         return r;
     }
 }
 
-int64_t futex_wake(uint64_t address, int count, uint32_t bitset) {
+int64_t futex_wake(uint64_t key, int count, uint32_t bitset) {
     if (!bitset) return -EINVAL_;
     GuestThread* t = current_thread();
     if (t) ++t->futex_wakes;
-    Bucket& b = bucket_for(address);
+    Bucket& b = bucket_for(key);
     // The caller changed the futex word (perhaps with a plain store that is
     // still in this processor's store buffer) and a waiter announces itself
     // before it reads the word: with the barrier, one of the two sees the
@@ -258,7 +258,7 @@ int64_t futex_wake(uint64_t address, int count, uint32_t bitset) {
     int woken;
     {
         std::lock_guard<std::mutex> held(b.lock);
-        woken = wake_locked(b, address, count, bitset, batch);
+        woken = wake_locked(b, key, count, bitset, batch);
     }
     if (t && woken) ++t->futex_wake_hits;
     return woken;
@@ -273,7 +273,8 @@ struct TwoBuckets {
     std::unique_lock<std::mutex> first, second;
 };
 
-int64_t futex_requeue(uint64_t from, uint64_t to, int wake, int requeue, bool compare, uint32_t expected) {
+// `from` and `to` are keys, `address` is where the word to compare is.
+int64_t futex_requeue(uint64_t from, uint64_t to, uint64_t address, int wake, int requeue, bool compare, uint32_t expected) {
     if (wake < 0 || requeue < 0) return -EINVAL_;
     if ((from | to) & 3) return -EINVAL_;
     Bucket& a = bucket_for(from);
@@ -282,18 +283,18 @@ int64_t futex_requeue(uint64_t from, uint64_t to, int wake, int requeue, bool co
     TwoBuckets held(a, b);
     if (compare) {
         uint32_t current = 0;
-        if (!guest_read(from, &current, 4)) return -EFAULT_;
+        if (!guest_read(address, &current, 4)) return -EFAULT_;
         if (current != expected) return -EAGAIN_;
     }
     int woken = wake_locked(a, from, wake, ~0u, batch);
     int moved = 0;
     for (FutexWaiter* w = a.head; w && moved < requeue;) {
         FutexWaiter* next = w->next;
-        if (w->address.load(std::memory_order_relaxed) == from) {
+        if (w->key.load(std::memory_order_relaxed) == from) {
             if (from != to) {  // to itself: they stay where they are
                 a.unlink(w);
                 a.waiting.fetch_sub(1, std::memory_order_relaxed);
-                w->address.store(to, std::memory_order_release);
+                w->key.store(to, std::memory_order_release);
                 b.waiting.fetch_add(1, std::memory_order_seq_cst);
                 b.push(w);
             }
@@ -323,10 +324,10 @@ bool futex_atomic_op(uint64_t address, uint32_t encoded_op, uint32_t oparg, uint
     });
 }
 
-int64_t futex_wake_op(uint64_t uaddr, uint64_t uaddr2, int count, int count2, uint32_t op) {
-    if ((uaddr | uaddr2) & 3) return -EINVAL_;
-    Bucket& a = bucket_for(uaddr);
-    Bucket& b = bucket_for(uaddr2);
+int64_t futex_wake_op(uint64_t key, uint64_t key2, uint64_t uaddr2, int count, int count2, uint32_t op) {
+    if ((key | uaddr2) & 3) return -EINVAL_;
+    Bucket& a = bucket_for(key);
+    Bucket& b = bucket_for(key2);
     WakeBatch batch;
     TwoBuckets held(a, b);
     uint32_t encoded_op = (op >> 28) & 7, cmp = (op >> 24) & 15;
@@ -334,7 +335,7 @@ int64_t futex_wake_op(uint64_t uaddr, uint64_t uaddr2, int count, int count2, ui
     if ((op >> 28) & 8) oparg = 1u << (oparg & 31);
     uint32_t old = 0;
     if (!futex_atomic_op(uaddr2, encoded_op, oparg, old)) return -EFAULT_;
-    int woken = wake_locked(a, uaddr, count, ~0u, batch);
+    int woken = wake_locked(a, key, count, ~0u, batch);
     bool hit;
     switch (cmp) {
         case 0: hit = old == cmparg; break;
@@ -344,13 +345,13 @@ int64_t futex_wake_op(uint64_t uaddr, uint64_t uaddr2, int count, int count2, ui
         case 4: hit = static_cast<int32_t>(old) > static_cast<int32_t>(cmparg); break;
         default: hit = static_cast<int32_t>(old) >= static_cast<int32_t>(cmparg); break;
     }
-    if (hit) woken += wake_locked(b, uaddr2, count2, ~0u, batch);
+    if (hit) woken += wake_locked(b, key2, count2, ~0u, batch);
     return woken;
 }
 
 // Priority inheritance is not modelled; ownership and hand-off follow the
 // kernel's protocol on the futex word.
-int64_t futex_lock_pi(GuestThread& t, uint64_t address, int64_t deadline, bool try_only) {
+int64_t futex_lock_pi(GuestThread& t, uint64_t address, uint64_t key, int64_t deadline, bool try_only) {
     if (address & 3) return -EINVAL_;
     for (;;) {
         uint32_t v;
@@ -365,14 +366,14 @@ int64_t futex_lock_pi(GuestThread& t, uint64_t address, int64_t deadline, bool t
             if (atomics::compare_exchange(address, v, v | FUTEX_WAITERS_, 4) != v) continue;
             v |= FUTEX_WAITERS_;
         }
-        int64_t r = futex_wait(t, address, v, deadline, ~0u);
+        int64_t r = futex_wait(t, address, key, v, deadline, ~0u);
         if (r == -ETIMEDOUT_ || r == -EINTR_) return r;
     }
 }
 
-int64_t futex_unlock_pi(GuestThread& t, uint64_t address) {
+int64_t futex_unlock_pi(GuestThread& t, uint64_t address, uint64_t key) {
     if (address & 3) return -EINVAL_;
-    Bucket& b = bucket_for(address);
+    Bucket& b = bucket_for(key);
     WakeBatch batch;
     std::lock_guard<std::mutex> held(b.lock);
     uint32_t value;
@@ -382,9 +383,9 @@ int64_t futex_unlock_pi(GuestThread& t, uint64_t address) {
     // takes it with the mark, so that its unlock comes here too and wakes the
     // next (user space unlocks an unmarked word without a system call).
     bool waiters = false;
-    for (FutexWaiter* w = b.head; w && !waiters; w = w->next) waiters = w->address.load(std::memory_order_relaxed) == address;
+    for (FutexWaiter* w = b.head; w && !waiters; w = w->next) waiters = w->key.load(std::memory_order_relaxed) == key;
     atomics::exchange(address, waiters ? FUTEX_WAITERS_ : 0, 4);
-    wake_locked(b, address, 1, ~0u, batch);
+    wake_locked(b, key, 1, ~0u, batch);
     return 0;
 }
 
@@ -408,19 +409,22 @@ int64_t timeout_deadline(uint64_t timeout_addr, bool absolute, bool realtime, in
 
 }  // namespace
 
+uint64_t futex_key(uint64_t address, int op) { return (op & FUTEX_PRIVATE_FLAG_) ? address : address_space().futex_key(address); }
+
 int64_t do_futex(GuestThread& t, uint64_t uaddr, int op, uint32_t val, uint64_t timeout, uint64_t uaddr2, uint32_t val3) {
     int cmd = op & 127;
+    const uint64_t key = futex_key(uaddr, op);
     bool realtime = (op & FUTEX_CLOCK_REALTIME_) != 0;
     switch (cmd) {
         case FUTEX_WAIT_: {
             int64_t deadline;
             if (int64_t e = timeout_deadline(timeout, false, false, deadline)) return e;
-            return futex_wait(t, uaddr, val, deadline, ~0u);
+            return futex_wait(t, uaddr, key, val, deadline, ~0u);
         }
         case FUTEX_WAIT_BITSET_: {
             int64_t deadline;
             if (int64_t e = timeout_deadline(timeout, true, realtime, deadline)) return e;
-            const int64_t result = futex_wait(t, uaddr, val, deadline, val3);
+            const int64_t result = futex_wait(t, uaddr, key, val, deadline, val3);
             if (trace_enabled("wait")) {
                 static thread_local unsigned reports = 0;
                 if (reports++ < 16) {
@@ -434,22 +438,22 @@ int64_t do_futex(GuestThread& t, uint64_t uaddr, int op, uint32_t val, uint64_t 
             }
             return result;
         }
-        case FUTEX_WAKE_: return futex_wake(uaddr, static_cast<int>(val), ~0u);
-        case FUTEX_WAKE_BITSET_: return futex_wake(uaddr, static_cast<int>(val), val3);
+        case FUTEX_WAKE_: return futex_wake(key, static_cast<int>(val), ~0u);
+        case FUTEX_WAKE_BITSET_: return futex_wake(key, static_cast<int>(val), val3);
         case FUTEX_REQUEUE_:
-            return futex_requeue(uaddr, uaddr2, static_cast<int>(val), static_cast<int>(timeout), false, 0);
+            return futex_requeue(key, futex_key(uaddr2, op), uaddr, static_cast<int>(val), static_cast<int>(timeout), false, 0);
         case FUTEX_CMP_REQUEUE_:
-            return futex_requeue(uaddr, uaddr2, static_cast<int>(val), static_cast<int>(timeout), true, val3);
+            return futex_requeue(key, futex_key(uaddr2, op), uaddr, static_cast<int>(val), static_cast<int>(timeout), true, val3);
         case FUTEX_WAKE_OP_:
-            return futex_wake_op(uaddr, uaddr2, static_cast<int>(val), static_cast<int>(timeout), val3);
+            return futex_wake_op(key, futex_key(uaddr2, op), uaddr2, static_cast<int>(val), static_cast<int>(timeout), val3);
         case FUTEX_LOCK_PI_:
         case FUTEX_LOCK_PI2_: {
             int64_t deadline;
             if (int64_t e = timeout_deadline(timeout, true, cmd == FUTEX_LOCK_PI_ || realtime, deadline)) return e;
-            return futex_lock_pi(t, uaddr, deadline, false);
+            return futex_lock_pi(t, uaddr, key, deadline, false);
         }
-        case FUTEX_TRYLOCK_PI_: return futex_lock_pi(t, uaddr, 0, true);
-        case FUTEX_UNLOCK_PI_: return futex_unlock_pi(t, uaddr);
+        case FUTEX_TRYLOCK_PI_: return futex_lock_pi(t, uaddr, key, 0, true);
+        case FUTEX_UNLOCK_PI_: return futex_unlock_pi(t, uaddr, key);
         default:
             LOGW("futex", "unsupported futex op %d", op);
             return -ENOSYS_;
@@ -499,7 +503,7 @@ void finish_thread(GuestThread& thread) {
                 if ((value & FUTEX_TID_MASK_) != static_cast<uint32_t>(thread.tid)) return;
                 uint32_t updated = (value & FUTEX_WAITERS_) | FUTEX_OWNER_DIED_;
                 guest_write(word, &updated, 4);
-                if (value & FUTEX_WAITERS_) futex_wake(word, 1, ~0u);
+                if (value & FUTEX_WAITERS_) futex_wake(futex_key(word, 0), 1, ~0u);
             };
             uint64_t entry = head[0];
             for (int guard = 0; entry && entry != thread.robust_list && guard < 2048; ++guard) {
@@ -512,7 +516,7 @@ void finish_thread(GuestThread& thread) {
     if (thread.clear_child_tid) {
         uint32_t zero = 0;
         guest_write(thread.clear_child_tid, &zero, 4);
-        futex_wake(thread.clear_child_tid, 1 << 30, ~0u);
+        futex_wake(futex_key(thread.clear_child_tid, 0), 1 << 30, ~0u);
     }
     unregister_thread(&thread);
     // Nothing holds the thread's event beyond this: it can be closed.
