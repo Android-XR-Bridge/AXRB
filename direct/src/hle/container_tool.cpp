@@ -98,13 +98,14 @@ std::optional<fs::path> find_jdk(const std::wstring& asked) {
     return std::nullopt;
 }
 
-// Another converter makes other code from the same APK.
+// Another converter makes other code from the same APK, and so does this switch (LockedMethods.java).
 std::string converter_version(const Runtime& r) {
     std::error_code ec;
     const fs::path jar = r.framework / "axrb-converter.jar";
     const auto size = fs::file_size(jar, ec);
     const auto time = static_cast<int64_t>(fs::last_write_time(jar, ec).time_since_epoch().count());  // 128 bits in libc++
-    return ec ? std::string() : std::to_string(size) + "-" + std::to_string(time);
+    const char* const locks = host::environment(L"AXRB_DIRECT_DEX_LOCKS") == L"0" ? "-locks=0" : "";
+    return ec ? std::string() : std::to_string(size) + "-" + std::to_string(time) + locks;
 }
 
 // --- sessions -------------------------------------------------------------------------------------

@@ -58,7 +58,8 @@ import org.objectweb.asm.Type;
  * class is rewritten so Android-only calls reach AXRB's framework: native
  * library loading (System.loadLibrary would look for a library of the PC) and the
  * few java.* members that exist only in Android's core library, and calls of
- * interface methods are marked (Interfaces). Java
+ * interface methods are marked (Interfaces). Methods that
+ * hold a lock are written so that HotSpot compiles them (LockedMethods). Java
  * resources from the APK (outside res/, assets/, lib/) are copied too.
  *
  * Several threads convert the classes (DexConverter). Should that fail, dex2jar
@@ -103,6 +104,7 @@ public final class Main {
     }
 
     public static void main(String[] args) throws Exception {
+        LockedMethods.dex2jarErrors();
         if ((args.length == 2 || args.length == 3) && args[0].equals("--patch-jdk")) {
             AppendingWrites.patch(Path.of(args[1]), args.length == 3 ? args[2] : null);
             patchJdk(Path.of(args[1]), args.length == 3 ? args[2] : null);
@@ -141,6 +143,7 @@ public final class Main {
     private static final class Program {
         private final Interfaces interfaces;
         private final Set<String> known = new HashSet<>();
+        private final Map<String, String> parents = new HashMap<>();  // the superclass of each class
 
         Program(List<ZipFile> jars) {
             interfaces = new Interfaces(jars);
@@ -151,6 +154,7 @@ public final class Main {
             for (DexClassNode c : classes) {
                 final String name = DexConverter.fileName(c.className);
                 if (!known.add(name)) continue;
+                if (c.superClass != null) parents.put(name, DexConverter.fileName(c.superClass));
                 interfaces.add(name, c.access, c.interfaceNames == null ? new String[0]
                         : Arrays.stream(c.interfaceNames).map(DexConverter::fileName).toArray(String[]::new));
             }
@@ -158,7 +162,7 @@ public final class Main {
 
         /** The class as the app loads it, or the same array if nothing changed. */
         byte[] rewrite(byte[] converted) {
-            return Main.rewrite(converted, interfaces);
+            return LockedMethods.fix(Main.rewrite(converted, interfaces), parents);
         }
     }
 
