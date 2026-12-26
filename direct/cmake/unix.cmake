@@ -273,3 +273,5 @@ foreach(_pair "syscall-gate;syscall gate test: 0 failure" "extra-libc;extra libc
     set_tests_properties(${_name} PROPERTIES PASS_REGULAR_EXPRESSION "${_pass}")
   endif()
 endforeach()
+axrb_guest_test(dual-stack dual_stack 29 -std=c++20)
+axrb_guest_test(socket-address socket_address 29 -std=c++20)
