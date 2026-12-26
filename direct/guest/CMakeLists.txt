@@ -61,7 +61,8 @@ axrb_guest(lib64/libaxrb_libc.so KIND lib SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/l
 
 # Rarely used functions of libc, libm and libz (libaxrb_extra.so): the NDK's
 # static bionic and zlib objects that stand alone, and extra.c for the rest.
-# The objects' other needs resolve to the runtime's libraries.
+# The objects' other needs resolve to the runtime's libraries. extra.c comes
+# first and wins where an object has the function too (setitimer, getitimer).
 set(_bionic_libc
     __set_errno _def_time _rand48 arpa_inet base64 bionic_time_conversions c16rtomb c32rtomb
     fpclassify ftok fts ftw get_device_api_level getdomainname getloadavg getopt_long getpgrp gets
@@ -103,7 +104,7 @@ set(_extra_c "${CMAKE_CURRENT_SOURCE_DIR}/libc/extra.c")
 set(_extra_map "${CMAKE_CURRENT_SOURCE_DIR}/libc/extra.map")
 add_custom_command(OUTPUT "${_extra}" ${_extract}
   COMMAND "${GUEST_CLANG}" --target=aarch64-linux-android35 -O2 -Wall -fPIC -shared -Wl,-soname,libaxrb_extra.so
-    -Wl,--no-undefined "-Wl,--version-script=${_extra_map}" "${_extra_c}" "@${_objects}/extra.rsp" -lm -lz -llog -o "${_extra}"
+    -Wl,--no-undefined -Wl,--allow-multiple-definition "-Wl,--version-script=${_extra_map}" "${_extra_c}" "@${_objects}/extra.rsp" -lm -lz -llog -o "${_extra}"
   DEPENDS "${_extra_c}" "${_extra_map}" "${CMAKE_CURRENT_LIST_FILE}" VERBATIM)
 list(APPEND _guest_outputs "${_extra}")
 

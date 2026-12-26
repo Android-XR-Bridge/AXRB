@@ -1,6 +1,7 @@
 // com.axrb.runtime.OsHost: android.system.Os, answered by the system-call
 // layer and the environment that the game's native code sees.
 
+#include "jni_bridge.h"
 #include "jni_util.h"
 #include "libc.h"
 
@@ -49,8 +50,8 @@ jlong JNICALL call(JNIEnv* env, jclass, jint number, jobjectArray arguments) {
             values[i] = static_cast<uint64_t>(env->CallLongMethod(argument, long_value));
         }
     }
-    GuestThread* t = current_thread();
-    if (!t) t = libc::adopt_current_thread();
+    GuestThread* t = jni::java_guest_thread(env);
+    if (!t) return 0;
     const int64_t result = do_syscall(*t, static_cast<uint32_t>(number), values[0], values[1], values[2], values[3], values[4], values[5]);
     for (const Memory& m : memory) {
         if (m.array) env->SetByteArrayRegion(m.array, 0, static_cast<jsize>(m.data.size() - 1), reinterpret_cast<const jbyte*>(m.data.data()));

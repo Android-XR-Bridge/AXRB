@@ -45,6 +45,7 @@
 
 #include <atomic>
 #include <string>
+#include <vector>
 
 // <complex.h> and wcstoimax: libc++'s headers leave the C functions out.
 extern "C" {
@@ -256,6 +257,9 @@ void test_time() {
     itimerspec left = {};
     CHECK(timer_gettime(timer, &left) == 0 && left.it_interval.tv_nsec == 5000000);
     CHECK(timer_delete(timer) == 0);
+    event.sigev_notify_function = nullptr;
+    errno = 0;
+    CHECK(timer_create(CLOCK_MONOTONIC, &event, &timer) == -1 && errno == EINVAL);
     CHECK(get_nprocs() >= 1 && get_nprocs_conf() >= get_nprocs() && get_phys_pages() > 0);
 }
 
@@ -397,6 +401,138 @@ void test_timer_wakes() {
     CHECK(frames == 1);
 }
 
+int thread_count() {
+    int count = 0;
+    DIR* tasks = opendir("/proc/self/task");
+    while (tasks && readdir(tasks)) ++count;
+    if (tasks) closedir(tasks);
+    return count - 2;  // . and ..
+}
+
+// Timers that send a signal, or nothing: on Android they need no thread.
+timer_t alarm_timer;
+std::atomic<int> alarms{0}, wrong_alarms{0};
+void test_signal_timers() {
+    struct sigaction action = {}, before = {};
+    action.sa_flags = SA_SIGINFO;
+    action.sa_sigaction = [](int number, siginfo_t* info, void*) {
+        if (number != SIGUSR2 || info->si_signo != SIGUSR2 || info->si_code != SI_TIMER || info->si_value.sival_int != 77) ++wrong_alarms;
+        // Set again from the handler, which POSIX allows.
+        itimerspec again = {};
+        again.it_value.tv_nsec = 1000000;
+        if (++alarms < 200) timer_settime(alarm_timer, 0, &again, nullptr);
+    };
+    CHECK(sigaction(SIGUSR2, &action, &before) == 0);
+    const int threads = thread_count();
+    sigevent event = {};
+    event.sigev_notify = SIGEV_SIGNAL;
+    event.sigev_signo = SIGUSR2;
+    event.sigev_value.sival_int = 77;
+    CHECK(timer_create(CLOCK_MONOTONIC, &event, &alarm_timer) == 0);
+    std::vector<timer_t> many(600);
+    int made = 0;
+    for (timer_t& timer : many) {
+        event.sigev_notify = ++made % 6 ? SIGEV_NONE : SIGEV_SIGNAL;
+        if (timer_create(CLOCK_MONOTONIC, &event, &timer) != 0) break;
+    }
+    CHECK(made == 600);
+    CHECK(thread_count() <= threads + 1);
+    itimerspec spec = {}, left = {};
+    spec.it_value.tv_nsec = 1000000;
+    CHECK(timer_settime(alarm_timer, 0, &spec, nullptr) == 0);
+    spec.it_value.tv_sec = 3600;
+    // The handler interrupts these, and sets its timer in the middle of them.
+    for (int i = 0; i < 2000000 && alarms < 200; ++i)
+        CHECK(timer_settime(many[static_cast<size_t>(i) % 600], 0, &spec, nullptr) == 0);
+    CHECK(alarms == 200 && wrong_alarms == 0);
+    CHECK(timer_gettime(many[0], &left) == 0 && left.it_value.tv_sec >= 3500 && left.it_value.tv_sec <= 3600);
+    for (timer_t timer : many) CHECK(timer_delete(timer) == 0);
+    // To one thread, and without anybody to look after it.
+    event.sigev_notify = SIGEV_THREAD_ID;
+    event.sigev_notify_thread_id = gettid();
+    timer_t timer;
+    alarms = 199;
+    CHECK(timer_create(CLOCK_MONOTONIC, &event, &timer) == 0);
+    spec = {};
+    spec.it_value.tv_nsec = 1000000;
+    CHECK(timer_settime(timer, 0, &spec, nullptr) == 0);
+    for (int i = 0; i < 400 && alarms < 200; ++i) usleep(5000);
+    CHECK(alarms == 200 && wrong_alarms == 0 && timer_delete(timer) == 0 && timer_delete(alarm_timer) == 0);
+    event.sigev_notify = SIGEV_NONE;
+    CHECK(timer_create(CLOCK_MONOTONIC, &event, &timer) == 0);
+    spec.it_interval.tv_sec = 100;
+    CHECK(timer_settime(timer, 0, &spec, nullptr) == 0);
+    usleep(20000);
+    CHECK(timer_gettime(timer, &left) == 0 && left.it_value.tv_sec >= 90 && left.it_interval.tv_sec == 100);
+    CHECK(timer_delete(timer) == 0);
+    CHECK(sigaction(SIGUSR2, &before, nullptr) == 0);
+}
+
+// alarm() and setitimer() are one timer of the process.
+void test_alarm() {
+    struct sigaction action = {}, before = {};
+    action.sa_handler = [](int) { ++alarms; };
+    CHECK(sigaction(SIGALRM, &action, &before) == 0);
+    alarms = 0;
+    itimerval spec = {}, left = {};
+    CHECK(getitimer(ITIMER_REAL, &left) == 0 && !left.it_value.tv_sec && !left.it_value.tv_usec);
+    CHECK(alarm(100) == 0);
+    CHECK(getitimer(ITIMER_REAL, &left) == 0 && left.it_value.tv_sec >= 90 && left.it_value.tv_sec <= 100 && !left.it_interval.tv_sec);
+    spec.it_value.tv_usec = 20000;
+    spec.it_interval.tv_usec = 10000;
+    CHECK(setitimer(ITIMER_REAL, &spec, &left) == 0 && left.it_value.tv_sec >= 90 && left.it_value.tv_sec <= 100);
+    for (int i = 0; i < 2000 && alarms < 5; ++i) usleep(5000);
+    CHECK(alarms >= 5);
+    CHECK(getitimer(ITIMER_REAL, &left) == 0 && left.it_interval.tv_usec == 10000 && !left.it_value.tv_sec && left.it_value.tv_usec <= 10000);
+    const unsigned rest = alarm(1);  // ends the interval too
+    CHECK(rest <= 1);
+    alarms = 0;
+    const time_t start = time(nullptr);
+    for (int i = 0; i < 2000 && !alarms; ++i) usleep(5000);
+    CHECK(alarms == 1 && time(nullptr) - start <= 5);
+    usleep(50000);
+    CHECK(alarms == 1 && alarm(50) == 0);
+    CHECK(alarm(0) >= 45 && alarm(0) == 0);
+    spec.it_value.tv_usec = 1000000;
+    CHECK(setitimer(ITIMER_REAL, &spec, nullptr) == -1 && errno == EINVAL);
+    CHECK(setitimer(7, &left, nullptr) == -1 && errno == EINVAL);
+    CHECK(sigaction(SIGALRM, &before, nullptr) == 0);
+}
+
+// More threads than can run: pthread_create says so, and works again once some
+// have ended. The test runs with AXRB_DIRECT_THREAD_LIMIT=40.
+void test_thread_limit() {
+    static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&gate);
+    std::vector<pthread_t> threads;
+    int error = 0;
+    for (int round = 0; round < 2; ++round) {
+        while (threads.size() < 600) {
+            pthread_t thread;
+            error = pthread_create(&thread, nullptr, [](void*) -> void* {
+                pthread_mutex_lock(&gate);
+                pthread_mutex_unlock(&gate);
+                return nullptr;
+            }, nullptr);
+            if (error) break;
+            threads.push_back(thread);
+        }
+        CHECK(error == EAGAIN && threads.size() >= 30 && threads.size() < 40);
+        // A timer with a thread of its own fails the same way.
+        sigevent event = {};
+        event.sigev_notify = SIGEV_THREAD;
+        event.sigev_notify_function = [](sigval) {};
+        timer_t timer;
+        errno = 0;
+        CHECK(timer_create(CLOCK_MONOTONIC, &event, &timer) == -1 && errno == EAGAIN);
+        pthread_mutex_unlock(&gate);
+        for (pthread_t thread : threads) CHECK(pthread_join(thread, nullptr) == 0);
+        threads.clear();
+        pthread_mutex_lock(&gate);
+    }
+    pthread_mutex_unlock(&gate);
+}
+
 }  // namespace
 
 // A function of the app's own that bionic has too: the app's must be called.
@@ -415,6 +551,9 @@ extern "C" __attribute__((visibility("default"))) int axrb_extra_libc_test() {
     test_configuration();
     test_epoll_grows();
     test_timer_wakes();
+    test_signal_timers();
+    test_alarm();
+    test_thread_limit();
     warnx("own");
     CHECK(own_warnings == 1);
     CHECK(getprogname() && *getprogname());

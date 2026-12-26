@@ -330,12 +330,9 @@ int getpriority_(int which, int who) {
     const i64 r = sys(141, static_cast<u64>(which), static_cast<u64>(static_cast<i64>(who)));
     return r < 0 ? -1 : static_cast<int>(20 - r);
 }
-int pause_() { return static_cast<int>(sys(133, 0, 8)); }
-int alarm_(unsigned seconds) {
-    // struct itimerval { interval, value } of timevals.
-    int64_t next[4] = {0, 0, static_cast<int64_t>(seconds), 0}, old[4] = {};
-    sys(103, 0, reinterpret_cast<u64>(next), reinterpret_cast<u64>(old));
-    return static_cast<int>(old[2] + (old[3] ? 1 : 0));
+int pause_() {
+    const uint64_t none = 0;  // bionic's pause waits with every signal unblocked
+    return static_cast<int>(sys(133, reinterpret_cast<u64>(&none), 8));
 }
 int getlogin_r_(char* name, size_t size) {
     if (size < 7) return ERANGE_;
@@ -648,9 +645,6 @@ void register_libc_sys(HostLibrary& lib) {
     lib.fn<&fork_>("openpty");
     lib.fn<&fork_>("login_tty");
     lib.fn<&pause_>("pause");
-    lib.fn<&alarm_>("alarm");
-    syscall_export<102, int, int, u64>(lib, "getitimer");
-    syscall_export<103, int, int, u64, u64>(lib, "setitimer");
 }
 
 }  // namespace axrb::hle::libc

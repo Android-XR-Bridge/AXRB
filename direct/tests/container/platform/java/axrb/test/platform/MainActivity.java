@@ -56,6 +56,7 @@ import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -129,9 +130,37 @@ public class MainActivity extends Activity {
             test("package", this::packages);
             test("web", this::web);
             test("plugin", this::plugin);
+            test("many_threads", this::manyThreads);
             recreated = true;
             runOnUiThread(this::recreate);
         }).start();
+    }
+
+    /** More threads at a time in native code than can run (the test sets AXRB_DIRECT_THREAD_LIMIT): an error to catch. */
+    private void manyThreads() throws Exception {
+        final int count = 90;
+        final int uid = Os.getuid();
+        final AtomicInteger worked = new AtomicInteger(), refused = new AtomicInteger();
+        final CountDownLatch called = new CountDownLatch(count), done = new CountDownLatch(1);
+        for (int i = 0; i < count; i++) {
+            new Thread(() -> {
+                try {
+                    if (Os.getuid() == uid) worked.incrementAndGet();
+                } catch (OutOfMemoryError e) {
+                    if (e.getMessage().startsWith("pthread_create")) refused.incrementAndGet();
+                }
+                called.countDown();
+                try {
+                    done.await();
+                } catch (InterruptedException e) {
+                }
+            }).start();
+        }
+        final boolean all = called.await(30, TimeUnit.SECONDS);
+        done.countDown();
+        same(all, true);
+        same(worked.get() + refused.get(), count);
+        same(worked.get() > 0 && refused.get() > 0, true);
     }
 
     @Override

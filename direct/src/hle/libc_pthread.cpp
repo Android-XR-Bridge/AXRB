@@ -800,6 +800,12 @@ int pthread_create_(uint64_t* out, const Attr* attr, uint64_t routine, uint64_t 
     Attr defaults;
     pthread_attr_init_(&defaults);
     if (!attr) attr = &defaults;
+    auto* t = new GuestThread();
+    if (!reserve_cpu(*t)) {
+        LOGW("thread", "pthread_create: too many threads");
+        delete t;
+        return EAGAIN_;
+    }
     auto* info = new ThreadInfo();
     if (attr->flags & 1) info->lifecycle.store(kDetached);
     info->guard_size = page_up(attr->guard_size);
@@ -811,6 +817,8 @@ int pthread_create_(uint64_t* out, const Attr* attr, uint64_t routine, uint64_t 
         const int64_t at = address_space().mmap(0, info->stack_size + info->guard_size, PROT_READ_ | PROT_WRITE_,
                                                 MAP_PRIVATE_ | MAP_ANONYMOUS_ | MAP_STACK_, nullptr, 0, "[anon:thread stack]");
         if (at < 0) {
+            unreserve_cpu(*t);
+            delete t;
             delete info;
             return EAGAIN_;
         }
@@ -823,7 +831,6 @@ int pthread_create_(uint64_t* out, const Attr* attr, uint64_t routine, uint64_t 
     info->done = os::event_create(true);
     info->done_signal = os::event_duplicate(info->done);
 
-    auto* t = new GuestThread();
     t->tid = process().next_tid.fetch_add(1);
     t->name = self().name;
     t->sigmask = self().sigmask;
@@ -838,6 +845,7 @@ int pthread_create_(uint64_t* out, const Attr* attr, uint64_t routine, uint64_t 
     // A large reserved host stack: nested host -> guest calls recurse on it.
     const os::Thread h = info->done_signal ? os::thread_start(thread_main, info, 16ull << 20, true, &t->host_tid) : nullptr;
     if (!h) {
+        unreserve_cpu(*t);
         delete t;
         info->thread = nullptr;
         if (info->done_signal) os::event_close(info->done_signal);
@@ -1024,8 +1032,12 @@ void init_main_thread(GuestThread& t, u64 stack_base, u64 stack_size) {
     *reinterpret_cast<uint64_t*>(t.tpidr + 8) = reinterpret_cast<uint64_t>(info->object);
 }
 
-GuestThread* adopt_current_thread() {
+GuestThread* adopt_current_thread(bool for_java) {
     auto* t = new GuestThread();
+    if (for_java && !reserve_cpu(*t, true)) {
+        delete t;
+        return nullptr;
+    }
     t->tid = process().next_tid.fetch_add(1);
     t->name = "java";
     t->host_thread = os::thread_self();
