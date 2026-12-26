@@ -330,6 +330,19 @@ foreach(_name socket-shutdown socket-shutdown-host)
 endforeach()
 set_tests_properties(socket-shutdown-host PROPERTIES ENVIRONMENT "AXRB_DIRECT_LINUX_SHUTDOWN=0")
 
+# POLLRDHUP and POLLHUP (tests/hle/poll_hangup_test.cpp).
+set(_poll_hangup_so "${CMAKE_BINARY_DIR}/tests/libaxrb_poll_hangup_test.so")
+add_custom_command(OUTPUT "${_poll_hangup_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -std=c++20 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_poll_hangup_test.so "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/poll_hangup_test.cpp" -o "${_poll_hangup_so}"
+  DEPENDS tests/hle/poll_hangup_test.cpp VERBATIM)
+add_custom_target(axrb-poll-hangup-test ALL DEPENDS "${_poll_hangup_so}")
+add_dependencies(axrb-poll-hangup-test axrb-direct)
+add_test(NAME poll-hangup COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/poll-hangup-data"
+  --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --hle "${_poll_hangup_so}" --hle-entry axrb_poll_hangup_test)
+set_tests_properties(poll-hangup PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "poll hangup test: 0 failure")
+
 # The rarely used functions of libc, libm, libz and libandroid, called from
 # guest code (tests/hle/extra_libc_test.cpp).
 set(_extra_libc_so "${CMAKE_BINARY_DIR}/tests/libaxrb_extra_libc_test.so")

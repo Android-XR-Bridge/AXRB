@@ -3,6 +3,7 @@
 #include "net.h"
 
 #include "cpu.h"
+#include "linux_sockets.h"
 #include "log.h"
 #include "memory.h"
 
@@ -284,10 +285,11 @@ public:
         }
         if (now.hung_up) mask |= POLLHUP_ | POLLIN_ | POLLRDHUP_;
         if (now.failed) mask |= POLLERR_;
-        const int shut = shut_;
+        const int shut = shut_ | (now.peer_finished ? kShutReceive : 0);
         if (shut & kShutReceive) mask |= POLLIN_ | POLLRDHUP_;
         if (shut & kShutSend) mask |= POLLOUT_;
         if (shut == (kShutReceive | kShutSend)) mask |= POLLHUP_;
+        if (linux_sockets) mask |= (mask & POLLIN_ ? POLLRDNORM_ : 0) | (mask & POLLOUT_ ? POLLWRNORM_ : 0);
         return mask;
     }
     WaitQueue* wait_queue() override { return &waiters_; }

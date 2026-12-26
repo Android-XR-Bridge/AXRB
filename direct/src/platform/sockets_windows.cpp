@@ -3,6 +3,7 @@
 #include "sockets.h"
 
 #include "../linux.h"
+#include "../linux_sockets.h"
 #include "../log.h"
 
 #include <iphlpapi.h>
@@ -130,8 +131,9 @@ SocketState socket_state(Socket socket) {
     }
     state.readable = (p.revents & (POLLRDNORM | POLLRDBAND)) != 0;
     state.writable = (p.revents & POLLWRNORM) != 0;
-    state.hung_up = (p.revents & POLLHUP) != 0;
     state.failed = (p.revents & POLLERR) != 0;
+    // Windows says POLLHUP already when the peer has only finished sending.
+    (linux_sockets && !state.failed ? state.peer_finished : state.hung_up) = (p.revents & POLLHUP) != 0;
     return state;
 }
 
