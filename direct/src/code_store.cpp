@@ -764,7 +764,7 @@ bool start_thread(Store& s) {
 
 void code_store_start(const std::wstring& parent, const std::string& app, const std::string& version) {
     const char* setting = std::getenv("AXRB_DIRECT_CODE_CACHE");
-    if (setting && setting[0] == '0') return;
+    if (!setting || !*setting || setting[0] == '0') return;  // only when asked for, until #56 has its setting
     const char* translator = std::getenv("AXRB_DIRECT_TRANSLATOR");
     if (translator && *translator && std::strcmp(translator, "dynarmic")) return;  // CpuEngine's other one has no stored blocks
     g_check.store(setting && !std::strcmp(setting, "check"));
