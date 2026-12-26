@@ -111,7 +111,7 @@ index d57a29cd..3faeb263 100644
  }
  
 diff --git a/src/dynarmic/backend/x64/a32_emit_x64.cpp b/src/dynarmic/backend/x64/a32_emit_x64.cpp
-index 600c7617..49fe5438 100644
+index 600c7617..92c5d000 100644
 --- a/src/dynarmic/backend/x64/a32_emit_x64.cpp
 +++ b/src/dynarmic/backend/x64/a32_emit_x64.cpp
 @@ -176,7 +176,7 @@ A32EmitX64::BlockDescriptor A32EmitX64::Emit(IR::Block& block) {
@@ -176,36 +176,15 @@ index 600c7617..49fe5438 100644
          code.SwitchMxcsrOnEntry();
      }
  }
-@@ -1165,9 +1165,9 @@ void A32EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDesc
+@@ -1165,7 +1165,7 @@ void A32EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDesc
      }
  
      if (conf.enable_cycle_counting) {
 -        code.cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
 +        code.cmp(qword[rbp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
  
--        patch_information[terminal.next].jg.push_back(code.getCurr());
-+        patch_information.Add(terminal.next, {PatchKind::Jg, code.getCurr()});
+         patch_information[terminal.next].jg.push_back(code.getCurr());
          if (const auto next_bb = GetBasicBlock(terminal.next)) {
-             EmitPatchJg(terminal.next, next_bb->entrypoint);
-         } else {
-@@ -1176,7 +1176,7 @@ void A32EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDesc
-     } else {
-         code.cmp(dword[r15 + offsetof(A32JitState, halt_reason)], 0);
- 
--        patch_information[terminal.next].jz.push_back(code.getCurr());
-+        patch_information.Add(terminal.next, {PatchKind::Jz, code.getCurr()});
-         if (const auto next_bb = GetBasicBlock(terminal.next)) {
-             EmitPatchJz(terminal.next, next_bb->entrypoint);
-         } else {
-@@ -1198,7 +1198,7 @@ void A32EmitX64::EmitTerminalImpl(IR::Term::LinkBlockFast terminal, IR::Location
-         return;
-     }
- 
--    patch_information[terminal.next].jmp.push_back(code.getCurr());
-+    patch_information.Add(terminal.next, {PatchKind::Jmp, code.getCurr()});
-     if (const auto next_bb = GetBasicBlock(terminal.next)) {
-         EmitPatchJmp(terminal.next, next_bb->entrypoint);
-     } else {
 @@ -1233,7 +1233,7 @@ void A32EmitX64::EmitTerminalImpl(IR::Term::If terminal, IR::LocationDescriptor
  
  void A32EmitX64::EmitTerminalImpl(IR::Term::CheckBit terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
@@ -216,15 +195,10 @@ index 600c7617..49fe5438 100644
      EmitTerminal(terminal.then_, initial_location, is_single_step);
      code.L(fail);
 diff --git a/src/dynarmic/backend/x64/a32_emit_x64.h b/src/dynarmic/backend/x64/a32_emit_x64.h
-index 3706b30a..082d9f55 100644
+index 3706b30a..607d3263 100644
 --- a/src/dynarmic/backend/x64/a32_emit_x64.h
 +++ b/src/dynarmic/backend/x64/a32_emit_x64.h
-@@ -104,10 +104,13 @@ protected:
-         DoNotFastmemMarker marker;
-         bool recompile;
-     };
--    tsl::robin_map<u64, FastmemPatchInfo> fastmem_patch_info;
-+    FastmemPatchTable<FastmemPatchInfo> fastmem_patch_info{nullptr};
+@@ -108,6 +108,9 @@ protected:
      std::set<DoNotFastmemMarker> do_not_fastmem;
      std::optional<DoNotFastmemMarker> ShouldFastmem(A32EmitContext& ctx, IR::Inst* inst) const;
      FakeCall FastmemCallback(u64 rip);
@@ -248,7 +222,7 @@ index cc13abf8..259b3681 100644
      static constexpr size_t RSBPtrMask = RSBSize - 1;
      u32 rsb_ptr = 0;
 diff --git a/src/dynarmic/backend/x64/a64_emit_x64.cpp b/src/dynarmic/backend/x64/a64_emit_x64.cpp
-index b643de50..ca604a16 100644
+index b643de50..28a4467b 100644
 --- a/src/dynarmic/backend/x64/a64_emit_x64.cpp
 +++ b/src/dynarmic/backend/x64/a64_emit_x64.cpp
 @@ -5,6 +5,7 @@
@@ -268,13 +242,15 @@ index b643de50..ca604a16 100644
  }
  
  A64::LocationDescriptor A64EmitContext::Location() const {
-@@ -61,12 +62,13 @@ FP::FPCR A64EmitContext::FPCR(bool fpcr_controlled) const {
- }
+@@ -62,11 +63,16 @@ FP::FPCR A64EmitContext::FPCR(bool fpcr_controlled) const {
  
  A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_interface)
--        : EmitX64(code), conf(conf), jit_interface{jit_interface} {
-+        : EmitX64(code, conf.compact_tables), conf(conf), jit_interface{jit_interface}
-+        , fastmem_patch_info(conf.compact_tables ? code.getCode() : nullptr) {
+         : EmitX64(code), conf(conf), jit_interface{jit_interface} {
++    if (conf.compact_tables && conf.code_cache_size <= CompactLinks::max_code) {
++        const u8* const start = code.getCode();
++        compact = std::make_unique<CompactTables>(CompactTables{CompactBlocks<BlockDescriptor>{start}, CompactLinks{start}, conf.check_compact_tables});
++        fastmem_patch_info.UseCompact(start, conf.check_compact_tables);
++    }
      AllocateFastDispatchTable();
      GenMemory128Accessors();
      GenFastmemFallbacks();
@@ -284,7 +260,7 @@ index b643de50..ca604a16 100644
  
      exception_handler.SetFastmemCallback([this](u64 rip_) {
          return FastmemCallback(rip_);
-@@ -74,13 +76,20 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
+@@ -74,13 +80,20 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
  }
  
  A64EmitX64::~A64EmitX64() {
@@ -310,7 +286,7 @@ index b643de50..ca604a16 100644
  #endif
  }
  
-@@ -88,18 +97,320 @@ void A64EmitX64::AllocateFastDispatchTable() {
+@@ -88,18 +101,320 @@ void A64EmitX64::AllocateFastDispatchTable() {
      if (!conf.HasOptimization(OptimizationFlag::FastDispatch)) {
          return;
      }
@@ -335,8 +311,9 @@ index b643de50..ca604a16 100644
 +    if (conf.indirect_branch_site_cache) {
 +        indirect_sites = static_cast<IndirectSite*>(allocate(indirect_site_capacity * sizeof(IndirectSite)));
 +    }
-+}
-+
+ }
+ 
+-A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
 +A64EmitX64::IndirectSite* A64EmitX64::AllocateIndirectSite() {
 +    if (!indirect_sites || indirect_sites_used == indirect_site_capacity) {
 +        return nullptr;
@@ -631,14 +608,13 @@ index b643de50..ca604a16 100644
 +    }
 +    ctx.host_flags = direct ? flags : HostFlags::FPCompareSwapped;
 +    return true;
- }
- 
--A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
++}
++
 +A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, bool flags_dead_at_exit, const std::vector<u64>& also_depends_on) {
      if (conf.very_verbose_debugging_output) {
          std::puts(IR::DumpBlock(block).c_str());
      }
-@@ -111,11 +422,15 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+@@ -111,11 +426,15 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
  
      const std::vector<HostLoc> gpr_order = [this] {
          std::vector<HostLoc> gprs{any_gpr};
@@ -657,7 +633,7 @@ index b643de50..ca604a16 100644
          return gprs;
      }();
  
-@@ -124,8 +439,9 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+@@ -124,8 +443,9 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
      A64EmitContext ctx{conf, reg_alloc, block};
  
      // Start emitting.
@@ -669,7 +645,7 @@ index b643de50..ca604a16 100644
      Xbyak::Label first_use;
      if (report_first_use) {
          code.jmp(first_use, Xbyak::CodeGenerator::T_NEAR);  // 5 bytes, replaced below
-@@ -133,10 +449,124 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+@@ -133,10 +453,124 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
  
      ASSERT(block.GetCondition() == IR::Cond::AL);
  
@@ -794,7 +770,7 @@ index b643de50..ca604a16 100644
          // Call the relevant Emit* member function.
          switch (inst->GetOpcode()) {
  #define OPCODE(name, type, ...)            \
-@@ -176,17 +606,19 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+@@ -176,17 +610,19 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
  
      // A conditional branch right after the flags were set (cmp; b.cond) tests
      // the host flags instead of storing, loading and restoring them.
@@ -817,7 +793,7 @@ index b643de50..ca604a16 100644
  
      if (report_first_use) {
          // Nothing is in host registers at a block's start. Reports the use, then
-@@ -201,29 +633,182 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+@@ -201,29 +637,200 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
          code.mov(dword[rax], u32(0x00441F0F));  // 0F 1F 44 00 00: nop dword [rax+rax*1+0]
          code.mov(byte[rax + 4], u8(0));
          code.jmp(entrypoint + 5, Xbyak::CodeGenerator::T_NEAR);
@@ -845,7 +821,12 @@ index b643de50..ca604a16 100644
 +        const auto in_sequence = [&](CodePtr entrypoint) {
 +            code.SetCodePtr(entrypoint);
 +            // The predecessor's code ends where this block's starts.
-+            block_descriptors.Resize(last.block, last.entrypoint, static_cast<size_t>(static_cast<const u8*>(entrypoint) - static_cast<const u8*>(last.entrypoint)));
++            if (compact) {
++                compact->blocks.Resize(last.block, last.entrypoint, static_cast<size_t>(static_cast<const u8*>(entrypoint) - static_cast<const u8*>(last.entrypoint)));
++            }
++            if (const auto it = block_descriptors.find(last.block); it != block_descriptors.end() && it->second.entrypoint == last.entrypoint) {
++                it.value().size = static_cast<size_t>(static_cast<const u8*>(entrypoint) - static_cast<const u8*>(last.entrypoint));
++            }
 +            return entrypoint;
 +        };
 +        if (last.next == location) {
@@ -856,12 +837,15 @@ index b643de50..ca604a16 100644
 +                return in_sequence(last.jmp);
 +            }
 +        } else if (last.jcc && last.taken == location) {
-+            patch_information.Remove(last.next, {PatchKind::Jmp, last.jmp});
-+            patch_information.Remove(last.taken, {PatchKind::Jcc, last.jcc, last.condition_code});
++            if (!RemoveCompactLink(last.next, {PatchKind::Jmp, last.jmp}))
++                std::erase(patch_information[last.next].jmp, last.jmp);
++            if (!RemoveCompactLink(last.taken, {PatchKind::Jcc, last.jcc, last.condition_code}))
++                std::erase(patch_information[last.taken].jcc, std::pair{last.jcc, last.condition_code});
 +            code.SetCodePtr(last.jcc);
 +            EmitLinkJcc(last.condition_code ^ 1, last.next);
 +            const CodePtr entrypoint = code.getCurr();
-+            patch_information.Add(location, {PatchKind::Jmp, entrypoint});
++            if (!AddCompactLink(location, PatchKind::Jmp))
++                patch_information[location].jmp.push_back(entrypoint);
 +            return in_sequence(entrypoint);
 +        }
 +    }
@@ -877,17 +861,25 @@ index b643de50..ca604a16 100644
 +}
 +
 +CodePtr A64EmitX64::UnlinkedStub(IR::LocationDescriptor target) {
-+    return patch_information.StubOrMake(target, [&] {
++    CodePtr compact_stub = nullptr;
++    if (compact) {
++        compact_stub = CompactStub(target);
++    }
++    CodePtr& stub = compact ? compact_stub : patch_information[target].stub;
++    if (!stub) {
 +        // Not in the middle of other cold code: who links from there makes the stub before.
 +        ASSERT(!code.InColdRegion());
 +        code.SwitchToCold();
-+        const CodePtr stub = code.getCurr();
++        stub = code.getCurr();
++        if (compact) {
++            SetCompactStub(target, stub);
++        }
 +        code.mov(rax, A64::LocationDescriptor{target}.PC());
 +        code.mov(qword[r15 + A64JitStateOffset(pc)], rax);
 +        code.jmp(code.GetReturnFromRunCodeAddress(), code.T_NEAR);
 +        code.SwitchToHot();
-+        return stub;
-+    });
++    }
++    return stub;
 +}
 +
 +CodePtr A64EmitX64::LinkTarget(IR::LocationDescriptor target) {
@@ -897,20 +889,22 @@ index b643de50..ca604a16 100644
 +    const auto block = GetBasicBlock(target);
 +    return block ? block->entrypoint : stub;
 +}
- 
--    return RegisterBlock(descriptor, entrypoint, size);
++
 +void A64EmitX64::EmitLinkJcc(u8 condition_code, IR::LocationDescriptor target) {
 +    const CodePtr to = LinkTarget(target);
-+    patch_information.Add(target, {PatchKind::Jcc, code.getCurr(), condition_code});
++    if (!AddCompactLink(target, PatchKind::Jcc, condition_code))
++        patch_information[target].jcc.emplace_back(code.getCurr(), condition_code);
 +    EmitPatchJcc(condition_code, to);
 +}
 +
 +void A64EmitX64::EmitLinkJmp(IR::LocationDescriptor target) {
 +    const CodePtr to = LinkTarget(target);
-+    patch_information.Add(target, {PatchKind::Jmp, code.getCurr()});
++    if (!AddCompactLink(target, PatchKind::Jmp))
++        patch_information[target].jmp.push_back(code.getCurr());
 +    code.jmp(to, code.T_NEAR);
 +}
-+
+ 
+-    return RegisterBlock(descriptor, entrypoint, size);
 +void A64EmitX64::EmitJcc(u8 condition_code, Xbyak::Label& label) {
 +    using Jump = void (Xbyak::CodeGenerator::*)(const Xbyak::Label&, Xbyak::CodeGenerator::LabelType);
 +    static constexpr std::array<Jump, 16> jumps{
@@ -1004,7 +998,7 @@ index b643de50..ca604a16 100644
  }
  
  void A64EmitX64::ClearFastDispatchTable() {
-@@ -241,75 +826,227 @@ void A64EmitX64::ClearFastDispatchTable() {
+@@ -241,75 +848,228 @@ void A64EmitX64::ClearFastDispatchTable() {
  }
  
  void A64EmitX64::GenTerminalHandlers() {
@@ -1229,7 +1223,8 @@ index b643de50..ca604a16 100644
 +    code.push(qword[r15 + A64JitStateOffset(reg) + 30 * sizeof(u64)]);
 +    if (target) {
 +        const CodePtr to = LinkTarget(*target);
-+        patch_information.Add(*target, {PatchKind::Call, code.getCurr()});
++        if (!AddCompactLink(*target, PatchKind::Call))
++            patch_information[*target].call.emplace_back(code.getCurr(), UnlinkedStub(*target));
 +        code.call(to);
 +    } else if (site) {
 +        // The target this call last went to is called from here.
@@ -1259,7 +1254,7 @@ index b643de50..ca604a16 100644
  void A64EmitX64::EmitPushRSB(EmitContext& ctx, IR::Inst* inst) {
      if (!conf.HasOptimization(OptimizationFlag::ReturnStackBuffer)) {
          return;
-@@ -318,15 +1055,75 @@ void A64EmitX64::EmitPushRSB(EmitContext& ctx, IR::Inst* inst) {
+@@ -318,15 +1078,75 @@ void A64EmitX64::EmitPushRSB(EmitContext& ctx, IR::Inst* inst) {
      EmitX64::EmitPushRSB(ctx, inst);
  }
  
@@ -1337,7 +1332,7 @@ index b643de50..ca604a16 100644
      code.shr(result, NZCV::x64_c_flag_bit);
      code.and_(result, 1);
      ctx.reg_alloc.DefineValue(inst, result);
-@@ -335,7 +1132,7 @@ void A64EmitX64::EmitA64GetCFlag(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -335,7 +1155,7 @@ void A64EmitX64::EmitA64GetCFlag(A64EmitContext& ctx, IR::Inst* inst) {
  void A64EmitX64::EmitA64GetNZCVRaw(A64EmitContext& ctx, IR::Inst* inst) {
      const Xbyak::Reg32 nzcv_raw = ctx.reg_alloc.ScratchGpr().cvt32();
  
@@ -1346,7 +1341,7 @@ index b643de50..ca604a16 100644
  
      if (code.HasHostFeature(HostFeature::FastBMI2)) {
          const Xbyak::Reg32 tmp = ctx.reg_alloc.ScratchGpr().cvt32();
-@@ -364,7 +1161,7 @@ void A64EmitX64::EmitA64SetNZCVRaw(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -364,7 +1184,7 @@ void A64EmitX64::EmitA64SetNZCVRaw(A64EmitContext& ctx, IR::Inst* inst) {
          code.imul(nzcv_raw, nzcv_raw, NZCV::to_x64_multiplier);
          code.and_(nzcv_raw, NZCV::x64_mask);
      }
@@ -1355,7 +1350,7 @@ index b643de50..ca604a16 100644
  }
  
  void A64EmitX64::EmitA64SetNZCV(A64EmitContext& ctx, IR::Inst* inst) {
-@@ -372,7 +1169,7 @@ void A64EmitX64::EmitA64SetNZCV(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -372,7 +1192,7 @@ void A64EmitX64::EmitA64SetNZCV(A64EmitContext& ctx, IR::Inst* inst) {
      const IR::Value value = inst->GetArg(0);
      const bool from_host_flags = !value.IsImmediate() && ctx.flags_value && value.GetInstRecursive() == ctx.flags_value;
      const Xbyak::Reg32 to_store = ctx.reg_alloc.UseScratchGpr(args[0]).cvt32();
@@ -1364,7 +1359,7 @@ index b643de50..ca604a16 100644
      ctx.nzcv_in_host_flags = from_host_flags;
  }
  
-@@ -407,7 +1204,7 @@ void A64EmitX64::EmitA64GetW(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -407,7 +1227,7 @@ void A64EmitX64::EmitA64GetW(A64EmitContext& ctx, IR::Inst* inst) {
      const A64::Reg reg = inst->GetArg(0).GetA64RegRef();
      const Xbyak::Reg32 result = ctx.reg_alloc.ScratchGpr().cvt32();
  
@@ -1373,7 +1368,7 @@ index b643de50..ca604a16 100644
      ctx.reg_alloc.DefineValue(inst, result);
  }
  
-@@ -415,13 +1212,13 @@ void A64EmitX64::EmitA64GetX(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -415,13 +1235,13 @@ void A64EmitX64::EmitA64GetX(A64EmitContext& ctx, IR::Inst* inst) {
      const A64::Reg reg = inst->GetArg(0).GetA64RegRef();
      const Xbyak::Reg64 result = ctx.reg_alloc.ScratchGpr();
  
@@ -1389,7 +1384,7 @@ index b643de50..ca604a16 100644
  
      const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
      code.movd(result, addr);
-@@ -430,7 +1227,7 @@ void A64EmitX64::EmitA64GetS(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -430,7 +1250,7 @@ void A64EmitX64::EmitA64GetS(A64EmitContext& ctx, IR::Inst* inst) {
  
  void A64EmitX64::EmitA64GetD(A64EmitContext& ctx, IR::Inst* inst) {
      const A64::Vec vec = inst->GetArg(0).GetA64VecRef();
@@ -1398,7 +1393,7 @@ index b643de50..ca604a16 100644
  
      const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
      code.movq(result, addr);
-@@ -439,22 +1236,28 @@ void A64EmitX64::EmitA64GetD(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -439,22 +1259,28 @@ void A64EmitX64::EmitA64GetD(A64EmitContext& ctx, IR::Inst* inst) {
  
  void A64EmitX64::EmitA64GetQ(A64EmitContext& ctx, IR::Inst* inst) {
      const A64::Vec vec = inst->GetArg(0).GetA64VecRef();
@@ -1431,7 +1426,7 @@ index b643de50..ca604a16 100644
      ctx.reg_alloc.DefineValue(inst, result);
  }
  
-@@ -464,29 +1267,36 @@ static u32 GetFPSRImpl(A64JitState* jit_state) {
+@@ -464,29 +1290,36 @@ static u32 GetFPSRImpl(A64JitState* jit_state) {
  
  void A64EmitX64::EmitA64GetFPSR(A64EmitContext& ctx, IR::Inst* inst) {
      ctx.reg_alloc.HostCall(inst);
@@ -1476,7 +1471,7 @@ index b643de50..ca604a16 100644
      if (args[1].FitsInImmediateS32()) {
          code.mov(addr, args[1].GetImmediateS32());
      } else if (args[1].IsInXmm()) {
-@@ -501,11 +1311,14 @@ void A64EmitX64::EmitA64SetX(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -501,11 +1334,14 @@ void A64EmitX64::EmitA64SetX(A64EmitContext& ctx, IR::Inst* inst) {
  void A64EmitX64::EmitA64SetS(A64EmitContext& ctx, IR::Inst* inst) {
      auto args = ctx.reg_alloc.GetArgumentInfo(inst);
      const A64::Vec vec = inst->GetArg(0).GetA64VecRef();
@@ -1493,7 +1488,7 @@ index b643de50..ca604a16 100644
      code.pxor(tmp, tmp);
      code.movss(tmp, to_store);
      code.movaps(addr, tmp);
-@@ -514,17 +1327,21 @@ void A64EmitX64::EmitA64SetS(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -514,17 +1350,21 @@ void A64EmitX64::EmitA64SetS(A64EmitContext& ctx, IR::Inst* inst) {
  void A64EmitX64::EmitA64SetD(A64EmitContext& ctx, IR::Inst* inst) {
      auto args = ctx.reg_alloc.GetArgumentInfo(inst);
      const A64::Vec vec = inst->GetArg(0).GetA64VecRef();
@@ -1519,7 +1514,7 @@ index b643de50..ca604a16 100644
  
      const Xbyak::Xmm to_store = ctx.reg_alloc.UseXmm(args[1]);
      code.movaps(addr, to_store);
-@@ -532,7 +1349,7 @@ void A64EmitX64::EmitA64SetQ(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -532,7 +1372,7 @@ void A64EmitX64::EmitA64SetQ(A64EmitContext& ctx, IR::Inst* inst) {
  
  void A64EmitX64::EmitA64SetSP(A64EmitContext& ctx, IR::Inst* inst) {
      auto args = ctx.reg_alloc.GetArgumentInfo(inst);
@@ -1528,7 +1523,7 @@ index b643de50..ca604a16 100644
      if (args[0].FitsInImmediateS32()) {
          code.mov(addr, args[0].GetImmediateS32());
      } else if (args[0].IsInXmm()) {
-@@ -551,9 +1368,14 @@ static void SetFPCRImpl(A64JitState* jit_state, u32 value) {
+@@ -551,9 +1391,14 @@ static void SetFPCRImpl(A64JitState* jit_state, u32 value) {
  void A64EmitX64::EmitA64SetFPCR(A64EmitContext& ctx, IR::Inst* inst) {
      auto args = ctx.reg_alloc.GetArgumentInfo(inst);
      ctx.reg_alloc.HostCall(nullptr, {}, args[0]);
@@ -1545,7 +1540,7 @@ index b643de50..ca604a16 100644
  }
  
  static void SetFPSRImpl(A64JitState* jit_state, u32 value) {
-@@ -563,14 +1385,14 @@ static void SetFPSRImpl(A64JitState* jit_state, u32 value) {
+@@ -563,14 +1408,14 @@ static void SetFPSRImpl(A64JitState* jit_state, u32 value) {
  void A64EmitX64::EmitA64SetFPSR(A64EmitContext& ctx, IR::Inst* inst) {
      auto args = ctx.reg_alloc.GetArgumentInfo(inst);
      ctx.reg_alloc.HostCall(nullptr, {}, args[0]);
@@ -1563,7 +1558,7 @@ index b643de50..ca604a16 100644
      if (args[0].FitsInImmediateS32()) {
          code.mov(addr, args[0].GetImmediateS32());
      } else if (args[0].IsInXmm()) {
-@@ -587,11 +1409,19 @@ void A64EmitX64::EmitA64CallSupervisor(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -587,11 +1432,19 @@ void A64EmitX64::EmitA64CallSupervisor(A64EmitContext& ctx, IR::Inst* inst) {
      auto args = ctx.reg_alloc.GetArgumentInfo(inst);
      ASSERT(args[0].IsImmediate());
      const u32 imm = args[0].GetImmediateU32();
@@ -1587,7 +1582,7 @@ index b643de50..ca604a16 100644
  }
  
  void A64EmitX64::EmitA64ExceptionRaised(A64EmitContext& ctx, IR::Inst* inst) {
-@@ -624,7 +1454,11 @@ void A64EmitX64::EmitA64DataSynchronizationBarrier(A64EmitContext&, IR::Inst*) {
+@@ -624,7 +1477,11 @@ void A64EmitX64::EmitA64DataSynchronizationBarrier(A64EmitContext&, IR::Inst*) {
  }
  
  void A64EmitX64::EmitA64DataMemoryBarrier(A64EmitContext&, IR::Inst*) {
@@ -1600,7 +1595,7 @@ index b643de50..ca604a16 100644
  }
  
  void A64EmitX64::EmitA64InstructionSynchronizationBarrier(A64EmitContext& ctx, IR::Inst*) {
-@@ -705,7 +1539,7 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::Interpret terminal, IR::LocationDesc
+@@ -705,7 +1562,7 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::Interpret terminal, IR::LocationDesc
      code.SwitchMxcsrOnExit();
      Devirtualize<&A64::UserCallbacks::InterpreterFallback>(conf.callbacks).EmitCall(code, [&](RegList param) {
          code.mov(param[0], A64::LocationDescriptor{terminal.next}.PC());
@@ -1609,7 +1604,7 @@ index b643de50..ca604a16 100644
          code.mov(param[1].cvt32(), terminal.num_instructions);
      });
      code.ReturnFromRunCode(true);  // TODO: Check cycles
-@@ -718,62 +1552,119 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::ReturnToDispatch, IR::LocationDescri
+@@ -718,62 +1575,120 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::ReturnToDispatch, IR::LocationDescri
  void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
      if (!conf.HasOptimization(OptimizationFlag::BlockLinking) || is_single_step) {
          code.mov(rax, A64::LocationDescriptor{terminal.next}.PC());
@@ -1639,7 +1634,8 @@ index b643de50..ca604a16 100644
 +        code.cmp(qword[rbp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
  
 -        patch_information[terminal.next].jg.push_back(code.getCurr());
-+        patch_information.Add(terminal.next, {PatchKind::Jg, code.getCurr()});
++        if (!AddCompactLink(terminal.next, PatchKind::Jg))
++            patch_information[terminal.next].jg.push_back(code.getCurr());
          if (const auto next_bb = GetBasicBlock(terminal.next)) {
              EmitPatchJg(terminal.next, next_bb->entrypoint);
          } else {
@@ -1686,7 +1682,7 @@ index b643de50..ca604a16 100644
 +    if (pending_call_return) {
 +        EmitGuestCall(terminal.next, initial_location);
 +        return;
-+    }
+     }
 +
 +    const CodePtr jmp = code.getCurr();
 +    EmitLinkJmp(terminal.next);
@@ -1724,7 +1720,7 @@ index b643de50..ca604a16 100644
 +            }
 +            return;
 +        }
-     }
++    }
 +
 +    Xbyak::Label pass;
 +    EmitJcc(condition_code, pass);
@@ -1749,7 +1745,7 @@ index b643de50..ca604a16 100644
      if (!conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) || is_single_step) {
          code.ReturnFromRunCode();
          return;
-@@ -782,13 +1673,25 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::PopRSBHint, IR::LocationDescriptor,
+@@ -782,13 +1697,25 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::PopRSBHint, IR::LocationDescriptor,
      code.jmp(terminal_handler_pop_rsb_hint);
  }
  
@@ -1777,7 +1773,7 @@ index b643de50..ca604a16 100644
  }
  
  void A64EmitX64::EmitTerminalImpl(IR::Term::If terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
-@@ -798,28 +1701,46 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::If terminal, IR::LocationDescriptor
+@@ -798,28 +1725,46 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::If terminal, IR::LocationDescriptor
          EmitTerminal(terminal.then_, initial_location, is_single_step);
          break;
      default:
@@ -1837,7 +1833,7 @@ index b643de50..ca604a16 100644
      EmitTerminal(terminal.else_, initial_location, is_single_step);
  }
  
-@@ -829,34 +1750,22 @@ void A64EmitX64::EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr
+@@ -829,34 +1774,22 @@ void A64EmitX64::EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr
          code.jg(target_code_ptr);
      } else {
          code.mov(rax, A64::LocationDescriptor{target_desc}.PC());
@@ -1878,7 +1874,7 @@ index b643de50..ca604a16 100644
  }
  
  void A64EmitX64::EmitPatchMovRcx(CodePtr target_code_ptr) {
-@@ -875,6 +1784,10 @@ void A64EmitX64::Unpatch(const IR::LocationDescriptor& location) {
+@@ -875,6 +1808,10 @@ void A64EmitX64::Unpatch(const IR::LocationDescriptor& location) {
          (*fast_dispatch_table_lookup)(location.Value()) = {};
          code.EnableWriting();
      }
@@ -1890,7 +1886,7 @@ index b643de50..ca604a16 100644
  
  }  // namespace Dynarmic::Backend::X64
 diff --git a/src/dynarmic/backend/x64/a64_emit_x64.h b/src/dynarmic/backend/x64/a64_emit_x64.h
-index 97d4b8f9..db28f8a1 100644
+index 97d4b8f9..2b0370e6 100644
 --- a/src/dynarmic/backend/x64/a64_emit_x64.h
 +++ b/src/dynarmic/backend/x64/a64_emit_x64.h
 @@ -9,6 +9,11 @@
@@ -2017,7 +2013,7 @@ index 97d4b8f9..db28f8a1 100644
 +    CodePtr emitting_entrypoint = nullptr;
 +    /// The entry of a block about to be emitted.
 +    CodePtr BeginBlock(IR::LocationDescriptor location);
-+    /// The block's entry, or its stub (see PatchTable; made if there is none).
++    /// The block's entry, or its stub (PatchInformation::stub, made if there is none).
 +    CodePtr LinkTarget(IR::LocationDescriptor target);
 +    CodePtr UnlinkedStub(IR::LocationDescriptor target);
 +    /// Whether links are jumps that are patched when their target is compiled.
@@ -3050,10 +3046,10 @@ index 3f7573af..5c3332c0 100644
      ConstantPool constant_pool;
 diff --git a/src/dynarmic/backend/x64/compact_tables.h b/src/dynarmic/backend/x64/compact_tables.h
 new file mode 100644
-index 00000000..a94c4701
+index 00000000..5ddfe8dd
 --- /dev/null
 +++ b/src/dynarmic/backend/x64/compact_tables.h
-@@ -0,0 +1,522 @@
+@@ -0,0 +1,572 @@
 +/* This file is part of the dynarmic project.
 + * Copyright (c) 2026 MerryMage
 + * SPDX-License-Identifier: 0BSD
@@ -3063,31 +3059,39 @@ index 00000000..a94c4701
 +
 +#include <algorithm>
 +#include <array>
++#include <atomic>
 +#include <bit>
++#include <compare>
 +#include <cstddef>
++#include <cstdio>
 +#include <memory>
 +#include <optional>
++#include <string>
 +#include <tuple>
 +#include <utility>
 +#include <vector>
 +
++#include <fmt/format.h>
 +#include <mcl/assert.hpp>
 +#include <mcl/stdint.hpp>
 +#include <tsl/robin_map.h>
 +
 +#include "dynarmic/ir/location_descriptor.h"
 +
-+// The emitter's tables of what it has translated: the blocks, the places that
-+// refer to each block, and the memory accesses that may fault. Each has two
-+// layouts: hash maps that double when they are half full, and the compact one of
-+// UserConfig::compact_tables, chosen by giving the table the start of the code
-+// buffer. Compact tables hold offsets into that buffer instead of addresses and
-+// grow a few KiB at a time: a game's main thread translates close to a million
-+// blocks, where the hash maps took 900 MB, and doubling one of them stopped the
-+// game for a tenth of a second.
++// The tables of UserConfig::compact_tables: what EmitX64 otherwise keeps in the
++// hash maps block_descriptors and patch_information, and A64EmitX64 in
++// fastmem_patch_info. They hold offsets into the code buffer instead of
++// addresses and grow a few KiB at a time: a game's main thread translates close
++// to a million blocks, where the hash maps took 900 MB, and doubling one of them
++// stopped the game for a tenth of a second.
++//
++// Each does what the map does for the same calls. Without memory it throws
++// std::bad_alloc, as the maps do, and is then as it was before the call. Which
++// threads may use it when is as for the maps, too (EmitX64::compile_mutex).
 +namespace Dynarmic::Backend::X64 {
 +
-+/// An array that grows by chunks: what is in it never moves, and no step is long.
++/// An array that grows by chunks of up to 64 KiB. (Only the first one is
++/// replaced by larger ones, from a few entries up, until it has that size.)
 +template<typename T>
 +class ChunkedArray {
 +public:
@@ -3095,37 +3099,56 @@ index 00000000..a94c4701
 +    T& operator[](size_t i) { return chunks[i / chunk_length][i % chunk_length]; }
 +    const T& operator[](size_t i) const { return chunks[i / chunk_length][i % chunk_length]; }
 +
-+    void push_back(const T& value) {
-+        if (count == chunks.size() * chunk_length) {
-+            chunks.emplace_back(new T[chunk_length]);
++    /// Room for one more: the next push_back throws nothing and moves nothing.
++    void Reserve() {
++        if (count < capacity) {
++            return;
 +        }
++        if (capacity >= chunk_length || chunks.empty()) {
++            const size_t length = chunks.empty() ? first_length : chunk_length;
++            chunks.push_back(std::unique_ptr<T[]>{new T[length]});
++            capacity += length;
++        } else {
++            std::unique_ptr<T[]> larger{new T[capacity * 2]};
++            std::copy_n(chunks[0].get(), count, larger.get());
++            chunks[0] = std::move(larger);
++            capacity *= 2;
++        }
++    }
++
++    void push_back(const T& value) {
++        Reserve();
 +        (*this)[count++] = value;
 +    }
 +
 +    void clear() {
 +        chunks.clear();
-+        count = 0;
++        chunks.shrink_to_fit();
++        count = capacity = 0;
 +    }
 +
 +private:
-+    static constexpr size_t chunk_length = std::bit_floor(4096 / sizeof(T));
++    static constexpr size_t chunk_length = std::bit_floor(65536 / sizeof(T));
++    static constexpr size_t first_length = 16;
 +
 +    std::vector<std::unique_ptr<T[]>> chunks;
-+    size_t count = 0;
++    size_t count = 0, capacity = 0;
 +};
 +
-+/// A hash map by block (linear hashing): there are as many buckets as entries.
-+/// An insertion adds one bucket and moves only what belongs there from the one
-+/// it splits.
++/// A hash map by block (linear hashing): there are two buckets for each entry.
++/// An insertion adds those, and moves only what belongs there from the ones it
++/// splits.
 +template<typename T>
 +class LocationMap {
 +public:
 +    const T* Find(IR::LocationDescriptor location) const {
 +        if (buckets.size() != 0) {
-+            for (u32 at = buckets[BucketOf(location.Value())]; at; at = nodes[at - 1].next) {
-+                if (nodes[at - 1].location == location.Value()) {
-+                    return &nodes[at - 1].value;
++            for (u32 at = buckets[BucketOf(location.Value())]; at;) {
++                const Node& node = nodes[at - 1];
++                if (node.location == location.Value()) {
++                    return &node.value;
 +                }
++                at = node.next;
 +            }
 +        }
 +        return nullptr;
@@ -3134,10 +3157,19 @@ index 00000000..a94c4701
 +        return const_cast<T*>(std::as_const(*this).Find(location));
 +    }
 +
-+    /// The location's value, made if there is none.
-+    T& operator[](IR::LocationDescriptor location) {
++    /// The location's value, and whether it was made because there was none.
++    /// (It stays where it is until the next one is made.)
++    std::pair<T*, bool> Insert(IR::LocationDescriptor location) {
 +        if (T* const value = Find(location)) {
-+            return *value;
++            return {value, false};
++        }
++        // What may throw is before what changes anything.
++        if (!first_free) {
++            nodes.Reserve();
++        }
++        while (buckets.size() <= count * 2) {
++            buckets.Reserve();
++            AddBucket();
 +        }
 +        u32 at = first_free;
 +        if (at) {
@@ -3146,12 +3178,10 @@ index 00000000..a94c4701
 +            nodes.push_back({});
 +            at = static_cast<u32>(nodes.size());
 +        }
-+        if (++count > buckets.size()) {
-+            AddBucket();
-+        }
++        ++count;
 +        u32& bucket = buckets[BucketOf(location.Value())];
 +        nodes[at - 1] = {location.Value(), std::exchange(bucket, at), T{}};
-+        return nodes[at - 1].value;
++        return {&nodes[at - 1].value, true};
 +    }
 +
 +    bool Erase(IR::LocationDescriptor location) {
@@ -3169,25 +3199,18 @@ index 00000000..a94c4701
 +        return true;
 +    }
 +
-+    void Clear() {
-+        nodes.clear();
-+        buckets.clear();
-+        bucket_mask = 0;
-+        first_free = 0;
-+        count = 0;
-+    }
++    void Clear() { *this = {}; }
 +
 +    size_t Size() const { return count; }
 +
-+    /// The first entry (in no particular order) for which `f(location, value)` holds.
++    /// Calls `f(location, value)` for each entry, in no particular order, until it returns true.
 +    template<typename F>
-+    const T* FindIf(F f) const {
++    void ForEach(F f) const {
 +        for (size_t i = 0; i < nodes.size(); ++i) {
 +            if (nodes[i].location != no_location && f(IR::LocationDescriptor{nodes[i].location}, nodes[i].value)) {
-+                return &nodes[i].value;
++                return;
 +            }
 +        }
-+        return nullptr;
 +    }
 +
 +private:
@@ -3243,15 +3266,12 @@ index 00000000..a94c4701
 +    explicit CodeOffsets(const u8* code_buffer)
 +            : base(code_buffer) {}
 +
-+    /// Whether the table that has this is a compact one.
-+    bool Enabled() const { return base != nullptr; }
-+
 +    u32 From(const void* address) const {
 +        if (!address) {
 +            return 0;
 +        }
 +        const size_t offset = static_cast<size_t>(static_cast<const u8*>(address) - base);
-+        ASSERT(offset <= 0xFFFFFFFF);
++        ASSERT(offset < size_t{1} << 31);  // (a code cache has at most 2 GiB)
 +        return static_cast<u32>(offset);
 +    }
 +    const void* To(u32 offset) const { return offset ? base + offset : nullptr; }
@@ -3262,66 +3282,43 @@ index 00000000..a94c4701
 +
 +/// The translated blocks. (`Descriptor` is EmitX64::BlockDescriptor.)
 +template<typename Descriptor>
-+class BlockTable {
++class CompactBlocks {
 +public:
-+    /// `code_buffer`: its start for the compact layout, or null.
-+    explicit BlockTable(const u8* code_buffer)
++    explicit CompactBlocks(const u8* code_buffer)
 +            : offsets(code_buffer) {}
 +
 +    std::optional<Descriptor> Find(IR::LocationDescriptor location) const {
-+        if (offsets.Enabled()) {
-+            const Block* const block = compact.Find(location);
-+            return block ? std::optional{Unpacked(*block)} : std::nullopt;
-+        }
-+        const auto iter = map.find(location);
-+        return iter != map.end() ? std::optional{iter->second} : std::nullopt;
++        const Block* const block = map.Find(location);
++        return block ? std::optional{Unpacked(*block)} : std::nullopt;
 +    }
 +
-+    /// Adds a block that is not in the table.
++    /// Adds the block, if there is none for the location.
 +    void Insert(IR::LocationDescriptor location, const Descriptor& block) {
-+        if (offsets.Enabled()) {
-+            compact[location] = {offsets.From(block.entrypoint), static_cast<u32>(block.size), offsets.From(block.cold_begin), static_cast<u32>(block.cold_size)};
-+        } else {
-+            map.insert({location, block});
++        if (const auto [added, is_new] = map.Insert(location); is_new) {
++            *added = {offsets.From(block.entrypoint), static_cast<u32>(block.size), offsets.From(block.cold_begin), static_cast<u32>(block.cold_size)};
 +        }
 +    }
 +
 +    /// The block's code got another length, if its entry (still) is `entrypoint`.
 +    void Resize(IR::LocationDescriptor location, const void* entrypoint, size_t size) {
-+        if (offsets.Enabled()) {
-+            if (Block* const block = compact.Find(location); block && block->entrypoint == offsets.From(entrypoint)) {
-+                block->size = static_cast<u32>(size);
-+            }
-+        } else if (const auto iter = map.find(location); iter != map.end() && iter->second.entrypoint == entrypoint) {
-+            iter.value().size = size;
++        if (Block* const block = map.Find(location); block && block->entrypoint == offsets.From(entrypoint)) {
++            block->size = static_cast<u32>(size);
 +        }
 +    }
 +
-+    bool Erase(IR::LocationDescriptor location) {
-+        return offsets.Enabled() ? compact.Erase(location) : map.erase(location) != 0;
-+    }
-+
-+    void Clear() {
-+        map.clear();
-+        compact.Clear();
-+    }
++    bool Erase(IR::LocationDescriptor location) { return map.Erase(location); }
++    void Clear() { map.Clear(); }
++    size_t Size() const { return map.Size(); }
 +
 +    /// The block whose code contains `host` (linear search).
 +    std::optional<std::pair<IR::LocationDescriptor, Descriptor>> WithHostCode(const void* host) const {
 +        std::optional<std::pair<IR::LocationDescriptor, Descriptor>> result;
-+        const auto contains = [&](IR::LocationDescriptor location, const Descriptor& block) {
-+            if (block.PartWith(host).first) {
++        map.ForEach([&](IR::LocationDescriptor location, const Block& packed) {
++            if (const Descriptor block = Unpacked(packed); block.PartWith(host).first) {
 +                result.emplace(location, block);
 +            }
 +            return result.has_value();
-+        };
-+        if (offsets.Enabled()) {
-+            compact.FindIf([&](IR::LocationDescriptor location, const Block& block) { return contains(location, Unpacked(block)); });
-+        } else {
-+            for (const auto& [location, block] : map) {
-+                if (contains(location, block)) break;
-+            }
-+        }
++        });
 +        return result;
 +    }
 +
@@ -3334,278 +3331,328 @@ index 00000000..a94c4701
 +    }
 +
 +    CodeOffsets offsets;
-+    tsl::robin_map<IR::LocationDescriptor, Descriptor> map;
-+    LocationMap<Block> compact;
++    LocationMap<Block> map;
 +};
 +
-+/// How a place in the code refers to a block.
++/// How a place in the code refers to a block: see EmitX64::PatchInformation.
 +enum class PatchKind : u8 {
 +    Jg,
 +    Jz,
 +    Jmp,
 +    MovRcx,
-+    Call,  ///< a guest call
-+    Jcc,   ///< a conditional jump, with its x64 condition code
++    Call,
++    Jcc,
 +};
 +
 +struct PatchPlace {
 +    PatchKind kind;
 +    const void* location;
-+    u8 condition_code = 0;
++    u8 condition_code = 0;  ///< of a Jcc
 +
-+    bool operator==(const PatchPlace&) const = default;
++    auto operator<=>(const PatchPlace&) const = default;
 +};
 +
-+/// For each block the places that refer to it, which are rewritten when it is
-+/// compiled or goes away, and its stub: cold code that stores the block's
-+/// address in the state and returns to the dispatcher, where calls and
-+/// conditional jumps (A64: all) go while the block is not compiled.
-+class PatchTable {
++/// For each block the places that refer to it, and its stub.
++class CompactLinks {
 +public:
-+    /// `code_buffer`: its start for the compact layout, or null.
-+    explicit PatchTable(const u8* code_buffer)
++    /// The largest code buffer for these tables. A place takes 5 bytes of code or
++    /// more: there are fewer than `Link::next` can name.
++    static constexpr size_t max_code = size_t{1} << 30;
++    static_assert(max_code / 5 < size_t{1} << 28);
++
++    explicit CompactLinks(const u8* code_buffer)
 +            : offsets(code_buffer) {}
 +
 +    void Add(IR::LocationDescriptor target, const PatchPlace& place) {
-+        if (!offsets.Enabled()) {
-+            Places& places = map[target];
-+            if (place.kind == PatchKind::Jcc) {
-+                places.jcc.emplace_back(place.location, place.condition_code);
-+            } else {
-+                places.of_kind[static_cast<size_t>(place.kind)].push_back(place.location);
-+            }
-+            return;
++        if (!first_free) {
++            links.Reserve();
 +        }
-+        u32 at = first_free_link;
++        Target& entry = *map.Insert(target).first;
++        u32 at = first_free;
 +        if (at) {
-+            first_free_link = links[at - 1].next;
++            first_free = static_cast<u32>(links[at - 1].next);
 +        } else {
 +            links.push_back({});
 +            at = static_cast<u32>(links.size());
-+            ASSERT(at < 1u << 27);
++            ASSERT(at < u32{1} << 28);  // (see max_code)
 +        }
-+        Target& entry = compact[target];
 +        links[at - 1] = {offsets.From(place.location), std::exchange(entry.first_link, at), PackedKind(place)};
 +    }
 +
++    /// Removes the place. It is there once at most, and among the first: the
++    /// list begins with the last one added. (Some blocks have 50,000 others that
++    /// refer to them, and this happens for each of those.)
 +    void Remove(IR::LocationDescriptor target, const PatchPlace& place) {
-+        if (!offsets.Enabled()) {
-+            Places& places = map[target];
-+            if (place.kind == PatchKind::Jcc) {
-+                std::erase(places.jcc, std::pair{place.location, place.condition_code});
-+            } else {
-+                std::erase(places.of_kind[static_cast<size_t>(place.kind)], place.location);
-+            }
-+            return;
-+        }
-+        Target* const entry = compact.Find(target);
++        Target* const entry = map.Find(target);
 +        u32 previous = 0;
-+        for (u32 at = entry ? entry->first_link : 0; at;) {
-+            const u32 next = links[at - 1].next;
-+            if (Unpacked(links[at - 1]) == place) {
-+                if (previous) {
-+                    links[previous - 1].next = next;
-+                } else {
-+                    entry->first_link = next;
-+                }
-+                links[at - 1].next = std::exchange(first_free_link, at);
-+            } else {
-+                previous = at;
++        for (u32 at = entry ? entry->first_link : 0; at; previous = at, at = static_cast<u32>(links[at - 1].next)) {
++            if (Unpacked(links[at - 1]) != place) {
++                continue;
 +            }
-+            at = next;
++            if (previous) {
++                links[previous - 1].next = links[at - 1].next;
++            } else {
++                entry->first_link = static_cast<u32>(links[at - 1].next);
++            }
++            links[at - 1].next = std::exchange(first_free, at);
++            return;
 +        }
 +    }
 +
 +    /// Calls `f(place)` for each place that refers to the block, in no particular order.
 +    template<typename F>
-+    void ForEach(IR::LocationDescriptor target, F f) {
-+        if (!offsets.Enabled()) {
-+            const Places& places = map[target];
-+            for (size_t kind = 0; kind < places.of_kind.size(); ++kind) {
-+                for (const void* location : places.of_kind[kind]) {
-+                    f(PatchPlace{static_cast<PatchKind>(kind), location});
-+                }
-+            }
-+            for (const auto& [location, condition_code] : places.jcc) {
-+                f(PatchPlace{PatchKind::Jcc, location, condition_code});
-+            }
-+            return;
-+        }
-+        const Target* const entry = compact.Find(target);
-+        for (u32 at = entry ? entry->first_link : 0; at; at = links[at - 1].next) {
++    void ForEach(IR::LocationDescriptor target, F f) const {
++        const Target* const entry = map.Find(target);
++        for (u32 at = entry ? entry->first_link : 0; at; at = static_cast<u32>(links[at - 1].next)) {
 +            f(Unpacked(links[at - 1]));
 +        }
 +    }
 +
-+    bool Contains(IR::LocationDescriptor target) const {
-+        return offsets.Enabled() ? compact.Find(target) != nullptr : map.count(target) != 0;
-+    }
-+
 +    /// The block's stub, or null.
 +    const void* Stub(IR::LocationDescriptor target) const {
-+        if (offsets.Enabled()) {
-+            const Target* const entry = compact.Find(target);
-+            return entry ? offsets.To(entry->stub) : nullptr;
-+        }
-+        const auto iter = map.find(target);
-+        return iter != map.end() ? iter->second.stub : nullptr;
++        const Target* const entry = map.Find(target);
++        return entry ? offsets.To(entry->stub) : nullptr;
 +    }
-+
-+    /// The block's stub, which is what `make()` returns if there is none.
-+    template<typename F>
-+    const void* StubOrMake(IR::LocationDescriptor target, F make) {
-+        if (offsets.Enabled()) {
-+            Target& entry = compact[target];
-+            if (!entry.stub) {
-+                entry.stub = offsets.From(make());
-+            }
-+            return offsets.To(entry.stub);
-+        }
-+        Places& places = map[target];
-+        if (!places.stub) {
-+            places.stub = make();
-+        }
-+        return places.stub;
-+    }
++    void SetStub(IR::LocationDescriptor target, const void* stub) { map.Insert(target).first->stub = offsets.From(stub); }
 +
 +    void Clear() {
-+        map.clear();
-+        compact.Clear();
++        map.Clear();
 +        links.clear();
-+        first_free_link = 0;
++        first_free = 0;
++    }
++
++    /// The number of places of all blocks.
++    size_t Size() const {
++        size_t size = links.size();
++        for (u32 at = first_free; at; at = static_cast<u32>(links[at - 1].next)) {
++            --size;
++        }
++        return size;
 +    }
 +
 +private:
-+    struct Places {
-+        std::array<std::vector<const void*>, 5> of_kind;  ///< by PatchKind, but for Jcc
-+        std::vector<std::pair<const void*, u8>> jcc;      ///< location, condition code
-+        const void* stub = nullptr;
-+    };
-+
 +    struct Target {
 +        u32 stub, first_link;
 +    };
 +    // Named by their index + 1, as LocationMap's entries.
 +    struct Link {
-+        u32 location;
-+        u32 next : 27;
-+        u32 kind : 5;  ///< the condition code of a Jcc, or 16 + the PatchKind
++        u64 location : 31;
++        u64 next : 28;
++        u64 kind : 5;  ///< the condition code of a Jcc, or 16 + the PatchKind
 +    };
 +    static_assert(sizeof(Link) == 8);
 +    static u32 PackedKind(const PatchPlace& place) {
 +        return place.kind == PatchKind::Jcc ? place.condition_code : 16 + static_cast<u32>(place.kind);
 +    }
 +    PatchPlace Unpacked(const Link& link) const {
-+        const void* const location = offsets.To(link.location);
++        const void* const location = offsets.To(static_cast<u32>(link.location));
 +        return link.kind < 16 ? PatchPlace{PatchKind::Jcc, location, static_cast<u8>(link.kind)}
 +                              : PatchPlace{static_cast<PatchKind>(link.kind - 16), location};
 +    }
 +
 +    CodeOffsets offsets;
-+    tsl::robin_map<IR::LocationDescriptor, Places> map;
-+    LocationMap<Target> compact;
++    LocationMap<Target> map;
 +    ChunkedArray<Link> links;
-+    u32 first_free_link = 0;
++    u32 first_free = 0;
 +};
 +
-+/// The memory accesses that may fault, by the address of their instruction.
-+/// (`Info` is the emitter's FastmemPatchInfo.)
-+template<typename Info>
-+class FastmemPatchTable {
++/// UserConfig::check_compact_tables: counts what all translators have compared,
++/// and ends the program at a difference.
++class CompactTablesCheck {
 +public:
-+    /// `code_buffer`: its start for the compact layout, or null.
-+    explicit FastmemPatchTable(const u8* code_buffer)
-+            : offsets(code_buffer) {}
++    enum Operation {
++        BlockLookup,
++        BlockAdded,
++        BlockRemoved,
++        LinkAdded,
++        LinkRemoved,
++        LinksOfBlock,
++        StubLookup,
++        AccessAdded,
++        AccessLookup,
++        AllEntries,
++    };
 +
-+    void emplace(u64 rip, const Info& info) {
-+        if (!offsets.Enabled()) {
-+            map.emplace(rip, info);
-+            return;
-+        }
-+        const auto& [location, index] = info.marker;
-+        compact.push_back({location.Value(), Offset(rip), Offset(info.resume_rip), Offset(info.callback), index, info.recompile});
-+        // Sorted. Code is emitted at rising addresses until the cache is
-+        // cleared; only within a block do accesses come out of order.
-+        for (size_t i = compact.size() - 1; i > 0 && compact[i - 1].rip > compact[i].rip; --i) {
-+            std::swap(compact[i - 1], compact[i]);
++    static void Count(Operation operation) {
++        ++counts[operation];
++        if (++total % (u64{1} << 18) == 0) {
++            Print("no difference");
 +        }
 +    }
 +
-+    std::optional<Info> find(u64 rip) const {
-+        if (!offsets.Enabled()) {
-+            const auto iter = map.find(rip);
-+            return iter != map.end() ? std::optional{iter->second} : std::nullopt;
-+        }
-+        size_t first = 0;
-+        for (size_t length = compact.size(); length > 0;) {
-+            const size_t half = length / 2;
-+            if (Address(compact[first + half].rip) < rip) {
-+                first += half + 1;
-+                length -= half + 1;
-+            } else {
-+                length = half;
-+            }
-+        }
-+        if (first == compact.size() || Address(compact[first].rip) != rip) {
-+            return std::nullopt;
-+        }
-+        const Access& access = compact[first];
-+        return Info{Address(access.resume_rip), Address(access.callback),
-+                    {IR::LocationDescriptor{access.location}, unsigned{access.index}}, access.recompile != 0};
-+    }
-+
-+    void clear() {
-+        map.clear();
-+        compact.clear();
++    [[noreturn]] static void Differ(const std::string& what) {
++        Print(what);
++        ASSERT_FALSE("The compact tables differ from the hash maps: {}", what);
 +    }
 +
 +private:
-+    struct Access {
-+        u64 location;  ///< the marker's block
-+        u32 rip, resume_rip, callback;
-+        u32 index : 31;  ///< the marker's instruction
-+        u32 recompile : 1;
-+    };
-+    static_assert(sizeof(Access) == 24);
-+    u32 Offset(u64 address) const { return offsets.From(reinterpret_cast<const void*>(address)); }
-+    u64 Address(u32 offset) const { return reinterpret_cast<u64>(offsets.To(offset)); }
++    static void Print(const std::string& result) {
++        static constexpr std::array names{"block lookups", "blocks added", "blocks removed", "links added", "links removed", "lists of links",
++                                          "stub lookups", "accesses added", "access lookups", "comparisons of all entries"};
++        std::string line = "dynarmic: compact tables and hash maps:";
++        for (size_t i = 0; i < names.size(); ++i) {
++            line += fmt::format(" {} {},", counts[i].load(), names[i]);
++        }
++        fmt::print(stderr, "{} {}\n", line, result);
++    }
 +
-+    CodeOffsets offsets;
++    inline static std::array<std::atomic<u64>, AllEntries + 1> counts{};
++    inline static std::atomic<u64> total{0};
++};
++
++/// The accesses that may fault, by the address of their instruction: the hash
++/// map, as it was, or its replacement. (`Info` is A64EmitX64::FastmemPatchInfo.)
++template<typename Info>
++class FastmemPatchTable {
++public:
++    /// Has the compact table used, instead of the map or, with `check`, beside it.
++    void UseCompact(const u8* code_buffer, bool check) {
++        compact.emplace(code_buffer);
++        keep_map = check;
++    }
++
++    void emplace(u64 rip_, const Info& info) {
++        if (compact) {
++            compact->Add(rip_, info);
++            if (!keep_map) {
++                return;
++            }
++        }
++        map.emplace(rip_, info);
++        if (compact) {
++            CompactTablesCheck::Count(CompactTablesCheck::AccessAdded);
++            Check(rip_);
++            if (std::has_single_bit(map.size())) {
++                CheckAll();
++            }
++        }
++    }
++
++    std::optional<std::pair<u64, Info>> find(u64 rip_) const {
++        if (compact) {
++            if (keep_map) {
++                CompactTablesCheck::Count(CompactTablesCheck::AccessLookup);
++                Check(rip_);
++            }
++            return compact->Find(rip_);
++        }
++        const auto iter = map.find(rip_);
++        return iter != map.end() ? std::optional<std::pair<u64, Info>>{*iter} : std::nullopt;
++    }
++    static constexpr std::nullopt_t end() { return std::nullopt; }
++
++    void clear() {
++        if (compact) {
++            CheckAll();
++            compact->accesses.clear();
++        }
++        map.clear();
++    }
++
++private:
++    struct Compact {
++        struct Access {
++            u32 rip;
++            u32 location_low, location_high;  ///< the marker's block
++            u32 resume_rip, callback;
++            u32 index : 31;  ///< the marker's instruction
++            u32 recompile : 1;
++        };
++        static_assert(sizeof(Access) == 24);
++
++        explicit Compact(const u8* code_buffer)
++                : offsets(code_buffer) {}
++
++        void Add(u64 rip_, const Info& info) {
++            const auto& [location, index] = info.marker;
++            const Access access{Offset(rip_), static_cast<u32>(location.Value()), static_cast<u32>(location.Value() >> 32),
++                                Offset(info.resume_rip), Offset(info.callback), index, info.recompile};
++            accesses.push_back(access);
++            // Sorted. Code is emitted at rising addresses until the cache is
++            // cleared; only within a block do accesses come out of order.
++            for (size_t i = accesses.size() - 1; i > 0 && accesses[i - 1].rip > access.rip; --i) {
++                accesses[i] = accesses[i - 1];
++                accesses[i - 1] = access;
++            }
++        }
++
++        std::optional<std::pair<u64, Info>> Find(u64 rip_) const {
++            size_t first = 0;
++            for (size_t length = accesses.size(); length > 0;) {
++                const size_t half = length / 2;
++                if (Address(accesses[first + half].rip) < rip_) {
++                    first += half + 1;
++                    length -= half + 1;
++                } else {
++                    length = half;
++                }
++            }
++            if (first == accesses.size() || Address(accesses[first].rip) != rip_) {
++                return std::nullopt;
++            }
++            const Access& access = accesses[first];
++            const IR::LocationDescriptor location{u64{access.location_high} << 32 | access.location_low};
++            return std::pair{rip_, Info{Address(access.resume_rip), Address(access.callback), {location, unsigned{access.index}}, access.recompile != 0}};
++        }
++
++        u32 Offset(u64 address) const { return offsets.From(reinterpret_cast<const void*>(address)); }
++        u64 Address(u32 offset) const { return reinterpret_cast<u64>(offsets.To(offset)); }
++
++        CodeOffsets offsets;
++        ChunkedArray<Access> accesses;
++    };
++
++    void Check(u64 rip_) const {
++        const auto found = compact->Find(rip_);
++        const auto iter = map.find(rip_);
++        const auto fields = [](const Info& info) { return std::tie(info.resume_rip, info.callback, info.marker, info.recompile); };
++        if (found.has_value() != (iter != map.end()) || (found && fields(found->second) != fields(iter->second)) || compact->accesses.size() != map.size()) {
++            CompactTablesCheck::Differ(fmt::format("access at {:016x}: {} of {}, in the map {} of {}", rip_, found.has_value(), compact->accesses.size(), iter != map.end(), map.size()));
++        }
++    }
++    void CheckAll() const {
++        for (const auto& [rip_, info] : map) {
++            Check(rip_);
++        }
++    }
++
 +    tsl::robin_map<u64, Info> map;
-+    ChunkedArray<Access> compact;
++    std::optional<Compact> compact;
++    bool keep_map = false;
 +};
 +
 +}  // namespace Dynarmic::Backend::X64
 diff --git a/src/dynarmic/backend/x64/emit_x64.cpp b/src/dynarmic/backend/x64/emit_x64.cpp
-index 978beb61..07376029 100644
+index 978beb61..1a15ec31 100644
 --- a/src/dynarmic/backend/x64/emit_x64.cpp
 +++ b/src/dynarmic/backend/x64/emit_x64.cpp
-@@ -40,19 +40,17 @@ void EmitContext::EraseInstruction(IR::Inst* inst) {
-     inst->ClearArgs();
- }
+@@ -5,8 +5,11 @@
  
--EmitX64::EmitX64(BlockOfCode& code)
--        : code(code) {
-+EmitX64::EmitX64(BlockOfCode& code, bool compact_tables)
-+        : code(code)
-+        , block_descriptors(compact_tables ? code.getCode() : nullptr)
-+        , patch_information(compact_tables ? code.getCode() : nullptr) {
-     exception_handler.Register(code);
- }
+ #include "dynarmic/backend/x64/emit_x64.h"
  
++#include <algorithm>
+ #include <iterator>
++#include <tuple>
+ 
++#include <fmt/format.h>
+ #include <mcl/assert.hpp>
+ #include <mcl/bit/bit_field.hpp>
+ #include <mcl/scope_exit.hpp>
+@@ -48,6 +51,13 @@ EmitX64::EmitX64(BlockOfCode& code)
  EmitX64::~EmitX64() = default;
  
  std::optional<EmitX64::BlockDescriptor> EmitX64::GetBasicBlock(IR::LocationDescriptor descriptor) const {
--    const auto iter = block_descriptors.find(descriptor);
--    if (iter == block_descriptors.end()) {
--        return std::nullopt;
--    }
--    return iter->second;
-+    return block_descriptors.Find(descriptor);
- }
- 
- void EmitX64::EmitVoid(EmitContext&, IR::Inst*) {
-@@ -73,22 +71,24 @@ void EmitX64::EmitCallHostFunction(EmitContext& ctx, IR::Inst* inst) {
++    if (compact) {
++        if (compact->check) {
++            CompactTablesCheck::Count(CompactTablesCheck::BlockLookup);
++            CheckCompactBlock(descriptor);
++        }
++        return compact->blocks.Find(descriptor);
++    }
+     const auto iter = block_descriptors.find(descriptor);
+     if (iter == block_descriptors.end()) {
+         return std::nullopt;
+@@ -73,7 +83,9 @@ void EmitX64::EmitCallHostFunction(EmitContext& ctx, IR::Inst* inst) {
      auto args = ctx.reg_alloc.GetArgumentInfo(inst);
      ctx.reg_alloc.HostCall(nullptr, args[1], args[2], args[3]);
      code.mov(rax, args[0].GetImmediateU64());
@@ -3615,26 +3662,26 @@ index 978beb61..07376029 100644
  }
  
  void EmitX64::PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target) {
-     using namespace Xbyak::util;
- 
--    const auto iter = block_descriptors.find(target);
--    CodePtr target_code_ptr = iter != block_descriptors.end()
--                                ? iter->second.entrypoint
-+    const auto block = GetBasicBlock(target);
-+    CodePtr target_code_ptr = block
-+                                ? block->entrypoint
+@@ -83,12 +95,17 @@ void EmitX64::PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, I
+     CodePtr target_code_ptr = iter != block_descriptors.end()
+                                 ? iter->second.entrypoint
                                  : code.GetReturnFromRunCodeAddress();
++    if (compact) {
++        const auto block = GetBasicBlock(target);
++        target_code_ptr = block ? block->entrypoint : code.GetReturnFromRunCodeAddress();
++    }
  
      code.mov(index_reg.cvt32(), dword[r15 + code.GetJitStateInfo().offsetof_rsb_ptr]);
  
      code.mov(loc_desc_reg, target.Value());
  
 -    patch_information[target].mov_rcx.push_back(code.getCurr());
-+    patch_information.Add(target, {PatchKind::MovRcx, code.getCurr()});
++    if (!AddCompactLink(target, PatchKind::MovRcx))
++        patch_information[target].mov_rcx.push_back(code.getCurr());
      EmitPatchMovRcx(target_code_ptr);
  
      code.mov(qword[r15 + index_reg * 8 + code.GetJitStateInfo().offsetof_rsb_location_descriptors], loc_desc_reg);
-@@ -192,7 +192,104 @@ void EmitX64::EmitGetNZFromOp(EmitContext& ctx, IR::Inst* inst) {
+@@ -192,7 +209,104 @@ void EmitX64::EmitGetNZFromOp(EmitContext& ctx, IR::Inst* inst) {
      ctx.reg_alloc.DefineValue(inst, nz);
  }
  
@@ -3739,7 +3786,7 @@ index 978beb61..07376029 100644
      if (ctx.reg_alloc.IsValueLive(inst)) {
          ctx.reg_alloc.RegisterPseudoOperation(inst);
          return;
-@@ -274,11 +371,13 @@ void EmitX64::EmitNZCVFromPackedFlags(EmitContext& ctx, IR::Inst* inst) {
+@@ -274,11 +388,13 @@ void EmitX64::EmitNZCVFromPackedFlags(EmitContext& ctx, IR::Inst* inst) {
  
  void EmitX64::EmitAddCycles(size_t cycles) {
      ASSERT(cycles < std::numeric_limits<s32>::max());
@@ -3755,7 +3802,7 @@ index 978beb61..07376029 100644
  
      if (nzcv_in_host_flags) {
          // The host flags are what LoadRequiredFlagsForCondFromRax would load:
-@@ -293,46 +392,46 @@ Xbyak::Label EmitX64::EmitCond(IR::Cond cond, bool nzcv_in_host_flags) {
+@@ -293,46 +409,46 @@ Xbyak::Label EmitX64::EmitCond(IR::Cond cond, bool nzcv_in_host_flags) {
  
      switch (cond) {
      case IR::Cond::EQ:
@@ -3816,7 +3863,7 @@ index 978beb61..07376029 100644
          break;
      default:
          ASSERT_MSG(false, "Unknown cond {}", static_cast<size_t>(cond));
-@@ -342,12 +441,11 @@ Xbyak::Label EmitX64::EmitCond(IR::Cond cond, bool nzcv_in_host_flags) {
+@@ -342,12 +458,11 @@ Xbyak::Label EmitX64::EmitCond(IR::Cond cond, bool nzcv_in_host_flags) {
      return pass;
  }
  
@@ -3831,7 +3878,7 @@ index 978beb61..07376029 100644
      if (defer_registration) {
          deferred_blocks.push_back({IR::LocationDescriptor{descriptor.Value()}, block_desc});
          deferred_locations.insert(IR::LocationDescriptor{descriptor.Value()});
-@@ -355,9 +453,9 @@ EmitX64::BlockDescriptor EmitX64::RegisterBlock(const IR::LocationDescriptor& de
+@@ -355,9 +470,10 @@ EmitX64::BlockDescriptor EmitX64::RegisterBlock(const IR::LocationDescriptor& de
          return block_desc;
      }
  
@@ -3839,35 +3886,166 @@ index 978beb61..07376029 100644
 +    Patch(descriptor, block_desc.entrypoint);
  
 -    block_descriptors.insert({IR::LocationDescriptor{descriptor.Value()}, block_desc});
-+    block_descriptors.Insert(descriptor, block_desc);
++    if (!AddCompactBlock(descriptor, block_desc))
++        block_descriptors.insert({IR::LocationDescriptor{descriptor.Value()}, block_desc});
      return block_desc;
  }
  
-@@ -370,7 +468,7 @@ void EmitX64::RegisterDeferredBlocks() {
+@@ -370,7 +486,8 @@ void EmitX64::RegisterDeferredBlocks() {
      };
      for (const auto& [descriptor, block_desc] : deferred_blocks) {
          Patch(descriptor, block_desc.entrypoint);
 -        block_descriptors.insert({descriptor, block_desc});
-+        block_descriptors.Insert(descriptor, block_desc);
++        if (!AddCompactBlock(descriptor, block_desc))
++            block_descriptors.insert({descriptor, block_desc});
          deferred_locations.erase(descriptor);  // (clear() would visit every bucket it ever had)
      }
      deferred_blocks.clear();
-@@ -390,40 +488,57 @@ void EmitX64::EmitTerminal(IR::Terminal terminal, IR::LocationDescriptor initial
+@@ -389,6 +506,11 @@ void EmitX64::EmitTerminal(IR::Terminal terminal, IR::LocationDescriptor initial
+ }
  
  void EmitX64::Patch(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
++    if (compact) {
++        PatchCompact(target_desc, target_code_ptr);
++        return;
++    }
++
      const CodePtr save_code_ptr = code.getCurr();
--    const PatchInformation& patch_info = patch_information[target_desc];
--
--    for (CodePtr location : patch_info.jg) {
--        code.SetCodePtr(location);
--        EmitPatchJg(target_desc, target_code_ptr);
--    }
+     const PatchInformation& patch_info = patch_information[target_desc];
  
--    for (CodePtr location : patch_info.jz) {
--        code.SetCodePtr(location);
--        EmitPatchJz(target_desc, target_code_ptr);
--    }
-+    patch_information.ForEach(target_desc, [&](const PatchPlace& place) {
+@@ -412,16 +534,45 @@ void EmitX64::Patch(const IR::LocationDescriptor& target_desc, CodePtr target_co
+         EmitPatchMovRcx(target_code_ptr);
+     }
+ 
++    for (const auto& [location, unlinked] : patch_info.call) {
++        code.SetCodePtr(location);
++        EmitPatchCall(target_code_ptr ? target_code_ptr : unlinked);
++    }
++
++    for (const auto& [location, condition_code] : patch_info.jcc) {
++        code.SetCodePtr(location);
++        EmitPatchJcc(condition_code, target_code_ptr ? target_code_ptr : patch_info.stub);
++    }
++
+     code.SetCodePtr(save_code_ptr);
+ }
+ 
++void EmitX64::EmitPatchJcc(u8 condition_code, CodePtr target) {
++    const s64 displacement = static_cast<const u8*>(target) - (code.getCurr() + 6);
++    ASSERT(displacement == static_cast<s32>(displacement));
++    code.db(0x0F);
++    code.db(0x80 | condition_code);
++    code.dd(static_cast<u32>(displacement));
++}
++
++void EmitX64::EmitPatchCall(CodePtr target) {
++    const CodePtr patch_location = code.getCurr();
++    code.call(target);
++    code.EnsurePatchLocationSize(patch_location, 5);
++}
++
+ void EmitX64::Unpatch(const IR::LocationDescriptor& target_desc) {
+-    if (patch_information.count(target_desc)) {
++    if (compact || patch_information.count(target_desc)) {
+         Patch(target_desc, nullptr);
+     }
+ }
+ 
+ void EmitX64::ClearCache() {
++    if (compact) {
++        CheckCompactTables();
++        compact->blocks.Clear();
++        compact->links.Clear();
++    }
+     block_descriptors.clear();
+     patch_information.clear();
+     deferred_blocks.clear();
+@@ -443,6 +594,17 @@ void EmitX64::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>
+             std::erase_if(deferred_blocks, [&](const auto& entry) { return entry.first == descriptor; });
+             continue;
+         }
++        if (compact) {
++            if (GetBasicBlock(descriptor)) {
++                Unpatch(descriptor);
++                compact->blocks.Erase(descriptor);
++                if (compact->check) {
++                    CompactTablesCheck::Count(CompactTablesCheck::BlockRemoved);
++                    block_descriptors.erase(descriptor);
++                }
++            }
++            continue;
++        }
+         const auto it = block_descriptors.find(descriptor);
+         if (it == block_descriptors.end()) {
+             continue;
+@@ -454,4 +616,156 @@ void EmitX64::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>
+     }
+ }
+ 
++bool EmitX64::AddCompactBlock(const IR::LocationDescriptor& location, const BlockDescriptor& block) {
++    if (!compact) {
++        return false;
++    }
++    if (compact->check) {
++        CompactTablesCheck::Count(CompactTablesCheck::BlockAdded);
++        if (block_descriptors.size() >= compact->check_all_at) {
++            compact->check_all_at *= 2;
++            CheckCompactTables();
++        }
++    }
++    compact->blocks.Insert(location, block);
++    return !compact->check;
++}
++
++bool EmitX64::AddCompactLink(const IR::LocationDescriptor& target, PatchKind kind, u8 condition_code) {
++    if (!compact) {
++        return false;
++    }
++    compact->links.Add(target, {kind, code.getCurr(), condition_code});
++    if (compact->check) {
++        CompactTablesCheck::Count(CompactTablesCheck::LinkAdded);
++    }
++    return !compact->check;
++}
++
++bool EmitX64::RemoveCompactLink(const IR::LocationDescriptor& target, const PatchPlace& place) {
++    if (!compact) {
++        return false;
++    }
++    compact->links.Remove(target, place);
++    if (compact->check) {
++        CompactTablesCheck::Count(CompactTablesCheck::LinkRemoved);
++    }
++    return !compact->check;
++}
++
++CodePtr EmitX64::CompactStub(const IR::LocationDescriptor& target) const {
++    const CodePtr stub = compact->links.Stub(target);
++    if (compact->check) {
++        CompactTablesCheck::Count(CompactTablesCheck::StubLookup);
++        const auto iter = patch_information.find(target);
++        if (const CodePtr expected = iter != patch_information.end() ? iter->second.stub : nullptr; stub != expected) {
++            CompactTablesCheck::Differ(fmt::format("stub of {:016x}: {}, in the map: {}", target.Value(), stub, expected));
++        }
++    }
++    return stub;
++}
++
++void EmitX64::SetCompactStub(const IR::LocationDescriptor& target, CodePtr stub) {
++    compact->links.SetStub(target, stub);
++    if (compact->check) {
++        patch_information[target].stub = stub;
++    }
++}
++
++void EmitX64::PatchCompact(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
++    if (compact->check) {
++        CompactTablesCheck::Count(CompactTablesCheck::LinksOfBlock);
++        CheckCompactLinks(target_desc);
++    }
++    const CodePtr save_code_ptr = code.getCurr();
++    const CodePtr target_or_stub = target_code_ptr ? target_code_ptr : compact->links.Stub(target_desc);
++    compact->links.ForEach(target_desc, [&](const PatchPlace& place) {
 +        code.SetCodePtr(place.location);
 +        switch (place.kind) {
 +        case PatchKind::Jg:
@@ -3883,73 +4061,82 @@ index 978beb61..07376029 100644
 +            EmitPatchMovRcx(target_code_ptr);
 +            break;
 +        case PatchKind::Call:
-+            EmitPatchCall(target_code_ptr ? target_code_ptr : patch_information.Stub(target_desc));
++            EmitPatchCall(target_or_stub);
 +            break;
 +        case PatchKind::Jcc:
-+            EmitPatchJcc(place.condition_code, target_code_ptr ? target_code_ptr : patch_information.Stub(target_desc));
++            EmitPatchJcc(place.condition_code, target_or_stub);
 +            break;
 +        }
 +    });
- 
--    for (CodePtr location : patch_info.jmp) {
--        code.SetCodePtr(location);
--        EmitPatchJmp(target_desc, target_code_ptr);
--    }
 +    code.SetCodePtr(save_code_ptr);
 +}
- 
--    for (CodePtr location : patch_info.mov_rcx) {
--        code.SetCodePtr(location);
--        EmitPatchMovRcx(target_code_ptr);
--    }
-+void EmitX64::EmitPatchJcc(u8 condition_code, CodePtr target) {
-+    const s64 displacement = static_cast<const u8*>(target) - (code.getCurr() + 6);
-+    ASSERT(displacement == static_cast<s32>(displacement));
-+    code.db(0x0F);
-+    code.db(0x80 | condition_code);
-+    code.dd(static_cast<u32>(displacement));
++
++void EmitX64::CheckCompactBlock(const IR::LocationDescriptor& location) const {
++    const auto fields = [](const BlockDescriptor& block) { return std::tie(block.entrypoint, block.size, block.cold_begin, block.cold_size); };
++    const auto found = compact->blocks.Find(location);
++    const auto iter = block_descriptors.find(location);
++    if (found.has_value() != (iter != block_descriptors.end()) || (found && fields(*found) != fields(iter->second)) || compact->blocks.Size() != block_descriptors.size()) {
++        const auto text = [&](const BlockDescriptor& block) { return fmt::format("{} + {:#x}, {} + {:#x}", block.entrypoint, block.size, block.cold_begin, block.cold_size); };
++        CompactTablesCheck::Differ(fmt::format("block {:016x}: {} (one of {}), in the map: {} (one of {})", location.Value(),
++                                               found ? text(*found) : "none", compact->blocks.Size(),
++                                               iter != block_descriptors.end() ? text(iter->second) : "none", block_descriptors.size()));
++    }
 +}
- 
--    code.SetCodePtr(save_code_ptr);
-+void EmitX64::EmitPatchCall(CodePtr target) {
-+    const CodePtr patch_location = code.getCurr();
-+    code.call(target);
-+    code.EnsurePatchLocationSize(patch_location, 5);
- }
- 
- void EmitX64::Unpatch(const IR::LocationDescriptor& target_desc) {
--    if (patch_information.count(target_desc)) {
-+    if (patch_information.Contains(target_desc)) {
-         Patch(target_desc, nullptr);
-     }
- }
- 
- void EmitX64::ClearCache() {
--    block_descriptors.clear();
--    patch_information.clear();
-+    block_descriptors.Clear();
-+    patch_information.Clear();
-     deferred_blocks.clear();
-     deferred_locations.clear();
-     has_deferred.store(false, std::memory_order_release);
-@@ -443,14 +558,11 @@ void EmitX64::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>
-             std::erase_if(deferred_blocks, [&](const auto& entry) { return entry.first == descriptor; });
-             continue;
-         }
--        const auto it = block_descriptors.find(descriptor);
--        if (it == block_descriptors.end()) {
-+        if (!block_descriptors.Erase(descriptor)) {
-             continue;
-         }
- 
-         Unpatch(descriptor);
--
--        block_descriptors.erase(it);
-     }
- }
- 
++
++void EmitX64::CheckCompactLinks(const IR::LocationDescriptor& target) const {
++    std::vector<PatchPlace> places, expected;
++    compact->links.ForEach(target, [&](const PatchPlace& place) { places.push_back(place); });
++    const CodePtr stub = compact->links.Stub(target);
++    CodePtr expected_stub = nullptr;
++    if (const auto iter = patch_information.find(target); iter != patch_information.end()) {
++        const PatchInformation& patch_info = iter->second;
++        expected_stub = patch_info.stub;
++        for (const auto& [kind, locations] : {std::pair{PatchKind::Jg, &patch_info.jg}, {PatchKind::Jz, &patch_info.jz}, {PatchKind::Jmp, &patch_info.jmp}, {PatchKind::MovRcx, &patch_info.mov_rcx}}) {
++            for (CodePtr location : *locations) {
++                expected.push_back({kind, location});
++            }
++        }
++        for (const auto& [location, unlinked] : patch_info.call) {
++            expected.push_back({unlinked == stub ? PatchKind::Call : PatchKind::Jg, location});
++        }
++        for (const auto& [location, condition_code] : patch_info.jcc) {
++            expected.push_back({PatchKind::Jcc, location, condition_code});
++        }
++    }
++    std::sort(places.begin(), places.end());
++    std::sort(expected.begin(), expected.end());
++    if (places != expected || stub != expected_stub) {
++        std::string text = fmt::format("links to {:016x}: {}, stub {}, in the map: {}, stub {}; only in one of them:", target.Value(), places.size(), stub, expected.size(), expected_stub);
++        std::vector<PatchPlace> different;
++        std::set_symmetric_difference(places.begin(), places.end(), expected.begin(), expected.end(), std::back_inserter(different));
++        for (const PatchPlace& place : different) {
++            text += fmt::format(" {}:{}:{}", static_cast<int>(place.kind), place.location, place.condition_code);
++        }
++        CompactTablesCheck::Differ(text);
++    }
++}
++
++void EmitX64::CheckCompactTables() const {
++    if (!compact->check) {
++        return;
++    }
++    CompactTablesCheck::Count(CompactTablesCheck::AllEntries);
++    for (const auto& [location, block] : block_descriptors) {
++        CheckCompactBlock(location);
++    }
++    size_t links = 0;
++    for (const auto& [target, patch_info] : patch_information) {
++        CheckCompactLinks(target);
++        links += patch_info.jg.size() + patch_info.jz.size() + patch_info.jmp.size() + patch_info.mov_rcx.size() + patch_info.call.size() + patch_info.jcc.size();
++    }
++    if (compact->links.Size() != links) {
++        CompactTablesCheck::Differ(fmt::format("{} links, in the map {}", compact->links.Size(), links));
++    }
++}
++
+ }  // namespace Dynarmic::Backend::X64
 diff --git a/src/dynarmic/backend/x64/emit_x64.h b/src/dynarmic/backend/x64/emit_x64.h
-index 2d385704..85ff96c3 100644
+index 2d385704..e8347986 100644
 --- a/src/dynarmic/backend/x64/emit_x64.h
 +++ b/src/dynarmic/backend/x64/emit_x64.h
 @@ -22,6 +22,7 @@
@@ -4030,7 +4217,7 @@ index 2d385704..85ff96c3 100644
          flags_value_set = true;
      }
  };
-@@ -93,19 +148,29 @@ public:
+@@ -93,14 +148,29 @@ public:
      struct BlockDescriptor {
          CodePtr entrypoint;  // Entrypoint of emitted code
          size_t size;         // Length in bytes of emitted code
@@ -4051,37 +4238,34 @@ index 2d385704..85ff96c3 100644
  
      /// The block whose emitted code contains `host` (linear search; profilers).
      std::optional<IR::LocationDescriptor> LocationForHostCode(CodePtr host) const {
--        for (const auto& [location, block] : block_descriptors) {
++        if (compact) {
++            const auto block = compact->blocks.WithHostCode(host);
++            return block ? std::optional{block->first} : std::nullopt;
++        }
+         for (const auto& [location, block] : block_descriptors) {
 -            const auto* begin = static_cast<const std::uint8_t*>(block.entrypoint);
 -            const auto* at = static_cast<const std::uint8_t*>(host);
 -            if (at >= begin && at < begin + block.size) return location;
--        }
--        return std::nullopt;
-+        const auto block = BlockForHostCode(host);
-+        return block ? std::optional{block->first} : std::nullopt;
++            if (block.PartWith(host).first) return location;
+         }
+         return std::nullopt;
      }
- 
--    explicit EmitX64(BlockOfCode& code);
-+    /// `compact_tables`: see A64::UserConfig.
-+    explicit EmitX64(BlockOfCode& code, bool compact_tables = false);
-     virtual ~EmitX64();
- 
-     /// Looks up an emitted host block in the cache.
-@@ -132,12 +197,7 @@ public:
+@@ -132,10 +202,11 @@ public:
      void RegisterDeferredBlocks();
      /// The block whose code contains `host` (linear search; profilers).
      std::optional<std::pair<IR::LocationDescriptor, BlockDescriptor>> BlockForHostCode(CodePtr host) const {
--        for (const auto& [location, block] : block_descriptors) {
++        if (compact) {
++            return compact->blocks.WithHostCode(host);
++        }
+         for (const auto& [location, block] : block_descriptors) {
 -            const auto* begin = static_cast<const std::uint8_t*>(block.entrypoint);
 -            const auto* at = static_cast<const std::uint8_t*>(host);
 -            if (at >= begin && at < begin + block.size) return std::make_pair(location, block);
--        }
--        return std::nullopt;
-+        return block_descriptors.WithHostCode(host);
++            if (block.PartWith(host).first) return std::make_pair(location, block);
+         }
+         return std::nullopt;
      }
- 
- protected:
-@@ -153,8 +213,8 @@ protected:
+@@ -153,8 +224,8 @@ protected:
      // Helpers
      virtual std::string LocationDescriptorToFriendlyName(const IR::LocationDescriptor&) const = 0;
      void EmitAddCycles(size_t cycles);
@@ -4092,30 +4276,55 @@ index 2d385704..85ff96c3 100644
      void PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target);
  
      void EmitVerboseDebuggingOutput(RegAlloc& reg_alloc);
-@@ -172,12 +232,9 @@ protected:
-     virtual void EmitTerminalImpl(IR::Term::CheckHalt terminal, IR::LocationDescriptor initial_location, bool is_single_step) = 0;
- 
-     // Patching
--    struct PatchInformation {
--        std::vector<CodePtr> jg;
--        std::vector<CodePtr> jz;
--        std::vector<CodePtr> jmp;
--        std::vector<CodePtr> mov_rcx;
--    };
+@@ -177,7 +248,19 @@ protected:
+         std::vector<CodePtr> jz;
+         std::vector<CodePtr> jmp;
+         std::vector<CodePtr> mov_rcx;
++        /// Calls of the block (guest calls): the call instruction, and where
++        /// it goes while the block is not compiled.
++        std::vector<std::pair<CodePtr, CodePtr>> call;
++        /// Conditional jumps to the block (location, x64 condition code), which
++        /// go to `stub` while it is not compiled.
++        std::vector<std::pair<CodePtr, u8>> jcc;
++        /// Cold code that stores the block's address in the state and returns
++        /// to the dispatcher. Made with the first link to the block (A64).
++        CodePtr stub = nullptr;
+     };
 +    /// jcc rel32: always 6 bytes, so that it can be patched.
 +    void EmitPatchJcc(u8 condition_code, CodePtr target);
 +    void EmitPatchCall(CodePtr target);
      void Patch(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr);
      virtual void Unpatch(const IR::LocationDescriptor& target_desc);
      virtual void EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) = 0;
-@@ -188,8 +245,8 @@ protected:
-     // State
-     BlockOfCode& code;
+@@ -190,6 +273,31 @@ protected:
      ExceptionHandler exception_handler;
--    tsl::robin_map<IR::LocationDescriptor, BlockDescriptor> block_descriptors;
--    tsl::robin_map<IR::LocationDescriptor, PatchInformation> patch_information;
-+    BlockTable<BlockDescriptor> block_descriptors;
-+    PatchTable patch_information;
+     tsl::robin_map<IR::LocationDescriptor, BlockDescriptor> block_descriptors;
+     tsl::robin_map<IR::LocationDescriptor, PatchInformation> patch_information;
++    /// UserConfig::compact_tables: what is used instead of the two maps above,
++    /// which then stay empty. Null without it.
++    struct CompactTables {
++        CompactBlocks<BlockDescriptor> blocks;
++        CompactLinks links;
++        /// UserConfig::check_compact_tables: the maps are used as well, and compared.
++        bool check;
++        size_t check_all_at = 1;  ///< all entries, when there are so many blocks
++    };
++    std::unique_ptr<CompactTables> compact;
++    // Each does in the compact tables what the statement behind it does in the
++    // maps, and returns true if that is not to be done (without `check`). There
++    // are none: returns false.
++    bool AddCompactBlock(const IR::LocationDescriptor& location, const BlockDescriptor& block);
++    bool AddCompactLink(const IR::LocationDescriptor& target, PatchKind kind, u8 condition_code = 0);
++    bool RemoveCompactLink(const IR::LocationDescriptor& target, const PatchPlace& place);
++    // With compact tables: PatchInformation::stub, and Patch.
++    CodePtr CompactStub(const IR::LocationDescriptor& target) const;
++    void SetCompactStub(const IR::LocationDescriptor& target, CodePtr stub);
++    void PatchCompact(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr);
++    // `check`: these end the program at a difference.
++    void CheckCompactBlock(const IR::LocationDescriptor& location) const;
++    void CheckCompactLinks(const IR::LocationDescriptor& target) const;
++    void CheckCompactTables() const;
++
      std::vector<std::pair<IR::LocationDescriptor, BlockDescriptor>> deferred_blocks;
      tsl::robin_set<IR::LocationDescriptor> deferred_locations;
  };
@@ -4800,10 +5009,10 @@ index 144c3edd..62d386b8 100644
          code.comisd(reg_a, reg_b);
      } else {
 diff --git a/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc b/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
-index 485b2a2c..3224042d 100644
+index 485b2a2c..a8bcf26f 100644
 --- a/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
 +++ b/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
-@@ -26,28 +26,98 @@ std::optional<AxxEmitX64::DoNotFastmemMarker> AxxEmitX64::ShouldFastmem(AxxEmitC
+@@ -26,6 +26,76 @@ std::optional<AxxEmitX64::DoNotFastmemMarker> AxxEmitX64::ShouldFastmem(AxxEmitC
      return marker;
  }
  
@@ -4880,35 +5089,6 @@ index 485b2a2c..3224042d 100644
  FakeCall AxxEmitX64::FastmemCallback(u64 rip_) {
      // fastmem_patch_info grows and code changes while another thread compiles.
      owner_waiting.fetch_add(1, std::memory_order_relaxed);
-     std::lock_guard compile{compile_mutex};
-     owner_waiting.fetch_sub(1, std::memory_order_relaxed);
--    const auto iter = fastmem_patch_info.find(rip_);
-+    const auto info = fastmem_patch_info.find(rip_);
- 
--    if (iter == fastmem_patch_info.end()) {
-+    if (!info) {
-         fmt::print("dynarmic: Segfault happened within JITted code at rip = {:016x}\n", rip_);
-         fmt::print("Segfault wasn't at a fastmem patch location!\n");
-         fmt::print("Now dumping code.......\n\n");
-         Common::DumpDisassembledX64((void*)(rip_ & ~u64(0xFFF)), 0x1000);
--        ASSERT_FALSE("iter != fastmem_patch_info.end()");
-+        ASSERT_FALSE("fastmem_patch_info.find(rip_)");
-     }
- 
-     FakeCall result{
--        .call_rip = iter->second.callback,
--        .ret_rip = iter->second.resume_rip,
-+        .call_rip = info->callback,
-+        .ret_rip = info->resume_rip,
-     };
- 
--    if (iter->second.recompile) {
--        const auto marker = iter->second.marker;
-+    if (info->recompile) {
-+        const auto marker = info->marker;
-         do_not_fastmem.insert(marker);
-         InvalidateBasicBlocks({std::get<0>(marker)});
-     }
 @@ -60,6 +130,8 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
      auto args = ctx.reg_alloc.GetArgumentInfo(inst);
      const bool ordered = IsOrdered(args[2].GetImmediateAccType());
@@ -7362,7 +7542,7 @@ index b455857b..b91b83d5 100644
      std::array<std::uint64_t, 31> GetRegisters() const;
      /// Modify all general-purpose registers.
 diff --git a/src/dynarmic/interface/A64/config.h b/src/dynarmic/interface/A64/config.h
-index f1b813ca..d0033582 100644
+index f1b813ca..2ff910bd 100644
 --- a/src/dynarmic/interface/A64/config.h
 +++ b/src/dynarmic/interface/A64/config.h
 @@ -51,6 +51,21 @@ enum class Exception {
@@ -7489,7 +7669,7 @@ index f1b813ca..d0033582 100644
      virtual void ExceptionRaised(VAddr pc, Exception exception) = 0;
      virtual void DataCacheOperationRaised(DataCacheOperation /*op*/, VAddr /*value*/) {}
      virtual void InstructionCacheOperationRaised(InstructionCacheOperation /*op*/, VAddr /*value*/) {}
-@@ -185,6 +288,59 @@ struct UserConfig {
+@@ -185,6 +288,63 @@ struct UserConfig {
      /// instruction is executed.
      bool hook_hint_instructions = false;
  
@@ -7520,9 +7700,13 @@ index f1b813ca..d0033582 100644
 +    /// What the x64 backend notes about the code it made (the blocks, the links
 +    /// between them, the memory accesses that may fault) is kept in tables that
 +    /// take an eighth of the memory and grow a few KiB at a time, instead of hash
-+    /// maps that are copied whenever they double. The code is the same. (The
-+    /// arm64 backend has tables of its own.)
++    /// maps that are copied whenever they double. The code is the same. (Not
++    /// with a code cache of more than 1 GiB. The arm64 backend has tables of its
++    /// own.)
 +    bool compact_tables = false;
++    /// To test them: keeps the hash maps as well, compares the two whenever they
++    /// are used, and ends the program at the first difference.
++    bool check_compact_tables = false;
 +
 +    /// The loops that compilers make of an atomic read-modify-write without
 +    /// LSE (LDXR; one ADD, SUB, AND, BIC, ORR, ORN, EOR or EON; STXR; CBNZ

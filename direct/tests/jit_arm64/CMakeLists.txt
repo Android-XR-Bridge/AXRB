@@ -42,9 +42,9 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ../jitfuzz/jitfuz
 add_executable(jitfuzz "${CMAKE_CURRENT_BINARY_DIR}/jitfuzz.cpp")
 target_include_directories(jitfuzz PRIVATE compat)
 target_compile_definitions(jitfuzz PRIVATE JITFUZZ_HAS_TBI_OPTION JITFUZZ_HAS_CALL_STACK JITFUZZ_HAS_DEAD_FLAGS
-  JITFUZZ_HAS_ATOMIC_LOOPS JITFUZZ_HAS_SIDE_EXITS JITFUZZ_HAS_SITE_DISPATCH JITFUZZ_HAS_LSE
-  JITFUZZ_HAS_COMPACT_TABLES)
+  JITFUZZ_HAS_ATOMIC_LOOPS JITFUZZ_HAS_SIDE_EXITS JITFUZZ_HAS_SITE_DISPATCH JITFUZZ_HAS_LSE)
 target_link_libraries(jitfuzz PRIVATE dynarmic Threads::Threads)
+target_compile_definitions(jitfuzz PRIVATE JITFUZZ_HAS_COMPACT_TABLES)
 
 # Blocks that follow jumps, and code that rewrites itself.
 add_executable(jit_block_jumps ../jit_block_jumps.cpp)

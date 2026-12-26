@@ -127,8 +127,8 @@ add_subdirectory(vm)
 add_executable(axrb-jit-warm-test tests/jit_warm.cpp)
 target_include_directories(axrb-jit-warm-test PRIVATE src)
 add_test(NAME jit-warm COMMAND axrb-jit-warm-test)
-# The translator's tables of the code it made, in both layouts (compact_tables),
-# alone and under translated code (tests/jit_tables.cpp). Dynarmic's src
+# The translator's compact tables of the code it made (compact_tables), alone and
+# under translated code (tests/jit_tables.cpp). Dynarmic's src
 # directory and the libraries it keeps private, as for the test below.
 add_executable(axrb-jit-tables-test tests/jit_tables.cpp)
 target_include_directories(axrb-jit-tables-test PRIVATE "${DYNARMIC_SOURCE}/src")
