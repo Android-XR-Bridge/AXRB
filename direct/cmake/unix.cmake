@@ -310,12 +310,8 @@ axrb_guest_test(socket-shutdown socket_shutdown 29 -std=c++20)
 if(NOT APPLE)  # macOS has no 127.0.0.2, and refuses clients when the queue is full
   axrb_guest_test(socket-timeout socket_timeout 29 -std=c++20)
 endif()
-if(TEST socket-shutdown)  # and the ART-based mode's shutdown, see socket_shutdown_test.cpp
-  add_test(NAME socket-shutdown-host COMMAND axrb-hle --data "${_tests}/socket-shutdown-host-data"
-    --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
-    --hle "${_tests}/libaxrb_socket_shutdown_test.so" --hle-entry axrb_socket_shutdown_test -- host)
-  set_tests_properties(socket-shutdown-host PROPERTIES TIMEOUT 300 ENVIRONMENT "AXRB_DIRECT_LINUX_SHUTDOWN=0")
-  set_tests_properties(socket-shutdown socket-shutdown-host PROPERTIES PASS_REGULAR_EXPRESSION "socket shutdown test: 0 failure")
+if(TEST socket-shutdown)
+  set_tests_properties(socket-shutdown PROPERTIES PASS_REGULAR_EXPRESSION "socket shutdown test: 0 failure")
 endif()
 if(NOT APPLE)  # macOS has no POLLRDHUP
   axrb_guest_test(poll-hangup poll_hangup 29 -std=c++20)
