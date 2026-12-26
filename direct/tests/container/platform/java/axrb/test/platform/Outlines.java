@@ -157,8 +157,15 @@ final class Outlines {
     }
 
     private static void joined() {
-        final Path a = lines(1, 1, 2, 2), p = lines(0, 0, 5, 5);
+        final Path a = lines(1, 1, 2, 2), p = lines(0, 0, 5, 5), only = lines(7, 7);
+        only.addPath(a);  // instead of the point
+        same(say(only), "M1,1 L2,2");
+        only.reset();
+        only.moveTo(7, 7);
+        only.addPath(a, 1, 0);
+        same(say(only), "M7,7 M2,1 L3,2");
         p.close();
+
         p.addPath(a, 10, 20);
         p.rLineTo(1, 0);
         same(say(p), "M0,0 L5,5 Z M11,21 L12,22 L13,22");

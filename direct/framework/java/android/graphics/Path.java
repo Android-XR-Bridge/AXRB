@@ -177,7 +177,7 @@ public class Path {
         boolean ended = false;
         for (int i = 0; i < mCount; ) {
             final int verb = (int) mOps[i++];
-            if (verb == VERB_QUAD || verb == VERB_CUBIC || ended && verb == VERB_LINE) return false;
+            if (verb == VERB_QUAD || verb == VERB_CUBIC || ended && verb != VERB_MOVE) return false;
             if (verb == VERB_MOVE) {
                 ended = sides > 0;  // a point at the end does no harm
                 if (!ended) {
@@ -187,7 +187,8 @@ public class Path {
                 i += 2;
                 continue;
             }
-            if (ended) continue;
+            if (verb == VERB_CLOSE && sides == 0) return false;  // only a point
+
             final float toX = verb == VERB_LINE ? mOps[i] : startX, toY = verb == VERB_LINE ? mOps[i + 1] : startY;
             if (x != toX && y != toY || (toX + toY) * 0 != 0) return false;  // aslant or not finite
             final int d = toX > x ? 0 : toY > y ? 1 : toX < x ? 2 : toY < y ? 3 : -1;
@@ -196,8 +197,9 @@ public class Path {
                 endY = toY;
                 i += 2;
             } else {
-                ended = sides > 0;
+                ended = true;
             }
+
             if (d < 0 || ended && d == first) continue;  // starting within a side, the last line goes on as the first one
             if (d != direction) {
                 direction = d;
@@ -535,8 +537,10 @@ public class Path {
     }
 
     public void addPath(Path src, Matrix matrix) {
-        final int n = src.mCount, base = mCount == 3 ? 0 : mCount;  // instead of a point alone
+        final int n = src.mCount;
         if (n == 0) return;
+        final int base = mCount == 3 && (matrix == null || matrix.isIdentity()) ? 0 : mCount;  // instead of a point alone
+
 
         if (base + n > mOps.length) mOps = Arrays.copyOf(mOps, Math.max(base + n, mOps.length * 2));
         System.arraycopy(src.mOps, 0, mOps, base, n);
