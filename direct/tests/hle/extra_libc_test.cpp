@@ -28,6 +28,7 @@
 #include <regex.h>
 #include <search.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -202,6 +203,42 @@ void test_files() {
     CHECK(f && fgets(line, sizeof line, f) && !strncmp(line, "<?xml", 5));
     if (f) fclose(f);
 }
+
+// printf with numbered arguments, through each way its functions take them. The
+// arguments after the registers are on the stack, where their order counts.
+#define NUMBERED "%2$s %1$d %12$s %11$.1f %2$s %10$lx %3$*13$d|"
+#define ARGUMENTS -1, "two", 3, 4, 5, 6, 7L, 8, 9, 0x100000000al, 11.5, "twelve", 4
+const std::string kNumbered = "two -1 twelve 11.5 two 100000000a    3|";
+template <class F>
+std::string with_list(F print, const char* format, ...) {
+    char text[128] = {};
+    va_list list;
+    va_start(list, format);
+    print(text, format, list);
+    va_end(list);
+    return text;
+}
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-extra-args"  // the ones left out
+void test_numbered_arguments() {
+    char text[128];
+    wchar_t wide[128];
+    char* made = nullptr;
+    CHECK(snprintf(text, sizeof text, NUMBERED, ARGUMENTS) == static_cast<int>(kNumbered.size()) && text == kNumbered);
+    CHECK(sprintf(text, NUMBERED, ARGUMENTS) > 0 && text == kNumbered);
+    CHECK(__builtin___snprintf_chk(text, sizeof text, 0, sizeof text, NUMBERED, ARGUMENTS) > 0 && text == kNumbered);
+    CHECK(asprintf(&made, NUMBERED, ARGUMENTS) > 0 && made == kNumbered);
+    free(made);
+    CHECK(with_list([](char* out, const char* f, va_list l) { return vsnprintf(out, 128, f, l); }, NUMBERED, ARGUMENTS) == kNumbered);
+    CHECK(swprintf(wide, 128, L"%3$d %1$ls %2$.2f", L"one", 2.25, 3) == 10 && !wcscmp(wide, L"3 one 2.25"));
+    CHECK(swprintf(wide, 128, L"" NUMBERED, ARGUMENTS) == static_cast<int>(kNumbered.size()));
+    FILE* f = tmpfile();
+    CHECK(f && fprintf(f, NUMBERED "\n", ARGUMENTS) > 0 && dprintf(fileno(f), "%2$s", 1, "") == 0);
+    rewind(f);
+    CHECK(fgets(text, sizeof text, f) && text == kNumbered + "\n");
+    fclose(f);
+}
+#pragma clang diagnostic pop
 
 int compare(const void* a, const void* b) { return *static_cast<const int*>(a) - *static_cast<const int*>(b); }
 void test_search() {
@@ -407,6 +444,7 @@ extern "C" __attribute__((visibility("default"))) int axrb_extra_libc_test() {
     test_text();
     test_options();
     test_streams();
+    test_numbered_arguments();
     test_files();
     test_search();
     test_math();
