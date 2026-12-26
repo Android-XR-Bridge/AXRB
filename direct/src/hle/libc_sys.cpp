@@ -427,7 +427,7 @@ i64 syscall_(u64 nr, VarArgs& rest) {
     for (u64& v : a) v = rest.next_int();
     // Never taken with the gate set (register_libc_sys): it made this choice.
     if (host_call_in_jit() && !syscall_runs_in_jit(nr, a[1])) throw RetryInRunLoop{};
-    return sys(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
+    return sys_restarting(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
 }
 void sync_() {}
 

@@ -307,9 +307,29 @@ void freeifaddrs_(GuestIfaddrs* list) {
 
 // --- socket calls ----------------------------------------------------------------
 
-i64 send_(int fd, u64 buf, u64 len, int flags) { return sys(206, static_cast<u64>(static_cast<i64>(fd)), buf, len, static_cast<u64>(flags), 0, 0); }
-i64 recv_(int fd, u64 buf, u64 len, int flags) { return sys(207, static_cast<u64>(static_cast<i64>(fd)), buf, len, static_cast<u64>(flags), 0, 0); }
-int accept_(int fd, u64 addr, u64 len) { return static_cast<int>(sys(242, static_cast<u64>(static_cast<i64>(fd)), addr, len, 0)); }
+i64 send_(int fd, u64 buf, u64 len, int flags) { return sys_restarting(206, static_cast<u64>(static_cast<i64>(fd)), buf, len, static_cast<u64>(flags), 0, 0); }
+i64 recv_(int fd, u64 buf, u64 len, int flags) { return sys_restarting(207, static_cast<u64>(static_cast<i64>(fd)), buf, len, static_cast<u64>(flags), 0, 0); }
+int accept_(int fd, u64 addr, u64 len) { return static_cast<int>(sys_restarting(242, static_cast<u64>(static_cast<i64>(fd)), addr, len, 0)); }
+
+// Interrupted by a signal whose handler has SA_RESTART it goes on waiting. Made
+// again, the call would find the socket busy connecting, so this waits for the
+// outcome, which SO_ERROR has. SO_SNDTIMEO counts for it as for sending.
+int connect_(int fd, u64 addr, unsigned len) {
+    const u64 file = static_cast<u64>(static_cast<i64>(fd));
+    i64 r = sys_raw(203, file, addr, len);
+    while (r == -EINTR_ && restarts_after_signal(self(), 206, file, 0, 0)) {
+        deliver_signals_now(self());
+        kpollfd wait{fd, POLLOUT_, 0};
+        r = sys_raw(73, reinterpret_cast<u64>(&wait), 1, 0, 0, 8);
+        if (r <= 0) continue;
+        int32_t error = 0;
+        uint32_t size = sizeof error;
+        r = sys_raw(209, file, SOL_SOCKET_, SO_ERROR_, reinterpret_cast<u64>(&error), reinterpret_cast<u64>(&size));
+        if (!r) r = -error;
+    }
+    if (r < 0) set_errno(static_cast<int>(-r));
+    return r < 0 ? -1 : 0;
+}
 
 int poll_(u64 fds, u64 count, int timeout) {
     int64_t ts[2];
@@ -352,10 +372,10 @@ int epoll_pwait_(int fd, u64 events, int max, int timeout, u64 mask) {
 }
 int eventfd_(unsigned value, int flags) { return static_cast<int>(sys(19, value, static_cast<u64>(flags))); }
 int eventfd_read_(int fd, uint64_t* value) {
-    return sys(63, static_cast<u64>(static_cast<i64>(fd)), reinterpret_cast<u64>(value), 8) == 8 ? 0 : -1;
+    return sys_restarting(63, static_cast<u64>(static_cast<i64>(fd)), reinterpret_cast<u64>(value), 8) == 8 ? 0 : -1;
 }
 int eventfd_write_(int fd, uint64_t value) {
-    return sys(64, static_cast<u64>(static_cast<i64>(fd)), reinterpret_cast<u64>(&value), 8) == 8 ? 0 : -1;
+    return sys_restarting(64, static_cast<u64>(static_cast<i64>(fd)), reinterpret_cast<u64>(&value), 8) == 8 ? 0 : -1;
 }
 uint64_t cmsg_nxthdr_(const uint64_t* msg, const uint64_t* cmsg) {
     // struct msghdr (LP64): name, namelen, iov, iovlen, control, controllen, flags.
@@ -400,7 +420,7 @@ void register_libc_net(HostLibrary& lib) {
     syscall_export<201, int, int, int>(lib, "listen");
     lib.fn<&accept_>("accept");
     syscall_export<242, int, int, u64, u64, int>(lib, "accept4");
-    syscall_export<203, int, int, u64, unsigned>(lib, "connect");
+    lib.fn<&connect_>("connect", HostCallMode::RunLoop);
     syscall_export<204, int, int, u64, u64>(lib, "getsockname");
     syscall_export<205, int, int, u64, u64>(lib, "getpeername");
     syscall_export<206, i64, int, u64, u64, int, u64, unsigned>(lib, "sendto");

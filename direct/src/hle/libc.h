@@ -36,6 +36,18 @@ inline i64 sys(u64 nr, u64 a0 = 0, u64 a1 = 0, u64 a2 = 0, u64 a3 = 0, u64 a4 = 
     }
     return r;
 }
+// The same for a host function that does nothing but this call: interrupted by
+// a signal whose handler has SA_RESTART, the function starts again behind the
+// handler where Linux makes the call again.
+inline i64 sys_restarting(u64 nr, u64 a0 = 0, u64 a1 = 0, u64 a2 = 0, u64 a3 = 0, u64 a4 = 0, u64 a5 = 0) {
+    const i64 r = do_syscall(self(), nr, a0, a1, a2, a3, a4, a5);
+    if (r < 0 && r > -4096) {
+        if (r == -linux_abi::EINTR_ && restarts_after_signal(self(), nr, a0, a1, a3)) throw RetryInRunLoop{};
+        set_errno(static_cast<int>(-r));
+        return -1;
+    }
+    return r;
+}
 // The same returning -errno (pthread-style results are the positive errno).
 inline i64 sys_raw(u64 nr, u64 a0 = 0, u64 a1 = 0, u64 a2 = 0, u64 a3 = 0, u64 a4 = 0, u64 a5 = 0) {
     return do_syscall(self(), nr, a0, a1, a2, a3, a4, a5);
@@ -43,7 +55,7 @@ inline i64 sys_raw(u64 nr, u64 a0 = 0, u64 a1 = 0, u64 a2 = 0, u64 a3 = 0, u64 a
 
 template <u64 NR, class R, class... A>
 R syscall_fn(A... a) {
-    return static_cast<R>(sys(NR, static_cast<u64>(a)...));
+    return static_cast<R>(sys_restarting(NR, static_cast<u64>(a)...));
 }
 // Exports `name` as the system call NR with parameter types A (int arguments
 // are sign-extended, as the kernel expects).

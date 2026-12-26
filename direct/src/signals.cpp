@@ -70,13 +70,6 @@ uint64_t sigreturn_trampoline() {
 void push_frame(GuestThread& thread, int signal, const ksiginfo& info, const ksigaction& action) {
     CpuContext c;
     save_context(thread, c);
-    if (thread.restart_pc) {
-        if (action.flags & SA_RESTART_) {
-            c.pc = thread.restart_pc;
-            c.x[0] = thread.restart_x0;
-        }
-        thread.restart_pc = 0;
-    }
     uint64_t sp = c.sp;
     bool on_altstack = thread.altstack.ss_flags != SS_DISABLE_ && sp > thread.altstack.ss_sp &&
                        sp <= thread.altstack.ss_sp + thread.altstack.ss_size;
@@ -153,6 +146,39 @@ int64_t send_signal_to(GuestThread& self, int tid, int signal, const ksiginfo& i
 }
 
 }  // namespace
+
+bool restarts_after_signal(GuestThread& thread, uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a3) {
+    int timeout = SO_RCVTIMEO_;
+    switch (nr) {
+        case 98:  // futex
+            if (((a1 & 0x7f) != FUTEX_WAIT_ && (a1 & 0x7f) != FUTEX_WAIT_BITSET_) || a3) return false;
+            timeout = 0;
+            break;
+        // read, readv, accept, recvfrom, recvmsg, accept4, recvmmsg
+        case 63: case 65: case 202: case 207: case 212: case 242: case 243: break;
+        // write, writev, sendto, sendmsg, sendmmsg
+        case 64: case 66: case 206: case 211: case 269: timeout = SO_SNDTIMEO_; break;
+        // connect (203) is missing: made again, it would find the socket busy
+        // connecting instead of waiting for it. libc's function does that.
+        default: return false;
+    }
+    if (timeout) {
+        int64_t limit[2] = {};
+        uint32_t size = sizeof limit;
+        if (do_syscall(thread, 209 /* getsockopt */, a0, SOL_SOCKET_, static_cast<uint64_t>(timeout), reinterpret_cast<uint64_t>(limit),
+                       reinterpret_cast<uint64_t>(&size), 0) == 0 && (limit[0] || limit[1]))
+            return false;
+    }
+    // The signal that deliver_signals takes first.
+    uint64_t ready;
+    {
+        std::lock_guard<std::mutex> held(thread.signal_lock);
+        ready = thread.pending.load() & ~thread.sigmask;
+    }
+    if (!ready) return true;  // ignored by now
+    std::lock_guard<std::mutex> held(process().sigaction_lock);
+    return (process().actions[std::countr_zero(ready) + 1].flags & SA_RESTART_) != 0;
+}
 
 bool deliver_signals(GuestThread& thread) {
     for (;;) {
