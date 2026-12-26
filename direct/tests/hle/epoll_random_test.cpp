@@ -562,6 +562,8 @@ private:
             wake(f, 0);
             const sockaddr_in to = loopback(l->file->port);
             if (connect(s->fd, reinterpret_cast<const sockaddr*>(&to), sizeof to) && errno != EINPROGRESS) fail("connect: %s", strerror(errno));
+            // On Linux it is connected now; the runtime may still wait for the host's signal.
+            if (!wait_for(s->fd, POLLOUT)) fail("a connect does not end");
         } else {
             const int closed = socket(AF_INET, SOCK_STREAM, 0);
             const sockaddr_in to = loopback(bound(closed));  // nobody listens
