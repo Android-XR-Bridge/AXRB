@@ -266,7 +266,9 @@ function(axrb_guest_test name library api)  # further arguments: flags
 endfunction()
 axrb_guest_test(syscall-gate syscall_gate 29)
 axrb_guest_test(extra-libc extra_libc 35 -Wl,--no-undefined -landroid -lz -lm)
-foreach(_pair "syscall-gate;syscall gate test: 0 failure" "extra-libc;extra libc test: 0 failure")
+axrb_guest_test(library-graph library_graph 29)
+foreach(_pair "syscall-gate;syscall gate test: 0 failure" "extra-libc;extra libc test: 0 failure"
+    "library-graph;library graph test: 0 failure")
   list(GET _pair 0 _name)
   list(GET _pair 1 _pass)
   if(TEST ${_name})

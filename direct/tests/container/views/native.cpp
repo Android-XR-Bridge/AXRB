@@ -29,6 +29,13 @@ extern "C" JNIEXPORT jint JNICALL Java_axrb_test_views_MainActivity_fillBitmap(J
     return AndroidBitmap_unlockPixels(env, bitmap) == 0 ? static_cast<jint>(info.width) : -3;
 }
 
+// Native methods bound by name: two of one name, told apart by the parameters
+// in the symbol, one whose name has an underscore, one no class declares.
+extern "C" JNIEXPORT jint JNICALL Java_axrb_test_views_MainActivity_00024Names_pick__I(JNIEnv*, jclass, jint) { return 1; }
+extern "C" JNIEXPORT jint JNICALL Java_axrb_test_views_MainActivity_00024Names_pick__Ljava_lang_String_2_3I(JNIEnv*, jclass, jstring, jintArray) { return 2; }
+extern "C" JNIEXPORT jint JNICALL Java_axrb_test_views_MainActivity_00024Names_under_1score(JNIEnv*, jclass) { return 3; }
+extern "C" JNIEXPORT jint JNICALL Java_axrb_test_views_MainActivity_00024Names_undeclared(JNIEnv*, jclass) { return 4; }
+
 static std::string files(const std::string& directory) {
     const std::string path = directory + "/native.txt";
     FILE* f = fopen(path.c_str(), "w");

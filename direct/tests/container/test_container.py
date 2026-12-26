@@ -205,6 +205,7 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual(r["checked"], ["true"])
         self.assertIn("true", r["scrolled"])
         self.assertEqual(r["jnigraphics"], ["4:ff112233"])
+        self.assertEqual(r["native_names"], ["1 2 3 missing"])
         self.assertEqual(r["native"], ["ok"])
         self.assertEqual((r["looper"], r["frames"]), (["ping"], ["ok"]))
         self.assertEqual((r["runs"], r["external"], r["asset"]), (["1"], ["1"], ["asset text"]))
