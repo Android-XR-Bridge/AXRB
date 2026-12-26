@@ -2,6 +2,6 @@ package android.graphics;
 
 public class PorterDuffXfermode extends Xfermode {
     public PorterDuffXfermode(PorterDuff.Mode mode) {
-        this.mode = mode;
+        this.mode = mode.ordinal();
     }
 }

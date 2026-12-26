@@ -356,6 +356,7 @@ public final class WindowManagerGlobal {
         final long drawingTime = SystemClock.uptimeMillis();
         Canvas canvas = new Canvas(mSurface, dw, dh);
         canvas.drawColor(0xFF000000);
+        boolean over = false;
         for (ViewRootImpl root : new ArrayList<ViewRootImpl>(mRoots)) {
             if (!root.isVisibleWindow()) continue;
             final WindowManager.LayoutParams lp = root.mWindowAttributes;
@@ -366,7 +367,8 @@ public final class WindowManagerGlobal {
             final Rect frame = root.getFrame();
             final int save = canvas.save();
             canvas.translate(frame.left, frame.top);
-            root.draw(canvas, drawingTime);
+            root.draw(canvas, drawingTime, over);
+            over = true;
             canvas.restoreToCount(save);
         }
         ViewRootImpl.nativePresent(mSurface);

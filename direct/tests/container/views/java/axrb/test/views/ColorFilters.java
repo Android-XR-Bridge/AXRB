@@ -34,12 +34,12 @@ final class ColorFilters extends Checks {
     }
 
     /** Red, green, blue and alpha from 0 to 1, multiplied by the alpha. */
-    private static double[] premultiplied(int argb) {
+    static double[] premultiplied(int argb) {
         final double a = (argb >>> 24) / 255.0;
         return new double[] {(argb >> 16 & 255) / 255.0 * a, (argb >> 8 & 255) / 255.0 * a, (argb & 255) / 255.0 * a, a};
     }
 
-    private static double blend(String mode, double s, double sa, double d, double da) {
+    static double blend(String mode, double s, double sa, double d, double da) {
         switch (mode) {
             case "CLEAR": return 0;
             case "SRC": return s;

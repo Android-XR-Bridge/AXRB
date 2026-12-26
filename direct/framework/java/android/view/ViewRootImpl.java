@@ -547,23 +547,15 @@ public final class ViewRootImpl implements ViewParent {
         Gravity.applyDisplay(gravity, display, outFrame);
     }
 
-    /** Draws the window's views; the canvas is already translated to the window frame. */
-    void draw(Canvas canvas, long drawingTime) {
+    /** Draws the window's views, `over` those of others; the canvas is already translated to the window frame. */
+    void draw(Canvas canvas, long drawingTime, boolean over) {
         final View host = mView;
         if (host == null || !isVisibleWindow()) return;
         mAttachInfo.mDrawingTime = drawingTime;
         final int save = canvas.save();
         canvas.clipRect(0, 0, mWinFrame.width(), mWinFrame.height());
-        if (lpAlpha() < 1f) {
-            canvas.saveLayerAlpha(0, 0, mWinFrame.width(), mWinFrame.height(), (int) (lpAlpha() * 255));
-        }
         canvas.translate(-host.getScrollX(), -host.getScrollY());
-        host.computeScroll();
-        if (host.skipsDraw()) {
-            host.dispatchDraw(canvas);
-        } else {
-            host.draw(canvas);
-        }
+        host.draw(canvas, lpAlpha(), over);
         canvas.restoreToCount(save);
         mAttachInfo.mTreeObserver.dispatchOnDraw();
     }

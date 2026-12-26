@@ -54,17 +54,22 @@ std::u16string text16(JNIEnv* env, jstring s) {
     return out;
 }
 
-// The 11 floats of Canvas.state().
-bool draw_state(JNIEnv* env, jfloatArray array, arun::fw::DrawState& s) {
-    float f[11];
-    if (!array || env->GetArrayLength(array) < 11) {
+constexpr int kClear = 0, kSrc = 1, kDst = 2, kSrcOver = 3;  // ordinals of PorterDuff.Mode
+struct State : DrawState {
+    int mode = kSrcOver;
+};
+// The 12 floats of Canvas.state().
+bool draw_state(JNIEnv* env, jfloatArray array, State& s) {
+    float f[12];
+    if (!array || env->GetArrayLength(array) < 12) {
         throw_new(env, "java/lang/IllegalArgumentException", "canvas state");
         return false;
     }
-    env->GetFloatArrayRegion(array, 0, 11, f);
+    env->GetFloatArrayRegion(array, 0, 12, f);
     for (int i = 0; i < 6; ++i) s.m[i] = f[i];
     for (int i = 0; i < 4; ++i) s.clip[i] = std::isfinite(f[6 + i]) ? static_cast<int>(std::clamp(f[6 + i], -1e6f, 1e6f)) : 0;
     s.alpha = std::clamp(f[10], 0.0f, 1.0f);
+    s.mode = static_cast<int>(f[11]);
     return true;
 }
 
@@ -101,35 +106,146 @@ FontSpec font(jfloat size, jint weight, jint family, jboolean italic) {
 
 // The target and state every draw call starts with.
 #define CANVAS(target, state)                                  \
-    arun::fw::DrawState s;                                     \
+    State s;                                                   \
     NativeBitmap* t = bitmap(env, target);                     \
     if (!t || !draw_state(env, state, s)) return
 
+// --- transfer modes --------------------------------------------------------------------
+// The canvas of the system only knows SRC_OVER. With another mode a call draws into a bitmap of its own, which is then
+// blended with what is there (color_filter.h). As in Skia, nothing changes outside of what the call covers.
+
+struct Area {
+    int l, t, r, b;
+};
+Area clip(NativeBitmap* t, const State& s) {
+    const int l = std::max(s.clip[0], 0), top = std::max(s.clip[1], 0);
+    return {l, top, std::max(std::min(s.clip[2], graphics()->Width(t)), l), std::max(std::min(s.clip[3], graphics()->Height(t)), top)};
+}
+// The pixels that a rectangle with `around` more on each side can touch.
+Area area(NativeBitmap* t, const State& s, double l, double top, double r, double b, double around) {
+    double from[2] = {INFINITY, INFINITY}, to[2] = {-INFINITY, -INFINITY};
+    for (const double x : {l - around, r + around}) {
+        for (const double y : {top - around, b + around}) {
+            for (int k = 0; k < 2; ++k) {
+                const double at = s.m[k] * x + s.m[2 + k] * y + s.m[4 + k];
+                from[k] = std::min(from[k], at);
+                to[k] = std::max(to[k], at);
+            }
+        }
+    }
+    const Area c = clip(t, s);
+    const auto within = [](double v, int least, int most) { return static_cast<int>(std::clamp<double>(v, least, most)); };
+    return {within(std::floor(from[0]) - 1, c.l, c.r), within(std::floor(from[1]) - 1, c.t, c.b),
+            within(std::ceil(to[0]) + 1, c.l, c.r), within(std::ceil(to[1]) + 1, c.t, c.b)};
+}
+// How far a stroke reaches: `corner` times half of its width.
+float around(const PaintSpec& p, float corner = 1.5f) {
+    return p.flags >> kPaintStyleShift & 3 ? std::max(p.stroke_width, 1.0f) / 2 * std::max(corner, 1.5f) : 0;
+}
+
+using Words = std::unique_ptr<uint32_t[]>;
+Words words(int w, int h) { return Words(new (std::nothrow) uint32_t[static_cast<size_t>(w) * h]); }
+
+uint32_t scaled(uint32_t p, uint32_t by) {
+    uint32_t out = 0;
+    for (const int shift : {0, 8, 16, 24}) out |= ((p >> shift & 255) * by + 127) / 255 << shift;
+    return out;
+}
+// Pixels of a bitmap with the alpha `by`.
+void copy_words(const uint32_t* from, int count, bool has_alpha, uint32_t by, uint32_t* to) {
+    const uint32_t opaque = has_alpha ? 0 : 0xff000000u;
+    for (int i = 0; i < count; ++i) to[i] = from[i] | opaque;
+    if (by != 255)
+        for (int i = 0; i < count; ++i) to[i] = scaled(to[i], by);
+}
+void read(NativeBitmap* b, int x, int y, int w, int h, uint32_t by, uint32_t* to) {
+    graphics()->ForEachRow(b, graphics()->Width(b), graphics()->Height(b), false, [&](int row, const uint32_t* p, bool has_alpha) {
+        if (row >= y && row < y + h) copy_words(p + x, w, has_alpha, by, to + static_cast<size_t>(row - y) * w);
+    });
+}
+
+// `source` and `covered` have `stride` words for a row of the area; with 0 all rows are the same.
+void blend(NativeBitmap* t, int mode, const Area& a, const uint32_t* source, const uint32_t* covered, int stride) {
+    graphics()->ForEachRow(t, graphics()->Width(t), graphics()->Height(t), true, [&](int y, uint32_t* row, bool has_alpha) {
+        if (y < a.t || y >= a.b) return;
+        const size_t at = static_cast<size_t>(y - a.t) * stride;
+        blend_words(mode, source + at, covered ? covered + at : nullptr, row + a.l, a.r - a.l, has_alpha);
+    });
+}
+
+// Every call that draws a shape: draw(target, state, paint) within area().
+template <typename Within, typename Draw>
+void drawn(NativeBitmap* t, const State& s, const PaintSpec& p, Within area, Draw draw) {
+    if (s.mode == kSrcOver) return draw(t, s, p);
+    if (s.mode == kDst) return;
+    const Area a = area();
+    const int w = a.r - a.l, h = a.b - a.t;
+    if (w <= 0 || h <= 0) return;
+    const auto alone = [&](const PaintSpec& paint, float alpha) {
+        Words pixels;
+        std::string error;
+        if (NativeBitmap* b = graphics()->CreateBitmap(w, h, true, &error)) {
+            DrawState moved = s;
+            moved.m[4] -= static_cast<float>(a.l);
+            moved.m[5] -= static_cast<float>(a.t);
+            for (int k = 0; k < 4; ++k) moved.clip[k] = k < 2 ? 0 : k == 2 ? w : h;
+            moved.alpha = alpha;
+            draw(b, moved, paint);
+            if ((pixels = words(w, h))) read(b, 0, 0, w, h, 255, pixels.get());
+            graphics()->Free(b);
+        }
+        return pixels;
+    };
+    // The alpha of the same shape in a full colour is how much of a pixel is covered.
+    PaintSpec full = p;
+    full.color |= 0xff000000u;
+    full.shader = {};
+    full.bitmap = nullptr;
+    const bool is_full = s.mode == kClear || (p.color >> 24 == 255 && p.shader.empty() && s.alpha == 1 && (!p.bitmap || !graphics()->HasAlpha(p.bitmap)));
+    const Words source = s.mode == kClear ? alone(full, 1) : alone(p, s.alpha), covered = blends_empty(s.mode) && !is_full ? alone(full, 1) : nullptr;
+    if (!source || (blends_empty(s.mode) && !is_full && !covered)) return;  // no memory
+    blend(t, s.mode, a, source.get(), !blends_empty(s.mode) ? nullptr : is_full ? source.get() : covered.get(), w);
+}
+
 // --- Canvas ----------------------------------------------------------------------------
 
-void JNICALL canvas_clear(JNIEnv* env, jclass, jlong target, jfloatArray state, jint color, jboolean src) {
+void JNICALL canvas_clear(JNIEnv* env, jclass, jlong target, jfloatArray state, jint color) {
     CANVAS(target, state);
-    graphics()->Clear(t, s, static_cast<uint32_t>(color), src != 0);
+    const auto c = static_cast<uint32_t>(color);
+    if (s.mode == kSrcOver || s.mode == kSrc || s.mode == kClear) return graphics()->Clear(t, s, s.mode == kClear ? 0 : c, s.mode != kSrcOver);
+    const Area a = clip(t, s);
+    const auto alpha = static_cast<uint32_t>(std::lround(static_cast<float>(c >> 24) * s.alpha));
+    uint32_t source = alpha << 24;
+    for (const int shift : {0, 8, 16}) source |= ((c >> shift & 255) * alpha + 127) / 255 << shift;
+    if (s.mode != kDst) blend(t, s.mode, a, std::vector<uint32_t>(static_cast<size_t>(a.r - a.l), source).data(), nullptr, 0);
 }
 void JNICALL canvas_rect(JNIEnv* env, jclass, jlong target, jfloatArray state, jfloat l, jfloat top, jfloat r, jfloat b, jfloat rx, jfloat ry,
                          jint color, jint flags, jfloat stroke, jfloat miter, jfloatArray shader) {
     CANVAS(target, state);
-    graphics()->DrawRect(t, s, l, top, r, b, rx, ry, Paint(env, color, flags, stroke, miter, shader).spec);
+    const Paint paint(env, color, flags, stroke, miter, shader);
+    drawn(t, s, paint.spec, [&] { return area(t, s, l, top, r, b, around(paint.spec)); },
+          [&](NativeBitmap* on, const DrawState& s, const PaintSpec& p) { graphics()->DrawRect(on, s, l, top, r, b, rx, ry, p); });
 }
 void JNICALL canvas_oval(JNIEnv* env, jclass, jlong target, jfloatArray state, jfloat l, jfloat top, jfloat r, jfloat b, jint color,
                          jint flags, jfloat stroke, jfloat miter, jfloatArray shader) {
     CANVAS(target, state);
-    graphics()->DrawOval(t, s, l, top, r, b, Paint(env, color, flags, stroke, miter, shader).spec);
+    const Paint paint(env, color, flags, stroke, miter, shader);
+    drawn(t, s, paint.spec, [&] { return area(t, s, l, top, r, b, around(paint.spec)); },
+          [&](NativeBitmap* on, const DrawState& s, const PaintSpec& p) { graphics()->DrawOval(on, s, l, top, r, b, p); });
 }
 void JNICALL canvas_arc(JNIEnv* env, jclass, jlong target, jfloatArray state, jfloat l, jfloat top, jfloat r, jfloat b, jfloat start,
                         jfloat sweep, jboolean center, jint color, jint flags, jfloat stroke, jfloat miter, jfloatArray shader) {
     CANVAS(target, state);
-    graphics()->DrawArc(t, s, l, top, r, b, start, sweep, center != 0, Paint(env, color, flags, stroke, miter, shader).spec);
+    const Paint paint(env, color, flags, stroke, miter, shader);
+    drawn(t, s, paint.spec, [&] { return area(t, s, l, top, r, b, around(paint.spec, paint.spec.miter)); },
+          [&](NativeBitmap* on, const DrawState& s, const PaintSpec& p) { graphics()->DrawArc(on, s, l, top, r, b, start, sweep, center != 0, p); });
 }
 void JNICALL canvas_line(JNIEnv* env, jclass, jlong target, jfloatArray state, jfloat x0, jfloat y0, jfloat x1, jfloat y1, jint color,
                          jint flags, jfloat stroke, jfloat miter, jfloatArray shader) {
     CANVAS(target, state);
-    graphics()->DrawLine(t, s, x0, y0, x1, y1, Paint(env, color, flags, stroke, miter, shader).spec);
+    const Paint paint(env, color, flags, stroke, miter, shader);
+    drawn(t, s, paint.spec, [&] { return area(t, s, std::min(x0, x1), std::min(y0, y1), std::max(x0, x1), std::max(y0, y1), around(paint.spec)); },
+          [&](NativeBitmap* on, const DrawState& s, const PaintSpec& p) { graphics()->DrawLine(on, s, x0, y0, x1, y1, p); });
 }
 void JNICALL canvas_path(JNIEnv* env, jclass, jlong target, jfloatArray state, jfloatArray ops, jint count, jboolean even_odd, jint color,
                          jint flags, jfloat stroke, jfloat miter, jfloatArray shader) {
@@ -137,7 +253,24 @@ void JNICALL canvas_path(JNIEnv* env, jclass, jlong target, jfloatArray state, j
     if (!ops || count < 0 || env->GetArrayLength(ops) < count) return throw_new(env, "java/lang/IllegalArgumentException", "path");
     std::vector<float> path(static_cast<size_t>(count));
     env->GetFloatArrayRegion(ops, 0, count, path.data());
-    graphics()->DrawPath(t, s, path, even_odd != 0, Paint(env, color, flags, stroke, miter, shader).spec);
+    const Paint paint(env, color, flags, stroke, miter, shader);
+    const auto bounds = [&] {
+        constexpr int kNumbers[] = {2, 2, 4, 6, 0};  // after each verb: Graphics::DrawPath
+        double l = INFINITY, top = INFINITY, r = -INFINITY, b = -INFINITY;
+        for (size_t i = 0; i < path.size();) {
+            const int verb = static_cast<int>(path[i++]);
+            if (verb < 0 || verb > 4 || i + kNumbers[verb] > path.size()) break;
+            for (const size_t end = i + kNumbers[verb]; i < end; i += 2) {
+                l = std::min<double>(l, path[i]);
+                r = std::max<double>(r, path[i]);
+                top = std::min<double>(top, path[i + 1]);
+                b = std::max<double>(b, path[i + 1]);
+            }
+        }
+        return area(t, s, l, top, r, b, around(paint.spec, paint.spec.miter));
+    };
+    drawn(t, s, paint.spec, bounds,
+          [&](NativeBitmap* on, const DrawState& s, const PaintSpec& p) { graphics()->DrawPath(on, s, path, even_odd != 0, p); });
 }
 void JNICALL canvas_bitmap(JNIEnv* env, jclass, jlong target, jfloatArray state, jlong source, jfloat sl, jfloat st, jfloat sr, jfloat sb,
                            jfloat dl, jfloat dt, jfloat dr, jfloat db, jint alpha, jboolean filter) {
@@ -145,12 +278,39 @@ void JNICALL canvas_bitmap(JNIEnv* env, jclass, jlong target, jfloatArray state,
     NativeBitmap* b = bitmap(env, source);
     if (!b) return;
     const float from[4] = {sl, st, sr, sb}, to[4] = {dl, dt, dr, db};
-    graphics()->DrawBitmap(t, s, b, from, to, alpha, filter != 0);
+    const float x = s.m[4] + dl, y = s.m[5] + dt;
+    const auto whole = [](float v) { return v == std::floor(v) && std::abs(v) < 1e6f; };
+    if (s.mode != kSrcOver && s.m[0] == 1 && s.m[1] == 0 && s.m[2] == 0 && s.m[3] == 1 && dr - dl == sr - sl && db - dt == sb - st && whole(x) &&
+        whole(y) && whole(sl) && whole(st) && sl >= 0 && st >= 0 && sr <= graphics()->Width(b) && sb <= graphics()->Height(b)) {
+        // Pixel for pixel, as layers are.
+        const Area c = clip(t, s);
+        const int left = static_cast<int>(x), top = static_cast<int>(y);
+        const Area a{std::max(c.l, left), std::max(c.t, top), std::min(c.r, left + static_cast<int>(sr - sl)), std::min(c.b, top + static_cast<int>(sb - st))};
+        const int w = a.r - a.l, h = a.b - a.t;
+        if (w <= 0 || h <= 0 || s.mode == kDst) return;
+        const Words pixels = words(w, h);
+        if (!pixels) return;
+        read(b, static_cast<int>(sl) + a.l - left, static_cast<int>(st) + a.t - top, w, h, static_cast<uint32_t>(std::lround(alpha * s.alpha)), pixels.get());
+        return blend(t, s.mode, a, pixels.get(), nullptr, w);
+    }
+    PaintSpec paint;
+    paint.color = static_cast<uint32_t>(alpha) << 24;
+    paint.flags = kPaintAntiAlias;
+    paint.bitmap = b;
+    drawn(t, s, paint, [&] { return area(t, s, dl, dt, dr, db, 0); },
+          [&](NativeBitmap* on, const DrawState& s, const PaintSpec& p) {
+              if (p.bitmap) graphics()->DrawBitmap(on, s, b, from, to, alpha, filter != 0);
+              else graphics()->DrawRect(on, s, dl, dt, dr, db, 0, 0, p);
+          });
 }
 void JNICALL canvas_text(JNIEnv* env, jclass, jlong target, jfloatArray state, jstring text, jfloat x, jfloat y, jfloat size, jint weight,
                          jint family, jboolean italic, jint color, jint flags, jfloatArray shader) {
     CANVAS(target, state);
-    graphics()->DrawText(t, s, text16(env, text), x, y, font(size, weight, family, italic), Paint(env, color, flags, 0, 4, shader).spec);
+    const Paint paint(env, color, flags, 0, 4, shader);
+    const std::u16string letters = text16(env, text);
+    const FontSpec f = font(size, weight, family, italic);
+    drawn(t, s, paint.spec, [&] { return area(t, s, -1e6, y - 2.0 * f.size, 1e6, y + 2.0 * f.size, 0); },  // no letter is that high
+          [&](NativeBitmap* on, const DrawState& s, const PaintSpec& p) { graphics()->DrawText(on, s, letters, x, y, f, p); });
 }
 
 // --- Paint -----------------------------------------------------------------------------
@@ -385,11 +545,6 @@ jlong JNICALL bitmap_filtered(JNIEnv* env, jclass, jlong handle, jint x, jint y,
     const int width = graphics()->Width(b), height = graphics()->Height(b);
     if (x < 0 || y < 0 || w <= 0 || h <= 0 || x > width - w || y > height - h) return created(env, nullptr, "bitmap region out of range");
     const auto c = static_cast<uint32_t>(color);
-    const auto scaled = [](uint32_t p, uint32_t by) {
-        uint32_t out = 0;
-        for (const int shift : {0, 8, 16, 24}) out |= ((p >> shift & 255) * by + 127) / 255 << shift;
-        return out;
-    };
     uint32_t of_alpha[256];
     for (uint32_t a = 0; a < 256; ++a) of_alpha[a] = scaled(c | 0xff000000u, (a * (c >> 24) + 127) / 255);
     const ColorFilter colors(filter_spec(env, filter));
@@ -402,9 +557,7 @@ jlong JNICALL bitmap_filtered(JNIEnv* env, jclass, jlong handle, jint x, jint y,
         if (mask) {
             for (int i = 0; i < count; ++i) to[i] = of_alpha[(from[i] | opaque) >> 24];
         } else {
-            for (int i = 0; i < count; ++i) to[i] = from[i] | opaque;
-            if (c >> 24 != 255)
-                for (int i = 0; i < count; ++i) to[i] = scaled(to[i], c >> 24);
+            copy_words(from, count, has_alpha, c >> 24, to);
         }
         if (filter) colors.words(to, count);
     });
@@ -598,7 +751,7 @@ bool register_graphics_natives(JNIEnv* env) {
                       kFactory[] = "android/graphics/BitmapFactory", kGlUtils[] = "android/opengl/GLUtils",
                       kColorFilter[] = "android/graphics/ColorFilter";
     const Native natives[] = {
-        {kCanvas, "nativeClear", "(J[FIZ)V", (void*)&canvas_clear},
+        {kCanvas, "nativeClear", "(J[FI)V", (void*)&canvas_clear},
         {kCanvas, "nativeDrawRect", "(J[FFFFFFFIIFF[F)V", (void*)&canvas_rect},
         {kCanvas, "nativeDrawOval", "(J[FFFFFIIFF[F)V", (void*)&canvas_oval},
         {kCanvas, "nativeDrawArc", "(J[FFFFFFFZIIFF[F)V", (void*)&canvas_arc},

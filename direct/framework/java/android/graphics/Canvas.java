@@ -8,8 +8,7 @@ import java.util.ArrayList;
  * a full affine transform; clipping is to device-space rectangles (a clip in a
  * rotated space clips to its bounding box). A Canvas without a target
  * discards what is drawn, as a Canvas without a Bitmap does on Android.
- * Save layers are approximated by applying their alpha to what is drawn
- * inside them.
+ * A layer is a Bitmap of its own, which restore() draws.
  */
 public class Canvas {
     public static final int ALL_SAVE_FLAG = 0x1F;
@@ -24,6 +23,8 @@ public class Canvas {
         TRIANGLES, TRIANGLE_STRIP, TRIANGLE_FAN
     }
 
+    private static final int SRC_OVER = PorterDuff.Mode.SRC_OVER.ordinal();
+
     private long mTarget;
     private Bitmap mBitmap;
     private int mWidth;
@@ -34,7 +35,20 @@ public class Canvas {
     private float mClipL, mClipT, mClipR, mClipB;
     private float mAlpha = 1f;
     private final ArrayList<float[]> mSaves = new ArrayList<float[]>();
-    private final float[] mState = new float[11];
+    private final float[] mState = new float[12];
+
+    /** Where saveLayer() draws to, and what the canvas had before. */
+    private static final class Layer {
+        Bitmap bitmap;
+        Paint paint;
+        int saves;
+        long target;
+        int left, top, blends;
+    }
+
+    private final ArrayList<Layer> mLayers = new ArrayList<Layer>();
+    private int mLeft, mTop;  // of the target, the layer or 0
+    private int mBlends;
 
     public Canvas() {
         this(0L, 0, 0);
@@ -75,6 +89,9 @@ public class Canvas {
         mDensity = bitmap != null ? bitmap.getDensity() : Bitmap.DENSITY_NONE;
         mMatrix.reset();
         mSaves.clear();
+        for (Layer l : mLayers) l.bitmap.recycle();
+        mLayers.clear();
+        mLeft = mTop = mBlends = 0;
         mAlpha = 1f;
         resetClip();
     }
@@ -130,8 +147,9 @@ public class Canvas {
     }
 
     public int saveLayer(RectF bounds, Paint paint) {
-        int count = save();
-        if (paint != null) mAlpha *= paint.getAlpha() / 255f;
+        if (bounds != null) return saveLayer(bounds.left, bounds.top, bounds.right, bounds.bottom, paint);
+        final int count = save();
+        startLayer(paint);
         return count;
     }
 
@@ -140,16 +158,59 @@ public class Canvas {
     }
 
     public int saveLayer(float left, float top, float right, float bottom, Paint paint) {
-        return saveLayer(null, paint);
+        final int count = save();
+        // Skia lets a paint that changes empty pixels fill the clip: SkCanvas::internalSaveLayer.
+        if (paint == null || !paint.changesEmpty()) clipRect(left, top, right, bottom);
+        startLayer(paint);
+        return count;
+    }
+
+    private void startLayer(Paint paint) {
+        if (skip()) return;
+        final Layer l = new Layer();
+        l.bitmap = Bitmap.createBitmap((int) (mClipR - mClipL), (int) (mClipB - mClipT), Bitmap.Config.ARGB_8888);
+        l.paint = paint != null ? new Paint(paint) : new Paint();
+        l.saves = mSaves.size();
+        l.target = mTarget;
+        l.left = mLeft;
+        l.top = mTop;
+        l.blends = mBlends;
+        mLayers.add(l);
+        mTarget = l.bitmap.mNativePtr;
+        mLeft = (int) mClipL;
+        mTop = (int) mClipT;
+        mBlends = 0;
+        mAlpha = 1f;
+    }
+
+    /** With the matrix, clip and alpha from before the layer. */
+    private void drawLayer(Layer l) {
+        final int left = mLeft, top = mTop, width = l.bitmap.getWidth(), height = l.bitmap.getHeight();
+        mTarget = l.target;
+        mLeft = l.left;
+        mTop = l.top;
+        mBlends = l.blends;
+        final Matrix matrix = new Matrix(mMatrix);
+        mMatrix.reset();
+        bitmap(l.bitmap, 0, 0, width, height, left, top, left + width, top + height, l.paint);
+        mMatrix.set(matrix);
+        l.bitmap.recycle();
     }
 
     public int saveLayer(float left, float top, float right, float bottom, Paint paint, int saveFlags) {
-        return saveLayer(null, paint);
+        return saveLayer(left, top, right, bottom, paint);
     }
 
     public int saveLayerAlpha(RectF bounds, int alpha) {
-        int count = save();
-        mAlpha *= Math.max(0, Math.min(255, alpha)) / 255f;
+        final Paint paint = new Paint();
+        paint.setAlpha(Math.max(0, Math.min(255, alpha)));
+        return saveLayer(bounds, paint);
+    }
+
+    /** Runtime-internal: a cheap saveLayerAlpha(), with the alpha in everything that is drawn and not in all of it at once. */
+    public int saveFaded(int alpha) {
+        final int count = save();
+        mAlpha *= alpha / 255f;
         return count;
     }
 
@@ -158,11 +219,11 @@ public class Canvas {
     }
 
     public int saveLayerAlpha(float left, float top, float right, float bottom, int alpha) {
-        return saveLayerAlpha(null, alpha);
+        return saveLayerAlpha(new RectF(left, top, right, bottom), alpha);
     }
 
     public int saveLayerAlpha(float left, float top, float right, float bottom, int alpha, int saveFlags) {
-        return saveLayerAlpha(null, alpha);
+        return saveLayerAlpha(left, top, right, bottom, alpha);
     }
 
     public int getSaveCount() {
@@ -171,7 +232,8 @@ public class Canvas {
 
     public void restore() {
         if (mSaves.isEmpty()) throw new IllegalStateException("Underflow in restore - more restores than saves");
-        float[] s = mSaves.remove(mSaves.size() - 1);
+        final int saves = mSaves.size(), layers = mLayers.size();
+        float[] s = mSaves.remove(saves - 1);
         float[] m = new float[9];
         System.arraycopy(s, 0, m, 0, 9);
         mMatrix.setValues(m);
@@ -180,6 +242,7 @@ public class Canvas {
         mClipR = s[11];
         mClipB = s[12];
         mAlpha = s[13];
+        if (layers > 0 && mLayers.get(layers - 1).saves == saves) drawLayer(mLayers.remove(layers - 1));
     }
 
     public void restoreToCount(int saveCount) {
@@ -345,38 +408,59 @@ public class Canvas {
         return mTarget == 0 || isClipEmpty() || mAlpha <= 0;
     }
 
-    private float[] state() {
+    private float[] state(int mode) {
         float[] m = mMatrix.m;
         mState[0] = m[Matrix.MSCALE_X];
         mState[1] = m[Matrix.MSKEW_Y];
         mState[2] = m[Matrix.MSKEW_X];
         mState[3] = m[Matrix.MSCALE_Y];
-        mState[4] = m[Matrix.MTRANS_X];
-        mState[5] = m[Matrix.MTRANS_Y];
-        mState[6] = mClipL;
-        mState[7] = mClipT;
-        mState[8] = mClipR;
-        mState[9] = mClipB;
+        mState[4] = m[Matrix.MTRANS_X] - mLeft;
+        mState[5] = m[Matrix.MTRANS_Y] - mTop;
+        mState[6] = mClipL - mLeft;
+        mState[7] = mClipT - mTop;
+        mState[8] = mClipR - mLeft;
+        mState[9] = mClipB - mTop;
         mState[10] = mAlpha;
+        mState[11] = mode;
+        if (mode != SRC_OVER) mBlends++;
         return mState;
+    }
+
+    private float[] state(Paint paint) {
+        return state(paint != null ? paint.hostMode() : SRC_OVER);
+    }
+
+    /** Runtime-internal: how often what was there in this layer has been more than drawn over. */
+    public int blends() {
+        return mBlends;
     }
 
     // --- drawing --------------------------------------------------------------------------
 
     public void drawColor(int color) {
-        if (skip()) return;
-        nativeClear(mTarget, state(), color, false);
+        drawColor(color, PorterDuff.Mode.SRC_OVER);
     }
 
     public void drawColor(int color, PorterDuff.Mode mode) {
         if (skip()) return;
-        if (mode == PorterDuff.Mode.CLEAR) {
-            nativeClear(mTarget, state(), 0, true);
-        } else if (mode == PorterDuff.Mode.SRC) {
-            nativeClear(mTarget, state(), color, true);
-        } else {
-            nativeClear(mTarget, state(), color, false);
+        nativeClear(mTarget, state(mode.ordinal()), color);
+    }
+
+    /** Runtime-internal: clears the clip in all layers, for what is behind the window. */
+    public void punchHole() {
+        if (skip()) return;
+        final int blends = mBlends, left = mLeft, top = mTop;
+        long target = mTarget;
+        for (int i = mLayers.size() - 1; ; i--) {
+            nativeClear(target, state(PorterDuff.Mode.CLEAR.ordinal()), 0);
+            if (i < 0) break;
+            target = mLayers.get(i).target;
+            mLeft = mLayers.get(i).left;
+            mTop = mLayers.get(i).top;
         }
+        mLeft = left;
+        mTop = top;
+        mBlends = blends;
     }
 
     public void drawRGB(int r, int g, int b) {
@@ -390,7 +474,7 @@ public class Canvas {
     public void drawPaint(Paint paint) {
         if (skip()) return;
         if (paint.getShader() == null) {
-            nativeClear(mTarget, state(), paint.hostColor(), false);
+            nativeClear(mTarget, state(paint), paint.hostColor());
             return;
         }
         Rect b = getClipBounds();
@@ -415,7 +499,7 @@ public class Canvas {
 
     public void drawRoundRect(float left, float top, float right, float bottom, float rx, float ry, Paint paint) {
         if (skip() || !(left < right) || !(top < bottom)) return;
-        nativeDrawRect(mTarget, state(), left, top, right, bottom, Math.max(0, rx), Math.max(0, ry),
+        nativeDrawRect(mTarget, state(paint), left, top, right, bottom, Math.max(0, rx), Math.max(0, ry),
                 paint.hostColor(), paint.hostFlags(), paint.getStrokeWidth(), paint.getStrokeMiter(),
                 paint.hostShader());
     }
@@ -426,7 +510,7 @@ public class Canvas {
 
     public void drawOval(float left, float top, float right, float bottom, Paint paint) {
         if (skip() || !(left < right) || !(top < bottom)) return;
-        nativeDrawOval(mTarget, state(), left, top, right, bottom, paint.hostColor(), paint.hostFlags(),
+        nativeDrawOval(mTarget, state(paint), left, top, right, bottom, paint.hostColor(), paint.hostFlags(),
                 paint.getStrokeWidth(), paint.getStrokeMiter(), paint.hostShader());
     }
 
@@ -442,7 +526,7 @@ public class Canvas {
     public void drawArc(float left, float top, float right, float bottom, float startAngle, float sweepAngle,
             boolean useCenter, Paint paint) {
         if (skip() || !(left < right) || !(top < bottom) || sweepAngle == 0) return;
-        nativeDrawArc(mTarget, state(), left, top, right, bottom, startAngle, sweepAngle, useCenter,
+        nativeDrawArc(mTarget, state(paint), left, top, right, bottom, startAngle, sweepAngle, useCenter,
                 paint.hostColor(), paint.hostFlags(), paint.getStrokeWidth(), paint.getStrokeMiter(),
                 paint.hostShader());
     }
@@ -451,7 +535,7 @@ public class Canvas {
         if (skip()) return;
         // Lines are always stroked, whatever the paint style.
         int flags = (paint.hostFlags() & ~(3 << 8)) | (1 << 8);
-        nativeDrawLine(mTarget, state(), startX, startY, stopX, stopY, paint.hostColor(), flags,
+        nativeDrawLine(mTarget, state(paint), startX, startY, stopX, stopY, paint.hostColor(), flags,
                 paint.getStrokeWidth(), paint.getStrokeMiter(), paint.hostShader());
     }
 
@@ -485,10 +569,18 @@ public class Canvas {
     }
 
     public void drawPath(Path path, Paint paint) {
-        if (skip() || path.isEmpty()) return;
+        if (skip()) return;
         Path.FillType ft = path.getFillType();
+        if (path.isInverseFillType() && paint.getStyle() == Paint.Style.FILL) {
+            // All but the path, as in libraries that clear the corners of a picture.
+            path = new Path(path);
+            final Rect b = getClipBounds();
+            path.addRect(b.left - 1, b.top - 1, b.right + 1, b.bottom + 1, Path.Direction.CW);
+            ft = Path.FillType.EVEN_ODD;
+        }
+        if (path.isEmpty()) return;
         boolean evenOdd = ft == Path.FillType.EVEN_ODD || ft == Path.FillType.INVERSE_EVEN_ODD;
-        nativeDrawPath(mTarget, state(), path.mOps, path.mCount, evenOdd, paint.hostColor(), paint.hostFlags(),
+        nativeDrawPath(mTarget, state(paint), path.mOps, path.mCount, evenOdd, paint.hostColor(), paint.hostFlags(),
                 paint.getStrokeWidth(), paint.getStrokeMiter(), paint.hostShader());
     }
 
@@ -563,12 +655,12 @@ public class Canvas {
             }
             synchronized (bitmap) {
                 final long filtered = bitmap.filtered(color, spec, part);
-                nativeDrawBitmap(mTarget, state(), filtered, sl - part.left, st - part.top, sr - part.left, sb - part.top, dl, dt, dr, db,
+                nativeDrawBitmap(mTarget, state(paint), filtered, sl - part.left, st - part.top, sr - part.left, sb - part.top, dl, dt, dr, db,
                         alpha, filter);
             }
             return;
         }
-        nativeDrawBitmap(mTarget, state(), bitmap.mNativePtr, sl, st, sr, sb, dl, dt, dr, db, color >>> 24, filter);
+        nativeDrawBitmap(mTarget, state(paint), bitmap.mNativePtr, sl, st, sr, sb, dl, dt, dr, db, color >>> 24, filter);
     }
 
     // --- text ------------------------------------------------------------------------------------
@@ -613,19 +705,19 @@ public class Canvas {
         if (paint.getTextScaleX() != 1f) {
             save();
             scale(paint.getTextScaleX(), 1, x, y);
-            nativeDrawText(mTarget, state(), s, x, y, paint.getTextSize(), paint.hostWeight(), paint.hostFamily(),
+            nativeDrawText(mTarget, state(paint), s, x, y, paint.getTextSize(), paint.hostWeight(), paint.hostFamily(),
                     paint.hostItalic(), paint.hostColor(), paint.hostFlags(), paint.hostShader());
             restore();
             return;
         }
-        nativeDrawText(mTarget, state(), s, x, y, paint.getTextSize(), paint.hostWeight(), paint.hostFamily(),
+        nativeDrawText(mTarget, state(paint), s, x, y, paint.getTextSize(), paint.hostWeight(), paint.hostFamily(),
                 paint.hostItalic(), paint.hostColor(), paint.hostFlags(), paint.hostShader());
     }
 
     // --- natives ---------------------------------------------------------------------------------
-    // state = {m11 m12 m21 m22 dx dy, clipL clipT clipR clipB, alpha}
+    // state = {m11 m12 m21 m22 dx dy, clipL clipT clipR clipB, alpha, mode}
 
-    private static native void nativeClear(long target, float[] state, int color, boolean srcMode);
+    private static native void nativeClear(long target, float[] state, int color);
 
     private static native void nativeDrawRect(long target, float[] state, float l, float t, float r, float b,
             float rx, float ry, int color, int flags, float strokeWidth, float miter, float[] shader);
