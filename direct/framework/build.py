@@ -194,6 +194,10 @@ def main():
         else:
             shutil.copyfile(lib, lib_out / lib.name)
 
+    # dex2jar with its comparisons corrected (Comparisons.java).
+    translator = next(lib.name for lib in libs if lib.name.startswith("dex-translator-"))
+    tool("java", "-cp", f"{converter}{os.pathsep}{classpath}", "com.axrb.converter.Comparisons", lib_out / translator)
+
     # java.base patch: our java.io file system and the rewritten classes.
     target = jdk_home(args.target_jdk).resolve() if args.target_jdk else jdk
     system = jdk_release(target).get("OS_NAME")
