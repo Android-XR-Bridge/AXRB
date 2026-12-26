@@ -19,6 +19,7 @@ set(AXRB_HLE_SOURCES
   src/session.cpp
   src/audio.cpp
   src/vk_host.cpp
+  src/vk_pipelines.cpp
   src/vk_texture.cpp
   src/hle/hle.cpp
   src/hle/loader.cpp

@@ -75,6 +75,7 @@ void present_turn(uint64_t info) {
 }  // namespace
 
 void register_libvulkan() {
+    use_background_pipelines();
     vulkan_init();
     offer_hardware_buffers_in_vulkan();
     set_android_window_lookup(&window_size);

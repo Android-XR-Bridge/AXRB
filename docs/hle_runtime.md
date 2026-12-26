@@ -315,6 +315,37 @@ Not there: environment depth and raycasts, furniture, the boundary's
 visibility, sharing anchors with other people, and body, face and eye tracking
 beyond what the PC's runtime has.
 
+### Graphics pipelines compiled in the background
+
+At a game's first start, and again after every update of the graphics driver,
+the driver has none of its shaders. Unreal then creates its pipelines on the
+render thread, one after the other: the game stands still for minutes where
+all it needs is a few of them. `vk_pipelines.h` keeps that off the game's
+threads:
+
+- `vkCreateGraphicsPipelines` first asks the driver with
+  `VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT`. What the driver
+  has goes to the game as it is, so a later start is as before.
+- For what it does not have, the game gets a stand-in handle at once. The
+  description is copied and compiled on a thread of the runtime.
+- `vkCmdBindPipeline` with a stand-in takes the finished pipeline; it waits
+  for one that is being compiled, and compiles one that no thread has begun
+  with. Nothing is drawn differently or left out.
+
+It needs `pipelineCreationCacheControl`, which is turned on at
+`vkCreateDevice` without the game seeing it; a device without it compiles as
+before. A pipeline with a flag, a structure or a dynamic state that is not
+known to the copy is compiled in the game's own call, and the log names the
+first few reasons. Shader modules, layouts, render passes, samplers and caches
+the game destroys meanwhile live until the pipelines that need them are done.
+The first compile error on a thread of the runtime ends it for that device:
+the log says so, and later pipelines are made in the game's own call.
+
+Half of the processors compile, six at most. `AXRB_DIRECT_BACKGROUND_PIPELINES=<n>`
+sets another number, `0` turns it off. The log line `... pipelines compiled in
+the background` has the counts and how long the game waited. Compute pipelines
+are made as before. The ART-based mode does not have it.
+
 ### Text and dialogs
 
 A headset app has no window on the desktop. A text field that asks for the

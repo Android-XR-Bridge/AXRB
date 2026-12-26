@@ -223,6 +223,11 @@ axrb_test(package-cookies SOURCES tests/hle/package_cookies.cpp)
 axrb_test(spirv-init SOURCES tests/spirv_init.cpp)
 axrb_test(xr-frame SOURCES tests/xr_frame.cpp INCLUDES ${_openxr})
 axrb_test(vrapi-layers SOURCES tests/vrapi_layers.cpp INCLUDES ${_openxr})
+axrb_test(vk-pipelines SOURCES tests/vk_pipelines.cpp src/vk_pipelines.cpp src/log.cpp ${AXRB_PLATFORM_SOURCES} INCLUDES "${AXRB_VULKAN_HEADERS}")
+target_compile_definitions(axrb-vk-pipelines-test PRIVATE "AXRB_VULKAN_HEADERS=\"${AXRB_VULKAN_HEADERS}\""
+  "AXRB_VULKAN_COMMANDS=\"${CMAKE_CURRENT_SOURCE_DIR}/src/vk_entries.inc\"")
+axrb_test(gpu-pipelines SOURCES tests/gpu_pipelines.cpp src/vk_pipelines.cpp src/log.cpp ${AXRB_PLATFORM_SOURCES} INCLUDES "${AXRB_VULKAN_HEADERS}")
+set_tests_properties(gpu-pipelines PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL ON)  # it keeps the GPU's compiler busy
 axrb_test(meta-extensions SOURCES tests/meta_extensions.cpp INCLUDES ${_openxr})
 axrb_test(vk-cache SOURCES tests/vk_cache.cpp)
 axrb_test(jit-warm SOURCES tests/jit_warm.cpp)

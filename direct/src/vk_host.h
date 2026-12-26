@@ -13,6 +13,12 @@ void vulkan_init();
 // AXRB_GPU_SHARE=0. Must run before the first Vulkan call. True if active.
 bool vulkan_prepare_gpu_share();
 
+// Graphics pipelines the driver would have to compile are compiled on threads
+// of ours while the app goes on (vk_pipelines.h). Off unless this is called
+// before vulkan_init(). AXRB_DIRECT_BACKGROUND_PIPELINES=0 keeps it off, another
+// number is that of the threads.
+void use_background_pipelines();
+
 // The command table, for the HLE runtime's libvulkan.so (hle/libvulkan.cpp),
 // which calls commands with arguments read straight from guest registers.
 uint32_t vulkan_command_count();

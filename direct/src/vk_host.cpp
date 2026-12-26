@@ -31,6 +31,7 @@
 #include <vulkan/vulkan.h>
 
 #include "spirv_init.h"
+#include "vk_pipelines.h"
 #include "vk_texture.h"
 
 #include <algorithm>
@@ -117,6 +118,12 @@ std::once_flag g_load_once;
 PFN_vkGetInstanceProcAddr g_gipa = nullptr;
 std::atomic<void*> g_fns[kCount];
 Override g_overrides[kCount];
+// Overrides of commands the host may lack (vk_pipelines.h): the app is told
+// that such a command exists only if the host has it.
+bool g_host_has_to_know[kCount];
+// Pipelines compiled in the background: -1 off, else how many threads (0: vk_pipelines.cpp decides).
+int g_background_pipelines = -1;
+Override g_destroy_device = nullptr;  // the override below ours, if there is one
 // Live instances, oldest first. Commands are resolved through any of them: the
 // loader's trampolines dispatch on the handle, whichever instance they came from.
 std::mutex g_instances_lock;
@@ -461,7 +468,11 @@ VkResult create_device_with(VkPhysicalDevice pd, const VkDeviceCreateInfo* info,
     }
     vktex::DeviceFeatures features;
     vktex::prepare_device(instance, pd, ci, features);
-    const VkResult r = create(&ci);
+    vkpipe::DeviceFeatures background;
+    if (g_background_pipelines >= 0) vkpipe::prepare_device(instance, pd, ci, extensions, background);
+    VkResult r = create(&ci);
+    if (r != VK_SUCCESS && vkpipe::withdraw(ci, extensions, background)) r = create(&ci);
+    vkpipe::finish_device(background, r, r == VK_SUCCESS ? *out : VK_NULL_HANDLE);
     vktex::finish_device(instance, pd, ci, features, r, r == VK_SUCCESS ? *out : VK_NULL_HANDLE);
     if (r == VK_SUCCESS) {
         std::lock_guard<std::mutex> lock(g_devices_lock);
@@ -556,6 +567,14 @@ uint64_t CreateShaderModule(const uint64_t* a) {
     return result(create(device, &ci, nullptr, out));
 }
 
+// With background pipelines: their threads must be done with the device.
+uint64_t DestroyDevice(const uint64_t* a) {
+    vkpipe::remove_device(arg<VkDevice>(a[0]));
+    if (g_destroy_device) return g_destroy_device(a);
+    if (auto destroy = command<PFN_vkDestroyDevice>("vkDestroyDevice")) destroy(arg<VkDevice>(a[0]), nullptr);
+    return 0;
+}
+
 uint64_t Nothing(const uint64_t*) { return 0; }
 uint64_t ExtensionNotPresent(const uint64_t*) { return result(VK_ERROR_EXTENSION_NOT_PRESENT); }
 
@@ -594,6 +613,11 @@ void install_overrides() {
     // Texture substitution (vk_texture.h); commands newer than the guest
     // headers are simply never called.
     for (const auto& [name, fn] : vktex::overrides()) install(name, fn);
+    if (g_background_pipelines < 0) return;
+    for (const auto& [name, fn] : vkpipe::overrides())
+        if (install(name, fn)) g_host_has_to_know[command_index(name)] = true;
+    g_destroy_device = g_overrides[command_index("vkDestroyDevice")];
+    install("vkDestroyDevice", DestroyDevice);
 }
 
 PFN_vkVoidFunction texture_lookup(VkInstance instance, const char* name) {
@@ -605,7 +629,7 @@ bool supported(uint32_t id, uint64_t handle, uint32_t level) {
     const char* name = kCommands[id].name;
     if (std::strcmp(name, "vkCreateAndroidSurfaceKHR") == 0) return g_android_surface.load();
     if (std::strstr(name, "AndroidHardwareBuffer") != nullptr) return has_extension(g_emulated, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
-    if (g_overrides[id] && level == kInstance) return true;
+    if (g_overrides[id] && level == kInstance && !g_host_has_to_know[id]) return true;
     if (level == kInstance) {
         return host_proc<void*>(reinterpret_cast<VkInstance>(handle), name) != nullptr;
     }
@@ -708,10 +732,16 @@ void emulate_vulkan_device_extension(const char* name, uint32_t version) {
     e.specVersion = version;
     if (!has_extension(g_emulated, name)) g_emulated.push_back(e);
 }
+void use_background_pipelines() {
+    const std::wstring value = os::environment(L"AXRB_DIRECT_BACKGROUND_PIPELINES");
+    if (value == L"0") return;
+    g_background_pipelines = std::clamp(static_cast<int>(std::wcstol(value.c_str(), nullptr, 10)), 0, 64);
+}
 void* vulkan_host_get_instance_proc_addr() { return load_loader() ? reinterpret_cast<void*>(g_gipa) : nullptr; }
 
 void vulkan_init() {
     vktex::init(texture_lookup);
+    if (g_background_pipelines >= 0) vkpipe::init(texture_lookup, g_background_pipelines);
     install_overrides();
     register_named_function("vk.call", [](HostCall& c) {
         const uint32_t id = static_cast<uint32_t>(c.x(0));
