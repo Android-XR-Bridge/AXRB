@@ -11,6 +11,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.HashMap;
 import java.util.Locale;
+import org.xmlpull.v1.XmlPullParser;
 import org.xmlpull.v1.XmlPullParserException;
 
 /**
@@ -631,6 +632,52 @@ public class Resources {
     }
 
     public void flushLayoutCache() {}
+
+    /** What {@code <extra android:name="key" android:value="1" />} says, for the bundle. The parser stands on that tag. */
+    public void parseBundleExtra(String tagName, AttributeSet attrs, android.os.Bundle outBundle) throws XmlPullParserException {
+        final TypedArray a = obtainAttributes(attrs, new int[] {android.R.attr.name, android.R.attr.value});
+        try {
+            final String name = a.getString(0);
+            if (name == null) {
+                throw new XmlPullParserException("<" + tagName + "> requires an android:name attribute at " + attrs.getPositionDescription());
+            }
+            final TypedValue v = a.peekValue(1);
+            if (v == null) {
+                throw new XmlPullParserException("<" + tagName + "> requires an android:value or android:resource attribute at "
+                        + attrs.getPositionDescription());
+            } else if (v.type == TypedValue.TYPE_STRING) {
+                outBundle.putCharSequence(name, v.coerceToString());
+            } else if (v.type == TypedValue.TYPE_INT_BOOLEAN) {
+                outBundle.putBoolean(name, v.data != 0);
+            } else if (v.type >= TypedValue.TYPE_FIRST_INT && v.type <= TypedValue.TYPE_LAST_INT) {
+                outBundle.putInt(name, v.data);
+            } else if (v.type == TypedValue.TYPE_FLOAT) {
+                outBundle.putFloat(name, v.getFloat());
+            } else {
+                throw new XmlPullParserException("<" + tagName + "> only supports string, integer, float, color, and boolean at "
+                        + attrs.getPositionDescription());
+            }
+        } finally {
+            a.recycle();
+        }
+    }
+
+    /** All {@code <extra>} tags inside of the tag on which the parser stands. */
+    public void parseBundleExtras(XmlResourceParser parser, android.os.Bundle outBundle) throws XmlPullParserException, IOException {
+        final int depth = parser.getDepth();
+        while (nextInside(parser, depth)) {
+            if (parser.getName().equals("extra")) parseBundleExtra("extra", parser, outBundle);
+        }
+    }
+
+    /** Hidden: goes to the next tag that is directly inside of the one at that depth; false at its end. */
+    public static boolean nextInside(XmlPullParser parser, int depth) throws XmlPullParserException, IOException {
+        for (int event; (event = parser.next()) != XmlPullParser.END_DOCUMENT; ) {
+            if (event == XmlPullParser.END_TAG && parser.getDepth() <= depth) return false;
+            if (event == XmlPullParser.START_TAG && parser.getDepth() == depth + 1) return true;
+        }
+        return false;
+    }
 
     /** A theme: styles applied in order over this Resources' tables. */
     public final class Theme {

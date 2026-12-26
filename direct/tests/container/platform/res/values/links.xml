@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="link_text">a text</string>
+    <dimen name="link_size">4dp</dimen>
+</resources>
