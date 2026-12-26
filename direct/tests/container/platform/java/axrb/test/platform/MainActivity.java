@@ -370,6 +370,7 @@ public class MainActivity extends Activity {
         same(Os.sysconf(OsConstants._SC_PAGESIZE) >= 4096, true);
         same(Os.uname().machine, "aarch64");
         same(Os.statvfs("/data").f_blocks > 0, true);
+        same(android.os.Environment.getDownloadCacheDirectory().isDirectory(), true);
         // A pipe between Java's streams.
         final ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
         final StructPollfd poll = new StructPollfd();
