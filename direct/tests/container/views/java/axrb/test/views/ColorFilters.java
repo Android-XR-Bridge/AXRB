@@ -18,6 +18,8 @@ import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.view.View;
 import android.widget.ImageView;
+import java.util.Arrays;
+import java.util.List;
 import java.util.function.UnaryOperator;
 
 /**
@@ -43,7 +45,87 @@ final class ColorFilters extends Checks {
         return new double[] {(argb >> 16 & 255) / 255.0 * a, (argb >> 8 & 255) / 255.0 * a, (argb & 255) / 255.0 * a, a};
     }
 
-    static double blend(String mode, double s, double sa, double d, double da) {
+    /** A source with the mode of this name on `d`, both multiplied by their alpha. */
+    static double[] blend(String mode, double[] s, double[] d) {
+        final double[] out = new double[4];
+        final double sa = s[3], da = d[3];
+        if (MORE_MODES.contains(mode)) {
+            // As in W3C's "Compositing and Blending", which the documentation of BlendMode follows.
+            final double[] cs = new double[3], cd = new double[3];
+            for (int k = 0; k < 3; k++) {
+                cs[k] = sa > 0 ? s[k] / sa : 0;
+                cd[k] = da > 0 ? d[k] / da : 0;
+            }
+            final double[] mixed = mixed(mode, cs, cd);
+            for (int k = 0; k < 3; k++) out[k] = (1 - da) * s[k] + (1 - sa) * d[k] + sa * da * mixed[k];
+            out[3] = sa + da - sa * da;
+        } else {
+            for (int k = 0; k < 4; k++) out[k] = blend(mode, s[k], sa, d[k], da);
+        }
+        return out;
+    }
+
+    /** The modes that treat the alpha as SRC_OVER does, by their names in BlendMode. */
+    static final List<String> MORE_MODES = Arrays.asList("COLOR_DODGE", "COLOR_BURN", "HARD_LIGHT", "SOFT_LIGHT", "DIFFERENCE", "EXCLUSION",
+            "HUE", "SATURATION", "COLOR", "LUMINOSITY");
+
+    private static double[] mixed(String mode, double[] s, double[] d) {
+        switch (mode) {
+            case "HUE": return luminosity(saturation(s, range(d)), light(d));
+            case "SATURATION": return luminosity(saturation(d, range(s)), light(d));
+            case "COLOR": return luminosity(s, light(d));
+            case "LUMINOSITY": return luminosity(d, light(s));
+        }
+        final double[] out = new double[3];
+        for (int k = 0; k < 3; k++) out[k] = mixed(mode, s[k], d[k]);
+        return out;
+    }
+
+    private static double mixed(String mode, double s, double d) {
+        switch (mode) {
+            case "COLOR_DODGE": return d == 0 ? 0 : s == 1 ? 1 : Math.min(1, d / (1 - s));
+            case "COLOR_BURN": return d == 1 ? 1 : s == 0 ? 0 : 1 - Math.min(1, (1 - d) / s);
+            case "HARD_LIGHT": return s <= .5 ? 2 * s * d : 1 - 2 * (1 - s) * (1 - d);
+            case "SOFT_LIGHT":
+                if (s <= .5) return d - (1 - 2 * s) * d * (1 - d);
+                return d + (2 * s - 1) * ((d <= .25 ? ((16 * d - 12) * d + 4) * d : Math.sqrt(d)) - d);
+            case "DIFFERENCE": return Math.abs(d - s);
+            case "EXCLUSION": return d + s - 2 * d * s;
+            default: throw new AssertionError(mode);
+        }
+    }
+
+    private static double light(double[] c) {
+        return .3 * c[0] + .59 * c[1] + .11 * c[2];
+    }
+
+    private static double least(double[] c) {
+        return Math.min(c[0], Math.min(c[1], c[2]));
+    }
+
+    private static double range(double[] c) {
+        return Math.max(c[0], Math.max(c[1], c[2])) - least(c);
+    }
+
+    /** `c` with another difference between its highest and its lowest colour, which becomes 0. */
+    private static double[] saturation(double[] c, double range) {
+        final double[] out = new double[3];
+        for (int k = 0; k < 3 && range(c) > 0; k++) out[k] = (c[k] - least(c)) * range / range(c);
+        return out;
+    }
+
+    private static double[] luminosity(double[] c, double light) {
+        final double[] out = c.clone();
+        for (int k = 0; k < 3; k++) out[k] += light - light(c);
+        final double least = least(out), most = least + range(out);
+        for (int k = 0; k < 3; k++) {
+            if (least < 0) out[k] = light + (out[k] - light) * light / (light - least);
+            if (most > 1) out[k] = light + (out[k] - light) * (1 - light) / (most - light);
+        }
+        return out;
+    }
+
+    private static double blend(String mode, double s, double sa, double d, double da) {
         switch (mode) {
             case "CLEAR": return 0;
             case "SRC": return s;
@@ -70,11 +152,7 @@ final class ColorFilters extends Checks {
 
     private static UnaryOperator<double[]> blending(String mode, int color) {
         final double[] s = premultiplied(color);
-        return d -> {
-            final double[] out = new double[4];
-            for (int i = 0; i < 4; i++) out[i] = blend(mode, s[i], s[3], d[i], d[3]);
-            return out;
-        };
+        return d -> blend(mode, s, d);
     }
 
     private static UnaryOperator<double[]> matrix(float[] m) {
@@ -95,7 +173,7 @@ final class ColorFilters extends Checks {
     private void drawn(String what, int[] actual, int alpha, UnaryOperator<double[]> filter, int... pixels) {
         for (int i = 0; i < pixels.length; i++) {
             final double[] d = premultiplied(pixels[i]), a = premultiplied(actual[i]);
-            for (int k = 0; k < 4; k++) d[k] *= alpha / 255.0;
+            for (int k = 0; k < 4; k++) d[k] = Math.round(d[k] * alpha) / 255.0;  // steps that COLOR_DODGE makes larger
             final double[] e = filter.apply(d);
             for (int k = 0; k < 4; k++) {
                 if (Math.abs(e[k] - a[k]) * 255 <= 2.5) continue;
@@ -154,6 +232,13 @@ final class ColorFilters extends Checks {
             }
             part("BlendMode MULTIPLY", () -> filtered(Integer.toHexString(color),
                     new BlendModeColorFilter(color, BlendMode.MULTIPLY), blending("MULTIPLY", color)));
+        }
+        // Black, white and grey are where the formulas of these change.
+        for (int color : new int[] {0xff3080c0, 0x99e06010, 0xffffffff, 0xff000000, 0x80808080, 0x60ffff00, 0}) {
+            for (String mode : MORE_MODES) {
+                part("BlendMode " + mode, () -> filtered(Integer.toHexString(color),
+                        new BlendModeColorFilter(color, BlendMode.valueOf(mode)), blending(mode, color)));
+            }
         }
     }
 

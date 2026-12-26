@@ -147,7 +147,7 @@ A colour filter or tint draws a filtered copy of the bitmap
 is another. `BitmapShader` is a bitmap brush of Direct2D; the renderers of macOS
 and Linux paint the plain colour instead.
 
-The host's canvas only knows `SRC_OVER`. With another `PorterDuffXfermode` a call
+The host's canvas only knows `SRC_OVER`. With another `Xfermode` or `BlendMode` a call
 draws into a bitmap of its own, which `graphics_natives.cpp` blends with what is
 there. `Canvas.saveLayer` draws into a bitmap until `restore`. A view with a layer
 type, and a window over another, get such a layer only if they have a layer paint
