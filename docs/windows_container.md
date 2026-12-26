@@ -200,6 +200,9 @@ the monitor sleeps: Windows then composes about 4 frames a second.
 The XR side is checked with `direct/tests/xr/test_xr.py` and, for whole games,
 `direct/tools/hle/run_game.py` (`hle_runtime.md`).
 
+`direct/tests/container/test_arrays.py` converts random Java methods that make and
+use arrays, and compares what they do with javac's classes.
+
 ## Limits
 
 - The framework is AXRB's own and implements part of Android 12L. Apps on
