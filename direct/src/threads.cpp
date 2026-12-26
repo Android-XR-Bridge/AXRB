@@ -86,8 +86,22 @@ void WaitQueue::wake_all(uint32_t events) {
         if (events & kReadEvents) state_->readable.fetch_add(1, std::memory_order_release);
         if (events & kWriteEvents) state_->writable.fetch_add(1, std::memory_order_release);
         if (events & (POLLERR_ | POLLHUP_)) state_->changed.fetch_add(1, std::memory_order_release);
+        for (const Listening& l : state_->listeners)
+            if (events & (l.events | POLLERR_ | POLLHUP_)) l.who->changed(l.key);
     }
     for (GuestThread* thread : state_->waiters) os::event_set(thread->event);
+}
+
+void WaitQueue::listen(std::shared_ptr<Listener> who, int key, uint32_t events) {
+    for (uint32_t kind : {kReadEvents, kWriteEvents})  // as edges() has it
+        if (events & kind) events |= kind;
+    std::lock_guard<std::mutex> held(state_->lock);
+    state_->listeners.push_back({std::move(who), key, events});
+}
+
+void WaitQueue::unlisten(const Listener* who, int key) {
+    std::lock_guard<std::mutex> held(state_->lock);
+    std::erase_if(state_->listeners, [&](const Listening& l) { return l.who.get() == who && l.key == key; });
 }
 
 uint64_t WaitQueue::edges(uint32_t events) const {

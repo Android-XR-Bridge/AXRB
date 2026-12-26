@@ -192,10 +192,26 @@ public:
     uint64_t edges(uint32_t events) const;
     bool operator==(const WaitQueue& other) const { return state_ == other.state_; }
 
+    // Is told by wake_all, in the thread that calls it, that `key` changed. It
+    // must take no lock that is held around a wake_all. For LinuxEpollFile, too.
+    class Listener {
+    public:
+        virtual ~Listener() = default;
+        virtual void changed(int key) = 0;
+    };
+    void listen(std::shared_ptr<Listener> who, int key, uint32_t events);
+    void unlisten(const Listener* who, int key);
+
 private:
+    struct Listening {
+        std::shared_ptr<Listener> who;
+        int key;
+        uint32_t events;
+    };
     struct State {
         std::mutex lock;
         std::vector<GuestThread*> waiters;
+        std::vector<Listening> listeners;
         std::atomic<uint64_t> readable{0}, writable{0}, changed{0};
     };
     std::shared_ptr<State> state_ = std::make_shared<State>();
