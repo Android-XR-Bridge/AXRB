@@ -55,6 +55,7 @@ final class Themed {
         dialog.setContentView(R.layout.themed);
         final AlertDialog.Builder builder = new AlertDialog.Builder(activity, R.style.Both);
         same(paddings(builder.getContext()), "1 2");
+        same(builder.create().getContext(), builder.getContext());
     }
 
     private static String paddings(Context context) {
