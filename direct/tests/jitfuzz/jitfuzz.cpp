@@ -1150,6 +1150,9 @@ Dynarmic::A64::UserConfig make_config(Env& env, Dynarmic::ExclusiveMonitor& moni
 #ifdef JITFUZZ_HAS_ATOMIC_LOOPS
     if (const char* loops = std::getenv("FUZZ_LOOPS"); loops && loops[0] == '1') config.exclusive_loops_as_atomics = true;
 #endif
+#ifdef JITFUZZ_HAS_FALLBACKS_ON_DEMAND
+    if (const char* fallbacks = std::getenv("FUZZ_FALLBACKS"); fallbacks && fallbacks[0] == '1') config.memory_fallbacks_on_demand = true;
+#endif
 #ifdef JITFUZZ_HAS_CALL_STACK
     if (const char* calls = std::getenv("FUZZ_CALLS"); calls && calls[0] == '1') config.guest_call_stack = true;
 #endif
@@ -2053,8 +2056,6 @@ void site_test_warm(SiteMode mode) {
 void site_test_cache_full(SiteMode mode) {
     write_chain_program();
     SiteGuest guest(mode, 8 << 20);
-    unsigned emptied = 0;
-    size_t used = guest.jit.CodeCacheUsed();
     for (uint32_t combination = 0; combination < 64; ++combination) {
         // FZ16, the rounding mode, FZ, DN, AHP: bits 19 and 22 to 26.
         const uint32_t fpcr = ((combination & 1) << 19) | ((combination >> 1) << 22);
@@ -2063,11 +2064,8 @@ void site_test_cache_full(SiteMode mode) {
         guest.x(1, 2);
         site_check(mode, "a full code cache", guest.run() ? 1 : 0, 1);
         site_check(mode, "a full code cache: stubs run", guest.x(0), 2ull * kChainStubs);
-        const size_t now = guest.jit.CodeCacheUsed();
-        if (now < used) ++emptied;
-        used = now;
     }
-    site_check(mode, "a full code cache: it was emptied", emptied ? 1 : 0, 1);
+    site_check(mode, "a full code cache: it was emptied", guest.env.cache_clears ? 1 : 0, 1);
 }
 
 // A code cache that is emptied while guest calls are in progress, their host
@@ -2114,6 +2112,10 @@ uint64_t eviction_expected(uint64_t rounds) {
 // FUZZ_EVICT_CACHE=<bytes> sets the cache's size instead.
 size_t eviction_cache_size(SiteMode mode, bool counted, size_t room) {
     if (const char* text = std::getenv("FUZZ_EVICT_CACHE")) return static_cast<size_t>(std::strtoull(text, nullptr, 0));
+#if defined(JITFUZZ_HAS_FALLBACKS_ON_DEMAND) && !defined(__aarch64__)
+    // And 4 MiB, 2 in each half, for the routines that blocks make.
+    if (const char* fallbacks = std::getenv("FUZZ_FALLBACKS"); fallbacks && fallbacks[0] == '1') room += 4u << 20;
+#endif
     return SiteGuest(mode, 0, counted).jit.CodeCacheUsed() + (1u << 20) + room;
 }
 void site_test_eviction(SiteMode mode, bool counted, size_t room) {

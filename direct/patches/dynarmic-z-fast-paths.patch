@@ -187,16 +187,27 @@ index 600c7617..92c5d000 100644
      EmitTerminal(terminal.then_, initial_location, is_single_step);
      code.L(fail);
 diff --git a/src/dynarmic/backend/x64/a32_emit_x64.h b/src/dynarmic/backend/x64/a32_emit_x64.h
-index 3706b30a..607d3263 100644
+index 3706b30a..b6f08403 100644
 --- a/src/dynarmic/backend/x64/a32_emit_x64.h
 +++ b/src/dynarmic/backend/x64/a32_emit_x64.h
-@@ -108,6 +108,9 @@ protected:
+@@ -77,6 +77,9 @@ protected:
+     std::map<std::tuple<bool, size_t, int, int>, void (*)()> read_fallbacks;
+     std::map<std::tuple<bool, size_t, int, int>, void (*)()> write_fallbacks;
+     std::map<std::tuple<bool, size_t, int, int>, void (*)()> exclusive_write_fallbacks;
++    void (*ReadFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))() { return read_fallbacks[{ordered, bitsize, vaddr_idx, value_idx}]; }
++    void (*WriteFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))() { return write_fallbacks[{ordered, bitsize, vaddr_idx, value_idx}]; }
++    void (*ExclusiveWriteFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))() { return exclusive_write_fallbacks[{ordered, bitsize, vaddr_idx, value_idx}]; }
+     void GenFastmemFallbacks();
+ 
+     const void* terminal_handler_pop_rsb_hint;
+@@ -108,6 +111,10 @@ protected:
      std::set<DoNotFastmemMarker> do_not_fastmem;
      std::optional<DoNotFastmemMarker> ShouldFastmem(A32EmitContext& ctx, IR::Inst* inst) const;
      FakeCall FastmemCallback(u64 rip);
 +    s32 FoldedDisplacement(IR::Inst* inst) const;
 +    u64 EmitFallbackCall(Xbyak::Label& abort, void (*wrapped_fn)(), Xbyak::Reg64 base, Xbyak::Reg64 address, s32 displacement);
-+    u64 EmitVectorFallbackCall(Xbyak::Label& abort, bool read, size_t bitsize, bool ordered, Xbyak::Reg64 base, s32 displacement, Xbyak::Xmm value);
++    void (*VectorFallback(bool read, size_t bitsize, bool ordered, Xbyak::Reg64 base))();
++    u64 EmitVectorFallbackCall(Xbyak::Label& abort, void (*wrapped_fn)(), bool read, size_t bitsize, Xbyak::Reg64 base, s32 displacement, Xbyak::Xmm value);
  
      // Memory access helpers
      void EmitCheckMemoryAbort(A32EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
@@ -214,7 +225,7 @@ index cc13abf8..259b3681 100644
      static constexpr size_t RSBPtrMask = RSBSize - 1;
      u32 rsb_ptr = 0;
 diff --git a/src/dynarmic/backend/x64/a64_emit_x64.cpp b/src/dynarmic/backend/x64/a64_emit_x64.cpp
-index b643de50..dad1bded 100644
+index b643de50..2e7395f4 100644
 --- a/src/dynarmic/backend/x64/a64_emit_x64.cpp
 +++ b/src/dynarmic/backend/x64/a64_emit_x64.cpp
 @@ -5,6 +5,7 @@
@@ -234,16 +245,22 @@ index b643de50..dad1bded 100644
  }
  
  A64::LocationDescriptor A64EmitContext::Location() const {
-@@ -66,7 +67,7 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
+@@ -64,9 +65,12 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
+         : EmitX64(code), conf(conf), jit_interface{jit_interface} {
+     AllocateFastDispatchTable();
      GenMemory128Accessors();
-     GenFastmemFallbacks();
+-    GenFastmemFallbacks();
++    GenAtomicFallbacks();
++    if (!conf.memory_fallbacks_on_demand) {
++        GenFastmemFallbacks();
++    }
      GenTerminalHandlers();
 -    code.PreludeComplete();
 +    code.PreludeComplete(true);
  
      exception_handler.SetFastmemCallback([this](u64 rip_) {
          return FastmemCallback(rip_);
-@@ -74,13 +75,20 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
+@@ -74,13 +78,20 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
  }
  
  A64EmitX64::~A64EmitX64() {
@@ -269,7 +286,7 @@ index b643de50..dad1bded 100644
  #endif
  }
  
-@@ -88,18 +96,320 @@ void A64EmitX64::AllocateFastDispatchTable() {
+@@ -88,18 +99,320 @@ void A64EmitX64::AllocateFastDispatchTable() {
      if (!conf.HasOptimization(OptimizationFlag::FastDispatch)) {
          return;
      }
@@ -380,8 +397,9 @@ index b643de50..dad1bded 100644
 +            break;
 +        }
 +    }
-+}
-+
+ }
+ 
+-A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
 +// Scalars of S and D registers are the low lanes of vector registers, and most
 +// are only ever used there: they are loaded and stored there directly, without
 +// a detour through a general-purpose register, and the lanes above them are
@@ -590,14 +608,13 @@ index b643de50..dad1bded 100644
 +    }
 +    ctx.host_flags = direct ? flags : HostFlags::FPCompareSwapped;
 +    return true;
- }
- 
--A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
++}
++
 +A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, bool flags_dead_at_exit, const std::vector<u64>& also_depends_on) {
      if (conf.very_verbose_debugging_output) {
          std::puts(IR::DumpBlock(block).c_str());
      }
-@@ -111,11 +421,15 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+@@ -111,11 +424,15 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
  
      const std::vector<HostLoc> gpr_order = [this] {
          std::vector<HostLoc> gprs{any_gpr};
@@ -616,7 +633,7 @@ index b643de50..dad1bded 100644
          return gprs;
      }();
  
-@@ -124,8 +438,9 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+@@ -124,8 +441,9 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
      A64EmitContext ctx{conf, reg_alloc, block};
  
      // Start emitting.
@@ -628,7 +645,7 @@ index b643de50..dad1bded 100644
      Xbyak::Label first_use;
      if (report_first_use) {
          code.jmp(first_use, Xbyak::CodeGenerator::T_NEAR);  // 5 bytes, replaced below
-@@ -133,10 +448,124 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+@@ -133,10 +451,124 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
  
      ASSERT(block.GetCondition() == IR::Cond::AL);
  
@@ -753,7 +770,7 @@ index b643de50..dad1bded 100644
          // Call the relevant Emit* member function.
          switch (inst->GetOpcode()) {
  #define OPCODE(name, type, ...)            \
-@@ -176,17 +605,19 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+@@ -176,17 +608,19 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
  
      // A conditional branch right after the flags were set (cmp; b.cond) tests
      // the host flags instead of storing, loading and restoring them.
@@ -776,7 +793,7 @@ index b643de50..dad1bded 100644
  
      if (report_first_use) {
          // Nothing is in host registers at a block's start. Reports the use, then
-@@ -201,29 +632,185 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+@@ -201,29 +635,190 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
          code.mov(dword[rax], u32(0x00441F0F));  // 0F 1F 44 00 00: nop dword [rax+rax*1+0]
          code.mov(byte[rax + 4], u8(0));
          code.jmp(entrypoint + 5, Xbyak::CodeGenerator::T_NEAR);
@@ -907,8 +924,13 @@ index b643de50..dad1bded 100644
 +    ClearIndirectSites();
 +    indirect_sites_used = 0;
      fastmem_patch_info.clear();
- }
- 
++    if (conf.memory_fallbacks_on_demand) {  // or they are in the prelude
++        read_fallbacks.clear();
++        write_fallbacks.clear();
++        exclusive_write_fallbacks.clear();
++    }
++}
++
 +void A64EmitX64::AddDependencies(const std::vector<u64>& words, IR::LocationDescriptor block) {
 +    for (size_t i = 0; i < words.size();) {
 +        const u64 first = words[i], page = first >> dependents_page_bits;
@@ -948,8 +970,8 @@ index b643de50..dad1bded 100644
 +            }
 +        }
 +    }
-+}
-+
+ }
+ 
  void A64EmitX64::InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges) {
 -    InvalidateBasicBlocks(block_ranges.InvalidateRanges(ranges));
 +    auto locations = block_ranges.InvalidateRanges(ranges);
@@ -966,7 +988,7 @@ index b643de50..dad1bded 100644
  }
  
  void A64EmitX64::ClearFastDispatchTable() {
-@@ -241,75 +828,227 @@ void A64EmitX64::ClearFastDispatchTable() {
+@@ -241,75 +836,227 @@ void A64EmitX64::ClearFastDispatchTable() {
  }
  
  void A64EmitX64::GenTerminalHandlers() {
@@ -1221,7 +1243,7 @@ index b643de50..dad1bded 100644
  void A64EmitX64::EmitPushRSB(EmitContext& ctx, IR::Inst* inst) {
      if (!conf.HasOptimization(OptimizationFlag::ReturnStackBuffer)) {
          return;
-@@ -318,15 +1057,75 @@ void A64EmitX64::EmitPushRSB(EmitContext& ctx, IR::Inst* inst) {
+@@ -318,15 +1065,75 @@ void A64EmitX64::EmitPushRSB(EmitContext& ctx, IR::Inst* inst) {
      EmitX64::EmitPushRSB(ctx, inst);
  }
  
@@ -1299,7 +1321,7 @@ index b643de50..dad1bded 100644
      code.shr(result, NZCV::x64_c_flag_bit);
      code.and_(result, 1);
      ctx.reg_alloc.DefineValue(inst, result);
-@@ -335,7 +1134,7 @@ void A64EmitX64::EmitA64GetCFlag(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -335,7 +1142,7 @@ void A64EmitX64::EmitA64GetCFlag(A64EmitContext& ctx, IR::Inst* inst) {
  void A64EmitX64::EmitA64GetNZCVRaw(A64EmitContext& ctx, IR::Inst* inst) {
      const Xbyak::Reg32 nzcv_raw = ctx.reg_alloc.ScratchGpr().cvt32();
  
@@ -1308,7 +1330,7 @@ index b643de50..dad1bded 100644
  
      if (code.HasHostFeature(HostFeature::FastBMI2)) {
          const Xbyak::Reg32 tmp = ctx.reg_alloc.ScratchGpr().cvt32();
-@@ -364,7 +1163,7 @@ void A64EmitX64::EmitA64SetNZCVRaw(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -364,7 +1171,7 @@ void A64EmitX64::EmitA64SetNZCVRaw(A64EmitContext& ctx, IR::Inst* inst) {
          code.imul(nzcv_raw, nzcv_raw, NZCV::to_x64_multiplier);
          code.and_(nzcv_raw, NZCV::x64_mask);
      }
@@ -1317,7 +1339,7 @@ index b643de50..dad1bded 100644
  }
  
  void A64EmitX64::EmitA64SetNZCV(A64EmitContext& ctx, IR::Inst* inst) {
-@@ -372,7 +1171,7 @@ void A64EmitX64::EmitA64SetNZCV(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -372,7 +1179,7 @@ void A64EmitX64::EmitA64SetNZCV(A64EmitContext& ctx, IR::Inst* inst) {
      const IR::Value value = inst->GetArg(0);
      const bool from_host_flags = !value.IsImmediate() && ctx.flags_value && value.GetInstRecursive() == ctx.flags_value;
      const Xbyak::Reg32 to_store = ctx.reg_alloc.UseScratchGpr(args[0]).cvt32();
@@ -1326,7 +1348,7 @@ index b643de50..dad1bded 100644
      ctx.nzcv_in_host_flags = from_host_flags;
  }
  
-@@ -407,7 +1206,7 @@ void A64EmitX64::EmitA64GetW(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -407,7 +1214,7 @@ void A64EmitX64::EmitA64GetW(A64EmitContext& ctx, IR::Inst* inst) {
      const A64::Reg reg = inst->GetArg(0).GetA64RegRef();
      const Xbyak::Reg32 result = ctx.reg_alloc.ScratchGpr().cvt32();
  
@@ -1335,7 +1357,7 @@ index b643de50..dad1bded 100644
      ctx.reg_alloc.DefineValue(inst, result);
  }
  
-@@ -415,13 +1214,13 @@ void A64EmitX64::EmitA64GetX(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -415,13 +1222,13 @@ void A64EmitX64::EmitA64GetX(A64EmitContext& ctx, IR::Inst* inst) {
      const A64::Reg reg = inst->GetArg(0).GetA64RegRef();
      const Xbyak::Reg64 result = ctx.reg_alloc.ScratchGpr();
  
@@ -1351,7 +1373,7 @@ index b643de50..dad1bded 100644
  
      const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
      code.movd(result, addr);
-@@ -430,7 +1229,7 @@ void A64EmitX64::EmitA64GetS(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -430,7 +1237,7 @@ void A64EmitX64::EmitA64GetS(A64EmitContext& ctx, IR::Inst* inst) {
  
  void A64EmitX64::EmitA64GetD(A64EmitContext& ctx, IR::Inst* inst) {
      const A64::Vec vec = inst->GetArg(0).GetA64VecRef();
@@ -1360,7 +1382,7 @@ index b643de50..dad1bded 100644
  
      const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
      code.movq(result, addr);
-@@ -439,22 +1238,28 @@ void A64EmitX64::EmitA64GetD(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -439,22 +1246,28 @@ void A64EmitX64::EmitA64GetD(A64EmitContext& ctx, IR::Inst* inst) {
  
  void A64EmitX64::EmitA64GetQ(A64EmitContext& ctx, IR::Inst* inst) {
      const A64::Vec vec = inst->GetArg(0).GetA64VecRef();
@@ -1393,7 +1415,7 @@ index b643de50..dad1bded 100644
      ctx.reg_alloc.DefineValue(inst, result);
  }
  
-@@ -464,29 +1269,36 @@ static u32 GetFPSRImpl(A64JitState* jit_state) {
+@@ -464,29 +1277,36 @@ static u32 GetFPSRImpl(A64JitState* jit_state) {
  
  void A64EmitX64::EmitA64GetFPSR(A64EmitContext& ctx, IR::Inst* inst) {
      ctx.reg_alloc.HostCall(inst);
@@ -1438,7 +1460,7 @@ index b643de50..dad1bded 100644
      if (args[1].FitsInImmediateS32()) {
          code.mov(addr, args[1].GetImmediateS32());
      } else if (args[1].IsInXmm()) {
-@@ -501,11 +1313,14 @@ void A64EmitX64::EmitA64SetX(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -501,11 +1321,14 @@ void A64EmitX64::EmitA64SetX(A64EmitContext& ctx, IR::Inst* inst) {
  void A64EmitX64::EmitA64SetS(A64EmitContext& ctx, IR::Inst* inst) {
      auto args = ctx.reg_alloc.GetArgumentInfo(inst);
      const A64::Vec vec = inst->GetArg(0).GetA64VecRef();
@@ -1455,7 +1477,7 @@ index b643de50..dad1bded 100644
      code.pxor(tmp, tmp);
      code.movss(tmp, to_store);
      code.movaps(addr, tmp);
-@@ -514,17 +1329,21 @@ void A64EmitX64::EmitA64SetS(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -514,17 +1337,21 @@ void A64EmitX64::EmitA64SetS(A64EmitContext& ctx, IR::Inst* inst) {
  void A64EmitX64::EmitA64SetD(A64EmitContext& ctx, IR::Inst* inst) {
      auto args = ctx.reg_alloc.GetArgumentInfo(inst);
      const A64::Vec vec = inst->GetArg(0).GetA64VecRef();
@@ -1481,7 +1503,7 @@ index b643de50..dad1bded 100644
  
      const Xbyak::Xmm to_store = ctx.reg_alloc.UseXmm(args[1]);
      code.movaps(addr, to_store);
-@@ -532,7 +1351,7 @@ void A64EmitX64::EmitA64SetQ(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -532,7 +1359,7 @@ void A64EmitX64::EmitA64SetQ(A64EmitContext& ctx, IR::Inst* inst) {
  
  void A64EmitX64::EmitA64SetSP(A64EmitContext& ctx, IR::Inst* inst) {
      auto args = ctx.reg_alloc.GetArgumentInfo(inst);
@@ -1490,7 +1512,7 @@ index b643de50..dad1bded 100644
      if (args[0].FitsInImmediateS32()) {
          code.mov(addr, args[0].GetImmediateS32());
      } else if (args[0].IsInXmm()) {
-@@ -551,9 +1370,14 @@ static void SetFPCRImpl(A64JitState* jit_state, u32 value) {
+@@ -551,9 +1378,14 @@ static void SetFPCRImpl(A64JitState* jit_state, u32 value) {
  void A64EmitX64::EmitA64SetFPCR(A64EmitContext& ctx, IR::Inst* inst) {
      auto args = ctx.reg_alloc.GetArgumentInfo(inst);
      ctx.reg_alloc.HostCall(nullptr, {}, args[0]);
@@ -1507,7 +1529,7 @@ index b643de50..dad1bded 100644
  }
  
  static void SetFPSRImpl(A64JitState* jit_state, u32 value) {
-@@ -563,14 +1387,14 @@ static void SetFPSRImpl(A64JitState* jit_state, u32 value) {
+@@ -563,14 +1395,14 @@ static void SetFPSRImpl(A64JitState* jit_state, u32 value) {
  void A64EmitX64::EmitA64SetFPSR(A64EmitContext& ctx, IR::Inst* inst) {
      auto args = ctx.reg_alloc.GetArgumentInfo(inst);
      ctx.reg_alloc.HostCall(nullptr, {}, args[0]);
@@ -1525,7 +1547,7 @@ index b643de50..dad1bded 100644
      if (args[0].FitsInImmediateS32()) {
          code.mov(addr, args[0].GetImmediateS32());
      } else if (args[0].IsInXmm()) {
-@@ -587,11 +1411,19 @@ void A64EmitX64::EmitA64CallSupervisor(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -587,11 +1419,19 @@ void A64EmitX64::EmitA64CallSupervisor(A64EmitContext& ctx, IR::Inst* inst) {
      auto args = ctx.reg_alloc.GetArgumentInfo(inst);
      ASSERT(args[0].IsImmediate());
      const u32 imm = args[0].GetImmediateU32();
@@ -1549,7 +1571,7 @@ index b643de50..dad1bded 100644
  }
  
  void A64EmitX64::EmitA64ExceptionRaised(A64EmitContext& ctx, IR::Inst* inst) {
-@@ -624,7 +1456,11 @@ void A64EmitX64::EmitA64DataSynchronizationBarrier(A64EmitContext&, IR::Inst*) {
+@@ -624,7 +1464,11 @@ void A64EmitX64::EmitA64DataSynchronizationBarrier(A64EmitContext&, IR::Inst*) {
  }
  
  void A64EmitX64::EmitA64DataMemoryBarrier(A64EmitContext&, IR::Inst*) {
@@ -1562,7 +1584,7 @@ index b643de50..dad1bded 100644
  }
  
  void A64EmitX64::EmitA64InstructionSynchronizationBarrier(A64EmitContext& ctx, IR::Inst*) {
-@@ -705,7 +1541,7 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::Interpret terminal, IR::LocationDesc
+@@ -705,7 +1549,7 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::Interpret terminal, IR::LocationDesc
      code.SwitchMxcsrOnExit();
      Devirtualize<&A64::UserCallbacks::InterpreterFallback>(conf.callbacks).EmitCall(code, [&](RegList param) {
          code.mov(param[0], A64::LocationDescriptor{terminal.next}.PC());
@@ -1571,7 +1593,7 @@ index b643de50..dad1bded 100644
          code.mov(param[1].cvt32(), terminal.num_instructions);
      });
      code.ReturnFromRunCode(true);  // TODO: Check cycles
-@@ -718,22 +1554,27 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::ReturnToDispatch, IR::LocationDescri
+@@ -718,22 +1562,27 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::ReturnToDispatch, IR::LocationDescri
  void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
      if (!conf.HasOptimization(OptimizationFlag::BlockLinking) || is_single_step) {
          code.mov(rax, A64::LocationDescriptor{terminal.next}.PC());
@@ -1602,7 +1624,7 @@ index b643de50..dad1bded 100644
  
          patch_information[terminal.next].jg.push_back(code.getCurr());
          if (const auto next_bb = GetBasicBlock(terminal.next)) {
-@@ -742,38 +1583,90 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDesc
+@@ -742,38 +1591,90 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDesc
              EmitPatchJg(terminal.next);
          }
      } else {
@@ -1709,7 +1731,7 @@ index b643de50..dad1bded 100644
      if (!conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) || is_single_step) {
          code.ReturnFromRunCode();
          return;
-@@ -782,13 +1675,25 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::PopRSBHint, IR::LocationDescriptor,
+@@ -782,13 +1683,25 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::PopRSBHint, IR::LocationDescriptor,
      code.jmp(terminal_handler_pop_rsb_hint);
  }
  
@@ -1737,7 +1759,7 @@ index b643de50..dad1bded 100644
  }
  
  void A64EmitX64::EmitTerminalImpl(IR::Term::If terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
-@@ -798,28 +1703,46 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::If terminal, IR::LocationDescriptor
+@@ -798,28 +1711,46 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::If terminal, IR::LocationDescriptor
          EmitTerminal(terminal.then_, initial_location, is_single_step);
          break;
      default:
@@ -1797,7 +1819,7 @@ index b643de50..dad1bded 100644
      EmitTerminal(terminal.else_, initial_location, is_single_step);
  }
  
-@@ -829,34 +1752,22 @@ void A64EmitX64::EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr
+@@ -829,34 +1760,22 @@ void A64EmitX64::EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr
          code.jg(target_code_ptr);
      } else {
          code.mov(rax, A64::LocationDescriptor{target_desc}.PC());
@@ -1838,7 +1860,7 @@ index b643de50..dad1bded 100644
  }
  
  void A64EmitX64::EmitPatchMovRcx(CodePtr target_code_ptr) {
-@@ -875,6 +1786,10 @@ void A64EmitX64::Unpatch(const IR::LocationDescriptor& location) {
+@@ -875,6 +1794,10 @@ void A64EmitX64::Unpatch(const IR::LocationDescriptor& location) {
          (*fast_dispatch_table_lookup)(location.Value()) = {};
          code.EnableWriting();
      }
@@ -1850,10 +1872,14 @@ index b643de50..dad1bded 100644
  
  }  // namespace Dynarmic::Backend::X64
 diff --git a/src/dynarmic/backend/x64/a64_emit_x64.h b/src/dynarmic/backend/x64/a64_emit_x64.h
-index 97d4b8f9..d02e29bb 100644
+index 97d4b8f9..8cd41d59 100644
 --- a/src/dynarmic/backend/x64/a64_emit_x64.h
 +++ b/src/dynarmic/backend/x64/a64_emit_x64.h
-@@ -9,6 +9,11 @@
+@@ -6,9 +6,15 @@
+ #pragma once
+ 
+ #include <array>
++#include <functional>
  #include <map>
  #include <optional>
  #include <tuple>
@@ -1865,7 +1891,7 @@ index 97d4b8f9..d02e29bb 100644
  
  #include "dynarmic/backend/block_range_information.h"
  #include "dynarmic/backend/x64/a64_jitstate.h"
-@@ -45,12 +50,33 @@ public:
+@@ -45,12 +51,33 @@ public:
       * Emit host machine code for a basic block with intermediate representation `block`.
       * @note block is modified.
       */
@@ -1901,7 +1927,7 @@ index 97d4b8f9..d02e29bb 100644
      /// Blocks emitted while this is set report their first execution
      /// (UserCallbacks::PrecompiledBlockUsed), at the cost of a 5-byte nop.
      bool report_first_use = false;
-@@ -64,6 +90,20 @@ protected:
+@@ -64,6 +91,20 @@ protected:
      A64::Jit* jit_interface;
      BlockRangeInformation<u64> block_ranges;
  
@@ -1922,7 +1948,7 @@ index 97d4b8f9..d02e29bb 100644
      struct FastDispatchEntry {
          // The descriptor's complement: no descriptor is ~0, so the zeroed memory
          // the system provides is an empty table.
-@@ -72,6 +112,9 @@ protected:
+@@ -72,6 +113,9 @@ protected:
      };
      static_assert(sizeof(FastDispatchEntry) == 0x10);
      static constexpr u64 fast_dispatch_table_mask = 0xFFFFF0;
@@ -1932,16 +1958,37 @@ index 97d4b8f9..d02e29bb 100644
      static constexpr size_t fast_dispatch_table_size = 0x100000;
      // 16 MiB a JIT, of which only the pages its code reaches use memory: a
      // process has a JIT for every thread, and most threads run little code.
-@@ -87,11 +130,107 @@ protected:
-     std::map<std::tuple<bool, size_t, int, int>, void (*)()> read_fallbacks;
-     std::map<std::tuple<bool, size_t, int, int>, void (*)()> write_fallbacks;
-     std::map<std::tuple<bool, size_t, int, int>, void (*)()> exclusive_write_fallbacks;
+@@ -84,14 +128,125 @@ protected:
+     void (*memory_exclusive_write_128)();
+     void GenMemory128Accessors();
+ 
+-    std::map<std::tuple<bool, size_t, int, int>, void (*)()> read_fallbacks;
+-    std::map<std::tuple<bool, size_t, int, int>, void (*)()> write_fallbacks;
+-    std::map<std::tuple<bool, size_t, int, int>, void (*)()> exclusive_write_fallbacks;
++    // The calls of UserCallbacks::Memory* for accesses that cannot be done
++    // directly: a routine for each ordering, size, address register and value
++    // register, which keeps all other registers. All are made in the prelude
++    // (GenFastmemFallbacks), or, with UserConfig::memory_fallbacks_on_demand,
++    // each in the cold region when a block first asks for it: there are 6000, a
++    // process has a JIT for every thread, and most threads need a few of them.
++    using FallbackKey = std::tuple<bool, size_t, int, int>;
++    using FallbackMap = std::map<FallbackKey, void (*)()>;
++    FallbackMap read_fallbacks;
++    FallbackMap write_fallbacks;
++    FallbackMap exclusive_write_fallbacks;
++    using FallbackNames = std::array<const char*, 5>;  // for the perf map: of 8, 16, 32, 64 and 128 bits
++    void (*Fallback(FallbackMap& made, const FallbackKey& key, const FallbackNames& names, const std::function<void()>& generate))();
++    void (*ReadFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))();
++    void (*WriteFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))();
++    void (*ExclusiveWriteFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))();
++    void EmitFallbackArguments(size_t bitsize, int vaddr_idx, int value_idx);
 +    // The LSE atomics' calls of UserCallbacks::MemoryAtomic*: the address in
 +    // ABI_PARAM2 and the result in rax, all other registers kept.
 +    // Compare-and-swap, by log2 of the size: expected in rax, desired in ABI_PARAM4.
 +    std::array<void (*)(), 4> atomic_compare_swap_fallbacks{};
 +    // Fetch-and-operate: the operand in ABI_PARAM3, AtomicOp and size in ABI_PARAM4.
 +    void (*atomic_fetch_op_fallback)() = nullptr;
++    void GenAtomicFallbacks();
      void GenFastmemFallbacks();
  
      const void* terminal_handler_pop_rsb_hint;
@@ -2040,63 +2087,417 @@ index 97d4b8f9..d02e29bb 100644
      void GenTerminalHandlers();
  
      // Microinstruction emitters
-@@ -119,6 +258,9 @@ protected:
+@@ -119,6 +274,10 @@ protected:
      std::set<DoNotFastmemMarker> do_not_fastmem;
      std::optional<DoNotFastmemMarker> ShouldFastmem(A64EmitContext& ctx, IR::Inst* inst) const;
      FakeCall FastmemCallback(u64 rip);
 +    s32 FoldedDisplacement(IR::Inst* inst) const;
 +    u64 EmitFallbackCall(Xbyak::Label& abort, void (*wrapped_fn)(), Xbyak::Reg64 base, Xbyak::Reg64 address, s32 displacement);
-+    u64 EmitVectorFallbackCall(Xbyak::Label& abort, bool read, size_t bitsize, bool ordered, Xbyak::Reg64 base, s32 displacement, Xbyak::Xmm value);
++    void (*VectorFallback(bool read, size_t bitsize, bool ordered, Xbyak::Reg64 base))();
++    u64 EmitVectorFallbackCall(Xbyak::Label& abort, void (*wrapped_fn)(), bool read, size_t bitsize, Xbyak::Reg64 base, s32 displacement, Xbyak::Xmm value);
  
      // Memory access helpers
      void EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
 diff --git a/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp b/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp
-index 450b16d0..6c652edc 100644
+index 450b16d0..d150b33d 100644
 --- a/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp
 +++ b/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp
-@@ -7,6 +7,7 @@
+@@ -4,9 +4,10 @@
+  */
+ 
+ #include <array>
++#include <bit>
++#include <functional>
  #include <initializer_list>
  #include <tuple>
- #include <utility>
-+#include <vector>
+-#include <utility>
  
  #include <fmt/format.h>
  #include <fmt/ostream.h>
-@@ -111,6 +112,33 @@ void A64EmitX64::GenMemory128Accessors() {
+@@ -110,173 +111,231 @@ void A64EmitX64::GenMemory128Accessors() {
+     PerfMapRegister(memory_exclusive_write_128, code.getCurr(), "a64_memory_exclusive_write_128");
  }
  
- void A64EmitX64::GenFastmemFallbacks() {
-+    {
-+        const std::array<ArgCallback, 4> compare_swap_callbacks{{
-+            Devirtualize<&A64::UserCallbacks::MemoryAtomicCompareSwap8>(conf.callbacks),
-+            Devirtualize<&A64::UserCallbacks::MemoryAtomicCompareSwap16>(conf.callbacks),
-+            Devirtualize<&A64::UserCallbacks::MemoryAtomicCompareSwap32>(conf.callbacks),
-+            Devirtualize<&A64::UserCallbacks::MemoryAtomicCompareSwap64>(conf.callbacks),
-+        }};
-+        for (size_t size_log2 = 0; size_log2 < 4; ++size_log2) {
-+            code.align();
-+            atomic_compare_swap_fallbacks[size_log2] = code.getCurr<void (*)()>();
-+            ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
-+            code.mov(code.ABI_PARAM3, rax);
-+            compare_swap_callbacks[size_log2].EmitCall(code);
-+            ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
-+            code.ret();
-+            PerfMapRegister(atomic_compare_swap_fallbacks[size_log2], code.getCurr(), fmt::format("a64_atomic_compare_swap_fallback_{}", 8 << size_log2));
-+        }
-+
+-void A64EmitX64::GenFastmemFallbacks() {
+-    const std::initializer_list<int> idxes{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+-    const std::array<std::pair<size_t, ArgCallback>, 4> read_callbacks{{
+-        {8, Devirtualize<&A64::UserCallbacks::MemoryRead8>(conf.callbacks)},
+-        {16, Devirtualize<&A64::UserCallbacks::MemoryRead16>(conf.callbacks)},
+-        {32, Devirtualize<&A64::UserCallbacks::MemoryRead32>(conf.callbacks)},
+-        {64, Devirtualize<&A64::UserCallbacks::MemoryRead64>(conf.callbacks)},
+-    }};
+-    const std::array<std::pair<size_t, ArgCallback>, 4> write_callbacks{{
+-        {8, Devirtualize<&A64::UserCallbacks::MemoryWrite8>(conf.callbacks)},
+-        {16, Devirtualize<&A64::UserCallbacks::MemoryWrite16>(conf.callbacks)},
+-        {32, Devirtualize<&A64::UserCallbacks::MemoryWrite32>(conf.callbacks)},
+-        {64, Devirtualize<&A64::UserCallbacks::MemoryWrite64>(conf.callbacks)},
+-    }};
+-    const std::array<std::pair<size_t, ArgCallback>, 4> exclusive_write_callbacks{{
+-        {8, Devirtualize<&A64::UserCallbacks::MemoryWriteExclusive8>(conf.callbacks)},
+-        {16, Devirtualize<&A64::UserCallbacks::MemoryWriteExclusive16>(conf.callbacks)},
+-        {32, Devirtualize<&A64::UserCallbacks::MemoryWriteExclusive32>(conf.callbacks)},
+-        {64, Devirtualize<&A64::UserCallbacks::MemoryWriteExclusive64>(conf.callbacks)},
++void A64EmitX64::GenAtomicFallbacks() {
++    const std::array<ArgCallback, 4> compare_swap_callbacks{{
++        Devirtualize<&A64::UserCallbacks::MemoryAtomicCompareSwap8>(conf.callbacks),
++        Devirtualize<&A64::UserCallbacks::MemoryAtomicCompareSwap16>(conf.callbacks),
++        Devirtualize<&A64::UserCallbacks::MemoryAtomicCompareSwap32>(conf.callbacks),
++        Devirtualize<&A64::UserCallbacks::MemoryAtomicCompareSwap64>(conf.callbacks),
+     }};
++    for (size_t size_log2 = 0; size_log2 < 4; ++size_log2) {
 +        code.align();
-+        atomic_fetch_op_fallback = code.getCurr<void (*)()>();
++        atomic_compare_swap_fallbacks[size_log2] = code.getCurr<void (*)()>();
 +        ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
-+        Devirtualize<&A64::UserCallbacks::MemoryAtomicFetchOp>(conf.callbacks).EmitCall(code);
++        code.mov(code.ABI_PARAM3, rax);
++        compare_swap_callbacks[size_log2].EmitCall(code);
 +        ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
 +        code.ret();
-+        PerfMapRegister(atomic_fetch_op_fallback, code.getCurr(), "a64_atomic_fetch_op_fallback");
++        PerfMapRegister(atomic_compare_swap_fallbacks[size_log2], code.getCurr(), fmt::format("a64_atomic_compare_swap_fallback_{}", 8 << size_log2));
 +    }
+ 
++    code.align();
++    atomic_fetch_op_fallback = code.getCurr<void (*)()>();
++    ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
++    Devirtualize<&A64::UserCallbacks::MemoryAtomicFetchOp>(conf.callbacks).EmitCall(code);
++    ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
++    code.ret();
++    PerfMapRegister(atomic_fetch_op_fallback, code.getCurr(), "a64_atomic_fetch_op_fallback");
++}
 +
-     const std::initializer_list<int> idxes{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
-     const std::array<std::pair<size_t, ArgCallback>, 4> read_callbacks{{
-         {8, Devirtualize<&A64::UserCallbacks::MemoryRead8>(conf.callbacks)},
-@@ -324,7 +352,7 @@ void A64EmitX64::EmitA64WriteMemory128(A64EmitContext& ctx, IR::Inst* inst) {
++void A64EmitX64::GenFastmemFallbacks() {
+     for (bool ordered : {false, true}) {
+-        for (int vaddr_idx : idxes) {
++        for (int vaddr_idx = 0; vaddr_idx < 16; ++vaddr_idx) {
+             if (vaddr_idx == 4 || vaddr_idx == 15) {
+                 continue;
+             }
+-
+-            for (int value_idx : idxes) {
+-                code.align();
+-                read_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+-                ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(value_idx));
+-                if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
+-                    code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
+-                }
+-                if (ordered) {
+-                    code.mfence();
+-                }
+-                code.call(memory_read_128);
+-                if (value_idx != 1) {
+-                    code.movaps(Xbyak::Xmm{value_idx}, xmm1);
+-                }
+-                ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(value_idx));
+-                code.ret();
+-                PerfMapRegister(read_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)], code.getCurr(), "a64_read_fallback_128");
+-
+-                code.align();
+-                write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+-                ABI_PushCallerSaveRegistersAndAdjustStack(code);
+-                if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
+-                    code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
+-                }
+-                if (value_idx != 1) {
+-                    code.movaps(xmm1, Xbyak::Xmm{value_idx});
+-                }
+-                code.call(memory_write_128);
+-                if (ordered) {
+-                    code.mfence();
++            for (int value_idx = 0; value_idx < 16; ++value_idx) {
++                ReadFallback(ordered, 128, vaddr_idx, value_idx);
++                WriteFallback(ordered, 128, vaddr_idx, value_idx);
++                ExclusiveWriteFallback(ordered, 128, vaddr_idx, value_idx);
++                if (value_idx == 4 || value_idx == 15) {
++                    continue;
+                 }
+-                ABI_PopCallerSaveRegistersAndAdjustStack(code);
+-                code.ret();
+-                PerfMapRegister(write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)], code.getCurr(), "a64_write_fallback_128");
+-
+-                code.align();
+-                exclusive_write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+-                ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
+-                if (value_idx != 1) {
+-                    code.movaps(xmm1, Xbyak::Xmm{value_idx});
++                for (size_t bitsize : {8, 16, 32, 64}) {
++                    ReadFallback(ordered, bitsize, vaddr_idx, value_idx);
+                 }
+-                if (code.HasHostFeature(HostFeature::SSE41)) {
+-                    code.movq(xmm2, rax);
+-                    code.pinsrq(xmm2, rdx, 1);
+-                } else {
+-                    code.movq(xmm2, rax);
+-                    code.movq(xmm0, rdx);
+-                    code.punpcklqdq(xmm2, xmm0);
++                for (size_t bitsize : {8, 16, 32, 64}) {
++                    WriteFallback(ordered, bitsize, vaddr_idx, value_idx);
+                 }
+-                if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
+-                    code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
++                for (size_t bitsize : {8, 16, 32, 64}) {
++                    ExclusiveWriteFallback(ordered, bitsize, vaddr_idx, value_idx);
+                 }
+-                code.call(memory_exclusive_write_128);
+-                ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
+-                code.ret();
+-                PerfMapRegister(exclusive_write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)], code.getCurr(), "a64_exclusive_write_fallback_128");
++            }
++        }
++    }
++}
+ 
+-                if (value_idx == 4 || value_idx == 15) {
+-                    continue;
+-                }
++void (*A64EmitX64::Fallback(FallbackMap& made, const FallbackKey& key, const FallbackNames& names, const std::function<void()>& generate))() {
++    const auto place = made.lower_bound(key);
++    if (place != made.end() && place->first == key) {
++        return place->second;
++    }
++    // Not in the middle of other cold code: a block asks while it emits hot code.
++    ASSERT(!code.InColdRegion());
++    if (conf.memory_fallbacks_on_demand) {
++        // What was committed when the block began is for the block's own code.
++        code.EnsureMemoryCommitted(1024 * 1024);
++    }
++    code.SwitchToCold();  // in the prelude there is none yet
++    code.align();
++    const auto routine = code.getCurr<void (*)()>();
++    generate();
++    code.ret();
++    PerfMapRegister(routine, code.getCurr(), names[std::countr_zero(std::get<size_t>(key)) - 3]);
++    code.SwitchToHot();
++    made.emplace_hint(place, key, routine);
++    return routine;
++}
+ 
+-                for (const auto& [bitsize, callback] : read_callbacks) {
+-                    code.align();
+-                    read_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+-                    ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(value_idx));
+-                    if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
+-                        code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
+-                    }
+-                    if (ordered) {
+-                        code.mfence();
+-                    }
+-                    callback.EmitCall(code);
+-                    if (value_idx != code.ABI_RETURN.getIdx()) {
+-                        code.mov(Xbyak::Reg64{value_idx}, code.ABI_RETURN);
+-                    }
+-                    ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(value_idx));
+-                    code.ZeroExtendFrom(bitsize, Xbyak::Reg64{value_idx});
+-                    code.ret();
+-                    PerfMapRegister(read_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a64_read_fallback_{}", bitsize));
+-                }
++void (*A64EmitX64::ReadFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))() {
++    static constexpr FallbackNames names{"a64_read_fallback_8", "a64_read_fallback_16", "a64_read_fallback_32", "a64_read_fallback_64", "a64_read_fallback_128"};
++    return Fallback(read_fallbacks, {ordered, bitsize, vaddr_idx, value_idx}, names, [&] {
++        const HostLoc result = bitsize == 128 ? HostLocXmmIdx(value_idx) : HostLocRegIdx(value_idx);
++        ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, result);
++        if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
++            code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
++        }
++        if (ordered) {
++            code.mfence();
++        }
++        switch (bitsize) {
++        case 8:
++            Devirtualize<&A64::UserCallbacks::MemoryRead8>(conf.callbacks).EmitCall(code);
++            break;
++        case 16:
++            Devirtualize<&A64::UserCallbacks::MemoryRead16>(conf.callbacks).EmitCall(code);
++            break;
++        case 32:
++            Devirtualize<&A64::UserCallbacks::MemoryRead32>(conf.callbacks).EmitCall(code);
++            break;
++        case 64:
++            Devirtualize<&A64::UserCallbacks::MemoryRead64>(conf.callbacks).EmitCall(code);
++            break;
++        case 128:
++            code.call(memory_read_128);
++            break;
++        default:
++            UNREACHABLE();
++        }
++        if (bitsize == 128) {
++            if (value_idx != 1) {
++                code.movaps(Xbyak::Xmm{value_idx}, xmm1);
++            }
++        } else if (value_idx != code.ABI_RETURN.getIdx()) {
++            code.mov(Xbyak::Reg64{value_idx}, code.ABI_RETURN);
++        }
++        ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, result);
++        if (bitsize != 128) {
++            code.ZeroExtendFrom(bitsize, Xbyak::Reg64{value_idx});
++        }
++    });
++}
+ 
+-                for (const auto& [bitsize, callback] : write_callbacks) {
+-                    code.align();
+-                    write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+-                    ABI_PushCallerSaveRegistersAndAdjustStack(code);
+-                    if (vaddr_idx == code.ABI_PARAM3.getIdx() && value_idx == code.ABI_PARAM2.getIdx()) {
+-                        code.xchg(code.ABI_PARAM2, code.ABI_PARAM3);
+-                    } else if (vaddr_idx == code.ABI_PARAM3.getIdx()) {
+-                        code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
+-                        if (value_idx != code.ABI_PARAM3.getIdx()) {
+-                            code.mov(code.ABI_PARAM3, Xbyak::Reg64{value_idx});
+-                        }
+-                    } else {
+-                        if (value_idx != code.ABI_PARAM3.getIdx()) {
+-                            code.mov(code.ABI_PARAM3, Xbyak::Reg64{value_idx});
+-                        }
+-                        if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
+-                            code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
+-                        }
+-                    }
+-                    code.ZeroExtendFrom(bitsize, code.ABI_PARAM3);
+-                    callback.EmitCall(code);
+-                    if (ordered) {
+-                        code.mfence();
+-                    }
+-                    ABI_PopCallerSaveRegistersAndAdjustStack(code);
+-                    code.ret();
+-                    PerfMapRegister(write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a64_write_fallback_{}", bitsize));
+-                }
++// The address to ABI_PARAM2 and the value to ABI_PARAM3, whichever registers they are in.
++void A64EmitX64::EmitFallbackArguments(size_t bitsize, int vaddr_idx, int value_idx) {
++    if (vaddr_idx == code.ABI_PARAM3.getIdx() && value_idx == code.ABI_PARAM2.getIdx()) {
++        code.xchg(code.ABI_PARAM2, code.ABI_PARAM3);
++    } else if (vaddr_idx == code.ABI_PARAM3.getIdx()) {
++        code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
++        if (value_idx != code.ABI_PARAM3.getIdx()) {
++            code.mov(code.ABI_PARAM3, Xbyak::Reg64{value_idx});
++        }
++    } else {
++        if (value_idx != code.ABI_PARAM3.getIdx()) {
++            code.mov(code.ABI_PARAM3, Xbyak::Reg64{value_idx});
++        }
++        if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
++            code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
++        }
++    }
++    code.ZeroExtendFrom(bitsize, code.ABI_PARAM3);
++}
+ 
+-                for (const auto& [bitsize, callback] : exclusive_write_callbacks) {
+-                    code.align();
+-                    exclusive_write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+-                    ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
+-                    if (vaddr_idx == code.ABI_PARAM3.getIdx() && value_idx == code.ABI_PARAM2.getIdx()) {
+-                        code.xchg(code.ABI_PARAM2, code.ABI_PARAM3);
+-                    } else if (vaddr_idx == code.ABI_PARAM3.getIdx()) {
+-                        code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
+-                        if (value_idx != code.ABI_PARAM3.getIdx()) {
+-                            code.mov(code.ABI_PARAM3, Xbyak::Reg64{value_idx});
+-                        }
+-                    } else {
+-                        if (value_idx != code.ABI_PARAM3.getIdx()) {
+-                            code.mov(code.ABI_PARAM3, Xbyak::Reg64{value_idx});
+-                        }
+-                        if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
+-                            code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
+-                        }
+-                    }
+-                    code.ZeroExtendFrom(bitsize, code.ABI_PARAM3);
+-                    code.mov(code.ABI_PARAM4, rax);
+-                    code.ZeroExtendFrom(bitsize, code.ABI_PARAM4);
+-                    callback.EmitCall(code);
+-                    ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
+-                    code.ret();
+-                    PerfMapRegister(exclusive_write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a64_exclusive_write_fallback_{}", bitsize));
+-                }
++void (*A64EmitX64::WriteFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))() {
++    static constexpr FallbackNames names{"a64_write_fallback_8", "a64_write_fallback_16", "a64_write_fallback_32", "a64_write_fallback_64", "a64_write_fallback_128"};
++    return Fallback(write_fallbacks, {ordered, bitsize, vaddr_idx, value_idx}, names, [&] {
++        ABI_PushCallerSaveRegistersAndAdjustStack(code);
++        if (bitsize != 128) {
++            EmitFallbackArguments(bitsize, vaddr_idx, value_idx);
++        } else {
++            if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
++                code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
++            }
++            if (value_idx != 1) {
++                code.movaps(xmm1, Xbyak::Xmm{value_idx});
+             }
+         }
+-    }
++        switch (bitsize) {
++        case 8:
++            Devirtualize<&A64::UserCallbacks::MemoryWrite8>(conf.callbacks).EmitCall(code);
++            break;
++        case 16:
++            Devirtualize<&A64::UserCallbacks::MemoryWrite16>(conf.callbacks).EmitCall(code);
++            break;
++        case 32:
++            Devirtualize<&A64::UserCallbacks::MemoryWrite32>(conf.callbacks).EmitCall(code);
++            break;
++        case 64:
++            Devirtualize<&A64::UserCallbacks::MemoryWrite64>(conf.callbacks).EmitCall(code);
++            break;
++        case 128:
++            code.call(memory_write_128);
++            break;
++        default:
++            UNREACHABLE();
++        }
++        if (ordered) {
++            code.mfence();
++        }
++        ABI_PopCallerSaveRegistersAndAdjustStack(code);
++    });
++}
++
++void (*A64EmitX64::ExclusiveWriteFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))() {
++    static constexpr FallbackNames names{"a64_exclusive_write_fallback_8", "a64_exclusive_write_fallback_16", "a64_exclusive_write_fallback_32", "a64_exclusive_write_fallback_64", "a64_exclusive_write_fallback_128"};
++    return Fallback(exclusive_write_fallbacks, {ordered, bitsize, vaddr_idx, value_idx}, names, [&] {
++        ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
++        if (bitsize != 128) {
++            EmitFallbackArguments(bitsize, vaddr_idx, value_idx);
++            code.mov(code.ABI_PARAM4, rax);
++            code.ZeroExtendFrom(bitsize, code.ABI_PARAM4);
++        } else {
++            if (value_idx != 1) {
++                code.movaps(xmm1, Xbyak::Xmm{value_idx});
++            }
++            if (code.HasHostFeature(HostFeature::SSE41)) {
++                code.movq(xmm2, rax);
++                code.pinsrq(xmm2, rdx, 1);
++            } else {
++                code.movq(xmm2, rax);
++                code.movq(xmm0, rdx);
++                code.punpcklqdq(xmm2, xmm0);
++            }
++            if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
++                code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
++            }
++        }
++        switch (bitsize) {
++        case 8:
++            Devirtualize<&A64::UserCallbacks::MemoryWriteExclusive8>(conf.callbacks).EmitCall(code);
++            break;
++        case 16:
++            Devirtualize<&A64::UserCallbacks::MemoryWriteExclusive16>(conf.callbacks).EmitCall(code);
++            break;
++        case 32:
++            Devirtualize<&A64::UserCallbacks::MemoryWriteExclusive32>(conf.callbacks).EmitCall(code);
++            break;
++        case 64:
++            Devirtualize<&A64::UserCallbacks::MemoryWriteExclusive64>(conf.callbacks).EmitCall(code);
++            break;
++        case 128:
++            code.call(memory_exclusive_write_128);
++            break;
++        default:
++            UNREACHABLE();
++        }
++        ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
++    });
+ }
+ 
+ #define Axx A64
+@@ -324,7 +383,7 @@ void A64EmitX64::EmitA64WriteMemory128(A64EmitContext& ctx, IR::Inst* inst) {
  }
  
  void A64EmitX64::EmitA64ClearExclusive(A64EmitContext&, IR::Inst*) {
@@ -2105,7 +2506,7 @@ index 450b16d0..6c652edc 100644
  }
  
  void A64EmitX64::EmitA64ExclusiveReadMemory8(A64EmitContext& ctx, IR::Inst* inst) {
-@@ -407,6 +435,199 @@ void A64EmitX64::EmitA64ExclusiveWriteMemory128(A64EmitContext& ctx, IR::Inst* i
+@@ -407,6 +466,199 @@ void A64EmitX64::EmitA64ExclusiveWriteMemory128(A64EmitContext& ctx, IR::Inst* i
      }
  }
  
@@ -2305,7 +2706,7 @@ index 450b16d0..6c652edc 100644
  void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext&, IR::Inst* inst, Xbyak::Label* end) {
      if (!conf.check_halt_on_memory_access) {
          return;
-@@ -416,14 +637,14 @@ void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext&, IR::Inst* inst, Xbyak::La
+@@ -416,14 +668,14 @@ void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext&, IR::Inst* inst, Xbyak::La
  
      const A64::LocationDescriptor current_location{IR::LocationDescriptor{inst->GetArg(0).GetU64()}};
  
@@ -2323,7 +2724,7 @@ index 450b16d0..6c652edc 100644
      code.L(skip);
  }
 diff --git a/src/dynarmic/backend/x64/a64_interface.cpp b/src/dynarmic/backend/x64/a64_interface.cpp
-index db6af199..301d3f6b 100644
+index db6af199..9078baa6 100644
 --- a/src/dynarmic/backend/x64/a64_interface.cpp
 +++ b/src/dynarmic/backend/x64/a64_interface.cpp
 @@ -3,10 +3,12 @@
@@ -2363,7 +2764,12 @@ index db6af199..301d3f6b 100644
              code.mov(code.r13, *conf.fastmem_pointer);
          }
      };
-@@ -70,6 +74,7 @@ public:
+@@ -66,10 +70,11 @@ struct Jit::Impl final {
+ public:
+     Impl(Jit* jit, UserConfig conf)
+             : conf(conf)
+-            , block_of_code(GenRunCodeCallbacks(conf.callbacks, &GetCurrentBlockThunk, this, conf), JitStateInfo{jit_state}, conf.code_cache_size, GenRCP(conf))
++            , block_of_code(GenRunCodeCallbacks(conf.callbacks, &GetCurrentBlockThunk, this, conf), JitStateInfo{jit_state}, conf.code_cache_size, GenRCP(conf), conf.memory_fallbacks_on_demand)
              , emitter(block_of_code, conf, jit)
              , polyfill_options(GenPolyfillOptions(block_of_code)) {
          ASSERT(conf.page_table_address_space_bits >= 12 && conf.page_table_address_space_bits <= 64);
@@ -2371,6 +2777,15 @@ index db6af199..301d3f6b 100644
      }
  
      ~Impl() = default;
+@@ -84,7 +89,7 @@ public:
+             return PrecompileResult::Busy;
+         if (emitter.GetBasicBlock(location) || emitter.IsDeferred(location))
+             return PrecompileResult::Present;
+-        if (block_of_code.SpaceRemaining() < std::max(min_free, 2 * MINIMUM_REMAINING_CODESIZE))
++        if (SpaceForBlocks() < std::max(min_free, 2 * MINIMUM_REMAINING_CODESIZE))
+             return PrecompileResult::Full;
+         precompiling = true;
+         emitter.report_first_use = true;
 @@ -106,8 +111,9 @@ public:
          return lock;
      }
@@ -2408,7 +2823,28 @@ index db6af199..301d3f6b 100644
      std::array<u64, 31> GetRegisters() const {
          return jit_state.reg;
      }
-@@ -338,7 +352,18 @@ private:
+@@ -316,6 +330,13 @@ private:
+ 
+     static constexpr size_t MINIMUM_REMAINING_CODESIZE = 1 * 1024 * 1024;
+ 
++    // What is left of the code cache, less the room for the routines a block may
++    // be the first to need: all of them are less than 2 MiB of its cold half.
++    size_t SpaceForBlocks() const {
++        const size_t routines = conf.memory_fallbacks_on_demand ? 2 * 2 * 1024 * 1024 : 0;
++        return block_of_code.SpaceRemaining() - std::min(block_of_code.SpaceRemaining(), routines);
++    }
++
+     // On the thread running this JIT.
+     CodePtr GetBlock(IR::LocationDescriptor current_location) {
+         // Links blocks compiled by other threads when the compiler is free. A
+@@ -332,13 +353,24 @@ private:
+         if (auto block = emitter.GetBasicBlock(current_location))
+             return block->entrypoint;
+ 
+-        if (block_of_code.SpaceRemaining() < MINIMUM_REMAINING_CODESIZE) {
++        if (SpaceForBlocks() < MINIMUM_REMAINING_CODESIZE) {
+             // Immediately evacuate cache
+             invalidate_entire_cache = true;
              PerformRequestedCacheInvalidationLocked();
              conf.callbacks->CodeCacheCleared();
          }
@@ -2417,7 +2853,7 @@ index db6af199..301d3f6b 100644
 +        // Where a call returns to runs as well, unless the callee does not
 +        // return: compiled now, it is where the return goes, not a jump away
 +        // behind the callee's code.
-+        for (int calls = 0; calls < 64 && block_of_code.SpaceRemaining() >= MINIMUM_REMAINING_CODESIZE / 2; ++calls) {
++        for (int calls = 0; calls < 64 && SpaceForBlocks() >= MINIMUM_REMAINING_CODESIZE / 2; ++calls) {
 +            const auto continuation = emitter.CallContinuation();
 +            if (!continuation) {
 +                break;
@@ -2428,7 +2864,7 @@ index db6af199..301d3f6b 100644
      }
  
      // With compile_mutex held.
-@@ -348,8 +373,10 @@ private:
+@@ -348,8 +380,10 @@ private:
  
          // JIT Compile
          const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
@@ -2441,7 +2877,7 @@ index db6af199..301d3f6b 100644
          Optimization::PolyfillPass(ir_block, polyfill_options);
          Optimization::A64CallbackConfigPass(ir_block, conf);
          Optimization::NamingPass(ir_block);
-@@ -364,11 +391,22 @@ private:
+@@ -364,11 +398,22 @@ private:
          if (conf.HasOptimization(OptimizationFlag::MiscIROpt)) {
              Optimization::A64MergeInterpretBlocksPass(ir_block, conf.callbacks);
          }
@@ -2465,7 +2901,7 @@ index db6af199..301d3f6b 100644
          if (!precompiling) {
              const A64::LocationDescriptor descriptor{current_location};
              const auto elapsed = std::chrono::steady_clock::now() - started;
-@@ -378,6 +416,24 @@ private:
+@@ -378,6 +423,24 @@ private:
          return entrypoint;
      }
  
@@ -2490,7 +2926,7 @@ index db6af199..301d3f6b 100644
      void PerformRequestedCacheInvalidation(HaltReason hr) {
          if (Has(hr, HaltReason::CacheInvalidation)) {
              const auto compile = LockForOwner();
-@@ -398,6 +454,7 @@ private:
+@@ -398,6 +461,7 @@ private:
          if (invalidate_entire_cache) {
              block_of_code.ClearCache();
              emitter.ClearCache();
@@ -2498,7 +2934,7 @@ index db6af199..301d3f6b 100644
          } else {
              emitter.InvalidateCacheRanges(invalid_cache_ranges);
          }
-@@ -407,6 +464,7 @@ private:
+@@ -407,6 +471,7 @@ private:
  
      bool is_executing = false;
      bool precompiling = false;
@@ -2506,7 +2942,7 @@ index db6af199..301d3f6b 100644
  
      const UserConfig conf;
      A64JitState jit_state;
-@@ -492,6 +550,14 @@ void Jit::SetRegister(size_t index, u64 value) {
+@@ -492,6 +557,14 @@ void Jit::SetRegister(size_t index, u64 value) {
      impl->SetRegister(index, value);
  }
  
@@ -2570,7 +3006,7 @@ index 0929e81e..1743cf8e 100644
  
  }  // namespace Dynarmic::Backend::X64
 diff --git a/src/dynarmic/backend/x64/block_of_code.cpp b/src/dynarmic/backend/x64/block_of_code.cpp
-index 63b87c81..ac82d934 100644
+index 63b87c81..31293ab7 100644
 --- a/src/dynarmic/backend/x64/block_of_code.cpp
 +++ b/src/dynarmic/backend/x64/block_of_code.cpp
 @@ -18,8 +18,10 @@
@@ -2584,7 +3020,29 @@ index 63b87c81..ac82d934 100644
  
  #include <mcl/assert.hpp>
  #include <mcl/bit/bit_field.hpp>
-@@ -232,17 +234,48 @@ BlockOfCode::BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_cod
+@@ -58,6 +60,8 @@ constexpr size_t CONSTANT_POOL_SIZE = 2 * 1024 * 1024;
+ // The constant pool, the prelude and a first stretch of code; the rest is
+ // committed as code is emitted (a process has a JIT for every thread).
+ constexpr size_t PRELUDE_COMMIT_SIZE = 4 * 1024 * 1024;
++// For a prelude without the memory fallbacks (UserConfig::memory_fallbacks_on_demand).
++constexpr size_t SMALL_PRELUDE_COMMIT_SIZE = 1024 * 1024;
+ 
+ class CustomXbyakAllocator : public Xbyak::Allocator {
+ public:
+@@ -221,28 +225,59 @@ bool IsUnderRosetta() {
+ 
+ }  // anonymous namespace
+ 
+-BlockOfCode::BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp)
++BlockOfCode::BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp, bool small_prelude)
+         : Xbyak::CodeGenerator(total_code_size, nullptr, &s_allocator)
+         , cb(std::move(cb))
+         , jsi(jsi)
+         , constant_pool(*this, CONSTANT_POOL_SIZE)
+         , host_features(GetHostFeatures()) {
+     EnableWriting();
+-    EnsureMemoryCommitted(PRELUDE_COMMIT_SIZE);
++    EnsureMemoryCommitted(small_prelude ? SMALL_PRELUDE_COMMIT_SIZE : PRELUDE_COMMIT_SIZE);
      GenRunCode(rcp);
  }
  
@@ -2634,7 +3092,7 @@ index 63b87c81..ac82d934 100644
  #    else
      ProtectMemory(getCode(), maxSize_, false);
  #    endif
-@@ -253,6 +286,9 @@ void BlockOfCode::DisableWriting() {
+@@ -253,6 +288,9 @@ void BlockOfCode::DisableWriting() {
  #ifdef DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT
  #    ifdef _WIN32
      ProtectMemory(getCode(), committed_size, true);
@@ -2644,7 +3102,7 @@ index 63b87c81..ac82d934 100644
  #    else
      ProtectMemory(getCode(), maxSize_, true);
  #    endif
-@@ -261,26 +297,49 @@ void BlockOfCode::DisableWriting() {
+@@ -261,26 +299,49 @@ void BlockOfCode::DisableWriting() {
  
  void BlockOfCode::ClearCache() {
      ASSERT(prelude_complete);
@@ -2703,7 +3161,7 @@ index 63b87c81..ac82d934 100644
      }
  #endif
  }
-@@ -308,7 +367,7 @@ void BlockOfCode::ForceReturnFromRunCode(bool mxcsr_already_exited) {
+@@ -308,7 +369,7 @@ void BlockOfCode::ForceReturnFromRunCode(bool mxcsr_already_exited) {
  }
  
  void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
@@ -2712,7 +3170,7 @@ index 63b87c81..ac82d934 100644
  
      align();
      run_code = getCurr<RunCodeFuncType>();
-@@ -318,14 +377,28 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
+@@ -318,14 +379,28 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
      // 2. It aligns the stack so that the code the JIT emits can assume
      //    that the stack is appropriately aligned for CALLs.
      ABI_PushCalleeSaveRegistersAndAdjustStack(*this, sizeof(StackLayout));
@@ -2745,7 +3203,7 @@ index 63b87c81..ac82d934 100644
      }
  
      rcp(*this);
-@@ -340,12 +413,26 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
+@@ -340,12 +415,26 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
      step_code = getCurr<RunCodeFuncType>();
  
      ABI_PushCalleeSaveRegistersAndAdjustStack(*this, sizeof(StackLayout));
@@ -2776,7 +3234,7 @@ index 63b87c81..ac82d934 100644
      }
  
      rcp(*this);
-@@ -363,26 +450,29 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
+@@ -363,26 +452,29 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
      align();
      return_from_run_code[0] = getCurr<const void*>();
  
@@ -2814,7 +3272,7 @@ index 63b87c81..ac82d934 100644
      jmp(ABI_RETURN);
  
      align();
-@@ -397,8 +487,8 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
+@@ -397,8 +489,8 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
  
      if (cb.enable_cycle_counting) {
          cb.AddTicks->EmitCall(*this, [this](RegList param) {
@@ -2825,7 +3283,7 @@ index 63b87c81..ac82d934 100644
          });
      }
  
-@@ -406,20 +496,35 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
+@@ -406,20 +498,35 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
      lock();
      xchg(dword[r15 + jsi.offsetof_halt_reason], eax);
  
@@ -2863,7 +3321,7 @@ index 63b87c81..ac82d934 100644
  }
  
  void BlockOfCode::EnterStandardASIMD() {
-@@ -438,17 +543,28 @@ void BlockOfCode::UpdateTicks() {
+@@ -438,17 +545,28 @@ void BlockOfCode::UpdateTicks() {
      }
  
      cb.AddTicks->EmitCall(*this, [this](RegList param) {
@@ -2896,7 +3354,7 @@ index 63b87c81..ac82d934 100644
  }
  
  void BlockOfCode::LoadRequiredFlagsForCondFromRax(IR::Cond cond) {
-@@ -515,7 +631,7 @@ size_t BlockOfCode::GetTotalCodeSize() const {
+@@ -515,7 +633,7 @@ size_t BlockOfCode::GetTotalCodeSize() const {
  }
  
  void* BlockOfCode::AllocateFromCodeSpace(size_t alloc_size) {
@@ -2906,10 +3364,15 @@ index 63b87c81..ac82d934 100644
      }
  
 diff --git a/src/dynarmic/backend/x64/block_of_code.h b/src/dynarmic/backend/x64/block_of_code.h
-index 3f7573af..5c3332c0 100644
+index 3f7573af..0071cfa6 100644
 --- a/src/dynarmic/backend/x64/block_of_code.h
 +++ b/src/dynarmic/backend/x64/block_of_code.h
-@@ -41,7 +41,12 @@ public:
+@@ -37,11 +37,16 @@ struct RunCodeCallbacks {
+ 
+ class BlockOfCode final : public Xbyak::CodeGenerator {
+ public:
+-    BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp);
++    BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp, bool small_prelude = false);
      BlockOfCode(const BlockOfCode&) = delete;
  
      /// Call when external emitters have finished emitting their preludes.
@@ -4083,10 +4546,10 @@ index 144c3edd..62d386b8 100644
          code.comisd(reg_a, reg_b);
      } else {
 diff --git a/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc b/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
-index 485b2a2c..a8bcf26f 100644
+index 485b2a2c..d3b7f6fd 100644
 --- a/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
 +++ b/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
-@@ -26,6 +26,76 @@ std::optional<AxxEmitX64::DoNotFastmemMarker> AxxEmitX64::ShouldFastmem(AxxEmitC
+@@ -26,6 +26,85 @@ std::optional<AxxEmitX64::DoNotFastmemMarker> AxxEmitX64::ShouldFastmem(AxxEmitC
      return marker;
  }
  
@@ -4129,13 +4592,22 @@ index 485b2a2c..a8bcf26f 100644
 +    return routine;
 +}
 +
++// The registers EmitVectorFallbackCall passes the address and the value in.
++static std::pair<Xbyak::Reg64, Xbyak::Reg64> VectorFallbackRegisters(Xbyak::Reg64 base) {
++    return {base.getIdx() == rax.getIdx() ? rdx : rax, base.getIdx() == rcx.getIdx() ? rdx : rcx};
++}
++
++// The fallback EmitVectorFallbackCall needs, to be asked for before any cold code.
++void (*AxxEmitX64::VectorFallback(bool read, size_t bitsize, bool ordered, Xbyak::Reg64 base))() {
++    const auto [address, data] = VectorFallbackRegisters(base);
++    return read ? ReadFallback(ordered, bitsize, address.getIdx(), data.getIdx())
++                : WriteFallback(ordered, bitsize, address.getIdx(), data.getIdx());
++}
++
 +// The same for an access of 32 or 64 bits whose value is in an XMM register:
 +// the routine moves it to or from a general-purpose one for the fallback.
-+u64 AxxEmitX64::EmitVectorFallbackCall(Xbyak::Label& abort, bool read, size_t bitsize, bool ordered, Xbyak::Reg64 base, s32 displacement, Xbyak::Xmm value) {
-+    const Xbyak::Reg64 address = base.getIdx() == rax.getIdx() ? rdx : rax;
-+    const Xbyak::Reg64 data = base.getIdx() == rcx.getIdx() ? rdx : rcx;
-+    const auto key = std::make_tuple(ordered, bitsize, address.getIdx(), data.getIdx());
-+    const auto wrapped_fn = read ? read_fallbacks[key] : write_fallbacks[key];
++u64 AxxEmitX64::EmitVectorFallbackCall(Xbyak::Label& abort, void (*wrapped_fn)(), bool read, size_t bitsize, Xbyak::Reg64 base, s32 displacement, Xbyak::Xmm value) {
++    const auto [address, data] = VectorFallbackRegisters(base);
 +    Xbyak::Label call;
 +    code.jmp(call, code.T_NEAR);
 +    const u64 routine = mcl::bit_cast<u64>(code.getCurr());
@@ -4163,7 +4635,7 @@ index 485b2a2c..a8bcf26f 100644
  FakeCall AxxEmitX64::FastmemCallback(u64 rip_) {
      // fastmem_patch_info grows and code changes while another thread compiles.
      owner_waiting.fetch_add(1, std::memory_order_relaxed);
-@@ -60,6 +130,8 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
+@@ -60,6 +139,8 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
      auto args = ctx.reg_alloc.GetArgumentInfo(inst);
      const bool ordered = IsOrdered(args[2].GetImmediateAccType());
      const auto fastmem_marker = ShouldFastmem(ctx, inst);
@@ -4172,7 +4644,7 @@ index 485b2a2c..a8bcf26f 100644
  
      if (!conf.page_table && !fastmem_marker) {
          // Neither fastmem nor page table: Use callbacks
-@@ -90,6 +162,42 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
+@@ -90,29 +171,65 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
          ctx.reg_alloc.ScratchGpr(HostLoc::RDX);
      }
  
@@ -4180,6 +4652,7 @@ index 485b2a2c..a8bcf26f 100644
 +        if (fastmem_marker && inst->OnlyVectorUses()) {
 +            const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
 +            const Xbyak::Xmm value = ctx.reg_alloc.ScratchXmm();
++            const auto wrapped_fn = VectorFallback(true, bitsize, ordered, vaddr);
 +            SharedLabel abort = GenSharedLabel(), end = GenSharedLabel();
 +
 +            bool require_abort_handling;
@@ -4193,7 +4666,7 @@ index 485b2a2c..a8bcf26f 100644
 +            }
 +
 +            ctx.deferred_emits.emplace_back([=, this, &ctx] {
-+                const u64 fallback = EmitVectorFallbackCall(*abort, true, bitsize, ordered, vaddr, displacement, value);
++                const u64 fallback = EmitVectorFallbackCall(*abort, wrapped_fn, true, bitsize, vaddr, displacement, value);
 +                fastmem_patch_info.emplace(
 +                    mcl::bit_cast<u64>(location),
 +                    FastmemPatchInfo{
@@ -4215,7 +4688,11 @@ index 485b2a2c..a8bcf26f 100644
      const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
      const int value_idx = bitsize == 128 ? ctx.reg_alloc.ScratchXmm().getIdx() : ctx.reg_alloc.ScratchGpr().getIdx();
  
-@@ -100,19 +208,18 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
+-    const auto wrapped_fn = read_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
++    const auto wrapped_fn = ReadFallback(ordered, bitsize, vaddr.getIdx(), value_idx);
+ 
+     SharedLabel abort = GenSharedLabel(), end = GenSharedLabel();
+ 
      if (fastmem_marker) {
          // Use fastmem
          bool require_abort_handling;
@@ -4238,7 +4715,7 @@ index 485b2a2c..a8bcf26f 100644
                      *fastmem_marker,
                      conf.recompile_on_fastmem_failure,
                  });
-@@ -147,6 +254,8 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
+@@ -147,6 +264,8 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
      auto args = ctx.reg_alloc.GetArgumentInfo(inst);
      const bool ordered = IsOrdered(args[3].GetImmediateAccType());
      const auto fastmem_marker = ShouldFastmem(ctx, inst);
@@ -4247,7 +4724,7 @@ index 485b2a2c..a8bcf26f 100644
  
      if (!conf.page_table && !fastmem_marker) {
          // Neither fastmem nor page table: Use callbacks
-@@ -175,31 +284,67 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
+@@ -175,31 +294,68 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
          ctx.reg_alloc.ScratchGpr(HostLoc::RDX);
      }
  
@@ -4255,6 +4732,7 @@ index 485b2a2c..a8bcf26f 100644
 +        if (fastmem_marker && !ordered && args[2].IsInXmm()) {
 +            const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
 +            const Xbyak::Xmm value = ctx.reg_alloc.UseXmm(args[2]);
++            const auto wrapped_fn = VectorFallback(false, bitsize, ordered, vaddr);
 +            SharedLabel abort = GenSharedLabel(), end = GenSharedLabel();
 +
 +            bool require_abort_handling;
@@ -4267,7 +4745,7 @@ index 485b2a2c..a8bcf26f 100644
 +            }
 +
 +            ctx.deferred_emits.emplace_back([=, this, &ctx] {
-+                const u64 fallback = EmitVectorFallbackCall(*abort, false, bitsize, ordered, vaddr, displacement, value);
++                const u64 fallback = EmitVectorFallbackCall(*abort, wrapped_fn, false, bitsize, vaddr, displacement, value);
 +                fastmem_patch_info.emplace(
 +                    mcl::bit_cast<u64>(location),
 +                    FastmemPatchInfo{
@@ -4294,7 +4772,7 @@ index 485b2a2c..a8bcf26f 100644
 +    // which must then not be the one that holds the value as well.
 +    const Xbyak::Reg64 fallback_vaddr = displacement != 0 && bitsize != 128 && value_idx == vaddr.getIdx() ? ctx.reg_alloc.ScratchGpr() : vaddr;
 +
-+    const auto wrapped_fn = write_fallbacks[std::make_tuple(ordered, bitsize, fallback_vaddr.getIdx(), value_idx)];
++    const auto wrapped_fn = WriteFallback(ordered, bitsize, fallback_vaddr.getIdx(), value_idx);
  
      SharedLabel abort = GenSharedLabel(), end = GenSharedLabel();
  
@@ -4320,7 +4798,7 @@ index 485b2a2c..a8bcf26f 100644
                      *fastmem_marker,
                      conf.recompile_on_fastmem_failure,
                  });
-@@ -234,16 +379,18 @@ void AxxEmitX64::EmitExclusiveReadMemory(AxxEmitContext& ctx, IR::Inst* inst) {
+@@ -234,16 +390,18 @@ void AxxEmitX64::EmitExclusiveReadMemory(AxxEmitContext& ctx, IR::Inst* inst) {
  
          ctx.reg_alloc.HostCall(inst, {}, args[1]);
  
@@ -4343,7 +4821,7 @@ index 485b2a2c..a8bcf26f 100644
              });
          code.ZeroExtendFrom(bitsize, code.ABI_RETURN);
      } else {
-@@ -252,7 +399,7 @@ void AxxEmitX64::EmitExclusiveReadMemory(AxxEmitContext& ctx, IR::Inst* inst) {
+@@ -252,7 +410,7 @@ void AxxEmitX64::EmitExclusiveReadMemory(AxxEmitContext& ctx, IR::Inst* inst) {
          ctx.reg_alloc.EndOfAllocScope();
          ctx.reg_alloc.HostCall(nullptr);
  
@@ -4352,7 +4830,7 @@ index 485b2a2c..a8bcf26f 100644
          code.mov(code.ABI_PARAM1, reinterpret_cast<u64>(&conf));
          ctx.reg_alloc.AllocStackSpace(16 + ABI_SHADOW_SPACE);
          code.lea(code.ABI_PARAM3, ptr[rsp + ABI_SHADOW_SPACE]);
-@@ -261,9 +408,11 @@ void AxxEmitX64::EmitExclusiveReadMemory(AxxEmitContext& ctx, IR::Inst* inst) {
+@@ -261,9 +419,11 @@ void AxxEmitX64::EmitExclusiveReadMemory(AxxEmitContext& ctx, IR::Inst* inst) {
          }
          code.CallLambda(
              [](AxxUserConfig& conf, Axx::VAddr vaddr, Vector& ret) {
@@ -4367,7 +4845,7 @@ index 485b2a2c..a8bcf26f 100644
              });
          code.movups(result, xword[rsp + ABI_SHADOW_SPACE]);
          ctx.reg_alloc.ReleaseStackSpace(16 + ABI_SHADOW_SPACE);
-@@ -292,9 +441,9 @@ void AxxEmitX64::EmitExclusiveWriteMemory(AxxEmitContext& ctx, IR::Inst* inst) {
+@@ -292,9 +452,9 @@ void AxxEmitX64::EmitExclusiveWriteMemory(AxxEmitContext& ctx, IR::Inst* inst) {
      Xbyak::Label end;
  
      code.mov(code.ABI_RETURN, u32(1));
@@ -4379,7 +4857,7 @@ index 485b2a2c..a8bcf26f 100644
      code.mov(code.ABI_PARAM1, reinterpret_cast<u64>(&conf));
      if constexpr (bitsize != 128) {
          using T = mcl::unsigned_integer_of_size<bitsize>;
-@@ -304,7 +453,8 @@ void AxxEmitX64::EmitExclusiveWriteMemory(AxxEmitContext& ctx, IR::Inst* inst) {
+@@ -304,7 +464,8 @@ void AxxEmitX64::EmitExclusiveWriteMemory(AxxEmitContext& ctx, IR::Inst* inst) {
                  return conf.global_monitor->DoExclusiveOperation<T>(conf.processor_id, vaddr,
                                                                      [&](T expected) -> bool {
                                                                          return (conf.callbacks->*callback)(vaddr, value, expected);
@@ -4389,7 +4867,7 @@ index 485b2a2c..a8bcf26f 100644
                           ? 0
                           : 1;
              });
-@@ -320,7 +470,8 @@ void AxxEmitX64::EmitExclusiveWriteMemory(AxxEmitContext& ctx, IR::Inst* inst) {
+@@ -320,7 +481,8 @@ void AxxEmitX64::EmitExclusiveWriteMemory(AxxEmitContext& ctx, IR::Inst* inst) {
                  return conf.global_monitor->DoExclusiveOperation<Vector>(conf.processor_id, vaddr,
                                                                           [&](Vector expected) -> bool {
                                                                               return (conf.callbacks->*callback)(vaddr, value, expected);
@@ -4399,7 +4877,12 @@ index 485b2a2c..a8bcf26f 100644
                           ? 0
                           : 1;
              });
-@@ -362,9 +513,13 @@ void AxxEmitX64::EmitExclusiveReadMemoryInline(AxxEmitContext& ctx, IR::Inst* in
+@@ -358,13 +520,17 @@ void AxxEmitX64::EmitExclusiveReadMemoryInline(AxxEmitContext& ctx, IR::Inst* in
+     const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr();
+     const Xbyak::Reg64 tmp2 = ctx.reg_alloc.ScratchGpr();
+ 
+-    const auto wrapped_fn = read_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
++    const auto wrapped_fn = ReadFallback(ordered, bitsize, vaddr.getIdx(), value_idx);
  
      EmitExclusiveLock(code, conf, tmp, tmp2.cvt32());
  
@@ -4416,7 +4899,7 @@ index 485b2a2c..a8bcf26f 100644
  
      const auto fastmem_marker = ShouldFastmem(ctx, inst);
      if (fastmem_marker) {
-@@ -437,23 +592,43 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
+@@ -437,23 +603,43 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
      const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
      const Xbyak::Reg32 status = ctx.reg_alloc.ScratchGpr().cvt32();
      const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr();
@@ -4424,7 +4907,8 @@ index 485b2a2c..a8bcf26f 100644
 +    // The reservation slot of the address, held from the test to the release.
 +    const Xbyak::Reg64 slot = epochs ? ctx.reg_alloc.ScratchGpr() : Xbyak::Reg64{};
  
-     const auto wrapped_fn = exclusive_write_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value.getIdx())];
+-    const auto wrapped_fn = exclusive_write_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value.getIdx())];
++    const auto wrapped_fn = ExclusiveWriteFallback(ordered, bitsize, vaddr.getIdx(), value.getIdx());
  
      EmitExclusiveLock(code, conf, tmp, eax);
  
@@ -4467,7 +4951,7 @@ index 485b2a2c..a8bcf26f 100644
      code.mov(tmp, mcl::bit_cast<u64>(GetExclusiveMonitorValuePointer(conf.global_monitor, conf.processor_id)));
  
      if constexpr (bitsize == 128) {
-@@ -536,6 +711,10 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
+@@ -536,6 +722,10 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
  
      code.L(*end);
  
@@ -5843,6 +6327,66 @@ index da701fcd..075043c3 100644
  
      IR::U32 GetW(Reg source_reg);
      IR::U64 GetX(Reg source_reg);
+diff --git a/src/dynarmic/frontend/A64/decoder/a64.h b/src/dynarmic/frontend/A64/decoder/a64.h
+index d6f447e5..812f8733 100644
+--- a/src/dynarmic/frontend/A64/decoder/a64.h
++++ b/src/dynarmic/frontend/A64/decoder/a64.h
+@@ -32,8 +32,10 @@ inline size_t ToFastLookupIndex(u32 instruction) {
+ }
+ }  // namespace detail
+ 
++// `by_reference`: without a copy of every matcher for every entry, about ten
++// times as fast (see PrepareDecoder). The table is the same.
+ template<typename V>
+-DecodeTable<V> GetDecodeTable() {
++DecodeTable<V> GetDecodeTable(bool by_reference = false) {
+     std::vector<Matcher<V>> list = {
+ #define INST(fn, name, bitstring) DYNARMIC_DECODER_GET_MATCHER(Matcher, fn, name, Decoder::detail::StringToArray<32>(bitstring)),
+ #include "./a64.inc"
+@@ -57,21 +59,37 @@ DecodeTable<V> GetDecodeTable() {
+     });
+ 
+     DecodeTable<V> table{};
++    const auto add = [&table](size_t i, const Matcher<V>& matcher) {
++        const auto expect = detail::ToFastLookupIndex(matcher.GetExpected());
++        const auto mask = detail::ToFastLookupIndex(matcher.GetMask());
++        if ((i & mask) == expect) {
++            table[i].push_back(matcher);
++        }
++    };
+     for (size_t i = 0; i < table.size(); ++i) {
+-        for (auto matcher : list) {
+-            const auto expect = detail::ToFastLookupIndex(matcher.GetExpected());
+-            const auto mask = detail::ToFastLookupIndex(matcher.GetMask());
+-            if ((i & mask) == expect) {
+-                table[i].push_back(matcher);
++        if (by_reference) {
++            for (const auto& matcher : list) {
++                add(i, matcher);
++            }
++        } else {
++            for (auto matcher : list) {
++                add(i, matcher);
+             }
+         }
+     }
+     return table;
+ }
+ 
++// Built by the first call, whose `by_reference` counts.
++template<typename V>
++const DecodeTable<V>& SharedDecodeTable(bool by_reference = false) {
++    static const auto table = GetDecodeTable<V>(by_reference);
++    return table;
++}
++
+ template<typename V>
+ std::optional<std::reference_wrapper<const Matcher<V>>> Decode(u32 instruction) {
+-    static const auto table = GetDecodeTable<V>();
++    const auto& table = SharedDecodeTable<V>();
+ 
+     const auto matches_instruction = [instruction](const auto& matcher) { return matcher.Matches(instruction); };
+ 
 diff --git a/src/dynarmic/frontend/A64/decoder/a64.inc b/src/dynarmic/frontend/A64/decoder/a64.inc
 index 23f8b719..d471c85a 100644
 --- a/src/dynarmic/frontend/A64/decoder/a64.inc
@@ -6037,10 +6581,10 @@ index 00000000..da83cdae
 +
 +}  // namespace Dynarmic::A64
 diff --git a/src/dynarmic/frontend/A64/translate/a64_translate.cpp b/src/dynarmic/frontend/A64/translate/a64_translate.cpp
-index 05996aeb..98c255b6 100644
+index 05996aeb..65f2a6e2 100644
 --- a/src/dynarmic/frontend/A64/translate/a64_translate.cpp
 +++ b/src/dynarmic/frontend/A64/translate/a64_translate.cpp
-@@ -5,6 +5,9 @@
+@@ -5,17 +5,40 @@
  
  #include "dynarmic/frontend/A64/translate/a64_translate.h"
  
@@ -6050,7 +6594,9 @@ index 05996aeb..98c255b6 100644
  #include "dynarmic/frontend/A64/a64_location_descriptor.h"
  #include "dynarmic/frontend/A64/decoder/a64.h"
  #include "dynarmic/frontend/A64/translate/impl/impl.h"
-@@ -13,9 +16,24 @@
++#include "dynarmic/interface/A64/a64.h"
+ #include "dynarmic/ir/basic_block.h"
+ #include "dynarmic/ir/terminal.h"
  
  namespace Dynarmic::A64 {
  
@@ -6065,6 +6611,10 @@ index 05996aeb..98c255b6 100644
 +    return value;
 +}
 +
++void PrepareDecoder() {
++    SharedDecodeTable<TranslatorVisitor>(true);
++}
++
  IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory_read_code, TranslationOptions options) {
      const bool single_step = descriptor.SingleStepping();
  
@@ -6075,7 +6625,7 @@ index 05996aeb..98c255b6 100644
      IR::Block block{descriptor};
      TranslatorVisitor visitor{block, descriptor, std::move(options)};
  
-@@ -23,7 +41,19 @@ IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory
+@@ -23,7 +46,19 @@ IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory
      do {
          const u64 pc = visitor.ir.current_location->PC();
  
@@ -6096,7 +6646,7 @@ index 05996aeb..98c255b6 100644
              if (auto decoder = Decode<TranslatorVisitor>(*instruction)) {
                  should_continue = decoder->get().call(visitor, *instruction);
              } else {
-@@ -33,7 +63,13 @@ IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory
+@@ -33,7 +68,13 @@ IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory
              should_continue = visitor.RaiseException(Exception::NoExecuteFault);
          }
  
@@ -6598,7 +7148,7 @@ index 9c35a8f3..8521fe34 100644
          // HACK: Ensure that this is the first instruction in the block it's emitted in, so the cycle count is most up-to-date.
          if (!ir.block.empty() && !options.wall_clock_cntpct) {
 diff --git a/src/dynarmic/interface/A64/a64.h b/src/dynarmic/interface/A64/a64.h
-index b455857b..b91b83d5 100644
+index b455857b..7cd7fa91 100644
 --- a/src/dynarmic/interface/A64/a64.h
 +++ b/src/dynarmic/interface/A64/a64.h
 @@ -105,6 +105,13 @@ public:
@@ -6615,8 +7165,19 @@ index b455857b..b91b83d5 100644
      /// Read all general-purpose registers.
      std::array<std::uint64_t, 31> GetRegisters() const;
      /// Modify all general-purpose registers.
+@@ -158,5 +165,10 @@ private:
+     std::unique_ptr<Impl> impl;
+ };
+ 
++/// Builds the decoder's lookup table, once per process, in the fast way. Without
++/// this call the first block that is translated builds the same table, about ten
++/// times as slowly. On any thread.
++void PrepareDecoder();
++
+ }  // namespace A64
+ }  // namespace Dynarmic
 diff --git a/src/dynarmic/interface/A64/config.h b/src/dynarmic/interface/A64/config.h
-index f1b813ca..3d69c2db 100644
+index f1b813ca..e89f982d 100644
 --- a/src/dynarmic/interface/A64/config.h
 +++ b/src/dynarmic/interface/A64/config.h
 @@ -51,6 +51,21 @@ enum class Exception {
@@ -6743,7 +7304,7 @@ index f1b813ca..3d69c2db 100644
      virtual void ExceptionRaised(VAddr pc, Exception exception) = 0;
      virtual void DataCacheOperationRaised(DataCacheOperation /*op*/, VAddr /*value*/) {}
      virtual void InstructionCacheOperationRaised(InstructionCacheOperation /*op*/, VAddr /*value*/) {}
-@@ -185,6 +288,52 @@ struct UserConfig {
+@@ -185,6 +288,60 @@ struct UserConfig {
      /// instruction is executed.
      bool hook_hint_instructions = false;
  
@@ -6778,6 +7339,14 @@ index f1b813ca..3d69c2db 100644
 +    /// with the LSE instructions, the store does not end the reservations of
 +    /// other processors; their exclusive stores compare the value.
 +    bool exclusive_loops_as_atomics = false;
++
++    /// The x64 backend calls UserCallbacks::Memory* through routines, one for
++    /// each ordering, size and pair of host registers: about 6000. When false,
++    /// all are made with the JIT, which takes about 7 ms and 1.4 MB. When true,
++    /// each is made when a block first needs it, and again after the code cache
++    /// was emptied, which then happens 4 MiB earlier: a block that needs many
++    /// has room for them. The arm64 backend has no such routines.
++    bool memory_fallbacks_on_demand = false;
 +
 +    /// A block normally ends at every branch. With these set, a conditional
 +    /// branch forwards becomes a side exit of the block and translation goes

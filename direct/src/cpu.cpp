@@ -301,6 +301,16 @@ public:
             return !(v && v[0] == '0');
         }();
         config.exclusive_loops_as_atomics = g_hle_cpu.load() && atomic_loops;
+        // A thread's translator makes the routines for accesses that fault when
+        // a block needs them, not all at its start (see
+        // UserConfig::memory_fallbacks_on_demand), and the first thread's builds
+        // the decoder's table the fast way. AXRB_DIRECT_FAST_THREAD_START=0: off.
+        static const bool fast_thread_start = [] {
+            const char* v = std::getenv("AXRB_DIRECT_FAST_THREAD_START");
+            return !(v && v[0] == '0');
+        }();
+        config.memory_fallbacks_on_demand = g_hle_cpu.load() && fast_thread_start;
+        if (config.memory_fallbacks_on_demand) Dynarmic::A64::PrepareDecoder();
         config.block_side_exits = side_exits;
         config.block_instruction_limit = block_size;
         config.recompile_on_exclusive_fastmem_failure = true;

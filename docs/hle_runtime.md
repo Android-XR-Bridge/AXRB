@@ -476,6 +476,21 @@ sections below.
   that is translated right after the one that jumps to it follows it without
   any. The guest state register points 0x80 into the state, so X0 to X30 are
   within a signed byte of it and their loads and stores are 4 bytes long.
+- The routines a block calls when a memory access of its own faults (one per
+  size, direction and pair of host registers, about 6000 in all) are made when
+  a block first needs one (`memory_fallbacks_on_demand`,
+  `A64EmitX64::Fallback`), in the cold region, and made again after the code
+  cache was emptied. Without the option, which only the HLE runtime sets, all
+  are made with the translator: 7 ms and 1.4 MB for every guest thread. With
+  it, the cache (1 GiB) is emptied 4 MiB earlier, so that a block that needs
+  many new ones finds room for them. The HLE runtime also has the decoder's
+  lookup table built without copies (`A64::PrepareDecoder`), about 60 ms less
+  once per process; the table is the same. `AXRB_DIRECT_FAST_THREAD_START=0`
+  turns off both. Tests in the build: `jit-fallbacks`
+  (`direct/tests/jit_fallbacks.cpp`) runs random accesses once on memory and
+  once on addresses without any, where every one of them goes through these
+  routines, and compares the results (`axrb-jit-fallbacks-test PROGRAMS SEED`
+  for more of them); `jit-decoder` compares the two tables entry by entry.
 - Condition flags that every path behind a block sets again before reading them
   are not stored (`omit_dead_flags`, `frontend/A64/nzcv_liveness.cpp`): a
   compare and branch is a compare and a branch. The code behind the block is
@@ -1349,10 +1364,11 @@ result too, and a single round is reported as not confirmed.
   it after every change to the translator, in each mode
   (`--new-env FUZZ_TBI=0 --new-env FUZZ_CALLS=1 --new-env FUZZ_EXITS=4`).
   `--new-env FUZZ_FLAGS=1` omits dead flags and `--new-env FUZZ_LOOPS=1` turns
-  exclusive loops into atomics, as the HLE runtime does; `--env FUZZ_ONLY=`
-  takes a list of classes, of which `flags` and `lanes` (values that go through
-  parts of vector registers) are for those paths. `--orig-build DIR` and
-  `--new-build DIR` name the two build folders.
+  exclusive loops into atomics, as the HLE runtime does, and
+  `--new-env FUZZ_FALLBACKS=1` makes the memory fallbacks on demand;
+  `--env FUZZ_ONLY=` takes a list of classes, of which `flags` and `lanes`
+  (values that go through parts of vector registers) are for those paths.
+  `--orig-build DIR` and `--new-build DIR` name the two build folders.
   Upstream does not translate class `lse`: there, and wherever AXRB's tree
   leaves one to the interpreter, a model in `jitfuzz.cpp` executes them, so
   that class compares the translation with the model. A side that exits with 4
