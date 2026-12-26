@@ -31,6 +31,7 @@
   glthreads  native only: OpenGL ES on four threads whose contexts share nothing
   x86      a copy of views with x86_64 code only, which must be refused
   onload   libraries whose JNI_OnLoad fails
+  results  activities that wait for results, are made again and end meanwhile
 
 usage: build_apps.py --out DIR [--only NAME]...
 Needs the Android SDK (platform, build-tools), an NDK and a JDK, as the
@@ -77,6 +78,7 @@ APPS = {
     "tempfiles": {"dir": "tempfiles", "native": {}, "flags": []},
     "buffers": {"dir": "buffers", "native": {"arm64-v8a": ["buffers/main.cpp"]}, "define": "BUFFERS", "assets": "media/assets",
                 "shaders": ["buffers/sample.comp"], "flags": ["-lvulkan", "-lmediandk", "-lnativewindow"]},
+    "results": {"dir": "results", "native": {}, "flags": []},
     "glbuffers": {"dir": "buffers", "native": {"arm64-v8a": ["buffers/gles.cpp"]}, "define": "GLBUFFERS",
                   "flags": ["-lEGL", "-lGLESv3", "-lmediandk", "-lnativewindow"]},
     "httpbody": {"dir": "httpbody", "native": {}, "flags": []},
