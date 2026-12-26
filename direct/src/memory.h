@@ -58,6 +58,10 @@ public:
     // `share_files`: shared mappings of a file see each other's writes (the HLE
     // runtime asks for it).
     bool init(bool low_memory = false, bool share_files = false);
+    // Joins mappings that differ in nothing, as Linux does, and asks the host
+    // about fewer pages. Off unless the HLE runtime turns it on, before the
+    // first guest thread.
+    void set_join_mappings(bool join) { join_mappings_ = join; }
     uint64_t arena_base() const { return base_; }
     uint64_t arena_end() const { return end_; }
     // Includes ART's optional low reservations. Host buffers outside all guest
@@ -135,6 +139,7 @@ private:
     // the end of the file, or the host cannot do it.
     bool view_locked(const Vma& vma, uint64_t page);
     void write_back_locked(const Vma& vma, uint64_t start, uint64_t end);
+    void join_locked(uint64_t start, uint64_t end);
     bool fill_locked(const Vma& vma, uint64_t start, uint64_t end, const uint8_t* content = nullptr);
     // Makes the absent pages of [start, end), which lies in one mapping, present.
     // 1: done, 0: the mapping changed meanwhile, look again, -1: failed.
@@ -170,6 +175,7 @@ private:
     bool share_files_ = false;
     std::atomic<bool> has_shared_files_{false}, has_file_views_{false};
     std::map<os::FileId, std::weak_ptr<SharedFile>> shared_files_;
+    bool join_mappings_ = false;
 };
 
 AddressSpace& address_space();

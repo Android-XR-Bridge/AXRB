@@ -187,6 +187,17 @@ The ART-based mode keeps the plain connect and the plain list, and
 `tests/hle/local_connect_test.cpp` compares generated cases with what Linux does;
 it runs there, too.
 
+## Mappings
+
+`mprotect` on a part of a mapping splits it. Afterwards neighbours that differ in
+nothing are joined again, as Linux does, so that an app that changes a large area
+page by page does not leave thousands of mappings behind (they are also what
+`/proc/self/maps` shows). On Windows a change of up to 1 MiB goes straight to
+`VirtualProtect`; only if a page of it was never touched are the pages asked for
+one run at a time, because `VirtualQuery` looks at all committed pages behind the
+address, however few are wanted. `AXRB_DIRECT_JOIN_MAPPINGS=0` turns this off.
+Test: `address-space`, random calls against a model page by page.
+
 ## Loader: `dlopen(NULL)`
 
 `dlopen(NULL)` returns the handle of the main program (`hle/dl_api.h`): not

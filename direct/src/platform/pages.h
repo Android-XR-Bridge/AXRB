@@ -97,6 +97,14 @@ inline void protect(uint64_t start, uint64_t end, Access access) {
         protect_parts(start, end, access);
 }
 
+// protect() without knowing whether the pages are present: false, and nothing
+// has changed, if one is not. VirtualQuery, which could tell, looks at every
+// page from `start` to the end of the committed ones, however few are asked for.
+inline bool protect_if_present(uint64_t start, uint64_t end, Access access) {
+    DWORD old = 0;
+    return VirtualProtect(reinterpret_cast<void*>(start), end - start, host_protection(access), &old) != 0;
+}
+
 // Of a view also the pages outside the range become absent: the next touch
 // brings them back.
 inline void release(uint64_t start, uint64_t end) {
