@@ -93,7 +93,8 @@
       "deleteAppDataOnUninstall": false,
       "createDesktopShortcut": true,
       "shortcutName": "AXRB-Emulatorless",
-      "runAfterFinish": true
+      "runAfterFinish": true,
+      "include": "installer.nsh"
     },
     "beforePack": "./prepare-builder.cjs",
     "afterPack": "./verify-packaged-release.cjs",

@@ -215,7 +215,7 @@ and system Python removed from PATH. Launcher version is **2.0.0**.
 The launcher is version 2.0.0. It installs as **AXRB-Emulatorless** with
 application ID `org.axrb.emulatorless`, independently of AXRB:
 
-- Program: `%LOCALAPPDATA%\Programs\axrb-emulatorless-launcher` (per-user installer).
+- Program: `%LOCALAPPDATA%\Programs\AXRB-Emulatorless`, or `Program Files` when installed for all users.
 - Launcher profile/library: `%APPDATA%\AXRB-Emulatorless`.
 - Runtime and Android app data: `%LOCALAPPDATA%\AXRB-Emulatorless Runtime` by default.
 - Downloads: `Downloads\AXRB-Emulatorless`.

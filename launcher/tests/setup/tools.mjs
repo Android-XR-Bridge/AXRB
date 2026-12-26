@@ -67,7 +67,11 @@ export async function launch(program, name = 'AXRB-Emulatorless.exe', port = 933
   });
   await until('the launcher\u2019s bridge', () => evaluate('Boolean(window.axrb)'));
   return {
-    evaluate, call: (method, ...args) => evaluate(`window.axrb.${method}(...${JSON.stringify(args)})`),
+    evaluate, async call(method, ...args) {
+      const answer = await evaluate(`window.axrb.${method}(...${JSON.stringify(args)})`);
+      if (!answer.ok) throw new Error(answer.error);
+      return answer.value;
+    },
     async close() { void evaluate('window.close()').catch(() => {}); await ended(program); },
   };
 }
@@ -78,13 +82,14 @@ export async function feed(directory, version) {
   const served = {};
   const server = http.createServer(async (request, response) => {
     const name = path.basename(decodeURIComponent(new URL(request.url, 'http://x').pathname));
+    // The setup and blockmap of the installed version lie beside those of the new one.
+    const file = [directory, ...(name === 'latest.yml' ? [] : [folder])].map(place => path.join(place, name)).find(existsSync);
+    if (!file) { response.statusCode = 404; return response.end(); }
     if (name === 'latest.yml') {
       served[name] = (served[name] || 0) + 1;
-      const text = await fs.readFile(path.join(directory, name), 'utf8');
+      const text = await fs.readFile(file, 'utf8');
       return response.end(version ? text.replace(/^version: .*$/m, `version: ${version}`) : text);
     }
-    const file = [path.join(directory, name), path.join(folder, name)].find(existsSync);
-    if (!file) { response.statusCode = 404; return response.end(); }
     const { size } = await fs.stat(file), range = /^bytes=(\d+)-(\d+)$/.exec(request.headers.range || '');
     const [start, end] = range ? [Number(range[1]), Math.min(Number(range[2]), size - 1)] : [0, size - 1];
     served[name] = (served[name] || 0) + end - start + 1;
