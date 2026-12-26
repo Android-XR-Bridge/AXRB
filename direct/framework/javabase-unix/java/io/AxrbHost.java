@@ -17,6 +17,11 @@ final class AxrbHost {
         return UNIX;
     }
 
+    /** Whatever rename(2) refuses, Android refuses as well. */
+    static boolean replace(File from, File to) {
+        return false;
+    }
+
     /** A path of the JDK, the runtime or a mounted directory; every path until the guest's are mapped. */
     static boolean isHost(String path) {
         return !AxrbPaths.enabled || (path.startsWith("/") && AxrbPaths.isHostPath(path));

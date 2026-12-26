@@ -125,6 +125,7 @@ public class MainActivity extends Activity {
             test("sqlite_threads", this::threads);
             test("sqlite_errors", this::errors);
             test("os_files", this::files);
+            test("os_renames", () -> Renames.run(this));
             test("os_sockets", this::sockets);
             test("file_ways", () -> FileWays.run(this));
             test("text", this::text);
