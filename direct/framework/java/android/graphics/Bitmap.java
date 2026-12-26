@@ -1,5 +1,7 @@
 package android.graphics;
 
+import android.os.Parcel;
+import android.os.Parcelable;
 import android.util.DisplayMetrics;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -10,11 +12,11 @@ import java.io.OutputStream;
  * Config has on Android. The collector frees the pixels once the Bitmap is
  * unreachable, or at once on recycle().
  */
-public final class Bitmap {
+public final class Bitmap implements Parcelable {
     public static final int DENSITY_NONE = 0;
 
     public enum Config {
-        ALPHA_8, RGB_565, ARGB_4444, ARGB_8888, RGBA_F16, HARDWARE
+        ALPHA_8, RGB_565, ARGB_4444, ARGB_8888, RGBA_F16, HARDWARE, RGBA_1010102
     }
 
     public enum CompressFormat {
@@ -23,8 +25,11 @@ public final class Bitmap {
 
     /** Read by libjnigraphics.so. */
     final long mNativePtr;
-    /** The same. What the Config has in memory: 1 the alpha, 2 a 5-6-5 word, 4 bytes R, G, B, A, 8 the same as floats. */
-    private int mPixelBytes;
+    /**
+     * The same. What the Config has in memory: 1 the alpha, 2 a 5-6-5 word, 4 bytes R, G, B, A, 8 the same as floats,
+     * and 10 a word of 10 bits for each of R, G, B and 2 for the alpha.
+     */
+    private int mPixelFormat;
     private final java.lang.ref.Cleaner.Cleanable mCleanable;
     private int mWidth;
     private int mHeight;
@@ -60,7 +65,8 @@ public final class Bitmap {
         mHeight = height;
         // "Any bitmap created with [ARGB_4444] will be created using ARGB_8888 instead", says its documentation.
         mConfig = config != null && config != Config.ARGB_4444 ? config : Config.ARGB_8888;
-        mPixelBytes = pixelBytes(mConfig);
+        mPixelFormat = mConfig == Config.ALPHA_8 ? 1 : mConfig == Config.RGB_565 ? 2 : mConfig == Config.RGBA_F16 ? 8
+                : mConfig == Config.RGBA_1010102 ? 10 : 4;
     }
 
     private static int pixelBytes(Config config) {
@@ -246,6 +252,10 @@ public final class Bitmap {
         if (mRecycled) throw new IllegalStateException(message);
     }
 
+    private void checkHardware(String message) {
+        if (mConfig == Config.HARDWARE) throw new IllegalStateException(message);
+    }
+
     private int pixelBytes(java.nio.Buffer buffer, String what) {
         checkRecycled(what + " called on a recycled bitmap");
         int shift = buffer instanceof java.nio.ByteBuffer ? 0 : buffer instanceof java.nio.ShortBuffer ? 1
@@ -275,7 +285,7 @@ public final class Bitmap {
             return false;
         }
         long start = ((long) buffer.position() + (array ? buffer.arrayOffset() : 0)) << shift;
-        if (!nativeCopyPixels(mNativePtr, mWidth, mHeight, mPixelBytes, array ? buffer.array() : buffer, array, start, toBitmap)) {
+        if (!nativeCopyPixels(mNativePtr, mWidth, mHeight, mPixelFormat, array ? buffer.array() : buffer, array, start, toBitmap)) {
             return false;
         }
         buffer.position(buffer.position() + (bytes >> shift));
@@ -283,11 +293,16 @@ public final class Bitmap {
     }
 
     public void copyPixelsToBuffer(java.nio.Buffer dst) {
+        checkHardware("unable to copyPixelsToBuffer, pixel access is not supported on Config#HARDWARE bitmaps");
+        copyTo(dst);
+    }
+
+    private void copyTo(java.nio.Buffer dst) {
         int bytes = pixelBytes(dst, "copyPixelsToBuffer");
         if (copyPixels(dst, bytes, false)) return;
         final int start = dst.position(), unit = unit(dst);
         final java.nio.ByteBuffer pixels = bytesOf(dst, bytes, unit);
-        nativeReadPixels(mNativePtr, pixels.array(), mPixelBytes);
+        nativeReadPixels(mNativePtr, pixels.array(), mPixelFormat);
         if (dst instanceof java.nio.ByteBuffer) ((java.nio.ByteBuffer) dst).put(pixels);
         else if (dst instanceof java.nio.ShortBuffer) ((java.nio.ShortBuffer) dst).put(pixels.asShortBuffer());
         else ((java.nio.IntBuffer) dst).put(pixels.asIntBuffer());
@@ -295,10 +310,11 @@ public final class Bitmap {
     }
 
     public void copyPixelsFromBuffer(java.nio.Buffer src) {
+        checkHardware("unable to copyPixelsFromBuffer, Config#HARDWARE bitmaps are immutable");
         int bytes = pixelBytes(src, "copyPixelsFromBuffer");
         if (copyPixels(src, bytes, true)) return;
         final int unit = unit(src);
-        nativeWritePixels(mNativePtr, bytesOf(src, bytes, unit).array(), mPixelBytes);
+        nativeWritePixels(mNativePtr, bytesOf(src, bytes, unit).array(), mPixelFormat);
         src.position(src.position() + bytes / unit);
     }
 
@@ -415,7 +431,7 @@ public final class Bitmap {
     }
 
     public final int getRowBytes() {
-        return mWidth * mPixelBytes;
+        return mWidth * pixelBytes(mConfig);
     }
 
     public final int getByteCount() {
@@ -441,8 +457,8 @@ public final class Bitmap {
         if (other == null || mWidth != other.mWidth || mHeight != other.mHeight || mConfig != other.mConfig) return false;
         int[] a = new int[mWidth * mHeight];
         int[] b = new int[mWidth * mHeight];
-        getPixels(a, 0, mWidth, 0, 0, mWidth, mHeight);
-        other.getPixels(b, 0, mWidth, 0, 0, mWidth, mHeight);
+        read(a, 0, mWidth, 0, 0, mWidth, mHeight);
+        other.read(b, 0, mWidth, 0, 0, mWidth, mHeight);
         return java.util.Arrays.equals(a, b);
     }
 
@@ -467,6 +483,7 @@ public final class Bitmap {
 
     public int getPixel(int x, int y) {
         checkRecycled("Can't call getPixel() on a recycled bitmap");
+        checkHardware("unable to getPixel(), pixel access is not supported on Config#HARDWARE bitmaps");
         checkPixelAccess(x, y);
         int[] out = new int[1];
         nativeGetPixels(mNativePtr, out, 0, 1, x, y, 1, 1);
@@ -488,8 +505,13 @@ public final class Bitmap {
 
     public void getPixels(int[] pixels, int offset, int stride, int x, int y, int width, int height) {
         checkRecycled("Can't call getPixels() on a recycled bitmap");
+        checkHardware("unable to getPixels(), pixel access is not supported on Config#HARDWARE bitmaps");
         if (width == 0 || height == 0) return;
         checkPixelsAccess(x, y, width, height, offset, stride, pixels);
+        read(pixels, offset, stride, x, y, width, height);
+    }
+
+    private void read(int[] pixels, int offset, int stride, int x, int y, int width, int height) {
         nativeGetPixels(mNativePtr, pixels, offset, stride, x, y, width, height);
         asConfig(pixels, offset, stride, width, height);
     }
@@ -532,6 +554,43 @@ public final class Bitmap {
         }
     }
 
+    // --- in a Parcel -------------------------------------------------------------------------
+
+    public static final Parcelable.Creator<Bitmap> CREATOR = new Parcelable.Creator<Bitmap>() {
+        public Bitmap createFromParcel(Parcel p) {
+            final boolean mutable = p.readBoolean(), alpha = p.readBoolean();
+            final Config config = Config.valueOf(p.readString());
+            final int width = p.readInt(), height = p.readInt(), density = p.readInt();
+            final Bitmap b = createBitmap(width, height, config, alpha);
+            b.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(p.readBlob()));
+            b.mMutable = mutable;
+            b.mDensity = density;
+            return b;
+        }
+
+        public Bitmap[] newArray(int size) {
+            return new Bitmap[size];
+        }
+    };
+
+    public int describeContents() {
+        return 0;
+    }
+
+    /** With its pixels, so that later changes stay out of the parcel. Of a HARDWARE bitmap comes an ARGB_8888 one. */
+    public void writeToParcel(Parcel p, int flags) {
+        checkRecycled("Can't parcel a recycled bitmap");
+        final java.nio.ByteBuffer pixels = java.nio.ByteBuffer.allocate(getByteCount());
+        copyTo(pixels);
+        p.writeBoolean(mMutable);
+        p.writeBoolean(hasAlpha());
+        p.writeString((mConfig == Config.HARDWARE ? Config.ARGB_8888 : mConfig).name());
+        p.writeInt(mWidth);
+        p.writeInt(mHeight);
+        p.writeInt(mDensity);
+        p.writeBlob(pixels.array());
+    }
+
     @Override
     public String toString() {
         return "Bitmap{" + mWidth + "x" + mHeight + " " + mConfig + "}";
@@ -550,13 +609,13 @@ public final class Bitmap {
     /** Size, pixels and alpha of the other one, which is freed. */
     static native void nativeTake(long ptr, long other);
 
-    /** The bytes that Android has in memory, row by row without padding; pixelBytes as in mPixelBytes. */
-    static native void nativeReadPixels(long ptr, byte[] out, int pixelBytes);
+    /** The bytes that Android has in memory, row by row without padding; format as in mPixelFormat. */
+    static native void nativeReadPixels(long ptr, byte[] out, int format);
 
-    static native void nativeWritePixels(long ptr, byte[] in, int pixelBytes);
+    static native void nativeWritePixels(long ptr, byte[] in, int format);
 
     /** The same in one pass with a direct buffer or an array, from byte `start` of it; false if it was not done. */
-    static native boolean nativeCopyPixels(long ptr, int width, int height, int pixelBytes, Object memory, boolean array,
+    static native boolean nativeCopyPixels(long ptr, int width, int height, int format, Object memory, boolean array,
             long start, boolean toBitmap);
 
     /** A new ARGB_8888 bitmap with the alpha of a part of this one, in one colour. */

@@ -270,9 +270,9 @@ static void one_pass(const Canvas& c, const std::vector<uint32_t>& to_write, siz
     const size_t count = static_cast<size_t>(c.width) * c.height;
     const uint64_t generation = g->Generation(c.b);
     auto read = [&](int size, Colours colours) {
-        std::vector<uint8_t> memory(shift + count * size + 8, 0xa5);
+        std::vector<uint8_t> memory(shift + count * bytes_of(size) + 8, 0xa5);
         CHECK(g->ForEachRow(c.b, c.width, c.height, false, [&](int y, uint32_t* row, bool has_alpha) {
-            read_row(row, c.width, has_alpha, colours, memory.data() + shift + static_cast<size_t>(y) * c.width * size, size);
+            read_row(row, c.width, has_alpha, colours, memory.data() + shift + static_cast<size_t>(y) * c.width * bytes_of(size), size);
         }));
         CHECK(std::all_of(memory.begin(), memory.begin() + shift, [](uint8_t v) { return v == 0xa5; }));
         CHECK(std::all_of(memory.end() - 8, memory.end(), [](uint8_t v) { return v == 0xa5; }));
@@ -326,17 +326,32 @@ static void one_pass(const Canvas& c, const std::vector<uint32_t>& to_write, siz
     }));
     CHECK(words_of_canvas() == written);
 
-    // The bytes of the other configs: ALPHA_8, RGB_565 and RGBA_F16.
+    // The bytes of the other configs: ALPHA_8, RGB_565, RGBA_F16 and RGBA_1010102.
     const bool alpha = g->HasAlpha(c.b);
     const uint32_t opaque = alpha ? 0 : 0xff000000u;
     auto write = [&](const std::vector<uint8_t>& from, int size) {
         CHECK(g->ForEachRow(c.b, c.width, c.height, true, [&](int y, uint32_t* row, bool has_alpha) {
-            write_row(from.data() + shift + static_cast<size_t>(y) * c.width * size, c.width, has_alpha, row, size);
+            write_row(from.data() + shift + static_cast<size_t>(y) * c.width * bytes_of(size), c.width, has_alpha, row, size);
         }));
         return words_of_canvas();
     };
     CHECK(g->ForEachRow(c.b, c.width, c.height, true, [&](int, uint32_t* row, bool) { std::fill_n(row, c.width, 0x01020304u); }));
     CHECK(write(memory, 8) == written);
+    auto words_1010102 = [&](const std::vector<uint8_t>& rgba, size_t from) {
+        std::vector<uint8_t> out(from);
+        for (size_t i = from; i < rgba.size(); i += 4) {
+            const uint32_t word = static_cast<uint32_t>(std::lround(rgba[i] * 1023 / 255.0) | std::lround(rgba[i + 1] * 1023 / 255.0) << 10) |
+                                  static_cast<uint32_t>(std::lround(rgba[i + 2] * 1023 / 255.0)) << 20 | static_cast<uint32_t>(std::lround(rgba[i + 3] / 85.0)) << 30;
+            for (const int s : {0, 8, 16, 24}) out.push_back(static_cast<uint8_t>(word >> s));
+        }
+        return out;
+    };
+    CHECK(read(kFormat1010102, Colours::kStored) == words_1010102(rgba_by_pixels(c), 0));
+    memory = words_1010102(bytes, 0);
+    memory.insert(memory.begin(), shift, 0);
+    const std::vector<uint32_t> tens = write(memory, kFormat1010102);
+    for (size_t i = 0; i < count; ++i)
+        CHECK((tens[i] & 0x00ffffff) == (written[i] & 0x00ffffff) && tens[i] >> 24 == ((std::lround((written[i] >> 24) / 85.0) * 85) | opaque >> 24));
     memory.assign(shift, 0);
     std::vector<uint32_t> colours;
     for (const uint32_t p : to_write) {

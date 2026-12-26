@@ -57,6 +57,19 @@ constexpr uint8_t byte_of(uint32_t half) {
     return static_cast<uint8_t>((mantissa * 255 + (1u << (24 - exponent))) >> (25 - exponent));
 }
 
+// The words of RGBA_1010102: red in the lowest 10 bits, the alpha in the highest two.
+constexpr uint32_t packed_1010102(uint32_t p) {
+    auto channel = [&](int shift, uint32_t most) { return ((p >> shift & 255) * most + 127) / 255; };
+    return channel(16, 1023) | channel(8, 1023) << 10 | channel(0, 1023) << 20 | channel(24, 3) << 30;
+}
+constexpr uint32_t unpacked_1010102(uint32_t w) {
+    auto channel = [&](int shift) { return ((w >> shift & 1023) * 255 + 511) / 1023; };
+    return (w >> 30) * 85 << 24 | channel(0) << 16 | channel(10) << 8 | channel(20);
+}
+// The layouts below go by the bytes of a pixel, but for this one, which has four as well.
+constexpr int kFormat1010102 = 10;
+constexpr int bytes_of(int format) { return format == kFormat1010102 ? 4 : format; }
+
 constexpr int kPixelBlock = 256;  // so many at a time stay in the first cache
 
 // Whether all pixels of a block are what `colours` asks for already. That is
@@ -79,12 +92,13 @@ inline bool already(const uint32_t* from, int count, Colours colours) {
 }
 
 // One row of the canvas as `size` bytes per pixel: 8 are R, G, B, A as 16-bit
-// floats, 4 are R, G, B, A, 3 are R, G, B, 2 a 5-6-5 word and 1 the alpha.
+// floats, 4 are R, G, B, A, 3 are R, G, B, 2 a 5-6-5 word and 1 the alpha;
+// kFormat1010102 is a word of that.
 inline void read_row(const uint32_t* from, int width, bool has_alpha, Colours colours, uint8_t* to, int size) {
     const uint32_t opaque = has_alpha ? 0 : 0xff000000u;
     if (!has_alpha && colours == Colours::kPremultiplied) colours = Colours::kStraight;
     uint32_t block[kPixelBlock];
-    for (int at = 0; at < width; at += kPixelBlock, from += kPixelBlock, to += kPixelBlock * size) {
+    for (int at = 0; at < width; at += kPixelBlock, from += kPixelBlock, to += kPixelBlock * bytes_of(size)) {
         const int count = std::min(kPixelBlock, width - at);
         const uint32_t* p = from;
         if (!already(from, count, colours)) {
@@ -105,6 +119,10 @@ inline void read_row(const uint32_t* from, int width, bool has_alpha, Colours co
             uint16_t rgb[kPixelBlock];
             for (int i = 0; i < count; ++i) rgb[i] = packed_565(p[i]);
             std::memcpy(to, rgb, static_cast<size_t>(count) * 2);
+        } else if (size == kFormat1010102) {
+            uint32_t words[kPixelBlock];
+            for (int i = 0; i < count; ++i) words[i] = packed_1010102(p[i] | opaque);
+            std::memcpy(to, words, static_cast<size_t>(count) * 4);
         } else if (size == 8) {
             static constexpr auto kHalf = [] {
                 std::array<uint16_t, 256> all{};
@@ -121,7 +139,7 @@ inline void read_row(const uint32_t* from, int width, bool has_alpha, Colours co
     }
 }
 
-// The same bytes as one row of the canvas; `size` is 1, 2, 4 or 8. The canvas
+// The same bytes as one row of the canvas; `size` is not 3. The canvas
 // has more colours than RGB_565, and keeps its own where the word is the same.
 inline void write_row(const uint8_t* from, int width, bool has_alpha, uint32_t* to, int size = 4) {
     const uint32_t opaque = has_alpha ? 0 : 0xff000000u;
@@ -142,6 +160,14 @@ inline void write_row(const uint8_t* from, int width, bool has_alpha, uint32_t* 
             uint16_t rgba[4];
             std::memcpy(rgba, from + 8 * i, 8);
             to[i] = static_cast<uint32_t>(byte_of(rgba[3])) << 24 | byte_of(rgba[0]) << 16 | byte_of(rgba[1]) << 8 | byte_of(rgba[2]) | opaque;
+        }
+        return;
+    }
+    if (size == kFormat1010102) {
+        for (int i = 0; i < width; ++i) {
+            uint32_t word;
+            std::memcpy(&word, from + 4 * i, 4);
+            to[i] = unpacked_1010102(word) | opaque;
         }
         return;
     }

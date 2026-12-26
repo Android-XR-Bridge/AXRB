@@ -81,6 +81,7 @@ public class MainActivity extends Activity {
         Report.result("jnigraphics", fillBitmap(bitmap, 0xff112233) + ":" + Integer.toHexString(bitmap.getPixel(3, 3)));
         BitmapConfigs.report();
         BitmapReuse.report(this);
+        BitmapParcels.report(this);
         if (System.getenv("AXRB_DIRECT_QUICK_PIXELS") != null) PixelCopies.report();
         Report.result("native", selfTest(getFilesDir().getAbsolutePath()));
         watchLooper();

@@ -136,7 +136,8 @@ step, as before; the bytes are the same.
 
 The host has 32 bits per pixel whatever the `Bitmap.Config`. Apps get the sizes
 and bytes of Android: one byte for `ALPHA_8`, two for `RGB_565`, eight for
-`RGBA_F16`. An `ALPHA_8` bitmap is drawn in the colour of the paint.
+`RGBA_F16`. `RGBA_1010102` has Android's layout too, but only the host's eight
+bits of each colour. An `ALPHA_8` bitmap is drawn in the colour of the paint.
 `Bitmap.reconfigure` and `BitmapFactory.Options.inBitmap` keep the `Bitmap`
 and the size of its allocation; the host gets new pixels if width or height
 change.
