@@ -40,11 +40,12 @@ inline const char* const kReals[] = {
     "1.2.3", "1,5", "1e5e5", "0e0", "-0.0", "00001.5000000", "1e00000000000000000005", "8.5899345920000001e9", "0.1000000000000000055511151231257827021181583404541015625"};
 inline const char* const kWords[] = {"abc", "v", "x", "hello,world", "a=b", "\xc3\xa9t\xc3\xa9", "\x01", "\xff\xfe", "#", "]", "a-c", "^", "name:", "%", "%%", "0", "zzz9"};
 inline const char* const kLiterals[] = {",", ":", "x", "v ", "/", "%%", "abc", "0", "-", "=", "e"};
-inline const char* const kSets[] = {"[a-z]", "[^,]", "[0-9.]", "[^\n]", "[]x]", "[^]]", "[a-]", "[-a]", "[abc]", "[^ \t\n]", "[0-9a-fA-Fx]", "[z-a]", "[%]", "[^a-z]"};
+inline const char* const kSets[] = {"[a-z]", "[^,]", "[0-9.]", "[^\n]", "[]x]", "[^]]", "[a-]", "[-a]", "[abc]", "[^ \t\n]", "[0-9a-fA-Fx]", "[z-a]", "[%]", "[^a-z]", "[a-c-e]", "[+--]", "[]-a]", "[^]a]"};
 inline const char* const kLengths[] = {"hh", "h", "l", "ll", "j", "z", "t"};
 
 struct Case {
     std::string format, text;
+    std::string stored;  // a letter for each argument: q long double, d double, f float, - anything else
 };
 
 // One format of up to five parts and a text for it. `conversions` keeps what is
@@ -66,7 +67,9 @@ inline Case make(Random& r) {
         } else {
             ++conversions;
             c.format += '%';
-            if (!r.next(8)) c.format += '*';
+            const bool suppress = !r.next(8);
+            if (suppress) c.format += '*';
+            char type = '-';
             if (!r.next(3)) c.format += std::to_string(r.next(20) ? r.next(12) : 300 + r.next(80));
             if (r.next(3)) text = r.of(kSpaces);
             if (kind < 11) {
@@ -76,6 +79,7 @@ inline Case make(Random& r) {
             } else if (kind < 16) {
                 const uint32_t length = r.next(4);
                 if (length < 2) c.format += length ? "L" : "l";
+                type = length ? length == 1 ? 'q' : 'f' : 'd';
                 c.format += "ffFeEgGaA"[r.next(9)];
                 text += r.next(5) ? r.of(kReals) : r.of(kIntegers);
             } else if (kind < 17) {
@@ -91,6 +95,7 @@ inline Case make(Random& r) {
                 if (!r.next(3)) c.format += r.of(kLengths);
                 c.format += 'n';
             }
+            if (!suppress) c.stored += type;
         }
         // Now and then something else than the format asks for, or a very long number.
         if (!r.next(12)) text = r.next(2) ? r.of(kWords) : r.of(kReals);

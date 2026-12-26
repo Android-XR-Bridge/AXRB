@@ -108,8 +108,9 @@ target_compile_definitions(axrb-host-abi-test PRIVATE WIN32_LEAN_AND_MEAN NOMINM
 target_compile_options(axrb-host-abi-test PRIVATE /W3 /utf-8 /EHa)
 target_link_libraries(axrb-host-abi-test PRIVATE mimalloc-static advapi32 bcrypt)
 add_test(NAME host-abi COMMAND axrb-host-abi-test)
-# sscanf's parsing against the way it was before, for many made-up texts; the
-# second run takes that way through its switch.
+# The scanf family's parsing: a text and a stream of the same characters must
+# give the same, for many made-up ones; the second run copies the text for each
+# number, as AXRB_DIRECT_SCANF=0 does. "scanf" below compares with Android.
 add_executable(axrb-scan-test tests/hle/scan_test.cpp src/hle/libc_format.cpp)
 target_include_directories(axrb-scan-test PRIVATE src)
 target_compile_definitions(axrb-scan-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
@@ -332,6 +333,22 @@ add_test(NAME extra-libc COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/e
   --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
   --hle "${_extra_libc_so}" --hle-entry axrb_extra_libc_test)
 set_tests_properties(extra-libc PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "extra libc test: 0 failure")
+
+# The scanf family against Android's own, both called from guest code
+# (tests/hle/scanf_test.cpp).
+set(_scanf_so "${CMAKE_BINARY_DIR}/tests/libaxrb_scanf_test.so")
+set(_bionic_stdio "${CMAKE_BINARY_DIR}/guest-objects/libbionic_stdio.a")  # guest/CMakeLists.txt
+add_custom_command(OUTPUT "${_scanf_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android35 -O2 -Wall -Werror -fPIC -shared -static-libstdc++ -fvisibility=hidden
+    -Wl,-soname,libaxrb_scanf_test.so -Wl,--no-undefined -Wl,--exclude-libs,ALL "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/scanf_test.cpp"
+    "${_bionic_stdio}" -o "${_scanf_so}"
+  DEPENDS tests/hle/scanf_test.cpp tests/hle/scan_cases.h axrb_bionic_stdio VERBATIM)
+add_custom_target(axrb-scanf-test ALL DEPENDS "${_scanf_so}")
+add_dependencies(axrb-scanf-test axrb-direct axrb_bionic_stdio)
+add_test(NAME scanf COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/scanf-data"
+  --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --hle "${_scanf_so}" --hle-entry axrb_scanf_test)
+set_tests_properties(scanf PROPERTIES TIMEOUT 300 PASS_REGULAR_EXPRESSION "scanf test: 0 failure")
 
 # AXRB's OpenXR runtime (arm64, built with the NDK) and the host GPU-share layer,
 # installed beside the runner when they have been built.

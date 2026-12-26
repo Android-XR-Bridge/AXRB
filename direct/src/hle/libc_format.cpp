@@ -233,32 +233,130 @@ bool scan_store_int(ArgSource& args, int length, bool suppress, uint64_t value) 
     return true;
 }
 
-}  // namespace
+// isspace() of the C locale, without Windows' call for it.
+bool is_space(int c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
 
-int scan(const char* input, const char* fmt, ArgSource& args, size_t* consumed) {
-    // AXRB_DIRECT_SCANF=0: the old way.
-    static const bool copy_always = [] {
-        const char* setting = std::getenv("AXRB_DIRECT_SCANF");
-        return setting && setting[0] == '0';
-    }();
-    const char* s = input;
+// A text in memory as scan_from() reads it.
+class TextInput {
+public:
+    explicit TextInput(const char* text) : start_(text), at_(text) {}
+    int peek() const { return *at_ ? static_cast<unsigned char>(*at_) : -1; }
+    void take() { ++at_; }
+    size_t taken() const { return static_cast<size_t>(at_ - start_); }
+
+    // Reads a number with `parse` (a strto* function), which finds its end
+    // itself: only a width needs a copy. Copying the rest of the text for each
+    // number would make reading a long text quadratic.
+    template <class Parse>
+    bool number(int, size_t width, Parse parse) {
+        std::string field;
+        const char* const text = width || old_scanf() ? field.assign(at_, strnlen(at_, width ? width : SIZE_MAX)).c_str() : at_;
+        char* end = nullptr;
+        parse(text, &end);
+        at_ += end - text;
+        return end != text;
+    }
+
+private:
+    const char *start_, *at_;
+};
+
+// What a stream's characters must be to go on with a number that begins with
+// `text`: scan() may take no more of a stream than that. The base of an integer
+// is 0 for %i; kReal is a floating point number.
+constexpr int kReal = -1;
+class NumberShape {
+public:
+    explicit NumberShape(int base) : base_(base), prefix_(base == 0 || base == 16 || base == kReal) {}
+
+    bool accepts(const std::string& text, int c) {
+        const bool digit = c >= '0' && c <= '9';
+        const int lower = c >= 'A' && c <= 'Z' ? c + 32 : c;
+        if (text.empty() && (c == '+' || c == '-')) {
+            sign_ = 1;
+            return true;
+        }
+        const size_t at = text.size() - sign_;
+        if (at == 1 && lower == 'x' && prefix_ && text.back() == '0') {
+            hex_ = true;
+            digits_ = false;
+            return true;
+        }
+        const bool hex_digit = digit || (lower >= 'a' && lower <= 'f');
+        if (base_ != kReal) {
+            if (at == 0 && base_ == 0) base_ = c == '0' ? 8 : 10;
+            return hex_ || base_ == 16 ? hex_digit : digit && c - '0' < base_;
+        }
+        if (at == 0 && (lower == 'i' || lower == 'n')) word_ = lower == 'i' ? "infinity" : "nan(";
+        if (word_) {
+            if (at < std::strlen(word_)) return lower == word_[at];
+            return *word_ == 'n' && text.back() != ')' && (digit || (lower >= 'a' && lower <= 'z') || c == '_' || c == ')');
+        }
+        if (exponent_) return digit || (text.size() == exponent_ && (c == '+' || c == '-'));
+        if (hex_ ? hex_digit : digit) return digits_ = true;
+        if (c == '.' && !point_) return point_ = true;
+        if (lower == (hex_ ? 'p' : 'e') && digits_) exponent_ = text.size() + 1;
+        return exponent_ != 0;
+    }
+
+private:
+    int base_;
+    const bool prefix_;  // 0x may come
+    size_t sign_ = 0;    // 1 after a sign
+    const char* word_ = nullptr;
+    bool hex_ = false, digits_ = false, point_ = false;
+    size_t exponent_ = 0;  // where the exponent begins
+};
+
+// A stream as scan_from() reads it.
+class StreamInput {
+public:
+    explicit StreamInput(ScanInput& stream) : stream_(stream) {}
+    int peek() { return stream_.peek(); }
+    void take() {
+        stream_.take();
+        ++taken_;
+    }
+    size_t taken() const { return taken_; }
+
+    template <class Parse>
+    bool number(int base, size_t width, Parse parse) {
+        constexpr size_t kMost = 512;  // as on Android
+        NumberShape shape(base);
+        std::string text;
+        for (int c; text.size() < (width && width < kMost ? width : kMost) && (c = peek()) >= 0 && shape.accepts(text, c); take())
+            text += static_cast<char>(c);
+        // An unfinished rest, such as the "e+" of "1e+", belongs to what follows.
+        char* end = nullptr;
+        parse(text.c_str(), &end);
+        const auto used = static_cast<size_t>(end - text.c_str());
+        if (used < text.size()) stream_.give_back(std::string_view(text).substr(used));
+        taken_ -= text.size() - used;
+        return used != 0;
+    }
+
+private:
+    ScanInput& stream_;
+    size_t taken_ = 0;
+};
+
+template <class Input>
+int scan_from(Input& in, const char* fmt, ArgSource& args) {
     int count = 0;
-    bool any_input = false;
+    const auto skip_spaces = [&] {
+        while (is_space(in.peek())) in.take();
+    };
+    const auto at_end = [&] { return count ? count : -1; };
     for (const char* p = fmt; *p; ++p) {
-        if (std::isspace(static_cast<unsigned char>(*p))) {
-            while (std::isspace(static_cast<unsigned char>(*s))) ++s;
+        if (is_space(*p)) {
+            skip_spaces();
             continue;
         }
-        if (*p != '%') {
-            if (*s != *p) break;
-            ++s;
-            continue;
-        }
-        ++p;
-        if (*p == '%') {
-            while (std::isspace(static_cast<unsigned char>(*s))) ++s;
-            if (*s != '%') break;
-            ++s;
+        if (*p != '%' || *++p == '%') {
+            const int c = in.peek();
+            if (c < 0) return at_end();
+            if (c != static_cast<unsigned char>(*p)) return count;
+            in.take();
             continue;
         }
         bool suppress = false;
@@ -266,8 +364,8 @@ int scan(const char* input, const char* fmt, ArgSource& args, size_t* consumed) 
             suppress = true;
             ++p;
         }
-        int width = 0;
-        while (std::isdigit(static_cast<unsigned char>(*p))) width = width * 10 + (*p++ - '0');
+        size_t width = 0;
+        while (std::isdigit(static_cast<unsigned char>(*p))) width = width * 10 + static_cast<size_t>(*p++ - '0');
         int length = 0;
         if (*p == 'h') {
             length = p[1] == 'h' ? 1 : 2;
@@ -283,39 +381,27 @@ int scan(const char* input, const char* fmt, ArgSource& args, size_t* consumed) 
             ++p;
         }
         const char conv = *p;
-        if (conv != 'c' && conv != '[' && conv != 'n')
-            while (std::isspace(static_cast<unsigned char>(*s))) ++s;
-        if (conv != 'n' && !*s) {
-            if (!any_input && count == 0) return -1;
-            break;
-        }
-        const size_t max = width ? static_cast<size_t>(width) : SIZE_MAX;
-        // The text of a number for strto*, which find its end themselves: only a
-        // width needs a copy. Copying the rest of the text for each number would
-        // make reading a long text quadratic.
-        std::string field;
-        const auto number = [&] { return width || copy_always ? field.assign(s, strnlen(s, max)).c_str() : s; };
+        if (conv != 'c' && conv != '[' && conv != 'n') skip_spaces();
+        if (conv != 'n' && in.peek() < 0) return at_end();
         switch (conv) {
             case 'd': case 'i': case 'u': case 'x': case 'X': case 'o': case 'p': {
-                int base = conv == 'd' || conv == 'u' ? 10 : conv == 'o' ? 8 : conv == 'i' ? 0 : 16;
-                const char* const text = number();
-                char* end = nullptr;
-                const uint64_t value = conv == 'd' || conv == 'i' ? static_cast<uint64_t>(std::strtoll(text, &end, base))
-                                                                  : std::strtoull(text, &end, base);
-                if (end == text) goto done;
-                s += end - text;
-                any_input = true;
+                const int base = conv == 'd' || conv == 'u' ? 10 : conv == 'o' ? 8 : conv == 'i' ? 0 : 16;
+                uint64_t value = 0;
+                if (!in.number(base, width, [&](const char* text, char** end) {
+                        value = conv == 'd' || conv == 'i' ? static_cast<uint64_t>(std::strtoll(text, end, base)) : std::strtoull(text, end, base);
+                        // Windows finds no number in "0x" without a digit after it, Android the 0.
+                        const char* const zero = text + (*text == '+' || *text == '-');
+                        if (*end == text && *zero == '0') *end = const_cast<char*>(zero + 1);
+                    }))
+                    return count;
                 if (conv == 'p') length = 3;
                 if (scan_store_int(args, length, suppress, value)) ++count;
                 break;
             }
             case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A': {
-                const char* const text = number();
-                char* end = nullptr;
-                const double value = std::strtod(text, &end);
-                if (end == text) goto done;
-                s += end - text;
-                any_input = true;
+                double value = 0;
+                const bool is_float = length != 3 && length != 5;
+                if (!in.number(kReal, width, [&](const char* text, char** end) { value = is_float ? std::strtof(text, end) : std::strtod(text, end); })) return count;
                 if (!suppress) {
                     const uint64_t address = untag(args.next_int());
                     if (length == 3) *reinterpret_cast<double*>(address) = value;
@@ -325,71 +411,65 @@ int scan(const char* input, const char* fmt, ArgSource& args, size_t* consumed) 
                 }
                 break;
             }
-            case 's': {
-                const char* start = s;
-                while (*s && !std::isspace(static_cast<unsigned char>(*s)) && static_cast<size_t>(s - start) < max) ++s;
-                any_input = true;
-                if (!suppress) {
-                    char* out = reinterpret_cast<char*>(untag(args.next_int()));
-                    std::memcpy(out, start, static_cast<size_t>(s - start));
-                    out[s - start] = 0;
-                    ++count;
-                }
-                break;
-            }
-            case 'c': {
-                const size_t n = width ? static_cast<size_t>(width) : 1;
-                if (strnlen(s, n) < n) goto done;
-                any_input = true;
-                if (!suppress) {
-                    std::memcpy(reinterpret_cast<char*>(untag(args.next_int())), s, n);
-                    ++count;
-                }
-                s += n;
-                break;
-            }
-            case '[': {
-                ++p;
-                bool negate = false;
-                if (*p == '^') {
-                    negate = true;
-                    ++p;
-                }
-                bool set[256] = {};
-                if (*p == ']') {
-                    set[static_cast<unsigned char>(']')] = true;
-                    ++p;
-                }
-                for (; *p && *p != ']'; ++p) {
-                    if (p[1] == '-' && p[2] && p[2] != ']') {
-                        for (int c = static_cast<unsigned char>(p[0]); c <= static_cast<unsigned char>(p[2]); ++c) set[c] = true;
-                        p += 2;
-                    } else {
-                        set[static_cast<unsigned char>(*p)] = true;
+            case 's': case 'c': case '[': {
+                bool set[256], negate = false;  // for '['
+                if (conv == '[') {
+                    std::memset(set, 0, sizeof set);
+                    negate = p[1] == '^';
+                    if (negate) ++p;
+                    int last = -1;
+                    while (*++p && (*p != ']' || last < 0)) {
+                        int c = static_cast<unsigned char>(*p);
+                        // A range, unless it is the wrong way round or the '-' is the last one.
+                        if (const int to = static_cast<unsigned char>(p[1]); c == '-' && last >= 0 && to && to != ']' && to >= last) {
+                            for (c = to, ++p; last < c;) set[++last] = true;
+                        }
+                        set[c] = true;
+                        last = c;
                     }
+                    if (!*p) --p;  // no ']': the format ends here
                 }
-                const char* start = s;
-                while (*s && set[static_cast<unsigned char>(*s)] != negate && static_cast<size_t>(s - start) < max) ++s;
-                if (s == start) goto done;
-                any_input = true;
-                if (!suppress) {
-                    char* out = reinterpret_cast<char*>(untag(args.next_int()));
-                    std::memcpy(out, start, static_cast<size_t>(s - start));
-                    out[s - start] = 0;
+                const auto belongs = [&](int c) { return conv == 'c' || (conv == 's' ? !is_space(c) : set[c] != negate); };
+                if (!belongs(in.peek())) return count;
+                const size_t most = width ? width : conv == 'c' ? 1 : SIZE_MAX;
+                char* const out = suppress ? nullptr : reinterpret_cast<char*>(untag(args.next_int()));
+                size_t n = 0;
+                for (int c; n < most && (c = in.peek()) >= 0 && belongs(c); ++n) {
+                    in.take();
+                    if (out) out[n] = static_cast<char>(c);
+                }
+                if (out) {
+                    if (conv != 'c') out[n] = 0;
                     ++count;
                 }
                 break;
             }
-            case 'n':
-                scan_store_int(args, length, suppress, static_cast<uint64_t>(s - input));
-                break;
-            default:
-                goto done;
+            case 'n': scan_store_int(args, length, suppress, in.taken()); break;
+            default: return count;
         }
     }
-done:
-    if (consumed) *consumed = static_cast<size_t>(s - input);
     return count;
+}
+
+}  // namespace
+
+bool old_scanf() {
+    static const bool old = [] {
+        const char* setting = std::getenv("AXRB_DIRECT_SCANF");
+        return setting && setting[0] == '0';
+    }();
+    return old;
+}
+
+int scan(const char* input, const char* fmt, ArgSource& args, size_t* consumed) {
+    TextInput text(input);
+    const int count = scan_from(text, fmt, args);
+    if (consumed) *consumed = text.taken();
+    return count;
+}
+int scan(ScanInput& input, const char* fmt, ArgSource& args) {
+    StreamInput stream(input);
+    return scan_from(stream, fmt, args);
 }
 
 }  // namespace libc
