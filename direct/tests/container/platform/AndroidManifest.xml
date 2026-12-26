@@ -13,6 +13,7 @@
             </intent-filter>
         </service>
         <service android:name=".Worker" android:process=":work" />
+        <provider android:name=".Notes" android:authorities="axrb.test.platform.notes" android:exported="false" />
         <receiver android:name=".Declared" android:exported="false">
             <intent-filter android:priority="5">
                 <action android:name="axrb.test.ORDERED" />
