@@ -109,7 +109,7 @@ public class MainActivity extends Activity {
         new AsyncTask<Void, Void, String>() {
             @Override
             protected String doInBackground(Void... none) {
-                try (ServerSocket server = new ServerSocket(0)) {
+                try (ServerSocket server = new ServerSocket(0, 50, java.net.InetAddress.getLoopbackAddress())) {
                     Thread client = new Thread(() -> {
                         try (Socket s = new Socket("127.0.0.1", server.getLocalPort())) {
                             s.getOutputStream().write("ping\n".getBytes());

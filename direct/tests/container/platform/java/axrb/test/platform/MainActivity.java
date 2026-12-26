@@ -39,7 +39,9 @@ import android.text.Html;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextUtils;
+import android.util.AttributeSet;
 import android.util.Log;
+import android.view.View;
 import android.webkit.CookieManager;
 import android.webkit.MimeTypeMap;
 import android.webkit.URLUtil;
@@ -64,7 +66,7 @@ import org.json.JSONTokener;
 
 /** The parts of Android's Java API that are more than a call to nowhere. Each area reports "ok" or what went wrong. */
 public class MainActivity extends Activity {
-    private interface Test {
+    interface Test {
         void run() throws Exception;
     }
 
@@ -89,11 +91,11 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static void same(Object got, Object want) {
+    static void same(Object got, Object want) {
         if (got == null ? want != null : !got.equals(want)) throw new AssertionError("got <" + got + ">, want <" + want + ">");
     }
 
-    private static void fails(Class<? extends Throwable> how, Test test) {
+    static void fails(Class<? extends Throwable> how, Test test) {
         try {
             test.run();
         } catch (Throwable e) {
@@ -101,6 +103,27 @@ public class MainActivity extends Activity {
             return;
         }
         throw new AssertionError("did not throw " + how);
+    }
+
+    /** Runs the test on the main thread and passes on what it throws. */
+    private void onUi(Test test) throws Exception {
+        final java.util.concurrent.FutureTask<Void> task = new java.util.concurrent.FutureTask<>(() -> {
+            test.run();
+            return null;
+        });
+        runOnUiThread(task);
+        try {
+            task.get();
+        } catch (java.util.concurrent.ExecutionException e) {
+            if (e.getCause() instanceof Error) throw (Error) e.getCause();
+            throw (Exception) e.getCause();
+        }
+    }
+
+    @Override
+    public View onCreateView(View parent, String name, Context context, AttributeSet attrs) {
+        final View own = LayoutTags.create(parent, name, context, attrs);
+        return own != null ? own : super.onCreateView(parent, name, context, attrs);
     }
 
     private static boolean recreated;
@@ -116,6 +139,7 @@ public class MainActivity extends Activity {
         }
         new Thread(() -> {
             test("json", this::json);
+            test("layout_tags", () -> onUi(() -> LayoutTags.asked(this)));
             test("sqlite", this::sqlite);
             test("sqlite_helper", this::helper);
             test("sqlite_threads", this::threads);
