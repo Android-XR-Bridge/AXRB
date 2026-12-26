@@ -74,7 +74,7 @@ add_test(NAME package-cookies COMMAND axrb-package-cookies-test)
 add_executable(axrb-spirv-init-test tests/spirv_init.cpp)
 target_include_directories(axrb-spirv-init-test PRIVATE src)
 add_test(NAME spirv-init COMMAND axrb-spirv-init-test)
-# The descriptor sets of the GPU's ASTC transcoder (runtime/vulkan/texture/gpu_astc.h).
+# How many uploads the GPU's ASTC transcoder takes at a time (runtime/vulkan/texture/gpu_astc.h).
 add_executable(axrb-gpu-astc-test tests/gpu_astc.cpp)
 target_include_directories(axrb-gpu-astc-test PRIVATE "${CMAKE_BINARY_DIR}/vulkan-headers" "${AXRB_ROOT}/runtime/vulkan")
 target_compile_options(axrb-gpu-astc-test PRIVATE /W3 /utf-8 /EHsc)
