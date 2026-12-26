@@ -143,6 +143,10 @@ struct Process {
     // The most physical memory guest code is told of (engines pick quality
     // tiers by it); 0: all of it. A Quest 3's by default.
     uint64_t memory_cap = 8ull << 30;
+    // What guest code is told about memory in use: what the process has in
+    // physical memory (the HLE runtime). Otherwise a share of what is mapped,
+    // which counts address space that was only reserved.
+    bool measured_memory = false;
 
     // Signal dispositions (index = signal number).
     std::mutex sigaction_lock;
@@ -161,6 +165,15 @@ Process& process();
 // Physical memory as guest code sees it (Process.memory_cap).
 uint64_t guest_total_memory();
 uint64_t guest_free_memory();
+// The numbers behind sysinfo, /proc, sysconf and ActivityManager with
+// Process.measured_memory, in bytes, taken together so that they fit.
+struct GuestMemory {
+    uint64_t total;      // MemTotal
+    uint64_t available;  // MemAvailable, ActivityManager's availMem
+    uint64_t free;       // MemFree, sysinfo's freeram: the rest of the available caches files
+    uint64_t resident;   // the process's own: VmRSS
+};
+GuestMemory guest_memory();
 
 // Interruptible blocking. Returns 0 if `ready` became true, -EINTR when a
 // signal must be handled, -ETIMEDOUT on timeout (deadline in QPC ticks, 0 =

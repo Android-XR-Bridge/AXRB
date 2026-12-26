@@ -83,7 +83,16 @@ std::string cpuinfo() {
 }
 
 std::string meminfo() {
-    uint64_t total = total_ram() / 1024, available = available_ram() / 1024;
+    uint64_t total, available, anonymous, committed;
+    if (process().measured_memory) {
+        const GuestMemory memory = guest_memory();
+        total = memory.total / 1024, available = memory.available / 1024;
+        // The process's own pages are among the anonymous ones.
+        committed = total - available, anonymous = std::min(committed, (committed + memory.resident / 1024) / 2);
+    } else {
+        total = total_ram() / 1024, available = available_ram() / 1024;
+        anonymous = (total - available) / 2, committed = address_space().mapped_bytes() / 1024 / 8;
+    }
     return format(
         "MemTotal:       %8llu kB\nMemFree:        %8llu kB\nMemAvailable:   %8llu kB\nBuffers:               0 kB\n"
         "Cached:         %8llu kB\nSwapCached:            0 kB\nActive:         %8llu kB\nInactive:       %8llu kB\n"
@@ -92,9 +101,9 @@ std::string meminfo() {
         "CommitLimit:    %8llu kB\nCommitted_AS:   %8llu kB\nVmallocTotal:   263061440 kB\n",
         (unsigned long long)total, (unsigned long long)(available / 2), (unsigned long long)available,
         (unsigned long long)(available / 2), (unsigned long long)(total - available) / 2,
-        (unsigned long long)(total - available) / 2, (unsigned long long)(total - available) / 2,
+        (unsigned long long)(total - available) / 2, (unsigned long long)anonymous,
         (unsigned long long)(total - available) / 4, (unsigned long long)total,
-        (unsigned long long)(address_space().mapped_bytes() / 1024 / 8));
+        (unsigned long long)committed);
 }
 
 std::string proc_stat() {
@@ -143,6 +152,28 @@ std::string process_status(int tid, const std::string& name) {
         (unsigned long long)(memory.process_peak / 1024), (unsigned long long)(memory.process_resident / 1024),
         (unsigned long long)(memory.process_resident / 1024), (unsigned long long)vm, process().threads.size(),
         guest_cpu_count() - 1);
+}
+
+// /proc/self/smaps_rollup (Linux's fs/proc/task_mmu.c): the sums of all
+// mappings. The process shares no page: resident, proportional and private
+// memory are the same.
+std::string smaps_rollup() {
+    const uint64_t resident = guest_memory().resident / 1024;
+    uint64_t start = ~0ull, end = 0;
+    address_space().for_each([&](const Vma& vma) {
+        start = std::min(start, vma.start);
+        end = std::max(end, vma.end);
+    });
+    std::string text = format("%llx-%llx ---p 00000000 00:00 0                          [rollup]\n",
+                              (unsigned long long)start, (unsigned long long)end);
+    const auto line = [&](const char* name, uint64_t kb) { text += format("%-16s%8llu kB\n", name, (unsigned long long)kb); };
+    for (const char* name : {"Rss:", "Pss:", "Pss_Anon:"}) line(name, resident);
+    for (const char* name : {"Pss_File:", "Pss_Shmem:", "Shared_Clean:", "Shared_Dirty:", "Private_Clean:"}) line(name, 0);
+    for (const char* name : {"Private_Dirty:", "Referenced:", "Anonymous:"}) line(name, resident);
+    for (const char* name : {"LazyFree:", "AnonHugePages:", "ShmemPmdMapped:", "FilePmdMapped:", "Shared_Hugetlb:",
+                             "Private_Hugetlb:", "Swap:", "SwapPss:", "Locked:"})
+        line(name, 0);
+    return text;
 }
 
 std::string random_uuid() {
@@ -208,6 +239,7 @@ bool resolve_task(const std::string& rest, int tid, bool process_level, Resolved
         std::vector<std::string> children = {"stat", "status", "comm", "cmdline", "maps", "smaps", "statm", "exe",
                                              "fd", "cwd", "auxv", "environ", "mounts", "mountinfo", "limits", "cgroup",
                                              "oom_score_adj", "oom_adj", "timerslack_ns", "sched", "schedstat", "io"};
+        if (process().measured_memory) children.push_back("smaps_rollup");
         if (process_level) children.push_back("task");
         make_dir(out, children);
         return true;
@@ -217,9 +249,14 @@ bool resolve_task(const std::string& rest, int tid, bool process_level, Resolved
     if (rest == "/comm") return make_file(out, [=] { return name + "\n"; }), true;
     if (rest == "/cmdline") return make_file(out, [] { return process().cmdline; }), true;
     if (rest == "/maps" || rest == "/smaps") return make_file(out, [] { return address_space().maps_text(); }), true;
+    if (rest == "/smaps_rollup" && process().measured_memory) return make_file(out, smaps_rollup), true;
     if (rest == "/statm") {
         return make_file(out, [] {
             uint64_t pages = address_space().mapped_bytes() / 4096;
+            // size, resident, shared, text, lib, data: as VmSize, VmRSS and VmData in status.
+            if (process().measured_memory)
+                return format("%llu %llu 0 0 0 %llu 0\n", (unsigned long long)pages,
+                              (unsigned long long)(guest_memory().resident / 4096), (unsigned long long)pages);
             return format("%llu %llu 0 0 0 %llu 0\n", (unsigned long long)pages, (unsigned long long)(pages / 4),
                           (unsigned long long)(pages / 2));
         }), true;

@@ -229,6 +229,7 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual(r["sdk"], ["32/32"])
         self.assertGreater(int(r["memory"][0]), 1 << 30)
         self.assertEqual(r["heap"], ["1024 of 512/1024"])  # android:largeHeap
+        self.assertTrue(16 < int(r["memory_own"][0]) < 2048, r["memory_own"])  # megabytes
         self.assertEqual(r["count"], ["1", "2"])
         self.assertEqual(r["long_click"], ["true"])
         self.assertEqual(r["typed"], ["Hello 1"])
@@ -326,6 +327,12 @@ class ContainerTest(unittest.TestCase):
         self.finished(run)
         self.assertEqual(run.results["display"], ["450x900@180"])
         self.assertEqual(run.results["orientation"], ["1"])
+
+    def test_headset_memory(self):
+        run = Run("views", "close", label="views-headset", options=["--profile", "quest3"], size=None)
+        self.finished(run)
+        self.assertLessEqual(int(run.results["memory"][0]), 8 << 30)
+        self.assertEqual(run.results["memory_low"], ["false"])
 
     def drawing(self, app, env=None):
         run = Run(app, "\n".join(["wait 1000", "screenshot 0.png", "tap 600 100", "wait 200", "screenshot 1.png", "key A",

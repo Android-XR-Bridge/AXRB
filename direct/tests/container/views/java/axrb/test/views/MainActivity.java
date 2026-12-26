@@ -58,6 +58,10 @@ public class MainActivity extends Activity {
         manager.getMemoryInfo(memory);
         Report.result("memory", memory.totalMem);
         Report.result("heap", (TestApplication.MAX_MEMORY >> 20) + " of " + manager.getMemoryClass() + "/" + manager.getLargeMemoryClass());
+        Report.result("memory_low", memory.lowMemory);
+        android.os.Debug.MemoryInfo own = new android.os.Debug.MemoryInfo();
+        android.os.Debug.getMemoryInfo(own);
+        Report.result("memory_own", own.getTotalPss() / 1024);
 
         final Button count = findViewById(R.id.count);
         count.setOnClickListener(v -> {

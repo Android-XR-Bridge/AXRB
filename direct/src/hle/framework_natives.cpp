@@ -586,6 +586,7 @@ void JNICALL set_max_memory(JNIEnv* env, jclass, jlong bytes) {
     const JNINativeMethod method{const_cast<char*>("maxMemory"), const_cast<char*>("()J"), (void*)&max_memory};
     if (env->RegisterNatives(cls, &method, 1) != JNI_OK) env->ExceptionDescribe();
 }
+jlong JNICALL resident_memory(JNIEnv*, jclass) { return static_cast<jlong>(guest_memory().resident); }
 jobject JNICALL app_class_loader(JNIEnv* env, jclass) {
     jclass loader = env->FindClass("java/lang/ClassLoader");
     jmethodID system = env->GetStaticMethodID(loader, "getSystemClassLoader", "()Ljava/lang/ClassLoader;");
@@ -745,6 +746,7 @@ bool register_framework_natives(JNIEnv* env) {
         {"android/app/ActivityManager", "nativeTotalMemory", "()J", (void*)&total_memory},
         {"android/app/ActivityManager", "nativeAvailableMemory", "()J", (void*)&available_memory},
         {"android/app/ActivityManager", "nativeSetMaxMemory", "(J)V", (void*)&set_max_memory},
+        {"android/os/Debug", "nativeResidentMemory", "()J", (void*)&resident_memory},
         {"android/app/ActivityThread", "nativeWaitForStopRequest", "()V", (void*)&wait_for_stop},
         {"android/app/QueuedWork", "nativeSetCounts", "(JJ)V", (void*)&qw_setCounts},
         {"android/content/res/ResourcesHost", "nativeDisplayInfo", "([I)V", (void*)&rh_displayInfo},
