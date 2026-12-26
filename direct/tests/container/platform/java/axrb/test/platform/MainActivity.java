@@ -359,6 +359,7 @@ public class MainActivity extends Activity {
             same(e.getMessage(), "stat failed: ENOENT (No such file or directory)");
         }
         Os.remove(path + "2");
+        Appending.check(getFilesDir());
         Os.setenv("AXRB_JAVA", "wörd", true);
         same(Os.getenv("AXRB_JAVA"), "wörd");
         Os.setenv("AXRB_JAVA", "no", false);
