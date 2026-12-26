@@ -1,0 +1,2 @@
+<?xml version="1.0" encoding="utf-8"?>
+<objectAnimator xmlns:android="http://schemas.android.com/apk/res/android" android:pathData="M 0,0 L 100,0 L 100,300" android:propertyYName="scrollY" android:valueType="intType" />

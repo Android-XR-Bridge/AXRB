@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<set xmlns:android="http://schemas.android.com/apk/res/android" android:ordering="sequentially">
+    <objectAnimator android:duration="40" android:propertyName="translationX" android:valueTo="20" />
+    <set>
+        <objectAnimator android:duration="40" android:propertyName="translationY" android:valueFrom="0" android:valueTo="10" />
+        <objectAnimator android:duration="80" android:propertyName="translationX" android:valueFrom="20" android:valueTo="0" />
+    </set>
+    <animator android:duration="10" android:valueFrom="0" android:valueTo="1" />
+</set>

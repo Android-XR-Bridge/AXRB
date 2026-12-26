@@ -1,0 +1,2 @@
+<?xml version="1.0" encoding="utf-8"?>
+<animator xmlns:android="http://schemas.android.com/apk/res/android" android:valueFrom="10" android:valueTo="5" android:valueType="intType" />

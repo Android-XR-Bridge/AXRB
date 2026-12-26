@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<objectAnimator xmlns:android="http://schemas.android.com/apk/res/android" android:duration="100">
+    <propertyValuesHolder android:propertyName="alpha">
+        <keyframe android:value="0" />
+        <keyframe android:value="0.5" />
+        <keyframe android:interpolator="@android:anim/accelerate_interpolator" android:value="1" />
+        <keyframe android:fraction="0.75" android:value="1" />
+        <keyframe android:value="0" />
+    </propertyValuesHolder>
+    <propertyValuesHolder android:propertyName="translationX">
+        <keyframe android:fraction="0.5" android:value="50" />
+    </propertyValuesHolder>
+    <propertyValuesHolder android:propertyName="backgroundColor">
+        <keyframe android:value="#000000" />
+        <keyframe android:value="#ffffff" />
+    </propertyValuesHolder>
+    <propertyValuesHolder android:propertyName="scrollX" android:valueFrom="3" android:valueTo="7" android:valueType="intType" />
+</objectAnimator>
