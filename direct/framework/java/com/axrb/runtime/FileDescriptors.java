@@ -1,11 +1,18 @@
 package com.axrb.runtime;
 
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
 import java.io.Closeable;
 import java.io.FileDescriptor;
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.AbstractList;
 
 /**
@@ -63,6 +70,55 @@ public final class FileDescriptors {
         STREAMS = all ? streams : null;
         APPEND = all ? append : null;
         POSITION = all ? position : null;
+        try {
+            final Class<?> patched = Class.forName("java.io.AxrbDescriptors");
+            final MethodHandles.Lookup own = MethodHandles.lookup();
+            final MethodType some = MethodType.methodType(int.class, FileDescriptor.class, byte[].class, int.class, int.class);
+            setStatic(patched, "read", own.findStatic(FileDescriptors.class, "read", some));
+            setStatic(patched, "write", own.findStatic(FileDescriptors.class, "write", some));
+            setStatic(patched, "available", own.findStatic(FileDescriptors.class, "available", MethodType.methodType(int.class, FileDescriptor.class)));
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            // Java's streams work with files only
+        }
+    }
+
+    private static void setStatic(Class<?> owner, String name, Object value) throws ReflectiveOperationException {
+        final Field f = owner.getDeclaredField(name);
+        f.setAccessible(true);
+        f.set(null, value);
+    }
+
+    // What java.io's streams do with a descriptor that is no file (java.io.AxrbDescriptors).
+
+    /** -1 at the end, 0 if nothing is there and the descriptor does not wait. */
+    private static int read(FileDescriptor fd, byte[] b, int off, int len) throws IOException {
+        while (true) {
+            try {
+                final int count = Os.read(fd, b, off, len);
+                return count == 0 ? -1 : count;
+            } catch (ErrnoException e) {
+                if (e.errno == OsConstants.EAGAIN) return 0;
+                if (e.errno != OsConstants.EINTR) throw e.rethrowAsIOException();
+            }
+        }
+    }
+
+    /** 0 if there is no room and the descriptor does not wait. */
+    private static int write(FileDescriptor fd, byte[] b, int off, int len) throws IOException {
+        while (true) {
+            try {
+                return Os.write(fd, b, off, len);
+            } catch (ErrnoException e) {
+                if (e.errno == OsConstants.EAGAIN) return 0;
+                if (e.errno != OsConstants.EINTR) throw e.rethrowAsIOException();
+            }
+        }
+    }
+
+    private static int available(FileDescriptor fd) {
+        final byte[] count = new byte[4];
+        final long result = OsHost.call(29, (long) get(fd), (long) OsConstants.FIONREAD, count);
+        return result < 0 ? 0 : ByteBuffer.wrap(count).order(ByteOrder.LITTLE_ENDIAN).getInt();
     }
 
     /**

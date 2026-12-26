@@ -155,65 +155,9 @@ public class ParcelFileDescriptor implements java.io.Closeable {
             mPfd = pfd;
         }
 
-        // The JDK reads files; a pipe or socket is the system-call layer's.
-        @Override
-        public int read() throws IOException {
-            if (com.axrb.runtime.FileDescriptors.isFile(mPfd.mFd)) return super.read();
-            final byte[] one = new byte[1];
-            return read(one, 0, 1) == 1 ? one[0] & 0xff : -1;
-        }
-
         @Override
         public int read(byte[] b) throws IOException {
             return read(b, 0, b.length);
-        }
-
-        @Override
-        public byte[] readNBytes(int len) throws IOException {
-            if (com.axrb.runtime.FileDescriptors.isFile(mPfd.mFd)) return super.readNBytes(len);
-            final java.io.ByteArrayOutputStream all = new java.io.ByteArrayOutputStream();
-            final byte[] part = new byte[8192];
-            for (int count; len > 0 && (count = read(part, 0, Math.min(len, part.length))) > 0; len -= count) all.write(part, 0, count);
-            return all.toByteArray();
-        }
-
-        @Override
-        public byte[] readAllBytes() throws IOException {
-            return com.axrb.runtime.FileDescriptors.isFile(mPfd.mFd) ? super.readAllBytes() : readNBytes(Integer.MAX_VALUE);
-        }
-
-        @Override
-        public long transferTo(java.io.OutputStream out) throws IOException {
-            if (com.axrb.runtime.FileDescriptors.isFile(mPfd.mFd)) return super.transferTo(out);
-            final byte[] all = readAllBytes();
-            out.write(all);
-            return all.length;
-        }
-
-        @Override
-        public long skip(long n) throws IOException {
-            if (com.axrb.runtime.FileDescriptors.isFile(mPfd.mFd)) return super.skip(n);
-            return readNBytes((int) Math.min(n, Integer.MAX_VALUE)).length;
-        }
-
-        @Override
-        public int available() throws IOException {
-            if (com.axrb.runtime.FileDescriptors.isFile(mPfd.mFd)) return super.available();
-            final byte[] count = new byte[4];
-            final long result = com.axrb.runtime.OsHost.call(29, (long) com.axrb.runtime.FileDescriptors.get(mPfd.mFd), (long) android.system.OsConstants.FIONREAD, count);
-            return result < 0 ? 0 : java.nio.ByteBuffer.wrap(count).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt();
-        }
-
-        @Override
-        public int read(byte[] b, int off, int len) throws IOException {
-            if (com.axrb.runtime.FileDescriptors.isFile(mPfd.mFd)) return super.read(b, off, len);
-            if (len == 0) return 0;
-            try {
-                final int count = android.system.Os.read(mPfd.mFd, b, off, len);
-                return count == 0 ? -1 : count;
-            } catch (android.system.ErrnoException e) {
-                throw e.rethrowAsIOException();
-            }
         }
 
         @Override
@@ -244,23 +188,6 @@ public class ParcelFileDescriptor implements java.io.Closeable {
         @Override
         public void write(byte[] b) throws IOException {
             write(b, 0, b.length);
-        }
-
-        @Override
-        public void write(byte[] b, int off, int len) throws IOException {
-            if (com.axrb.runtime.FileDescriptors.isFile(mPfd.mFd)) {
-                super.write(b, off, len);
-                return;
-            }
-            try {
-                while (len > 0) {
-                    final int count = android.system.Os.write(mPfd.mFd, b, off, len);
-                    off += count;
-                    len -= count;
-                }
-            } catch (android.system.ErrnoException e) {
-                throw e.rethrowAsIOException();
-            }
         }
 
         @Override
