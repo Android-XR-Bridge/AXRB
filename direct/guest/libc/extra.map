@@ -25,7 +25,7 @@
     ctanh; ctanhf; ctanhl; ctanl; ctermid; daemon; delete_module; dn_expand; endgrent; endhostent;
     endmntent; endnetent; endprotoent; endpwent; endservent; endutent; epoll_pwait64; err; error;
     error_at_line; error_message_count; error_one_per_line; error_print_progname; errx; ether_aton;
-    ether_aton_r; ether_ntoa; ether_ntoa_r; execvpe; fexecve; fgetln; fgetwc; fgetws; fmemopen;
+    ether_aton_r; ether_ntoa; ether_ntoa_r; execvpe; fexecve; fgetln; fgetwc; fgetws; fmemopen; fnmatch;
     fputwc; fputws; ftok; fts_children; fts_close; fts_open; fts_read; fts_set; ftw; ftw64; futimes;
     futimesat; fwprintf; fwscanf; get_avphys_pages; get_nprocs; get_nprocs_conf; get_phys_pages;
     getdomainname; getgrent; gethostbyname2_r; gethostent; getloadavg; getmntent; getmntent_r;
