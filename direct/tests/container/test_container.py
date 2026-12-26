@@ -206,6 +206,8 @@ class ContainerTest(unittest.TestCase):
         self.assertIn("true", r["scrolled"])
         self.assertEqual(r["jnigraphics"], ["4:ff112233"])
         self.assertEqual([r[name] for name in ("bitmap_configs", "bitmap_reuse", "bitmap_parcels", "color_filters")], [["ok"]] * 4)
+        if os.name == "nt":  # the other renderers paint a plain colour
+            self.assertEqual(r["bitmap_shaders"], ["ok"])
         self.assertEqual(r["native"], ["ok"])
         self.assertEqual((r["looper"], r["frames"]), (["ping"], ["ok"]))
         self.assertEqual((r["runs"], r["external"], r["asset"]), (["1"], ["1"], ["asset text"]))

@@ -1386,6 +1386,49 @@ static void test_color_filters() {
     CHECK(ColorFilter({2, 0}).color(0x01fe7f03) == 0x01fe7f03 && ColorFilter({0, 0}).color(kRed) == 0);
 }
 
+#ifdef _WIN32
+// Pictures as paints. Which pixels an app sees: tests/container/views/.../BitmapShaders.java.
+static void test_bitmap_shaders() {
+    Canvas source(2, 2), other(2, 2, kGreen);
+    source.set({kRed, kBlue, 0x80ffffff, kWhite});
+    PaintSpec p = paint(0xff123456, kPaintAntiAlias);
+    const float repeat[] = {3, 1, 1, 1, 0, 0, 1, 0, 0, 0}, clamp[] = {3, 0, 0, 2, 0, 0, 2, 4, 0, 0};
+    p.shader = repeat;
+    p.bitmap = source.b;
+    Canvas c(8, 8);
+    c.rect(0, 0, 8, 8, p);
+    PIXEL(c, 0, 0, kRed, 0), PIXEL(c, 5, 6, kBlue, 0), PIXEL(c, 2, 7, 0x80ffffff, 1), PIXEL(c, 7, 7, kWhite, 0);
+    p.shader = clamp;
+    p.color = 0x80000000;
+    Canvas d(8, 8);
+    d.rect(0, 0, 8, 8, p);
+    PIXEL(d, 0, 0, 0x80ff0000, 1), PIXEL(d, 5, 1, 0x80ff0000, 1), PIXEL(d, 6, 1, 0x800000ff, 1), PIXEL(d, 7, 7, 0x80ffffff, 1);
+    // What is changed in between, by drawing or not, shows at once.
+    source.rect(0, 0, 2, 2, paint(kGreen));
+    d.rect(0, 0, 8, 8, p);
+    p.color = 0xff000000;
+    Canvas e(4, 4);
+    e.rect(0, 0, 4, 4, p);
+    PIXEL(e, 1, 1, kGreen, 0);
+    // The canvas itself, a bitmap that is gone and a shader that is cut short: the plain colour.
+    p.bitmap = e.b;
+    e.rect(0, 0, 4, 4, p);
+    PIXEL(e, 1, 1, 0xff000000, 0);
+    std::string error;
+    NativeBitmap* gone = g->CreateBitmap(2, 2, true, &error);
+    g->Free(gone);
+    p.bitmap = gone;
+    p.color = kBlue;
+    e.rect(0, 0, 4, 4, p);
+    PIXEL(e, 1, 1, kBlue, 0);
+    p.bitmap = other.b;
+    p.shader = std::span<const float>(clamp, 9);
+    p.color = kRed;
+    e.rect(0, 0, 4, 4, p);
+    PIXEL(e, 1, 1, kRed, 0);
+}
+#endif
+
 static void test_threads() {
     Canvas shared(64, 64, kWhite);
     std::vector<std::thread> threads;
@@ -1451,6 +1494,9 @@ int main(int argc, char** argv) {
         {"text-ink", test_text_ink, true},
         {"text-shapes", test_text_shapes, false},
         {"color-filters", test_color_filters, true},
+#ifdef _WIN32  // the other renderers paint the plain colour
+        {"bitmap-shaders", test_bitmap_shaders, false},
+#endif
         {"threads", test_threads, true},
     };
     bool basic = false;

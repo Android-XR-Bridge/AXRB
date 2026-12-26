@@ -194,7 +194,26 @@ struct Graphics::Impl {
   // A brush for `p`: the target's solid brush, or a new gradient brush.
   Com<ID2D1Brush> Brush(NativeBitmap* t, const DrawState& s, const PaintSpec& p) {
     const float paint_alpha = ((p.color >> 24) & 0xff) / 255.0f;
-    if (p.shader.size() >= 9) {
+    if (p.bitmap != nullptr && p.bitmap != t && live.count(p.bitmap) != 0 && p.shader.size() >= 10) {
+      auto extend = [](float tile) {
+        return tile == 1 ? D2D1_EXTEND_MODE_WRAP : tile == 2 ? D2D1_EXTEND_MODE_MIRROR : D2D1_EXTEND_MODE_CLAMP;
+      };
+      const float* m = p.shader.data() + 3;
+      Com<ID2D1BitmapBrush> tiles;
+      ID2D1Bitmap* bitmap = UploadTo(p.bitmap, t->target.get());
+      if (bitmap != nullptr &&
+          SUCCEEDED(t->target->CreateBitmapBrush(
+              bitmap,
+              D2D1::BitmapBrushProperties(extend(p.shader[1]), extend(p.shader[2]),
+                                          p.shader[9] != 0 ? D2D1_BITMAP_INTERPOLATION_MODE_LINEAR
+                                                           : D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR),
+              D2D1::BrushProperties(paint_alpha * s.alpha, D2D1::Matrix3x2F(m[0], m[1], m[2], m[3], m[4], m[5])),
+              tiles.put()))) {
+        Com<ID2D1Brush> out;
+        tiles->QueryInterface(IID_PPV_ARGS(out.put()));
+        return out;
+      }
+    } else if (p.shader.size() >= 9) {
       // [kind, tile, n, m0..m5, geometry..., colors(n as int bits), positions(n)]
       const int kind = static_cast<int>(p.shader[0]);
       const int tile = static_cast<int>(p.shader[1]);

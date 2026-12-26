@@ -25,6 +25,19 @@ public class Shader {
         return null;
     }
 
+    /** Hidden: the same for a paint of this color and filter, which may be null. */
+    float[] nativeSpec(int color, ColorFilter filter) {
+        final float[] spec = nativeSpec();
+        if (spec == null || filter == null) return spec;
+        final int n = (int) spec[2], colors = spec.length - 2 * n;
+        for (int i = colors; i < colors + n; i++) spec[i] = Float.intBitsToFloat(filter.filter(Float.floatToRawIntBits(spec[i])));
+        return spec;
+    }
+
+    static int tile(TileMode mode) {
+        return mode == TileMode.REPEAT ? 1 : mode == TileMode.MIRROR ? 2 : 0;
+    }
+
     final void putMatrix(float[] spec) {
         Matrix m = mLocalMatrix != null ? mLocalMatrix : new Matrix();
         spec[3] = m.m[Matrix.MSCALE_X];
@@ -39,7 +52,7 @@ public class Shader {
         int n = colors.length;
         float[] spec = new float[9 + geometry.length + 2 * n];
         spec[0] = kind;
-        spec[1] = tile == TileMode.REPEAT ? 1 : tile == TileMode.MIRROR ? 2 : 0;
+        spec[1] = tile(tile);
         spec[2] = n;
         System.arraycopy(geometry, 0, spec, 9, geometry.length);
         int c = 9 + geometry.length;

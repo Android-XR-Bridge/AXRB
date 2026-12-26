@@ -4,8 +4,10 @@ import android.content.res.Resources;
 import android.content.res.TypedArray;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
+import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
@@ -28,6 +30,7 @@ public class BitmapDrawable extends Drawable {
     private int mBitmapHeight = -1;
     private final Rect mDstRect = new Rect();
     private Shader.TileMode mTileX, mTileY;
+    private BitmapShader mTiles;
 
     public BitmapDrawable() {}
 
@@ -51,6 +54,7 @@ public class BitmapDrawable extends Drawable {
 
     private void setBitmapInternal(Bitmap bitmap) {
         mBitmap = bitmap;
+        mTiles = null;
         computeBitmapSize();
         invalidateSelf();
     }
@@ -106,6 +110,25 @@ public class BitmapDrawable extends Drawable {
     public void setTileModeXY(Shader.TileMode xmode, Shader.TileMode ymode) {
         mTileX = xmode;
         mTileY = ymode;
+        mTiles = null;
+        mPaint.setShader(null);
+        invalidateSelf();
+    }
+
+    public void setTileModeX(Shader.TileMode mode) {
+        setTileModeXY(mode, mTileY);
+    }
+
+    public void setTileModeY(Shader.TileMode mode) {
+        setTileModeXY(mTileX, mode);
+    }
+
+    public Shader.TileMode getTileModeX() {
+        return mTileX;
+    }
+
+    public Shader.TileMode getTileModeY() {
+        return mTileY;
     }
 
     @Override
@@ -151,7 +174,19 @@ public class BitmapDrawable extends Drawable {
         }
         final boolean tinted = mTintFilter != null && mPaint.getColorFilter() == null;
         if (tinted) mPaint.setColorFilter(mTintFilter);
-        canvas.drawBitmap(mBitmap, null, mDstRect, mPaint);
+        if (mTileX != null || mTileY != null) {
+            if (mTiles == null) {
+                mTiles = new BitmapShader(mBitmap, mTileX != null ? mTileX : Shader.TileMode.CLAMP, mTileY != null ? mTileY : Shader.TileMode.CLAMP);
+            }
+            final Matrix matrix = new Matrix();
+            final int density = mBitmap.getDensity();
+            if (density != Bitmap.DENSITY_NONE) matrix.setScale(mTargetDensity / (float) density, mTargetDensity / (float) density);
+            mTiles.setLocalMatrix(matrix);
+            mPaint.setShader(mTiles);
+            canvas.drawRect(mDstRect, mPaint);
+        } else {
+            canvas.drawBitmap(mBitmap, null, mDstRect, mPaint);
+        }
         if (tinted) mPaint.setColorFilter(null);
     }
 
@@ -200,6 +235,7 @@ public class BitmapDrawable extends Drawable {
     public ConstantState getConstantState() {
         final Bitmap bitmap = mBitmap;
         final int gravity = mGravity;
+        final Shader.TileMode tileX = mTileX, tileY = mTileY;
         final android.content.res.ColorStateList tint = mTintList;
         final android.graphics.PorterDuff.Mode tintMode = mTintMode;
         return new ConstantState() {
@@ -212,6 +248,7 @@ public class BitmapDrawable extends Drawable {
             public Drawable newDrawable(Resources res) {
                 BitmapDrawable d = new BitmapDrawable(res, bitmap);
                 d.mGravity = gravity;
+                d.setTileModeXY(tileX, tileY);
                 d.mTintMode = tintMode;
                 if (tint != null) d.setTintList(tint);
                 return d;

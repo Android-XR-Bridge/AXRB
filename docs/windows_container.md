@@ -144,7 +144,8 @@ change.
 
 A colour filter or tint draws a filtered copy of the bitmap
 (`hle/color_filter.h`), kept until the bitmap, the part of it or the filter
-is another.
+is another. `BitmapShader` is a bitmap brush of Direct2D; the renderers of macOS
+and Linux paint the plain colour instead.
 
 Java's message loop also serves the descriptors native code gives its thread's
 `ALooper`, and `AChoreographer` (`looper_watch`).

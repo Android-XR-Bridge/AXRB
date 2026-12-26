@@ -83,6 +83,7 @@ public class MainActivity extends Activity {
         BitmapReuse.report(this);
         BitmapParcels.report(this);
         ColorFilters.report(this);
+        BitmapShaders.report(this);
         if (System.getenv("AXRB_DIRECT_QUICK_PIXELS") != null) PixelCopies.report();
         Report.result("native", selfTest(getFilesDir().getAbsolutePath()));
         watchLooper();

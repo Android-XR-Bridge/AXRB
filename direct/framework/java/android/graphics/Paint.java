@@ -401,17 +401,7 @@ public class Paint {
     }
 
     final float[] hostShader() {
-        if (shader == null) return null;
-        float[] spec = shader.nativeSpec();
-        if (spec == null) return null;
-        if (colorFilter != null) {
-            int n = (int) spec[2];
-            int c = spec.length - 2 * n;
-            for (int i = 0; i < n; i++) {
-                spec[c + i] = Float.intBitsToFloat(colorFilter.filter(Float.floatToRawIntBits(spec[c + i])));
-            }
-        }
-        return spec;
+        return shader != null ? shader.nativeSpec(color, colorFilter) : null;
     }
 
     // --- text measurement -----------------------------------------------------------
