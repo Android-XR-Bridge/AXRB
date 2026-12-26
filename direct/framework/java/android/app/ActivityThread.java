@@ -64,6 +64,12 @@ public final class ActivityThread {
         return t != null && t.mInfo != null ? t.mInfo.packageName : null;
     }
 
+    /** Known before any code of the app runs. */
+    public static String currentProcessName() {
+        ActivityThread t = sCurrentActivityThread;
+        return t != null && t.mInfo != null ? t.mInfo.processName : null;
+    }
+
     private final LocalComponents mComponents = new LocalComponents(this);
 
     LocalComponents components() {
