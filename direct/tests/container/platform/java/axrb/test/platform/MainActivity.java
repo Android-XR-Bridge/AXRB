@@ -123,6 +123,7 @@ public class MainActivity extends Activity {
             test("os_files", this::files);
             test("os_sockets", this::sockets);
             test("text", this::text);
+            test("text_direction", Directions::run);
             test("services", this::services);
             test("broadcasts", this::broadcasts);
             test("managers", this::managers);
