@@ -137,6 +137,7 @@ public class MainActivity extends Activity {
             test("path_animation", () -> PathAnimations.run(this));
             test("package_getters", () -> Packages.run(this));
             test("package_flags", () -> PackageFlags.getters(this));
+            test("manifest_properties", () -> Properties.read(this));
             test("web", this::web);
             test("plugin", this::plugin);
             recreated = true;
