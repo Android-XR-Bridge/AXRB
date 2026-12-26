@@ -3,8 +3,10 @@
 #include "net.h"
 
 #include "cpu.h"
+#include "linux_sockets.h"
 #include "log.h"
 #include "memory.h"
+#include "time_math.h"
 
 #include <algorithm>
 #include <cstring>
@@ -216,6 +218,19 @@ void raise_sigpipe(GuestThread& t) {
 // Internet sockets on the host's. The host socket is always non-blocking;
 // blocking calls wait the guest way, interruptibly.
 
+// SO_RCVTIMEO or SO_SNDTIMEO in nanoseconds. Too many are as many as fit.
+int64_t timeout_ns(const ktimeval& tv) {
+    if (!linux_sockets) return tv.tv_sec * 1000000000 + tv.tv_usec * 1000;
+    if (tv.tv_sec < 0) return -1;  // Linux: does not wait at all
+    return add_time(scale_time(tv.tv_sec, 1000000000, 1), tv.tv_usec * 1000);
+}
+
+// When a wait with such a timeout ends, for block_until (0: never, also where
+// the timeout has never counted).
+int64_t linux_deadline(int64_t ns) {
+    return linux_sockets && ns ? add_time(ticks_now(), scale_time(ns, ticks_per_second(), 1000000000)) : 0;
+}
+
 class SocketFile : public OpenFile {
 public:
     SocketFile(os::Socket socket, int family, int type, int protocol)
@@ -331,9 +346,10 @@ public:
         state_ = State::Connecting;
         if (nonblocking() || type_ != SOCK_STREAM_) return type_ == SOCK_STREAM_ ? -EINPROGRESS_ : 0;
         waiters_.add(&t);
-        int64_t w = block_until(t, [&] { return (poll_mask() & (POLLOUT_ | POLLERR_)) != 0; }, 0, "connect");
+        int64_t w = block_until(t, [&] { return (poll_mask() & (POLLOUT_ | POLLERR_)) != 0; }, linux_deadline(sndtimeo_ns_), "connect");
         waiters_.remove(&t);
         if (w == -EINTR_) return -EINTR_;
+        if (w == -ETIMEDOUT_) return -EINPROGRESS_;  // it goes on nevertheless
         return take_error();
     }
 
@@ -409,7 +425,9 @@ private:
 
     template <class F>
     int64_t block(GuestThread& t, bool dont_wait, int64_t timeout_ns, uint32_t want, F&& attempt) {
-        int64_t deadline = timeout_ns ? ticks_now() + timeout_ns * ticks_per_second() / 1000000000 : 0;
+        const int64_t deadline = linux_sockets ? linux_deadline(timeout_ns)
+                                 : timeout_ns  ? ticks_now() + timeout_ns * ticks_per_second() / 1000000000
+                                               : 0;
         for (;;) {
             // Looked at before the attempt: what came before the shutdown is still read.
             const bool ended = want == POLLIN_ && (shut_ & kShutReceive);
@@ -663,8 +681,9 @@ public:
         if (take()) return out ? 0 : -EINVAL_;
         if (nonblocking()) return -EAGAIN_;
         waiters_.add(&t);
-        int64_t w = block_until(t, take, 0, "accept");
+        int64_t w = block_until(t, take, linux_deadline(timeout(true)), "accept");
         waiters_.remove(&t);
+        if (w == -ETIMEDOUT_) return -EAGAIN_;
         return w || out ? w : -EINVAL_;
     }
 
@@ -900,7 +919,7 @@ int64_t set_option(SocketFile& s, int level, int name, uint64_t value_addr, uint
             case SO_SNDTIMEO_: {
                 ktimeval tv{};
                 if (!guest_read(value_addr, &tv, sizeof tv)) return -EFAULT_;
-                int64_t ns = tv.tv_sec * 1000000000 + tv.tv_usec * 1000;
+                int64_t ns = timeout_ns(tv);
                 (name == SO_RCVTIMEO_ ? s.rcvtimeo_ns_ : s.sndtimeo_ns_) = ns;
                 return 0;
             }
@@ -1195,6 +1214,7 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
             std::string peer_address;
             if (auto* s = dynamic_cast<SocketFile*>(file.get())) {
                 if (!s->listening()) return -EINVAL_;
+                const int64_t deadline = linux_deadline(s->rcvtimeo_ns_);
                 for (;;) {
                     sockaddr_storage address{};
                     os::AddressLength len = 0;
@@ -1210,8 +1230,9 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
                     if (error != -EAGAIN_) return error;
                     if (s->nonblocking()) return -EAGAIN_;
                     s->wait_queue()->add(&t);
-                    int64_t w = block_until(t, [&] { return (s->poll_mask() & POLLIN_) != 0 || !s->listening(); }, 0, "accept");
+                    int64_t w = block_until(t, [&] { return (s->poll_mask() & POLLIN_) != 0 || !s->listening(); }, deadline, "accept");
                     s->wait_queue()->remove(&t);
+                    if (w == -ETIMEDOUT_) return -EAGAIN_;
                     if (w) return w;
                     if (!s->listening()) return -EINVAL_;  // shut down meanwhile
                 }
@@ -1309,7 +1330,7 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
             if (linux_shutdown() && a[1] == SOL_SOCKET_ && (a[2] == SO_RCVTIMEO_ || a[2] == SO_SNDTIMEO_)) {
                 ktimeval tv{};
                 if (!guest_read(a[3], &tv, sizeof tv)) return -EFAULT_;
-                set_local_timeout(*file, a[2] == SO_RCVTIMEO_, tv.tv_sec * 1000000000 + tv.tv_usec * 1000);
+                set_local_timeout(*file, a[2] == SO_RCVTIMEO_, timeout_ns(tv));
             }
             return 0;
         }

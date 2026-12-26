@@ -265,6 +265,9 @@ function(axrb_guest_test name library api)  # further arguments: flags
   endif()
 endfunction()
 axrb_guest_test(socket-shutdown socket_shutdown 29 -std=c++20)
+if(NOT APPLE)  # macOS has no 127.0.0.2, and refuses clients when the queue is full
+  axrb_guest_test(socket-timeout socket_timeout 29 -std=c++20)
+endif()
 if(TEST socket-shutdown)  # and the ART-based mode's shutdown, see socket_shutdown_test.cpp
   add_test(NAME socket-shutdown-host COMMAND axrb-hle --data "${_tests}/socket-shutdown-host-data"
     --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"

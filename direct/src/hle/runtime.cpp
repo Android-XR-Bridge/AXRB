@@ -15,6 +15,7 @@
 #include "../audio.h"
 #include "../cpu.h"
 #include "../files.h"
+#include "../linux_sockets.h"
 #include "../log.h"
 #include "../memory.h"
 #include "../platform/host_fs.h"
@@ -293,6 +294,8 @@ int run(const HleOptions& o, const ContainerPlan& plan) {
     proc.pid = 4242;
     proc.next_tid = proc.pid + 1;
     proc.cwd = "/";
+    const char* sockets = std::getenv("AXRB_DIRECT_LINUX_SOCKETS");
+    linux_sockets = !sockets || sockets[0] != '0';
 
     fds().install_at(0, std::make_shared<ConsoleFile>(0), false);
     fds().install_at(1, std::make_shared<ConsoleFile>(1), false);

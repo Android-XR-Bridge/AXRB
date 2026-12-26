@@ -345,6 +345,19 @@ add_test(NAME extra-libc COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/e
   --hle "${_extra_libc_so}" --hle-entry axrb_extra_libc_test)
 set_tests_properties(extra-libc PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "extra libc test: 0 failure")
 
+# SO_RCVTIMEO and SO_SNDTIMEO (tests/hle/socket_timeout_test.cpp).
+set(_socket_timeout_so "${CMAKE_BINARY_DIR}/tests/libaxrb_socket_timeout_test.so")
+add_custom_command(OUTPUT "${_socket_timeout_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -std=c++20 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_socket_timeout_test.so "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/socket_timeout_test.cpp" -o "${_socket_timeout_so}"
+  DEPENDS tests/hle/socket_timeout_test.cpp VERBATIM)
+add_custom_target(axrb-socket-timeout-test ALL DEPENDS "${_socket_timeout_so}")
+add_dependencies(axrb-socket-timeout-test axrb-direct)
+add_test(NAME socket-timeout COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/socket-timeout-data"
+  --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --hle "${_socket_timeout_so}" --hle-entry axrb_socket_timeout_test)
+set_tests_properties(socket-timeout PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "socket timeout test: 0 failure")
+
 # AXRB's OpenXR runtime (arm64, built with the NDK) and the host GPU-share layer,
 # installed beside the runner when they have been built.
 set(AXRB_OPENXR_RUNTIME_SO "${AXRB_ROOT}/build/runtime-arm64/runtime/src/libopenxr_runtime.so" CACHE FILEPATH
