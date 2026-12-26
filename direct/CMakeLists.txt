@@ -166,6 +166,14 @@ target_compile_definitions(axrb-platform-test PRIVATE WIN32_LEAN_AND_MEAN NOMINM
 target_compile_options(axrb-platform-test PRIVATE /W3 /utf-8 /EHa)
 target_link_libraries(axrb-platform-test PRIVATE bcrypt psapi iphlpapi ws2_32 advapi32 synchronization onecore)
 add_test(NAME platform COMMAND axrb-platform-test)
+# mremap and madvise (src/memory.cpp) against a model of Linux's.
+add_executable(axrb-remap-test tests/hle/remap_test.cpp src/memory.cpp src/log.cpp ${AXRB_PLATFORM_SOURCES})
+target_include_directories(axrb-remap-test PRIVATE src)
+target_compile_definitions(axrb-remap-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
+target_compile_options(axrb-remap-test PRIVATE /W3 /utf-8 /EHa)
+target_link_libraries(axrb-remap-test PRIVATE bcrypt psapi iphlpapi ws2_32 advapi32 synchronization onecore)
+add_test(NAME remap COMMAND axrb-remap-test)
+set_tests_properties(remap PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION "REMAP_PASS")
 # What android.graphics draws (vm/framework-host/src/render.h), pixel by pixel.
 add_executable(axrb-canvas-test tests/canvas/canvas_test.cpp vm/framework-host/src/render.cc)
 target_include_directories(axrb-canvas-test PRIVATE vm/framework-host/src)

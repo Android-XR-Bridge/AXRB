@@ -174,6 +174,7 @@ int hle_main(const HleOptions& input) {
     {
         const char* tbi = std::getenv("AXRB_DIRECT_TBI");
         configure_hle_cpu(tbi && tbi[0] == '1');
+        address_space().set_linux_ranges(true);
     }
     AppTraits traits;
     ContainerPlan plan;

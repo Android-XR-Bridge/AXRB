@@ -422,18 +422,43 @@ int64_t AddressSpace::mprotect(uint64_t addr, uint64_t length, uint32_t prot) {
     return 0;
 }
 
+// Whether `b` lies behind `a` and Linux would have made them one mapping.
+static bool continues(const Vma& a, const Vma& b) {
+    return a.end == b.start && a.prot == b.prot && (a.flags & MAP_SHARED_) == (b.flags & MAP_SHARED_) && a.file == b.file &&
+           (!a.file || a.offset + (a.end - a.start) == b.offset);
+}
+
 int64_t AddressSpace::mremap(uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint32_t flags,
                              uint64_t new_addr) {
     if (old_addr & (kPageSize - 1)) return -EINVAL_;
     old_size = page_up(old_size);
     new_size = page_up(new_size);
     if (!new_size) return -EINVAL_;
+    if (linux_ranges_ && (flags & MREMAP_FIXED_)) {
+        if (!(flags & MREMAP_MAYMOVE_) || (new_addr & (kPageSize - 1)) || !owns_range(new_addr, new_addr + new_size)) return -EINVAL_;
+        if (new_addr < old_addr + old_size && old_addr < new_addr + new_size) return -EINVAL_;  // they overlap
+    }
     std::unique_lock<std::shared_mutex> held(lock_);
     auto it = vmas_.upper_bound(old_addr);
     if (it == vmas_.begin()) return -EFAULT_;
     --it;
     if (it->second.end <= old_addr) return -EFAULT_;
     Vma original = it->second;
+    if (linux_ranges_) {
+        if (!(flags & MREMAP_FIXED_) && new_size <= old_size) {
+            // Whatever lies there: this only unmaps.
+            unmap_locked(old_addr + new_size, old_addr + old_size);
+            return static_cast<int64_t>(old_addr);
+        }
+        // To Linux, neighbours that differ in nothing are one mapping; it does
+        // not resize or move several.
+        while (original.end < old_addr + old_size) {
+            const auto next = std::next(it);
+            if (next == vmas_.end() || !continues(original, next->second)) return -EFAULT_;
+            original.end = next->second.end;
+            it = next;
+        }
+    }
     if (old_addr + old_size > original.end) old_size = original.end - old_addr;
     if (new_size <= old_size && !(flags & MREMAP_FIXED_)) {
         unmap_locked(old_addr + new_size, old_addr + old_size);
@@ -462,11 +487,13 @@ int64_t AddressSpace::mremap(uint64_t old_addr, uint64_t old_size, uint64_t new_
         const uint64_t to = target + (a - old_addr);
 #ifdef _WIN32
         pages::commit(to, to + (b - a));
+        const bool open = linux_ranges_;
 #else
         fill_locked(placed, to, to + (b - a));
-        // Not readable (PROT_NONE): the content moves with the mapping.
-        if (original.prot == PROT_NONE_) pages::protect(a, b, pages::Access::Read);
+        const bool open = true;
 #endif
+        // Not readable (PROT_NONE): the content moves with the mapping.
+        if (open && original.prot == PROT_NONE_) pages::protect(a, b, pages::Access::Read);
         std::memcpy(reinterpret_cast<void*>(to), reinterpret_cast<void*>(a), b - a);
     });
     placed.prot = moved.prot;
@@ -484,6 +511,21 @@ int64_t AddressSpace::madvise(uint64_t addr, uint64_t length, int advice) {
     std::unique_lock<std::shared_mutex> held(lock_);
     // DONTNEED on a private mapping: the next touch sees zeros (or the file).
     // Decommitting gives exactly that through the normal first-touch path.
+    if (linux_ranges_) {
+        // Linux says so when parts of the range are not mapped, and does the rest.
+        uint64_t mapped = addr;  // as far as there was no gap
+        auto it = vmas_.upper_bound(addr);
+        if (it != vmas_.begin() && std::prev(it)->second.end > addr) --it;
+        for (; it != vmas_.end() && it->first < end; ++it) {
+            const Vma& vma = it->second;
+            const uint64_t a = std::max(vma.start, addr), b = std::min(vma.end, end);
+            if (a == mapped) mapped = b;
+            if (vma.flags & MAP_SHARED_) continue;
+            pages::release(a, b);
+            settle_locked(vma, a, b);
+        }
+        return mapped < end ? -ENOMEM_ : 0;
+    }
     for (uint64_t at = addr; at < end;) {
         auto it = vmas_.upper_bound(at);
         if (it == vmas_.begin()) break;
