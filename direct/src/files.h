@@ -5,6 +5,7 @@
 #include "platform/host_fs.h"
 #include "vfs.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -33,6 +34,8 @@ public:
     // Gathering write: datagram sockets need the whole vector in one message;
     // by default the pieces are written one after another.
     virtual int64_t writev(GuestThread& t, const std::vector<linux_abi::kiovec>& vecs);
+    // Scattering read, by default piece after piece as well.
+    virtual int64_t readv(GuestThread& t, const std::vector<linux_abi::kiovec>& vecs);
     virtual int64_t lseek(int64_t offset, int whence);
     virtual int64_t stat(linux_abi::kstat& st);
     virtual int64_t ioctl(GuestThread& t, uint64_t request, uint64_t arg);
@@ -165,13 +168,47 @@ private:
     int which_;
 };
 
+// Linux's shutdown(2), for the HLE runtime, which calls this before it makes a
+// socket: the threads that wait on the socket wake, and what they and later
+// calls get is what Linux gives; the timeouts of local sockets count, too.
+// Without it (the ART-based mode) shutdown is the host's and wakes nobody.
+void use_linux_shutdown();
+bool linux_shutdown();
+
+using OpenFiles = std::vector<std::shared_ptr<OpenFile>>;
+
 // Byte pipe shared by a read end and a write end (also socketpair halves).
 struct PipeBuffer {
     std::mutex lock;
     std::deque<uint8_t> bytes;
     bool writer_closed = false;
     bool reader_closed = false;
+    // The end itself is still open, but was shut down (use_linux_shutdown).
+    bool writer_shut = false;
+    bool reader_shut = false;
     size_t capacity = 65536;
+    // SOCK_DGRAM and SOCK_SEQPACKET (linux_sockets.h) keep the messages apart:
+    // `messages` has the lengths of those in `bytes`.
+    int type = linux_abi::SOCK_STREAM_;
+    std::deque<size_t> messages;
+    bool reader_gone = false;  // closed, not only shut down
+    // Open files on their way (SCM_RIGHTS, linux_sockets.h) and the place of
+    // their message in all that was ever sent: bytes of a stream, or messages.
+    struct Passed {
+        uint64_t begin, end;
+        OpenFiles files;
+    };
+    std::deque<Passed> passed;
+    uint64_t taken = 0;                        // how much was read so far
+    static inline std::atomic<size_t> on_way;  // files in all buffers
+    void pass(size_t n, OpenFiles& files);     // with the next `n` that are written, unless no reader is left
+    // How much of the next `n` bytes one read gets: it ends where a message with files does.
+    size_t reach(size_t n) const { return passed.empty() ? n : static_cast<size_t>(std::min<uint64_t>(n, passed.front().end - taken)); }
+    // The reader gets the next `n`: the files that came with them.
+    // The caller closes them without holding `lock`: they may be this socket's.
+    OpenFiles take(size_t n, bool peek = false);
+    bool empty() const { return type == linux_abi::SOCK_STREAM_ ? bytes.empty() : messages.empty(); }
+    bool fits(size_t message) const { return bytes.size() + message <= capacity && messages.size() < 2400; }  // (as Android's init.rc sets it)
     WaitQueue waiters;
 };
 
@@ -181,14 +218,28 @@ public:
     ~PipeFile() override;
     int64_t read(GuestThread& t, uint64_t buf, uint64_t len) override;
     int64_t write(GuestThread& t, uint64_t buf, uint64_t len) override;
+    int64_t writev(GuestThread& t, const std::vector<linux_abi::kiovec>& vecs) override;
+    int64_t readv(GuestThread& t, const std::vector<linux_abi::kiovec>& vecs) override;
     int64_t stat(linux_abi::kstat& st) override;
     int64_t ioctl(GuestThread& t, uint64_t request, uint64_t arg) override;
     uint32_t poll_mask() override;
     WaitQueue* wait_queue() override;
     void shutdown(int how);
     bool is_socket() const { return socket_; }
+    // sendmsg() on a socket, with MSG_NOSIGNAL and MSG_DONTWAIT; `files` are sent along.
+    int64_t send(GuestThread& t, const std::vector<linux_abi::kiovec>& vecs, int flags, OpenFiles files = {});
+    // recvmsg(), with MSG_PEEK, MSG_DONTWAIT and MSG_TRUNC (also in `out_flags`).
+    // Without `files`, those that came along are closed.
+    int64_t receive(GuestThread& t, const std::vector<linux_abi::kiovec>& vecs, int flags, int& out_flags, OpenFiles* files = nullptr);
+    int type() const { return in_ ? in_->type : out_->type; }
+    int64_t rcvtimeo_ns_ = 0;
+    int64_t sndtimeo_ns_ = 0;
 
 private:
+    int64_t put(GuestThread& t, uint64_t buf, uint64_t len, int flags);
+    int64_t put(GuestThread& t, const std::vector<uint8_t>& data, int flags, OpenFiles& files);
+    int64_t send_message(GuestThread& t, const std::vector<linux_abi::kiovec>& vecs, int flags, OpenFiles& files);
+    uint32_t socket_mask();
     std::shared_ptr<PipeBuffer> in_;   // what we read
     std::shared_ptr<PipeBuffer> out_;  // what we write
     bool socket_;
