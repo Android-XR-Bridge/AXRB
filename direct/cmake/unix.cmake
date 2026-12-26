@@ -273,3 +273,7 @@ foreach(_pair "syscall-gate;syscall gate test: 0 failure" "extra-libc;extra libc
     set_tests_properties(${_name} PROPERTIES PASS_REGULAR_EXPRESSION "${_pass}")
   endif()
 endforeach()
+axrb_guest_test(failed-load failed_load 29)
+if(TEST failed-load)
+  set_tests_properties(failed-load PROPERTIES PASS_REGULAR_EXPRESSION "failed load test: 0 failure")
+endif()

@@ -344,6 +344,20 @@ if(EXISTS "${AXRB_GPU_LAYER_DLL}")
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_BINARY_DIR}/axrb_gpu_layer.json" "$<TARGET_FILE_DIR:axrb-direct>/gpu/axrb_gpu_layer.json")
 endif()
 
+# What a dlopen that fails leaves behind (tests/hle/failed_load_test.cpp).
+set(_failed_load_so "${CMAKE_BINARY_DIR}/tests/libaxrb_failed_load_test.so")
+add_custom_command(OUTPUT "${_failed_load_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_failed_load_test.so "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/failed_load_test.cpp"
+    -o "${_failed_load_so}"
+  DEPENDS tests/hle/failed_load_test.cpp VERBATIM)
+add_custom_target(axrb-failed-load-test ALL DEPENDS "${_failed_load_so}")
+add_dependencies(axrb-failed-load-test axrb-direct)
+add_test(NAME failed-load COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/failed-load-data"
+  --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --hle "${_failed_load_so}" --hle-entry axrb_failed_load_test)
+set_tests_properties(failed-load PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "failed load test: 0 failure")
+
 # Developer-only embedding of the proven ARM userspace for native x86 ART.
 # Kept out of normal launcher/runtime builds until mixed-ISA game tests pass.
 option(AXRB_BUILD_ARM_SERVICE "Build experimental embedded ARM service" OFF)
