@@ -28,6 +28,11 @@ folder. It waits while a game runs or something is downloaded or installed. The
 portable build, the EXE without setup and the macOS and Linux builds do not update
 themselves.
 
+On Windows the page of an installed game has settings for that game alone: how
+OpenGL ES games keep compressed textures, and whether translated code is kept
+between starts (experimental, up to 512 MB). `axrb-container set` stores them in the
+game's container. The launcher shows only those its runtime knows.
+
 What the installed app does not do:
 
 - Games that come as split APKs cannot be installed.

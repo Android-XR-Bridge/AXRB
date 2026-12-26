@@ -703,6 +703,12 @@ async function offerSteamRestart(what) {
   await runtime.steam.restart();
   return true;
 }
+// Without a name: the settings the runtime keeps for this game. With one: changes it.
+handler('gameSettings', (id, name, value) => {
+  const game = getGame(id);
+  if (!windowsHle || !game.installed) throw new Error('This game has no settings here.');
+  return name === undefined ? runtime.gameSettings(game) : exclusive(() => runtime.changeGameSetting(game, name, value));
+});
 handler('uninstall', id => exclusive(async () => {
   const game = getGame(id);
   if (!game.installed) throw new Error('Game is not installed.');

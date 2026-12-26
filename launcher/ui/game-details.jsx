@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Download, ExternalLink, Loader2, MoreHorizontal, Plus } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -12,6 +12,40 @@ const acNexusPatches = {
   patch_ac_nexus_no_appsw_72: { label: 'AC Nexus: disable AppSW, 72 FPS target', detail: 'For build 207706. Verified in gameplay; lets the game render each frame and requests 72 Hz.' },
   patch_ac_nexus_no_appsw_90: { label: 'AC Nexus: disable AppSW, 90 FPS target', detail: 'For build 207706. Requests 90 Hz; requires a 90 Hz headset and host connection. Actual FPS depends on performance.' },
 };
+
+// What the HLE runtime keeps for this game on Windows. A setting that the installed
+// runtime does not know is not shown.
+function GameSettings({ game, state, busy, operate }) {
+  const [values, setValues] = useState({});
+  useEffect(() => {
+    let shown = true;
+    call('gameSettings', game.id).then(found => { if (shown) setValues(found); }, () => {});
+    return () => { shown = false; };
+  }, [game.id]);
+  const change = (name, value) => operate(async () => setValues(await call('gameSettings', game.id, name, value)));
+  const angle = state.setup?.hle?.checks.some(check => check.id === 'angle' && check.ok);
+  const disabled = busy || Boolean(state.running);
+  if (!(values.textures && angle) && !values.codeCache) return null;
+  return <section className="space-y-4 border-t pt-4 text-sm" aria-label="Settings of this game" data-game-settings>
+    {values.textures && angle && <div className="space-y-2">
+      <label htmlFor="game-textures">Textures in OpenGL ES</label>
+      <select id="game-textures" className="w-full rounded-md border bg-background px-3 py-2" value={values.textures} disabled={disabled} aria-describedby="game-textures-help" onChange={e => change('textures', e.target.value)}>
+        <option value="exact">Exact (default)</option>
+        <option value="small">Small, with a little loss</option>
+        <option value="off">Off</option>
+      </select>
+      <p id="game-textures-help" className="text-xs text-muted-foreground">Try Small if this game fills the graphics memory. With Off, loading can stutter. Games on Vulkan ignore this setting.</p>
+    </div>}
+    {values.codeCache && <div className="flex items-start justify-between gap-4">
+      <div>
+        <label htmlFor="game-code-cache">Keep translated code (experimental)</label>
+        <p id="game-code-cache-help" className="text-xs text-muted-foreground">The game starts faster from the second time on. This takes up to 512 MB on your drive; turning it off frees them.</p>
+      </div>
+      <input id="game-code-cache" type="checkbox" role="switch" className="size-4 shrink-0 accent-primary" checked={values.codeCache === 'on'} disabled={disabled} aria-describedby="game-code-cache-help"
+        onChange={e => change('codeCache', e.target.checked ? 'on' : 'off')} />
+    </div>}
+  </section>;
+}
 
 export function GameDetails({ game, state, local, onClose, run, pending, setPage, notify }) {
   const returnFocus = useRef(document.activeElement);
@@ -119,6 +153,7 @@ export function GameDetails({ game, state, local, onClose, run, pending, setPage
         </div>
         {activeJob?.status === 'installing' ? <div role="status"><div className="break-words text-xs text-muted-foreground">{activeJob.stage}</div><InstallProgress job={activeJob} /></div>
           : pending.has(`game-${game.id}`) && <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground"><Loader2 className="size-3 animate-spin" />Working…</div>}
+        {windows && installed && !choosingPatches && <GameSettings game={game} state={state} busy={busy} operate={operate} />}
         {extra?.kind === 'patches' && <section data-patch-options className="space-y-3 border-t pt-4" aria-label="Patch options">
           <div className="text-sm font-medium">Patch options</div>
           <p className="text-xs text-muted-foreground">Recommended CLI patches are selected. Review optional patches before applying. Patching writes a separate APK. Install or update it afterward.</p>
