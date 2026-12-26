@@ -175,6 +175,9 @@ void test_files() {
     CHECK(nftw("/data/local/tmp/extra", visit, 8, FTW_PHYS) == 0 && visited == 4);
     for (const char* name : {"a.txt", "b.txt", "c.bin"}) unlink((std::string("/data/local/tmp/extra/") + name).c_str());
     rmdir("/data/local/tmp/extra");
+    // Android's init makes this one; Environment.getDownloadCacheDirectory() names it.
+    struct stat cache = {};
+    CHECK(!stat("/data/cache", &cache) && S_ISDIR(cache.st_mode));
 
     const int fd = ASharedMemory_create("shared", 8192);
     CHECK(fd >= 0 && ASharedMemory_getSize(fd) == 8192);

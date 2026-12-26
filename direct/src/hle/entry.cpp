@@ -154,6 +154,7 @@ int launch(LaunchOptions& options) {
     std::wstring data = options.data.empty() ? data_root() : options.data;
     os::make_directories(data + L"\\hle-root");
     os::make_directories(data + L"\\data\\local\\tmp");
+    os::make_directories(data + L"\\data\\cache");  // Environment.getDownloadCacheDirectory()
     os::make_directories(data + L"\\sdcard");
     vfs().add_mount("/", data + L"\\hle-root", true);
     vfs().add_mount("/data", data + L"\\data", false);
