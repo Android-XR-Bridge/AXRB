@@ -165,7 +165,14 @@ copying the rest of the text for each number.
 `%lc`, `%ls` and `%l[` read UTF-8 and store `wchar_t`; `%mc`, `%ms` and `%m[` give
 the app new memory with the text, to be freed by the app. Where a set matches
 nothing, bionic's `%m[` stores the address of memory without a text in it, here
-the app's pointer stays as it was.
+the app's pointer stays as it was. `%b`, `%w32d` and Android's names of old (`%D`
+is `%ld`, `%O` is `%lo`, any other letter `%d`) work as there; only what ends the
+app there, `%md` and `%w24d`, does not here.
+
+The same test compares `mbrtowc`, `mbrlen`, `mbsnrtowcs`, `mbsrtowcs` and `mbstowcs`
+(`hle/libc_wchar.cpp`). As on Android they refuse UTF-8 that is longer than it needs
+to be, surrogates and what is above U+10FFFF, so also the emojis and zero characters
+in the text of JNI's `GetStringUTFChars`.
 
 ## Loader: `dlopen(NULL)`
 

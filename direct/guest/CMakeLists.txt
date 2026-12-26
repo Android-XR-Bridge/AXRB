@@ -110,11 +110,11 @@ list(APPEND _guest_outputs "${_extra}")
 add_custom_target(axrb_guest ALL DEPENDS ${_guest_outputs})
 
 # Android's own scanf family, which tests/hle/scanf_test.cpp compares the
-# runtime's with: bionic's stdio, its parsing of numbers and what those need.
+# runtime's with: bionic's stdio, its parsing of numbers, its UTF-8 and what those need.
 set(_stdio
-    dmisc dtoa gdtoa gdtoa_support gethex gmisc hd_init hexnan makebuf misc parsefloat refill rget
-    setvbuf smisc stdio strtod strtodg strtof strtol strtold strtorQ strtord sum ulp ungetc vfscanf
-    vsscanf wctob wsetup)
+    c32rtomb dmisc dtoa gdtoa gdtoa_support gethex gmisc hd_init hexnan makebuf mblen mbrlen mbrtoc32
+    mbstowcs mbtowc misc parsefloat refill rget setvbuf smisc stdio strtod strtodg strtof strtol strtold
+    strtorQ strtord sum ulp ungetc vfscanf vsscanf wchar wctob wsetup)
 list(TRANSFORM _stdio APPEND .o OUTPUT_VARIABLE _members)
 list(TRANSFORM _members PREPEND "${_objects}/stdio/" OUTPUT_VARIABLE _files)
 file(MAKE_DIRECTORY "${_objects}/stdio")

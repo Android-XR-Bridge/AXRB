@@ -290,6 +290,86 @@ void test_allocated_characters() {
     free(none);
 }
 
+// The runtime's UTF-8 (libc_wchar.cpp), which the wide formats read, against Android's:
+// made-up bytes in pieces, with the state of a character that has begun.
+struct Characters {
+    size_t (*next)(wchar_t*, const char*, size_t, mbstate_t*);
+    size_t (*length)(const char*, size_t, mbstate_t*);
+    size_t (*some)(wchar_t*, const char**, size_t, size_t, mbstate_t*);
+    size_t (*all)(wchar_t*, const char**, size_t, mbstate_t*);
+    size_t (*simple)(wchar_t*, const char*, size_t);
+    int (*begun)(const mbstate_t*);
+};
+void test_characters(uint64_t cases) {
+    Characters ours, theirs = {mbrtowc, mbrlen, mbsnrtowcs, mbsrtowcs, mbstowcs, mbsinit};
+    find(ours.next, "mbrtowc"), find(ours.length, "mbrlen"), find(ours.some, "mbsnrtowcs"), find(ours.all, "mbsrtowcs");
+    find(ours.simple, "mbstowcs"), find(ours.begun, "mbsinit");
+    // Whole characters, what is too long, too high or a surrogate, and pieces of them.
+    const char* const parts[] = {"a", "\xc2\x80", "\xdf\xbf", "\xe0\xa0\x80", "\xed\x9f\xbf", "\xee\x80\x80", "\xef\xbf\xbf", "\xf0\x90\x80\x80", "\xf4\x8f\xbf\xbf",
+                                 "\xc0\x80", "\xc1\xbf", "\xe0\x9f\xbf", "\xf0\x8f\xbf\xbf", "\xed\xa0\x80", "\xed\xbf\xbf", "\xf4\x90\x80\x80", "\xf7\xbf\xbf\xbf", "\xf8\x88\x80\x80\x80",
+                                 "\x80", "\xc3", "\xe2\x82", "\xf0\x9f\x98", "\xff"};
+    // One in four of all combinations of three bytes from 0x80 on, with one that fits a fourth.
+    for (uint32_t bytes = 0x800000; bytes < 0x1000000; bytes += 1 + bytes % 7) {
+        const char text[] = {static_cast<char>(bytes >> 16), static_cast<char>(bytes >> 8), static_cast<char>(bytes), '\x80', 0};
+        wchar_t x = -1, y = -1;
+        mbstate_t s = {}, t = {};
+        if (ours.next(&x, text, 4, &s) == theirs.next(&y, text, 4, &t) && x == y && !memcmp(&s, &t, 4)) continue;
+        if (++failures <= 20) say("FAILED character %06x: %x, Android %x\n", bytes, x, y);
+    }
+    for (uint64_t seed = 1; seed <= cases; ++seed) {
+        Random random(seed * 31);
+        std::string text;
+        for (uint32_t n = random.next(6); n; --n) text += random.next(3) ? parts[random.next(9)] : random.of(parts);
+        mbstate_t states[2] = {};
+        const Characters* const both[2] = {&ours, &theirs};
+        const uint32_t what = random.next(5), room = random.next(8);
+        const bool measure = !random.next(4);
+        struct {
+            wchar_t out[4][8];
+            size_t result[8];
+            ptrdiff_t at;
+            int error, begun;
+        } got[2];
+        for (int side = 0; side < 2; ++side) {
+            const Characters& f = *both[side];
+            auto& g = got[side];
+            memset(&g, 0x55, sizeof g);
+            Random again(seed);
+            const char* p = text.c_str();
+            size_t left = text.size() + again.next(2);
+            errno = 0;
+            // Now and then a character that began in an earlier call.
+            size_t begin = again.next(3) ? 0 : std::min<size_t>(again.next(3), left);
+            if (begin) {
+                g.result[7] = f.next(nullptr, p, begin, &states[side]);
+                if (g.result[7] != static_cast<size_t>(-2)) memset(&states[side], 0, sizeof states[side]);
+                p += begin, left -= begin;
+            }
+            if (what < 2) {
+                for (int i = 0; i < 7; ++i) {
+                    const size_t piece = std::min<size_t>(left, again.next(5));
+                    const size_t r = g.result[i] = what ? f.length(p, piece, &states[side]) : f.next(&g.out[0][i], p, piece, &states[side]);
+                    const size_t used = r == static_cast<size_t>(-1) ? (piece ? 1 : 0) : r == static_cast<size_t>(-2) ? piece : r;
+                    p += used, left -= used;
+                }
+            } else if (what == 2) {
+                g.result[0] = f.some(measure ? nullptr : g.out[0], &p, again.next(16) ? std::min<size_t>(left, again.next(20)) : 0, room, &states[side]);
+            } else if (what == 3) {
+                g.result[0] = f.all(measure ? nullptr : g.out[0], &p, room, &states[side]);
+            } else {
+                g.result[0] = f.simple(measure ? nullptr : g.out[0], p, room);
+            }
+            g.at = p ? p - text.c_str() : -1;
+            g.error = errno;
+            g.begun = !f.begun(&states[side]);
+        }
+        if (!memcmp(&got[0], &got[1], sizeof got[0]) && !memcmp(&states[0], &states[1], 4)) continue;
+        if (++failures <= 20)
+            say("FAILED characters %llu, kind %u: \"%s\": %zd at %zd errno %d, Android %zd at %zd errno %d\n", static_cast<unsigned long long>(seed), what,
+                shown(text).c_str(), got[0].result[0], got[0].at, got[0].error, got[1].result[0], got[1].at, got[1].error);
+    }
+}
+
 // Numbers over many lines and many on one line.
 void test_numbers() {
     for (const int per_line : {1, 8, 1000, 16000}) {
@@ -387,6 +467,7 @@ extern "C" __attribute__((visibility("default"))) int axrb_scanf_test(int argc, 
     test_texts(cases ? cases : 100000);
     test_streams(cases ? cases / 4 : 4000);
     test_allocated_characters();
+    test_characters(cases ? cases : 100000);
     test_numbers();
     test_pipe();
     test_threads();

@@ -270,7 +270,7 @@ private:
 constexpr int kReal = -1;
 class NumberShape {
 public:
-    explicit NumberShape(int base) : base_(base), prefix_(base == 0 || base == 16 || base == kReal) {}
+    explicit NumberShape(int base) : base_(base), prefix_(base == 0 || base == 16 || base == kReal), binary_(base == 0 || base == 2) {}
 
     bool accepts(const std::string& text, int c) {
         const bool digit = c >= '0' && c <= '9';
@@ -283,6 +283,10 @@ public:
         if (at == 1 && lower == 'x' && prefix_ && text.back() == '0') {
             hex_ = true;
             digits_ = false;
+            return true;
+        }
+        if (at == 1 && lower == 'b' && binary_ && text.back() == '0') {
+            base_ = 2;
             return true;
         }
         const bool hex_digit = digit || (lower >= 'a' && lower <= 'f');
@@ -304,7 +308,7 @@ public:
 
 private:
     int base_;
-    const bool prefix_;  // 0x may come
+    const bool prefix_, binary_;  // 0x may come, 0b
     size_t sign_ = 0;    // 1 after a sign
     const char* word_ = nullptr;
     bool hex_ = false, digits_ = false, point_ = false;
@@ -434,6 +438,60 @@ bool scan_text(Input& in, size_t most, ScanTarget<uint32_t>& out, Belongs belong
     return true;
 }
 
+// What stands between the '%' and the letter of a conversion, in any order.
+struct ScanFlags {
+    bool suppress = false, allocate = false;
+    bool valid = true;  // false for a %w that Android ends the app for
+    size_t width = 0;
+    int length = 0;  // as for scan_store_int(); 5 is L
+
+    // Leaves p at the letter.
+    void read(const char*& p) {
+        for (;; ++p) {
+            switch (*p) {
+                case '*': suppress = true; break;
+                case 'm': allocate = true; break;
+                case '0': case '1': case '2': case '3': case '4': case '5': case '6': case '7': case '8': case '9':
+                    width = width * 10 + static_cast<size_t>(*p - '0');
+                    break;
+                case 'h': length = p[1] == 'h' ? ++p, 1 : 2; break;
+                case 'l': length = p[1] == 'l' ? ++p, 4 : 3; break;
+                case 'q': length = 4; break;
+                case 'L': length = 5; break;
+                case 'j': case 'z': case 't': length = 6; break;
+                case 'w': {  // int32_t for %w32d, int_fast32_t, which has 64 bits, for %wf32d
+                    const bool fast = p[1] == 'f';
+                    if (fast) ++p;
+                    unsigned bits = 0;
+                    for (; p[1] >= '0' && p[1] <= '9'; ++p) bits = std::min(bits, 1000u) * 10 + static_cast<unsigned>(p[1] - '0');
+                    length = bits == 8 ? 1 : fast || bits == 64 ? 4 : bits == 16 ? 2 : 0;
+                    valid = valid && (bits == 8 || bits == 16 || bits == 32 || bits == 64);
+                    break;
+                }
+                default: return;
+            }
+        }
+    }
+};
+
+// strtoll(), which on Android knows the prefix 0b for the bases 0 and 2.
+int64_t parse_signed(const char* text, char** end, int base) {
+    if (base > 2) return std::strtoll(text, end, base);
+    const bool minus = *text == '-';
+    const char* const digits = text + (minus || *text == '+');
+    if (digits[0] != '0' || (digits[1] | 32) != 'b' || (digits[2] != '0' && digits[2] != '1')) return std::strtoll(text, end, base);
+    // Without strtoull(), which takes a second 0b in newer C libraries.
+    const uint64_t most = static_cast<uint64_t>(INT64_MAX) + minus;
+    uint64_t value = 0;
+    const char* p = digits + 2;
+    for (; *p == '0' || *p == '1'; ++p) {
+        const uint64_t bit = static_cast<uint64_t>(*p - '0');
+        value = value > (most - bit) / 2 ? most : value * 2 + bit;
+    }
+    *end = const_cast<char*>(p);
+    return static_cast<int64_t>(minus ? 0 - value : value);
+}
+
 template <class Input>
 int scan_from(Input& in, const char* fmt, ArgSource& args) {
     int count = 0;
@@ -447,45 +505,37 @@ int scan_from(Input& in, const char* fmt, ArgSource& args) {
             skip_spaces();
             continue;
         }
-        if (*p != '%' || *++p == '%') {
+        ScanFlags flags;
+        char conv = 0;  // 0: the character itself must come
+        if (*p == '%') {
+            flags.read(++p);
+            conv = *p;
+            if (!conv) return -1;
+            if (!flags.valid) return count;
+        }
+        if (!conv || conv == '%') {
             const int c = in.peek();
             if (c < 0) return at_end();
             if (c != static_cast<unsigned char>(*p)) return count;
             in.take();
             continue;
         }
-        bool suppress = false;
-        if (*p == '*') {
-            suppress = true;
-            ++p;
-        }
-        size_t width = 0;
-        while (std::isdigit(static_cast<unsigned char>(*p))) width = width * 10 + static_cast<size_t>(*p++ - '0');
-        const bool allocate = *p == 'm';
-        if (allocate) ++p;
-        int length = 0;
-        if (*p == 'h') {
-            length = p[1] == 'h' ? 1 : 2;
-            p += p[1] == 'h' ? 2 : 1;
-        } else if (*p == 'l') {
-            length = p[1] == 'l' ? 4 : 3;
-            p += p[1] == 'l' ? 2 : 1;
-        } else if (*p == 'L' || *p == 'q') {
-            length = *p == 'L' ? 5 : 4;
-            ++p;
-        } else if (*p == 'j' || *p == 'z' || *p == 't') {
-            length = 6;
-            ++p;
-        }
-        const char conv = *p;
+        const bool suppress = flags.suppress, allocate = flags.allocate;
+        const size_t width = flags.width;
+        int length = flags.length;
         if (conv != 'c' && conv != '[' && conv != 'n') skip_spaces();
         if (conv != 'n' && in.peek() < 0) return at_end();
         switch (conv) {
-            case 'd': case 'i': case 'u': case 'x': case 'X': case 'o': case 'p': {
-                const int base = conv == 'd' || conv == 'u' ? 10 : conv == 'o' ? 8 : conv == 'i' ? 0 : 16;
+            default:  // on Android %D is %ld and %O is %lo, any other letter %d or, as a capital, %ld
+                if (conv >= 'A' && conv <= 'Z') length = 3;
+                [[fallthrough]];
+            case 'b': case 'd': case 'i': case 'u': case 'x': case 'X': case 'o': case 'p': {
+                const bool octal = conv == 'o' || conv == 'O', hexadecimal = conv == 'x' || conv == 'X' || conv == 'p';
+                const int base = octal ? 8 : hexadecimal ? 16 : conv == 'i' ? 0 : conv == 'b' ? 2 : 10;
+                const bool has_sign = base < 8 || (base == 10 && conv != 'u');
                 uint64_t value = 0;
                 if (!in.number(base, width, [&](const char* text, char** end) {
-                        value = conv == 'd' || conv == 'i' ? static_cast<uint64_t>(std::strtoll(text, end, base)) : std::strtoull(text, end, base);
+                        value = has_sign ? static_cast<uint64_t>(parse_signed(text, end, base)) : std::strtoull(text, end, base);
                         // Windows finds no number in "0x" without a digit after it, Android the 0.
                         const char* const zero = text + (*text == '+' || *text == '-');
                         if (*end == text && *zero == '0') *end = const_cast<char*>(zero + 1);
@@ -560,7 +610,6 @@ int scan_from(Input& in, const char* fmt, ArgSource& args) {
                 break;
             }
             case 'n': scan_store_int(args, length, suppress, in.taken() - dropped); break;
-            default: return count;
         }
     }
     return count;
