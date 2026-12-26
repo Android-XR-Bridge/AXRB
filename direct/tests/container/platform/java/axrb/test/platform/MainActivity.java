@@ -133,6 +133,7 @@ public class MainActivity extends Activity {
             test("text", this::text);
             test("containers", Containers::run);
             test("system_colors", () -> SystemColors.run(this));
+            test("locations", Places::run);
             test("services", this::services);
             test("broadcasts", this::broadcasts);
             test("content_observers", () -> Observers.run(this));
