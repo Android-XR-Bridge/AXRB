@@ -11,6 +11,7 @@
 #include "hle/dl_api.h"
 #include "hle/library_scope.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -108,21 +109,27 @@ bool contains(const char* text, const char* part) { return text && std::strstr(t
 // Libraries that need each other, as the loader keeps them.
 struct Node {
     std::vector<Node*> needed;
-    bool global = false, symbolic = false;
+    bool global = false, symbolic = false, interposes = false;
     uint64_t walk = 0;
 };
 using Graph = std::vector<std::unique_ptr<Node>>;
 
-// What the order means, also where libraries need each other in a circle: all
-// paths from `library`, shorter ones first, up to a length that reaches every
-// library; the global group is searched before what the paths find.
-std::vector<Node*> scope_by_definition(const Graph& graph, Node* library, bool tree_only) {
-    std::vector<Node*> found, scope;
-    auto add = [](std::vector<Node*>& list, Node* node) {
-        for (Node* n : list)
-            if (n == node) return;
-        list.push_back(node);
-    };
+void add(std::vector<Node*>& list, Node* node) {
+    for (Node* n : list)
+        if (n == node) return;
+    list.push_back(node);
+}
+std::vector<Node*> each_once(const std::vector<Node*>& scope) {
+    std::vector<Node*> once;
+    for (Node* n : scope) add(once, n);
+    return once;
+}
+
+// What "breadth first" means, also where libraries need each other in a circle:
+// all paths from `library`, shorter ones first, up to a length that reaches every
+// library.
+std::vector<Node*> tree_by_definition(const Graph& graph, Node* library) {
+    std::vector<Node*> found;
     std::vector<Node*> ends;  // of all paths of one length
     if (library) ends.push_back(library);
     for (size_t length = 0; length <= graph.size(); ++length) {
@@ -133,6 +140,43 @@ std::vector<Node*> scope_by_definition(const Graph& graph, Node* library, bool t
         }
         ends = std::move(longer);
     }
+    return found;
+}
+
+// Android's order for an import of `library`, which was loaded with `group`.
+std::vector<Node*> import_scope_by_definition(const Graph& graph, Node* library, Node* group) {
+    std::vector<Node*> scope;
+    if (library->symbolic) add(scope, library);
+    for (auto& node : graph)
+        if (node->interposes) add(scope, node.get());
+    for (Node* n : tree_by_definition(graph, group)) add(scope, n);
+    for (auto& node : graph)
+        if (node->global) add(scope, node.get());
+    return scope;
+}
+
+// And for dlsym(RTLD_DEFAULT) or RTLD_NEXT from `caller`.
+std::vector<Node*> caller_scope_by_definition(const Graph& graph, Node* caller, Node* group, bool next) {
+    std::vector<Node*> scope, all;
+    const std::vector<Node*> tree = tree_by_definition(graph, group);
+    for (auto& node : graph) all.push_back(node.get());
+    auto add_after = [&](const std::vector<Node*>& list, bool only_global) {
+        size_t i = 0;
+        if (next)
+            while (i < list.size() && list[i++] != caller) {}
+        for (; i < list.size(); ++i)
+            if (!only_global || list[i]->global) add(scope, list[i]);
+    };
+    add_after(all, true);
+    add_after(tree, false);
+    add_after(all, false);
+    return scope;
+}
+
+// The order before that: the global group is searched before what the paths find.
+std::vector<Node*> scope_by_definition(const Graph& graph, Node* library, bool tree_only) {
+    std::vector<Node*> scope;
+    const std::vector<Node*> found = tree_by_definition(graph, library);
     if (library && library->symbolic) add(scope, library);
     for (auto& node : graph) {
         bool in_tree = false;
@@ -158,6 +202,7 @@ void check_scopes() {
             graph.push_back(std::make_unique<Node>());
             Node* node = graph.back().get();
             node->global = pick(5) == 0;
+            node->interposes = node->global && pick(3) == 0;
             node->symbolic = pick(6) == 0;
             // Those before it, some twice; in a circular graph itself and later ones too.
             for (int d = i ? pick(most + 1) : 0; d > 0; --d) node->needed.push_back(graph[pick(i)].get());
@@ -166,6 +211,28 @@ void check_scopes() {
                 ++circles;
             }
             if (pick(8) == 0) graph[pick(i + 1)]->global = true;  // dlopen again, with RTLD_GLOBAL
+            for (int root = 0; root <= i; ++root) {
+                Node* group = graph[root].get();
+                const auto tree = tree_by_definition(graph, group);
+                if (library_tree(group, walks) != tree) return check(false, "what a library of a generated graph needs");
+                Node* library = tree[pick(static_cast<int>(tree.size()))];
+                if (each_once(import_scope(graph, library, group, walks)) != import_scope_by_definition(graph, library, group))
+                    return check(false, "Android's scope of an import");
+                for (bool next : {false, true})
+                    for (const Node* stop : {static_cast<const Node*>(nullptr), static_cast<const Node*>(library)}) {
+                        std::vector<Node*> scope, expected = caller_scope_by_definition(graph, library, group, next);
+                        const bool found = search_from(graph, library, group, next, walks, [&](Node* n) {
+                            scope.push_back(n);
+                            return n == stop;
+                        });
+                        const auto end = std::find(expected.begin(), expected.end(), stop);
+                        const bool there = end != expected.end();
+                        if (there) expected.erase(end + 1, expected.end());
+                        if (found != there || each_once(scope) != expected)
+                            return check(false, next ? "Android's scope of RTLD_NEXT" : "Android's scope of RTLD_DEFAULT");
+                    }
+                compared += 6;
+            }
             for (int handle = -1; handle <= i; ++handle)
                 for (bool tree_only : {false, true}) {
                     Node* library = handle < 0 ? nullptr : graph[handle].get();

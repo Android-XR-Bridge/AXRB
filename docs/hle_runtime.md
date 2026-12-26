@@ -170,17 +170,41 @@ itself (below). The SDK's telemetry still fails to
 start (`com/oculus/os/UnifiedTelemetryLogger`), which it logs and survives.
 Test: `dl-api` (`direct/tests/hle/dl_api_test.cpp`, over a fake loader).
 
-## Loader: libraries that need each other
+## Loader: which library's function is found
 
-An import is looked up in the global group, then in the library itself and what
-it needs, breadth first; `dlsym` on a handle searches only the latter
-(`hle/library_scope.h`). Each library is visited once, also where libraries
-need each other in a circle. The loader used to follow every path from library
-to library: with 23 libraries that need 8 others each, one `dlsym` took 0.1 s,
-with 50 it did not end, and neither did loading two that need each other.
-`AXRB_DIRECT_QUICK_LIBRARIES=0` brings that walk back. Tests: `dl-api` compares
-both on generated graphs, and `library-graph`
-(`direct/tests/hle/library_graph_test.cpp`) loads generated libraries.
+The search order is that of bionic's linker (`hle/library_scope.h`):
+
+| Asked for | Searched, in this order |
+|---|---|
+| `dlsym` on a library's handle | The library, then what it needs (`DT_NEEDED`), breadth first |
+| An import | The library itself if it is `DT_SYMBOLIC`; Android's signal functions; the library whose `dlopen` loaded it and what that needs, breadth first |
+| `dlsym(RTLD_DEFAULT)` | The libraries opened with `RTLD_GLOBAL` in load order, libc and libm first; then as for an import of the caller |
+| `dlsym(RTLD_NEXT)` | The same, but only what follows the caller |
+
+So a library sees the functions of the one that brought it along, and an app's
+own `strlcpy` hides libc's in the app's libraries, where libc stands behind the
+libraries that need it. The signal functions of Android's `libsigchain.so`
+(`sigaction`, `sigaction64`, `signal`, `sigprocmask`, `sigprocmask64`) are the
+exception: that library is linked with `-z global`, so imports find them before
+the app's own. An app's library linked with `-z global` gets no such place here:
+the known ones are hooks for a linker namespace of their own, and the runtime has
+one for all.
+
+Where Android finds nothing the runtime goes on: imports also see libraries
+opened with `RTLD_GLOBAL`, `RTLD_DEFAULT` and `RTLD_NEXT` all loaded ones.
+
+Before, the global group (the runtime's libc, libm, libdl, liblog and
+libnativehelper) always came first, `dlsym` on a handle included, a library saw
+only what it needs itself, and `RTLD_NEXT` from an app's library did not find
+libc. `AXRB_DIRECT_LIBRARY_ORDER=0` brings that order back.
+
+Each library is visited once, also where libraries need each other in a circle.
+The loader used to follow every path from library to library: with 23 libraries
+that need 8 others each, one `dlsym` took 0.1 s, with 50 it did not end, and
+neither did loading two that need each other. `AXRB_DIRECT_QUICK_LIBRARIES=0`
+brings that walk back, for the old order. Tests: `dl-api` compares the walks on
+generated graphs, and `library-graph` (`direct/tests/hle/library_graph_test.cpp`)
+loads generated libraries; Android's own linker passes the same test.
 
 Arguments follow AAPCS64: `hle/abi.h` turns a C++ signature into reads of
 x0-x7, v0-v7 and stack slots, including variadic calls (`printf`) and `va_list`.

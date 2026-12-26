@@ -39,8 +39,8 @@ struct LoaderDl {
         return reinterpret_cast<uint64_t>(library);
     }
     bool is_library(uint64_t handle) const { return is_library_handle(handle); }
-    uint64_t find_default(const char* name) const { return find_symbol(nullptr, name); }
-    uint64_t find_next(const char* name) const { return find_symbol(nullptr, name, call->lr()); }
+    uint64_t find_default(const char* name) const { return find_symbol(nullptr, name, call->lr()); }
+    uint64_t find_next(const char* name) const { return find_symbol(nullptr, name, call->lr(), true); }
     uint64_t find_global(const char* name) const { return find_global_symbol(name); }
     uint64_t find_in(uint64_t handle, const char* name) const { return find_symbol(reinterpret_cast<Library*>(handle), name); }
     int close(uint64_t handle) const { return close_library(reinterpret_cast<Library*>(handle)); }
@@ -227,9 +227,14 @@ void register_libc() {
     libc::register_libc_net(lib);
     libc::register_libc_wchar(lib);
     // bionic's libc also exports dl_iterate_phdr (and the dl* functions reach
-    // libdl through it).
-    libc::register_libdl(lib);
-    libc::register_libdl(host_library("libdl.so"));
+    // libdl through it): the same addresses, whichever of the two is searched first.
+    HostLibrary& dl = host_library("libdl.so");
+    libc::register_libdl(dl);
+    for (const auto& [name, at] : dl.symbols()) lib.alias(name, at);
+    // Android's libsigchain.so is linked with -z global (art/sigchainlib/Android.bp):
+    // an app's imports find these there, before a function of its own.
+    HostLibrary& signals = host_library("libsigchain.so");
+    for (const char* name : {"sigaction", "sigaction64", "signal", "sigprocmask", "sigprocmask64"}) signals.alias(name, lib.lookup(name));
     // The companion's slow paths reach the host versions under these names.
     for (const char* name : {"memcpy", "memmove", "memset", "memcmp", "strlen", "memchr", "pthread_mutex_lock",
                              "pthread_mutex_unlock", "pthread_mutex_trylock", "pthread_once", "pthread_rwlock_rdlock",

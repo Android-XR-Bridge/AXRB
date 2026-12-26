@@ -67,17 +67,19 @@ void main_thread(void* param) {
     for (const std::string& dir : o.library_paths) loader_add_search_path(dir);
 
     try {
-        // The global group, as app_process has it: the libc companion first
-        // (its functions override the host's), then the system libraries.
+        // Opened with RTLD_GLOBAL, as what app_process needs: the libc companion
+        // first (its functions override the host's), then the system libraries.
+        Library* companion = nullptr;
         if (!o.companion.empty()) {
             std::string error;
-            if (!load_library(thread, o.companion, kRtldNow | kRtldGlobal, error))
-                LOGW("hle", "libc companion not loaded: %s", error.c_str());
+            companion = load_library(thread, o.companion, kRtldNow | kRtldGlobal, error);
+            if (!companion) LOGW("hle", "libc companion not loaded: %s", error.c_str());
         }
-        for (const char* name : {"libc.so", "libm.so", "libdl.so", "liblog.so", "libnativehelper.so"}) {
+        for (const char* name : {"libc.so", "libm.so", "libdl.so", "liblog.so", "libnativehelper.so", "libsigchain.so"}) {
             std::string error;
             load_library(thread, name, kRtldNow | kRtldGlobal, error);
         }
+        if (companion) set_companion(companion);
         // Beside the companion: guest versions of what those libraries lack.
         if (!o.companion.empty()) {
             std::string error;

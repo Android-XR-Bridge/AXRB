@@ -84,6 +84,7 @@ struct Library {
     std::string soname;
     std::string path;          // guest path
     HostLibrary* host = nullptr;
+    const Library* companion = nullptr;  // of libc.so and libm.so: guest code for some of their functions (set_companion)
     uint64_t path_string = 0;  // guest copy of path
 
     // ELF libraries.
@@ -101,6 +102,7 @@ struct Library {
     std::vector<std::string> needed_names;
     std::vector<Library*> needed;
     uint64_t walk = 0;  // library_scope.h
+    Library* group = nullptr;  // the library whose dlopen loaded this one (bionic's local_group_root_)
     uint64_t init = 0, fini = 0;
     uint64_t init_array = 0, init_array_count = 0, fini_array = 0, fini_array_count = 0;
 
@@ -110,6 +112,7 @@ struct Library {
     uint64_t tls_image = 0, tls_filesz = 0, tls_memsz = 0, tls_align = 1;
 
     bool global = false;
+    bool interposes = false;  // library_scope.h
     bool constructed = false;
     int refs = 0;
 
@@ -195,6 +198,7 @@ uint64_t guest_string_copy(const std::string& s) {
 
 uint64_t Library::lookup_local(const char* name, uint32_t gnu, uint32_t elf) const {
     if (host) {
+        if (const uint64_t at = companion ? companion->lookup_local(name, gnu, elf) : 0) return at;
         return host->lookup(name);
     }
     auto matches = [&](uint32_t index) -> uint64_t {
@@ -283,6 +287,16 @@ std::vector<Library*> lookup_scope(Library* library, bool tree_only = false) {
     return quick ? library_scope(l.libraries, library, tree_only, l.walks) : library_scope_by_paths(l.libraries, library, tree_only);
 }
 
+// Android's search order (library_scope.h); AXRB_DIRECT_LIBRARY_ORDER=0 is the one
+// before, with libc and the runtime's other libraries always first.
+bool android_order() {
+    static const bool on = [] {
+        const char* value = std::getenv("AXRB_DIRECT_LIBRARY_ORDER");
+        return !(value && value[0] == '0');
+    }();
+    return on;
+}
+
 struct Found {
     Library* library = nullptr;
     uint64_t address = 0;  // for TLS symbols: the offset within the module's block
@@ -365,6 +379,7 @@ public:
             library->path = "/system/lib64/" + base;
             library->host = host;
             library->global = (flags & kRtldGlobal) != 0;
+            library->interposes = library->global && base == "libsigchain.so";
             library->constructed = true;
             Library* result = library.get();
             l.libraries.push_back(std::move(library));
@@ -399,6 +414,7 @@ public:
         l.libraries.push_back(std::move(library));
         ++l.adds;
         loaded_.push_back(result);
+        result->group = loaded_.front();
         for (const std::string& dependency : result->needed_names) {
             Library* needed = load(dependency, 0, error, result);
             if (!needed) return nullptr;
@@ -600,7 +616,8 @@ private:
             return tls ? s.value : library.bias + s.value;
         }
         auto& scope = scope_cache_[&library];
-        if (scope.empty()) scope = lookup_scope(&library);
+        if (scope.empty())
+            scope = android_order() ? import_scope(loader().libraries, &library, library.group, loader().walks) : lookup_scope(&library);
         Found found = find_in(scope, name);
         if (found.library) {
             tls_owner = found.library;
@@ -800,20 +817,27 @@ Library* load_library(GuestThread& thread, const std::string& name, int flags, s
     return library;
 }
 
-uint64_t find_symbol(Library* handle, const std::string& name, uint64_t next_after) {
+uint64_t find_symbol(Library* handle, const std::string& name, uint64_t caller_address, bool next) {
     Loader& l = loader();
     std::lock_guard<std::recursive_mutex> held(l.lock);
     std::vector<Library*> scope;
-    if (next_after) {
-        Library* caller = l.containing(next_after);
+    Library* caller = handle ? nullptr : l.containing(caller_address);
+    if (caller && android_order()) {
+        const uint32_t gnu = gnu_hash_of(name.c_str()), elf = elf_hash_of(name.c_str());
+        uint64_t at = 0;
+        search_from(l.libraries, caller, caller->group, next, l.walks,
+                    [&](Library* candidate) { return (at = candidate->lookup_local(name.c_str(), gnu, elf)) != 0; });
+        if (at) return at == ~0ull ? 0 : at;
+        // Only the last resort is left.
+    } else if (next) {
         bool after = !caller;
         for (auto& library : l.libraries) {
             if (after) scope.push_back(library.get());
             if (library.get() == caller) after = true;
         }
     } else if (handle) {
-        // dlsym(handle) searches the handle's tree only (not the global group first).
-        scope = lookup_scope(handle, true);
+        // The library, then what it needs (dlsym_handle_lookup in bionic's linker.cpp).
+        scope = android_order() ? library_tree(handle, l.walks) : lookup_scope(handle, true);
     } else {
         for (auto& library : l.libraries) scope.push_back(library.get());
     }
@@ -839,6 +863,13 @@ uint64_t find_global_symbol(const std::string& name) {
 void set_last_resort(Library* library) {
     std::lock_guard<std::recursive_mutex> held(loader().lock);
     loader().last_resort = library;
+}
+
+void set_companion(Library* library) {
+    std::lock_guard<std::recursive_mutex> held(loader().lock);
+    if (!android_order()) return;  // there the companion comes first as a global library
+    for (const char* name : {"libc.so", "libm.so"})
+        if (Library* replaced = loader().by_name(name)) replaced->companion = library;
 }
 
 int close_library(Library* handle) {
