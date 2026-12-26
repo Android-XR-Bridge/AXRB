@@ -1,4 +1,4 @@
-"""Java methods that make and use arrays, converted from DEX: they must do what javac's classes do.
+"""Java methods that make and use arrays and boxed numbers, converted from DEX: they must do what javac's classes do.
 
 The methods are those of arrays/Cases.java and random ones (arrays/programs.py), as D8
 (debug and release) and R8 compile them.

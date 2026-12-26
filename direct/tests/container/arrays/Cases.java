@@ -5,8 +5,9 @@ import java.util.IdentityHashMap;
 import java.util.Set;
 
 /**
- * Arrays that are made once and used at one place in the code, but several times. dex2jar by
- * itself moves the array to that place, and each method but the last three returns something else.
+ * Arrays and boxed numbers that are made once and used at one place in the code, but several
+ * times. dex2jar by itself moves them to that place, and each method but the last four returns
+ * something else.
  */
 final class Cases {
     static int ints(int n) {
@@ -67,6 +68,29 @@ final class Cases {
         return last;
     }
 
+    static int boxedInt(int n) {
+        Set<Object> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        Integer a = n + 1000;
+        for (int i = 0; i < n; ++i) seen.add(a);
+        return seen.size();
+    }
+
+    static int boxedDouble(int n) {
+        Set<Object> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        Double a = n / 7.;
+        while (--n >= 0) {
+            if (n != 1) seen.add(a);
+        }
+        return seen.size();
+    }
+
+    static int text(int n) {
+        Set<Object> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        String a = String.valueOf(n + 1000L);
+        for (int i = 0; i < n; ++i) seen.add(a);
+        return seen.size();
+    }
+
     static int variables(int n, int v) {
         int sum = 0;
         int[] a = {v, v + 1};
@@ -106,6 +130,12 @@ final class Cases {
         return sum;
     }
 
+    static int boxedInLoop(int n) {
+        Set<Object> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (int i = 0; i < n; ++i) seen.add(i + 1000);
+        return seen.size();
+    }
+
     static int twoDimensions(int n) {
         int last = 0;
         int[][] a = new int[2][3];
@@ -120,8 +150,8 @@ final class Cases {
     }
 
     static void all(int n) {
-        final int[] results = {ints(n), longs(n), doubles(n), bytes(n), chars(n), strings(n), noElements(n), inAnotherArray(n), variables(n, n),
-                               inHandler(n), innerLoop(n), madeInLoop(n), twoDimensions(n), inBranch(n, n)};
+        final int[] results = {ints(n), longs(n), doubles(n), bytes(n), chars(n), strings(n), noElements(n), inAnotherArray(n), boxedInt(n), boxedDouble(n),
+                               text(n), variables(n, n), inHandler(n), innerLoop(n), madeInLoop(n), boxedInLoop(n), twoDimensions(n), inBranch(n, n)};
         for (int i = 0; i < results.length; ++i) System.out.println("Cases." + i + ": " + results[i]);
         Trace.take();
     }
