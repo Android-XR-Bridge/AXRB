@@ -46,6 +46,11 @@ public class AlertDialog extends Dialog {
         super(context, themeResId != 0 ? themeResId : themeOf(context, android.R.attr.alertDialogTheme));
     }
 
+    /** In a context that already has the dialog's theme. */
+    private AlertDialog(Context context, boolean themed) {
+        super(context, themed);
+    }
+
     protected AlertDialog(Context context, boolean cancelable, OnCancelListener cancelListener) {
         this(context, 0);
         setCancelable(cancelable);
@@ -231,7 +236,6 @@ public class AlertDialog extends Dialog {
         private DialogInterface.OnKeyListener mOnKey;
         private View mView;
         private int mViewResource;
-        private final int mTheme;
         private CharSequence[] mItems;
         private DialogInterface.OnClickListener mItemListener;
         private boolean[] mCheckedItems;
@@ -244,10 +248,11 @@ public class AlertDialog extends Dialog {
         }
 
         public Builder(Context context, int themeResId) {
-            mContext = context;
-            mTheme = themeResId;
+            mContext = new android.view.ContextThemeWrapper(context,
+                    themeResId != 0 ? themeResId : themeOf(context, android.R.attr.alertDialogTheme));
         }
 
+        /** Has the theme of the dialog: views for it are inflated with this one. */
         public Context getContext() {
             return mContext;
         }
@@ -373,7 +378,7 @@ public class AlertDialog extends Dialog {
         }
 
         public AlertDialog create() {
-            AlertDialog d = new AlertDialog(mContext, mTheme);
+            AlertDialog d = new AlertDialog(mContext, true);
             d.setTitle(mTitle);
             d.setMessage(mMessage);
             for (int i = 0; i < 3; i++) {
