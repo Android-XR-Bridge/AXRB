@@ -7,6 +7,7 @@ import android.content.res.TypedArray;
 import android.content.res.XmlResourceParser;
 import android.util.AttributeSet;
 import android.util.PathParser;
+import android.util.StateSet;
 import android.util.TypedValue;
 import android.util.Xml;
 import android.view.InflateException;
@@ -26,6 +27,33 @@ public class AnimatorInflater {
             return read(context, parser, null);
         } catch (XmlPullParserException | IOException e) {
             throw new NotFoundException("Can't load animation resource ID #0x" + Integer.toHexString(id), e);
+        }
+    }
+
+    public static StateListAnimator loadStateListAnimator(Context context, int id) throws NotFoundException {
+        try (XmlResourceParser parser = context.getResources().getAnimation(id)) {
+            final AttributeSet attrs = Xml.asAttributeSet(parser);
+            final StateListAnimator all = new StateListAnimator();
+            for (int type = parser.next(); type != XmlPullParser.END_DOCUMENT; type = parser.next()) {
+                if (type != XmlPullParser.START_TAG || !parser.getName().equals("item")) continue;
+                final int[] states = new int[attrs.getAttributeCount()];
+                int count = 0;
+                Animator animator = null;
+                for (int i = 0; i < states.length; i++) {
+                    final int name = attrs.getAttributeNameResource(i);
+                    if (name == android.R.attr.animation) {
+                        animator = loadAnimator(context, attrs.getAttributeResourceValue(i, 0));
+                    } else if (name != 0) {
+                        states[count++] = attrs.getAttributeBooleanValue(i, false) ? name : -name;
+                    }
+                }
+                if (animator == null) animator = read(context, parser, null);
+                if (animator == null) throw new NotFoundException("animation state item must have a valid animation");
+                all.addState(StateSet.trimStateSet(states, count), animator);
+            }
+            return all;
+        } catch (XmlPullParserException | IOException e) {
+            throw new NotFoundException("Can't load state list animator resource ID #0x" + Integer.toHexString(id), e);
         }
     }
 

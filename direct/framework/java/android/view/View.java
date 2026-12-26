@@ -1,5 +1,7 @@
 package android.view;
 
+import android.animation.AnimatorInflater;
+import android.animation.StateListAnimator;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.res.ColorStateList;
@@ -572,6 +574,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
     private int[] mDrawableState;
     private boolean mDrawableStateDirty = true;
+    private StateListAnimator mStateListAnimator;
     private Drawable mBackground;
     private ColorStateList mBackgroundTintList;
     private PorterDuff.Mode mBackgroundTintMode;
@@ -762,6 +765,10 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
                 case android.R.styleable.View_elevation:
                     elevation = a.getDimension(attr, 0);
                     transformSet = true;
+                    break;
+                case android.R.styleable.View_stateListAnimator:
+                    final int animator = a.getResourceId(attr, 0);
+                    if (animator != 0) setStateListAnimator(AnimatorInflater.loadStateListAnimator(getContext(), animator));
                     break;
                 case android.R.styleable.View_rotation:
                     rotation = a.getFloat(attr, 0);
@@ -1249,7 +1256,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         mAttachInfo = null;
     }
 
-    protected void onAttachedToWindow() {}
+    protected void onAttachedToWindow() {
+        if (mStateListAnimator != null) mStateListAnimator.jumpToCurrentState();
+    }
 
     protected void onDetachedFromWindow() {}
 
@@ -2200,6 +2209,20 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         if (mBackground != null && mBackground.isStateful()) changed |= mBackground.setState(state);
         if (mForeground != null && mForeground.isStateful()) changed |= mForeground.setState(state);
         if (changed) invalidate();
+        if (mStateListAnimator != null) mStateListAnimator.setState(state);
+    }
+
+    public StateListAnimator getStateListAnimator() {
+        return mStateListAnimator;
+    }
+
+    public void setStateListAnimator(StateListAnimator animator) {
+        if (animator == mStateListAnimator) return;
+        if (mStateListAnimator != null) mStateListAnimator.setTarget(null);
+        mStateListAnimator = animator;
+        if (animator == null) return;
+        animator.setTarget(this);
+        if (isAttachedToWindow()) animator.setState(getDrawableState());
     }
 
     public void drawableHotspotChanged(float x, float y) {
@@ -2216,6 +2239,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public void jumpDrawablesToCurrentState() {
         if (mBackground != null) mBackground.jumpToCurrentState();
         if (mForeground != null) mForeground.jumpToCurrentState();
+        if (mStateListAnimator != null) mStateListAnimator.jumpToCurrentState();
     }
 
     @Override
