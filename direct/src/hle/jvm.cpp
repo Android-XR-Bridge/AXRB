@@ -389,6 +389,7 @@ bool start_jvm(const JvmOptions& o) {
     if (!files || env->RegisterNatives(files, file_methods, 1) != JNI_OK) env->ExceptionDescribe();
 #ifdef _WIN32
     if (linux_sockets && !register_socket_natives(env)) LOGW("jvm", "Socket.shutdownInput() and shutdownOutput() wake no thread with this JDK");
+    if (linux_sockets && !register_selector_natives(env)) LOGW("jvm", "SocketChannel.shutdownInput() and shutdownOutput() wake no Selector with this JDK");
 #endif
     if (!register_framework_natives(env)) LOGW("jvm", "some framework natives are missing");
     LOGI("jvm", "HotSpot started (%s)", classpath.c_str());

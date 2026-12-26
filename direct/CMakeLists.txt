@@ -233,6 +233,7 @@ add_executable(axrb-direct
   src/profiler.cpp
   src/hle/angle_vulkan.cpp
   src/hle/display_windows.cpp
+  src/hle/java_selectors_windows.cpp
   src/hle/java_sockets_windows.cpp
   src/hle/question.cpp
   src/hle/native_entry.asm
@@ -270,7 +271,7 @@ if(NOT AXRB_JDK)
 endif()
 target_include_directories(axrb-direct BEFORE PRIVATE "${AXRB_JDK}/include" "${AXRB_JDK}/include/win32")
 # The JDK's sockets with the runtime's natives (tests/hle/JavaSocketsTest.java).
-add_library(axrb-java-sockets-test MODULE tests/hle/java_sockets_test.cpp src/hle/java_sockets_windows.cpp)
+add_library(axrb-java-sockets-test MODULE tests/hle/java_sockets_test.cpp src/hle/java_sockets_windows.cpp src/hle/java_selectors_windows.cpp)
 target_include_directories(axrb-java-sockets-test PRIVATE "${AXRB_JDK}/include" "${AXRB_JDK}/include/win32" src)
 target_compile_definitions(axrb-java-sockets-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(axrb-java-sockets-test PRIVATE /W3 /utf-8 /EHsc)
@@ -278,6 +279,9 @@ target_link_libraries(axrb-java-sockets-test PRIVATE ws2_32)
 add_test(NAME java-sockets COMMAND "${AXRB_JDK}/bin/java" -Xlog:jni+resolve=off
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/JavaSocketsTest.java" $<TARGET_FILE:axrb-java-sockets-test>)
 set_tests_properties(java-sockets PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "java sockets test: 0 failure")
+add_test(NAME java-selector COMMAND "${AXRB_JDK}/bin/java" -Xlog:jni+resolve=off
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/JavaSelectorTest.java" $<TARGET_FILE:axrb-java-sockets-test>)
+set_tests_properties(java-selector PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "java selector test: 0 failure")
 # The emulator layer's texture transcoding (runtime/vulkan/texture), built for the
 # host with Android header shims. bc7e links the prebuilt Windows objects ISPC
 # makes from bc7e.ispc (scripts/build/build_bc7e.py), so no ISPC is needed here.
