@@ -27,6 +27,23 @@ public final class Insets implements Parcelable {
         return r == null ? NONE : of(r.left, r.top, r.right, r.bottom);
     }
 
+    public static Insets add(Insets a, Insets b) {
+        return of(a.left + b.left, a.top + b.top, a.right + b.right, a.bottom + b.bottom);
+    }
+
+    public static Insets subtract(Insets a, Insets b) {
+        return of(a.left - b.left, a.top - b.top, a.right - b.right, a.bottom - b.bottom);
+    }
+
+    /** The larger one of each side. */
+    public static Insets max(Insets a, Insets b) {
+        return of(Math.max(a.left, b.left), Math.max(a.top, b.top), Math.max(a.right, b.right), Math.max(a.bottom, b.bottom));
+    }
+
+    public static Insets min(Insets a, Insets b) {
+        return of(Math.min(a.left, b.left), Math.min(a.top, b.top), Math.min(a.right, b.right), Math.min(a.bottom, b.bottom));
+    }
+
     @Override
     public boolean equals(Object o) {
         if (!(o instanceof Insets)) return false;

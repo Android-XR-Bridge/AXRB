@@ -153,6 +153,7 @@ public class MainActivity extends Activity {
             test("layout_tags", () -> onUi(() -> LayoutTags.asked(this)));
             test("fragments", () -> Fragments.run(this));
             test("themed_contexts", () -> onUi(() -> Themed.contexts(this)));
+            test("rects", Rects::values);
             test("sqlite", this::sqlite);
             test("sqlite_helper", this::helper);
             test("sqlite_threads", this::threads);

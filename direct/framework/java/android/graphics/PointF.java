@@ -14,6 +14,11 @@ public class PointF implements Parcelable {
         this.y = y;
     }
 
+    public PointF(PointF p) {
+        x = p.x;
+        y = p.y;
+    }
+
     public PointF(Point p) {
         this.x = p.x;
         this.y = p.y;
