@@ -212,7 +212,18 @@ uint64_t guest_total_memory() {
     return cap ? std::min(physical, cap) : physical;
 }
 
+GuestMemory guest_memory() {
+    const os::MemoryStatus status = os::memory_status();
+    const uint64_t total = guest_total_memory();
+    // A quarter is the Android system's own. Beyond that the device has given
+    // what is resident here, and nothing the computer cannot give is available.
+    const uint64_t available =
+        std::min({status.available, total / 4 * 3, total - std::min(total, status.process_resident)});
+    return {total, available, available / 2, status.process_resident};
+}
+
 uint64_t guest_free_memory() {
+    if (process().measured_memory) return guest_memory().available;
     const uint64_t total = guest_total_memory();
     return std::min<uint64_t>(os::memory_status().available, total - std::min(total, address_space().mapped_bytes() / 8));
 }
@@ -247,7 +258,7 @@ int64_t sys_misc(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) 
             ksysinfo s{};
             s.uptime = monotonic_ns() / 1000000000;
             s.totalram = guest_total_memory();
-            s.freeram = guest_free_memory();
+            s.freeram = process().measured_memory ? guest_memory().free : guest_free_memory();
             s.procs = static_cast<uint16_t>(process().threads.size());
             s.mem_unit = 1;
             return guest_write(a[0], &s, sizeof s) ? 0 : -EFAULT_;

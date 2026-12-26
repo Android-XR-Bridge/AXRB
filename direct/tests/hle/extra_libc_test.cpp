@@ -22,6 +22,7 @@
 #include <glob.h>
 #include <iconv.h>
 #include <locale.h>
+#include <malloc.h>
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
@@ -397,6 +398,59 @@ void test_timer_wakes() {
     CHECK(frames == 1);
 }
 
+// The value in kilobytes after a name at the start of a line, -1 without one.
+long long proc_kb(const char* path, const char* name) {
+    long long value = -1;
+    char line[256];
+    FILE* f = fopen(path, "re");
+    while (f && value < 0 && fgets(line, sizeof line, f))
+        if (!strncmp(line, name, strlen(name))) sscanf(line + strlen(name), "%lld", &value);
+    if (f) fclose(f);
+    return value;
+}
+
+// What a program is told about memory (to choose its quality, or to give up):
+// every way to ask says the same, and address space that is only reserved
+// does not count as memory in use.
+void test_memory_numbers() {
+    constexpr long long kMb = 1 << 20;
+    void* reserved = mmap(nullptr, 64ll << 30, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    CHECK(reserved != MAP_FAILED);
+    struct sysinfo info {};
+    CHECK(sysinfo(&info) == 0);
+    const long long total = static_cast<long long>(info.totalram) * info.mem_unit;
+    const long long unused = static_cast<long long>(info.freeram) * info.mem_unit;
+    const auto close_to = [&](long long a, long long b) { return llabs(a - b) < total / 16; };
+    const long long available = proc_kb("/proc/meminfo", "MemAvailable:") * 1024;
+    CHECK(total > 1024 * kMb && unused > 16 * kMb && unused < total);
+    CHECK(proc_kb("/proc/meminfo", "MemTotal:") * 1024 == total);
+    CHECK(close_to(proc_kb("/proc/meminfo", "MemFree:") * 1024, unused));
+    CHECK(available >= unused - total / 16 && available < total);
+    CHECK(close_to(proc_kb("/proc/meminfo", "Cached:") * 1024 + unused, available));
+    CHECK(sysconf(_SC_PHYS_PAGES) * 4096ll == total && close_to(sysconf(_SC_AVPHYS_PAGES) * 4096ll, unused));
+
+    const auto resident = [] {
+        long long pages = -1;
+        FILE* f = fopen("/proc/self/statm", "re");
+        CHECK(f && fscanf(f, "%*d %lld", &pages) == 1);
+        if (f) fclose(f);
+        return pages * 4096;
+    };
+    const auto same = [&](long long a, long long b) { return llabs(a - b) < 16 * kMb; };
+    const long long before = resident(), heap = static_cast<long long>(mallinfo().uordblks);
+    CHECK(before > 0 && before < 2048 * kMb);
+    CHECK(same(proc_kb("/proc/self/status", "VmRSS:") * 1024, before));
+    CHECK(same(proc_kb("/proc/self/smaps_rollup", "Rss:") * 1024, before));
+    CHECK(same(proc_kb("/proc/self/smaps_rollup", "Pss:") * 1024, before));
+    constexpr size_t kSize = 128 * kMb;
+    void* volatile block = malloc(kSize);
+    memset(block, 1, kSize);
+    CHECK(same(resident() - before, kSize) && same(proc_kb("/proc/self/status", "VmRSS:") * 1024 - before, kSize));
+    CHECK(same(static_cast<long long>(mallinfo().uordblks) - heap, kSize));
+    free(block);
+    munmap(reserved, 64ll << 30);
+}
+
 }  // namespace
 
 // A function of the app's own that bionic has too: the app's must be called.
@@ -415,6 +469,7 @@ extern "C" __attribute__((visibility("default"))) int axrb_extra_libc_test() {
     test_configuration();
     test_epoll_grows();
     test_timer_wakes();
+    test_memory_numbers();
     warnx("own");
     CHECK(own_warnings == 1);
     CHECK(getprogname() && *getprogname());

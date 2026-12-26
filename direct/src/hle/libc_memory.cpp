@@ -167,7 +167,11 @@ void* reallocf_(void* p, size_t n) {
     return r;
 }
 
-// struct mallinfo: ten size_t fields on 64-bit bionic.
+// struct mallinfo: ten size_t fields on 64-bit bionic. Android's allocator gives
+// the memory it holds in hblkhd and usmblks (Debug.getNativeHeapSize), what of
+// it is allocated in uordblks. The heap keeps no such count: they are the
+// process's memory, committed or resident, whichever is less (a translator
+// commits tables most of which are never touched).
 struct GuestMallinfo {
     uint64_t arena, ordblks, smblks, hblks, hblkhd, usmblks, fsmblks, uordblks, fordblks, keepcost;
 };
@@ -175,8 +179,7 @@ GuestMallinfo mallinfo_() {
     GuestMallinfo info{};
     size_t elapsed, user, sys, current_rss, peak_rss, current_commit, peak_commit, faults;
     mi_process_info(&elapsed, &user, &sys, &current_rss, &peak_rss, &current_commit, &peak_commit, &faults);
-    info.arena = current_commit;
-    info.uordblks = current_commit;
+    info.arena = info.hblkhd = info.usmblks = info.uordblks = std::min(current_commit, current_rss);
     return info;
 }
 static_assert(sizeof(GuestMallinfo) == 80);
