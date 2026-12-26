@@ -282,11 +282,13 @@ int sigqueue_(int pid, int sig, u64 value) {
     ksiginfo info{};
     info.si_signo = sig;
     info.si_code = SI_QUEUE_;
-    (void)value;
+    info.fields.rt.pid = process().pid;
+    info.fields.rt.uid = process().uid;
+    info.fields.rt.value = value;
     return static_cast<int>(sys(138, static_cast<u64>(pid), static_cast<u64>(sig), reinterpret_cast<u64>(&info)));
 }
 // What the kernel sends when a timer expires (guest/libc/extra.c): to a thread,
-// or (tid 0) to the process, where the first thread not blocking it takes it.
+// or (tid 0) to the process.
 void timer_signal_(int tid, int sig, u64 value, int overrun) {
     if (sig < 1 || sig > NSIG_) return;
     ksiginfo info{};
@@ -294,16 +296,10 @@ void timer_signal_(int tid, int sig, u64 value, int overrun) {
     info.si_code = SI_TIMER_;
     info.fields.timer.overrun = overrun;
     info.fields.timer.value = value;
-    GuestThread* target = nullptr;
-    std::lock_guard<std::mutex> held(process().threads_lock);  // until the target has been kicked, as for kill
-    for (auto& [id, thread] : process().threads) {
-        if (tid && id != tid) continue;
-        if (!target) target = thread;
-        if (thread->sigmask & (1ull << (sig - 1))) continue;
-        target = thread;
-        break;
-    }
-    if (target) send_signal(*target, sig, info);
+    if (!tid) return void(signal_process(info));
+    std::lock_guard<std::mutex> held(process().threads_lock);
+    const auto it = process().threads.find(tid);
+    if (it != process().threads.end()) send_signal(*it->second, sig, info);
 }
 int sigrtmin_() { return 35; }  // bionic reserves the first three real-time signals
 int sigrtmax_() { return 64; }
@@ -627,6 +623,7 @@ void register_libc_misc(HostLibrary& lib) {
     lib.fn<&sigaltstack_>("sigaltstack");
     lib.fn<&sigqueue_>("sigqueue");
     lib.fn<&timer_signal_>("__axrb_timer_signal");
+    use_process_signals();
     lib.fn<&sigrtmin_>("__libc_current_sigrtmin");
     lib.fn<&sigrtmax_>("__libc_current_sigrtmax");
     lib.fn<&siginterrupt_>("siginterrupt");
