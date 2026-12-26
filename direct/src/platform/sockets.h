@@ -8,6 +8,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
+#include <errno.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -24,10 +25,12 @@ namespace axrb::os {
 using Socket = SOCKET;
 constexpr Socket kNoSocket = INVALID_SOCKET;
 using AddressLength = int;
+constexpr int kConnectionReset = WSAECONNRESET;
 #else
 using Socket = int;
 constexpr Socket kNoSocket = -1;
 using AddressLength = socklen_t;
+constexpr int kConnectionReset = ECONNRESET;
 #endif
 
 void sockets_init();
@@ -52,6 +55,7 @@ int64_t socket_send(Socket socket, const SocketBuffer* buffers, size_t count, in
 int64_t socket_available(Socket socket);  // bytes to read
 struct SocketState {
     bool readable = false, writable = false, hung_up = false, failed = false;
+    bool peer_finished = false;  // it sends no more, but may still read (linux_sockets.h)
 };
 SocketState socket_state(Socket socket);
 int64_t socket_shutdown(Socket socket, bool receiving, bool sending);

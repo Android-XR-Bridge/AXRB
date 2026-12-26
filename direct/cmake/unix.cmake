@@ -264,6 +264,17 @@ function(axrb_guest_test name library api)  # further arguments: flags
     set_tests_properties(${name} PROPERTIES TIMEOUT 300)
   endif()
 endfunction()
+axrb_guest_test(socket-shutdown socket_shutdown 29 -std=c++20)
+if(TEST socket-shutdown)  # and the ART-based mode's shutdown, see socket_shutdown_test.cpp
+  add_test(NAME socket-shutdown-host COMMAND axrb-hle --data "${_tests}/socket-shutdown-host-data"
+    --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+    --hle "${_tests}/libaxrb_socket_shutdown_test.so" --hle-entry axrb_socket_shutdown_test -- host)
+  set_tests_properties(socket-shutdown-host PROPERTIES TIMEOUT 300 ENVIRONMENT "AXRB_DIRECT_LINUX_SHUTDOWN=0")
+  set_tests_properties(socket-shutdown socket-shutdown-host PROPERTIES PASS_REGULAR_EXPRESSION "socket shutdown test: 0 failure")
+endif()
+if(NOT APPLE)  # macOS has no POLLRDHUP
+  axrb_guest_test(poll-hangup poll_hangup 29 -std=c++20)
+endif()
 axrb_guest_test(syscall-gate syscall_gate 29)
 axrb_guest_test(extra-libc extra_libc 35 -Wl,--no-undefined -landroid -lz -lm)
 foreach(_pair "syscall-gate;syscall gate test: 0 failure" "extra-libc;extra libc test: 0 failure")

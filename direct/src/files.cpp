@@ -390,10 +390,18 @@ int64_t ConsoleFile::ioctl(GuestThread&, uint64_t, uint64_t) { return -ENOTTY_; 
 // ---------------------------------------------------------------------------
 // Pipes
 
+static bool g_linux_shutdown = false;
+void use_linux_shutdown() { g_linux_shutdown = true; }
+bool linux_shutdown() { return g_linux_shutdown; }
+
 PipeFile::PipeFile(std::shared_ptr<PipeBuffer> in, std::shared_ptr<PipeBuffer> out, bool socket)
     : in_(std::move(in)), out_(std::move(out)), socket_(socket) {}
 
 PipeFile::~PipeFile() {
+    if (socket_ && linux_shutdown()) {
+        shutdown(SHUT_RDWR_);
+        return;
+    }
     if (out_) {
         std::lock_guard<std::mutex> held(out_->lock);
         out_->writer_closed = true;
@@ -409,6 +417,7 @@ PipeFile::~PipeFile() {
 WaitQueue* PipeFile::wait_queue() { return in_ ? &in_->waiters : (out_ ? &out_->waiters : nullptr); }
 
 uint32_t PipeFile::poll_mask() {
+    if (socket_ && linux_shutdown()) return socket_mask();
     uint32_t mask = 0;
     if (in_) {
         std::lock_guard<std::mutex> held(in_->lock);
@@ -423,9 +432,31 @@ uint32_t PipeFile::poll_mask() {
     return mask;
 }
 
+// Linux's unix_poll(): POLLHUP only when both directions have ended.
+uint32_t PipeFile::socket_mask() {
+    uint32_t mask = 0;
+    bool ended, broken;
+    {
+        std::lock_guard<std::mutex> held(in_->lock);
+        ended = in_->writer_closed || in_->reader_shut;
+        if (!in_->bytes.empty() || ended) mask |= POLLIN_ | POLLRDNORM_;
+    }
+    {
+        std::lock_guard<std::mutex> held(out_->lock);
+        broken = out_->reader_closed || out_->writer_shut;
+        if (out_->bytes.size() < out_->capacity || broken) mask |= POLLOUT_ | POLLWRNORM_;
+    }
+    if (ended) mask |= POLLRDHUP_ | (broken ? POLLHUP_ : 0);
+    return mask;
+}
+
+// When a wait of `ns` from now ends, for block_until (0: never).
+static int64_t deadline_in(int64_t ns) { return ns ? add_time(ticks_now(), scale_time(ns, ticks_per_second(), 1000000000)) : 0; }
+
 int64_t PipeFile::read(GuestThread& t, uint64_t buf, uint64_t len) {
     if (!in_) return -EBADF_;
     if (!len) return 0;
+    const int64_t deadline = deadline_in(rcvtimeo_ns_);
     for (;;) {
         {
             std::lock_guard<std::mutex> held(in_->lock);
@@ -437,29 +468,44 @@ int64_t PipeFile::read(GuestThread& t, uint64_t buf, uint64_t len) {
                 in_->waiters.wake_all();  // writers waiting for space
                 return static_cast<int64_t>(n);
             }
-            if (in_->writer_closed) return 0;
+            if (in_->writer_closed || in_->reader_shut) return 0;
         }
         if (nonblocking()) return -EAGAIN_;
         in_->waiters.add(&t);
         int64_t r = block_until(t, [&] {
             std::lock_guard<std::mutex> held(in_->lock);
-            return !in_->bytes.empty() || in_->writer_closed;
-        }, 0, "pipe read");
+            return !in_->bytes.empty() || in_->writer_closed || in_->reader_shut;
+        }, deadline, "pipe read");
         in_->waiters.remove(&t);
-        if (r < 0) return r;
+        if (r < 0) return r == -ETIMEDOUT_ ? -EAGAIN_ : r;
     }
 }
 
-int64_t PipeFile::write(GuestThread& t, uint64_t buf, uint64_t len) {
+int64_t PipeFile::write(GuestThread& t, uint64_t buf, uint64_t len) { return put(t, buf, len, 0); }
+
+int64_t PipeFile::send(GuestThread& t, const std::vector<kiovec>& vecs, int flags) {
+    int64_t done = 0;
+    for (const kiovec& v : vecs) {
+        const int64_t r = put(t, v.base, v.len, done ? flags | MSG_NOSIGNAL_ : flags);
+        if (r < 0) return done ? done : r;
+        done += r;
+        if (static_cast<uint64_t>(r) < v.len) break;
+    }
+    return done;
+}
+
+int64_t PipeFile::put(GuestThread& t, uint64_t buf, uint64_t len, int flags) {
     if (!out_) return -EBADF_;
+    const int64_t deadline = deadline_in(sndtimeo_ns_);
     std::vector<uint8_t> data(static_cast<size_t>(len));
     if (len && !guest_read(buf, data.data(), data.size())) return -EFAULT_;
     uint64_t done = 0;
     while (done < len) {
         {
             std::lock_guard<std::mutex> held(out_->lock);
-            if (out_->reader_closed) {
+            if (out_->reader_closed || out_->writer_shut) {
                 if (done) return static_cast<int64_t>(done);
+                if (flags & MSG_NOSIGNAL_) return -EPIPE_;
                 ksiginfo info{};
                 info.si_signo = SIGPIPE_;
                 info.si_code = SI_USER_;
@@ -476,19 +522,34 @@ int64_t PipeFile::write(GuestThread& t, uint64_t buf, uint64_t len) {
                 continue;
             }
         }
-        if (nonblocking()) return done ? static_cast<int64_t>(done) : -EAGAIN_;
+        if (nonblocking() || (flags & MSG_DONTWAIT_)) return done ? static_cast<int64_t>(done) : -EAGAIN_;
         out_->waiters.add(&t);
         int64_t r = block_until(t, [&] {
             std::lock_guard<std::mutex> held(out_->lock);
-            return out_->reader_closed || out_->bytes.size() < out_->capacity;
-        }, 0, "pipe write");
+            return out_->reader_closed || out_->writer_shut || out_->bytes.size() < out_->capacity;
+        }, deadline, "pipe write");
         out_->waiters.remove(&t);
-        if (r < 0) return done ? static_cast<int64_t>(done) : r;
+        if (r < 0) return done ? static_cast<int64_t>(done) : r == -ETIMEDOUT_ ? -EAGAIN_ : r;
     }
     return static_cast<int64_t>(done);
 }
 
 void PipeFile::shutdown(int how) {
+    if (socket_ && linux_shutdown()) {
+        // Both directions first, then the wakes: a thread that waits for
+        // POLLHUP looks once.
+        if (how != SHUT_RD_) {
+            std::lock_guard<std::mutex> held(out_->lock);
+            out_->writer_closed = out_->writer_shut = true;
+        }
+        if (how != SHUT_WR_) {
+            std::lock_guard<std::mutex> held(in_->lock);
+            in_->reader_closed = in_->reader_shut = true;
+        }
+        out_->waiters.wake_all();
+        in_->waiters.wake_all();
+        return;
+    }
     if ((how == SHUT_WR_ || how == SHUT_RDWR_) && out_) {
         std::lock_guard<std::mutex> held(out_->lock);
         out_->writer_closed = true;
