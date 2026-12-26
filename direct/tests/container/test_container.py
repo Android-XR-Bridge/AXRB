@@ -407,16 +407,17 @@ class ContainerTest(unittest.TestCase):
         file = OPTIONS.work / "hosts"
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text("127.0.0.1 server.test localhost\n", encoding="ascii")
-        return f"-Djdk.net.hosts.file={file}"
+        return file
 
     def test_http_bodies(self):
-        java = {"JAVA_TOOL_OPTIONS": f'"{self.hosts()}"'}
-        run = Run("httpbody", "wait 40000", limit=60, env=java)
+        # With a path in the app: on Linux and macOS java.io takes the PC's own path of the file for one of the app's.
+        java, mount = {"JAVA_TOOL_OPTIONS": "-Djdk.net.hosts.file=/data/local/tmp/hosts"}, ["--mount-ro", f"/data/local/tmp/hosts={self.hosts()}"]
+        run = Run("httpbody", "wait 40000", options=mount, limit=60, env=java)
         self.finished(run)
         areas = "unseen app_asks no_body errors redirects ways_to_read ways_to_ask broken cut_short local reuse disconnect slow".split()
         areas += [name + "_https" for name in areas] + ["https"]
         self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
-        run = Run("httpbody", "wait 40000", label="httpbody-off", limit=60, env={**java, "AXRB_DIRECT_HTTP_GZIP": "0"})
+        run = Run("httpbody", "wait 40000", label="httpbody-off", options=mount, limit=60, env={**java, "AXRB_DIRECT_HTTP_GZIP": "0"})
         self.finished(run)
         self.assertRegex(run.results["unseen"][0], "got <1000")  # the length of the plain text
         self.assertEqual([run.results[name] for name in ("errors", "cut_short", "cut_short_https")], [["ok"]] * 3)
@@ -428,7 +429,7 @@ class ContainerTest(unittest.TestCase):
         work.mkdir(parents=True)
         subprocess.run([str(jdk / "bin" / f"javac{build_apps.EXE}"), "-nowarn", "-XDsuppressNotes", "-d", str(work), str(here / "host" / "HttpBodyFuzz.java")], check=True)
         count = 2500
-        command = [jdk / "bin" / f"java{build_apps.EXE}", "-XX:TieredStopAtLevel=1", self.hosts(), "--patch-module", f"java.base={OPTIONS.build / 'framework' / 'java-base-patch.jar'}",
+        command = [jdk / "bin" / f"java{build_apps.EXE}", "-XX:TieredStopAtLevel=1", f"-Djdk.net.hosts.file={self.hosts()}", "--patch-module", f"java.base={OPTIONS.build / 'framework' / 'java-base-patch.jar'}",
                    "-cp", work, "HttpBodyFuzz", here / "assets" / "server.p12", 60500, count]
         sides = [subprocess.Popen([str(c) for c in command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
                                   env={**os.environ, "AXRB_DIRECT_HTTP_GZIP": side}) for side in "10"]
