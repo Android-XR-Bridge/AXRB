@@ -185,6 +185,8 @@ that call native code become guest threads on first use.
 
 `epoll` is Linux's here: an entry with `EPOLLET` is reported once for each edge
 (`LinuxEpollFile`, `files.cpp`), so that event loops such as Boost.Asio's sleep.
+A file that another thread closes is closed at once, also while a thread waits for
+it in `epoll_wait`; `poll` and `select` keep it open until they return, as on Linux.
 Edges of sockets come from the host's signals. Should one be missing, the wait
 finds the event by looking, 100 ms after the last one and then less often; if
 that goes on, the log says "a socket's signals are missing". An epoll without

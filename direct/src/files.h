@@ -255,6 +255,8 @@ private:
     WaitQueue waiters_;
 };
 
+// A thread in wait() keeps the files open that it waits for, except after
+// use_linux_epoll().
 class EpollFile : public OpenFile {
 public:
     struct Interest {

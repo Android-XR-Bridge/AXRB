@@ -754,6 +754,9 @@ int64_t EpollFile::wait(GuestThread& t, uint64_t events, int max, int64_t deadli
     // Registered with everything watched, so readiness changes wake us; also
     // with what another thread adds during the wait, as the kernel's epoll is.
     std::vector<std::shared_ptr<OpenFile>> watched;
+    // With Linux's epoll the queues instead: a file that another thread closes
+    // is closed at once, not when the wait ends.
+    std::vector<WaitQueue> queues;
     uint64_t seen = ~0ull;
     auto collect = [&]() {
         ready.clear();
@@ -762,6 +765,13 @@ int64_t EpollFile::wait(GuestThread& t, uint64_t events, int max, int64_t deadli
             seen = changes_;
             for (auto& [fd, in] : interests_) {
                 auto file = in.file.lock();
+                if (linux_epoll()) {
+                    auto* q = file ? file->wait_queue() : nullptr;
+                    if (!q || std::find(queues.begin(), queues.end(), *q) != queues.end()) continue;
+                    q->add(&t);
+                    queues.push_back(*q);
+                    continue;
+                }
                 if (!file || std::find(watched.begin(), watched.end(), file) != watched.end()) continue;
                 if (auto* q = file->wait_queue()) q->add(&t);
                 watched.push_back(std::move(file));
@@ -792,6 +802,7 @@ int64_t EpollFile::wait(GuestThread& t, uint64_t events, int max, int64_t deadli
     waiters_.remove(&t);
     for (auto& file : watched)
         if (auto* q = file->wait_queue()) q->remove(&t);
+    for (WaitQueue& q : queues) q.remove(&t);
     if (r == -EINTR_) return r;
     if (ready.empty()) return 0;
     if (!guest_write(events, ready.data(), ready.size() * sizeof(kepoll_event))) return -EFAULT_;
