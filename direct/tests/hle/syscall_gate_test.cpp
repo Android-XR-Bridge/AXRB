@@ -382,6 +382,7 @@ extern "C" __attribute__((visibility("default"))) int axrb_crash_handler_test(in
 // --- abort() (axrb_abort_test) ------------------------------------------------------
 
 #include <assert.h>
+#include <dlfcn.h>
 #include <stdlib.h>
 #include <sys/select.h>
 
@@ -552,6 +553,22 @@ void aborter_ways() {
     aborts_once("__android_log_call_aborter, default aborter", [] { __android_log_call_aborter("called"); });
     CHECK(aborters == 6);
 }
+
+// Android's old C++ library: it does not throw, not even in operator new.
+void libstdcxx_ways() {
+    void* library = dlopen("libstdc++.so", RTLD_NOW);
+    static void (*pure_virtual)();
+    static void* (*operator_new)(size_t);
+    pure_virtual = reinterpret_cast<void (*)()>(library ? dlsym(library, "__cxa_pure_virtual") : nullptr);
+    operator_new = reinterpret_cast<void* (*)(size_t)>(library ? dlsym(library, "_Znwm") : nullptr);
+    CHECK(pure_virtual && operator_new);
+    if (!pure_virtual || !operator_new) return;
+    aborts_once("__cxa_pure_virtual", [] { pure_virtual(); });
+    aborts_once("operator new", [] { operator_new(size_t{1} << 62); });
+    void* p = operator_new(100);
+    CHECK(p != nullptr);
+    free(p);
+}
 #endif
 
 }  // namespace
@@ -573,6 +590,7 @@ extern "C" __attribute__((visibility("default"))) int axrb_abort_test(int argc, 
     aborts_once("abort with SIGABRT blocked", [] { abort(); });
     block_abort(SIG_UNBLOCK);
     aborter_ways();
+    libstdcxx_ways();
 #endif
     for (int i = 0; i < 20; ++i) aborts_once("abort again", [] { abort(); });
     pthread_t t;
