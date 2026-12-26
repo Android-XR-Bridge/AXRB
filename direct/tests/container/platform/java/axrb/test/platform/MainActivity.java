@@ -147,6 +147,7 @@ public class MainActivity extends Activity {
             test("color_spaces", Colors::spaces);
             test("layout_tags", () -> onUi(() -> LayoutTags.asked(this)));
             test("fragments", () -> Fragments.run(this));
+            test("themed_contexts", () -> onUi(() -> Themed.contexts(this)));
             test("sqlite", this::sqlite);
             test("sqlite_helper", this::helper);
             test("sqlite_threads", this::threads);

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <attr name="upper" format="dimension" />
+    <attr name="lower" format="dimension" />
+    <style name="Both">
+        <item name="upper">1px</item>
+        <item name="lower">2px</item>
+    </style>
+    <style name="Upper">
+        <item name="upper">3px</item>
+    </style>
+</resources>
