@@ -364,8 +364,16 @@ public class MainActivity extends Activity {
         Os.setenv("AXRB_JAVA", "no", false);
         same(Os.getenv("AXRB_JAVA"), "wörd");
         same(Arrays.asList(Os.environ()).contains("AXRB_JAVA=wörd"), true);
+        same(System.getenv("AXRB_JAVA"), "wörd");
+        final java.util.Map<String, String> environment = System.getenv();
+        for (final String entry : Os.environ()) same(entry, entry.split("=")[0] + "=" + environment.get(entry.split("=")[0]));
+        same(environment.size(), Os.environ().length);  // None of the PC's.
+        same(environment.get("ANDROID_ROOT") + " " + System.getenv("ANDROID_DATA") + " " + System.getenv("AXRB_NONE"), "/system /data null");
+        fails(UnsupportedOperationException.class, () -> environment.put("AXRB_JAVA", ""));
+        fails(NullPointerException.class, () -> System.getenv(null));
         Os.unsetenv("AXRB_JAVA");
         same(Os.getenv("AXRB_JAVA"), null);
+        same(System.getenv("AXRB_JAVA") + " " + System.getenv().get("AXRB_JAVA"), "null null");
         same(Os.getpid(), android.os.Process.myPid());
         same(Os.sysconf(OsConstants._SC_PAGESIZE) >= 4096, true);
         same(Os.uname().machine, "aarch64");

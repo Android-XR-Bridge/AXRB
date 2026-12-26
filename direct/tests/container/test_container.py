@@ -130,6 +130,8 @@ class Run:
         command += options
         environment = {k: v for k, v in os.environ.items() if not k.startswith("AXRB_") or k == "AXRB_DIRECT_PAGE_GRANULE"}
         environment.update(env or {})
+        for variable, value in (env or {}).items():  # for the app as well, which has the device's environment
+            command += ["--env", f"{variable}={value}"]
         with open(self.dir / "log.txt", "wb") as log:
             process = subprocess.Popen([str(c) for c in command], stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=environment)
             try:
