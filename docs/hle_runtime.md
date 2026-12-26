@@ -198,6 +198,17 @@ one run at a time, because `VirtualQuery` looks at all committed pages behind th
 address, however few are wanted. `AXRB_DIRECT_JOIN_MAPPINGS=0` turns this off.
 Test: `address-space`, random calls against a model page by page.
 
+### `scanf`
+
+The scanf family is on the host (`hle/libc_format.cpp`) and reads what Android's
+reads: `tests/hle/scanf_test.cpp` runs bionic's own, taken from the NDK, beside
+it on made-up texts and files and compares results, values and the position in
+the stream. Two differences remain: a `long double` gets the precision of a
+`double`, and a number in a text in memory may be longer than bionic's 512
+characters. Streams used to be read a line at a time, so numbers on the next
+line were not found. `AXRB_DIRECT_SCANF=0` brings that back, together with
+copying the rest of the text for each number.
+
 ## Loader: `dlopen(NULL)`
 
 `dlopen(NULL)` returns the handle of the main program (`hle/dl_api.h`): not
