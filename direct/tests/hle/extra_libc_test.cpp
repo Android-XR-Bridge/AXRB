@@ -375,6 +375,22 @@ void test_appending() {
     CHECK(text() == "0123456789g1f1g2f2");
     // An open descriptor or none at all.
     CHECK(!fdopen(-1, "a") && errno == EBADF && !fdopen(-1, "r") && errno == EBADF);
+    // The mode has to fit the descriptor, which stays open and as it is if it does not.
+    for (const int access : {O_RDONLY, O_WRONLY, O_RDWR}) {
+        for (const char* mode : {"r", "w", "a", "r+", "w+", "a+", "re", "wb"}) {
+            const int fd = open(path, access);
+            const bool fits = access == O_RDWR || (!strchr(mode, '+') && (mode[0] == 'r') == (access == O_RDONLY));
+            errno = 0;
+            FILE* opened = fdopen(fd, mode);
+            CHECK(fits ? opened != nullptr : !opened && errno == EINVAL);
+            CHECK(!opened || (fgetc(opened) == '0') == (mode[0] == 'r' || (access == O_RDWR && strchr(mode, '+'))));
+            CHECK(opened ? !fclose(opened) : (fcntl(fd, F_GETFL) & (O_ACCMODE | O_APPEND)) == access && !close(fd));
+        }
+    }
+    for (const char* mode : {"r", "w", "a", "r+"}) {
+        f = fdopen(dup(1), mode);
+        CHECK(f && !fclose(f));
+    }
 
     // fopen starts at the end, for reading too.
     digits();

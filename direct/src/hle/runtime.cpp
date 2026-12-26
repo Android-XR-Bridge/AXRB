@@ -291,9 +291,11 @@ int run(const HleOptions& o, const ContainerPlan& plan) {
     proc.next_tid = proc.pid + 1;
     proc.cwd = "/";
 
-    fds().install_at(0, std::make_shared<ConsoleFile>(0), false);
-    fds().install_at(1, std::make_shared<ConsoleFile>(1), false);
-    fds().install_at(2, std::make_shared<ConsoleFile>(2), false);
+    for (int fd = 0; fd < 3; ++fd) {
+        auto console = std::make_shared<ConsoleFile>(fd);
+        console->status_flags = O_RDWR_;  // as an app's /dev/null there on Android
+        fds().install_at(fd, std::move(console), false);
+    }
 
     audio_init(plan.audio ? AudioOutput::kDevice : AudioOutput::kSilent);
     register_host_libraries(plan.modules);
