@@ -66,7 +66,7 @@ public final class HttpBodyFuzz {
         final String how, packing, framing, label;
         /** Not all of the body arrives, or not as it was. */
         final boolean broken;
-        final int cut;
+        final int cut, length;
         final boolean slow;
 
         Answer(String path, boolean accepts, boolean last) throws IOException {
@@ -138,7 +138,17 @@ public final class HttpBodyFuzz {
             sent = out.toByteArray();
             cut = (int) (sent.length * arrives);
             broken = cut < sent.length || framing.equals("short") && sent.length > 1 || packing.startsWith("bad");
+            length = framing.equals("long") ? sent.length + 5 : framing.equals("short") ? sent.length - sent.length / 2 : sent.length;
             how = code + " " + plain.length + " " + packing + " " + framing + (cut < sent.length ? " cut" : "") + (slow ? " slow" : "");
+        }
+
+        /** The body ends before the server's Content-Length, or before its last chunk. */
+        boolean early() {
+            return switch (framing) {
+                case "close", "old" -> false;  // nobody can tell
+                case "chunked", "twice" -> cut < sent.length;
+                default -> cut < length;
+            };
         }
 
         private static byte[] pack(byte[] plain, int level, boolean flush) throws IOException {
@@ -160,7 +170,6 @@ public final class HttpBodyFuzz {
             else if (code / 100 == 3 && code != 304) h.append("Location: " + next + "\r\n");
             if (label != null) h.append("Content-Encoding: " + label + "\r\n");
             final boolean none = head || code == 204 || code == 304, chunked = framing.equals("chunked") || framing.equals("twice");
-            final int length = framing.equals("long") ? sent.length + 5 : framing.equals("short") ? sent.length - sent.length / 2 : sent.length;
             if (chunked) h.append("Transfer-Encoding: chunked\r\n");
             // Not both with a length of 0: the JDK takes the last chunk for the next answer then.
             if (!framing.equals("close") && !framing.equals("old") && !framing.equals("chunked") && !(chunked && length == 0) && code != 204) h.append("Content-Length: " + length + "\r\n");
@@ -362,10 +371,18 @@ public final class HttpBodyFuzz {
         final Answer a = answers.get("" + number);
         if (a == null) return String.join(";", "" + number, how, "", "", "", read, "", "" + code, fails, got, last, "", wrong + "no answer");
         final boolean hidden = asks && a.label != null && a.label.equalsIgnoreCase("gzip");
+        // With another code, the server's last answer was a redirect to one that came from the cache.
+        final boolean early = a.early() && a.code == code && !method.equals("HEAD") && code != 204 && code != 304;
         // What the whole answer is unpacked, as far as this request reads it.
         final ByteArrayOutputStream plain = new ByteArrayOutputStream();
         if (!got.isEmpty() && code != 204 && code != 304) read(new ByteArrayInputStream(a.plain), read, new Random(number), plain);
-        return String.join(";", "" + number, how, a.how, a.broken ? "broken" : "whole", hidden ? "hidden" : "", read, brief(plain.toByteArray()), "" + code, fails, got, last, headers.toString().replace(';', ','), wrong);
+        // An error if and only if something is missing where the app has read to, or a gzip body is bad. What follows
+        // one is not its text. A server may send more than it has announced.
+        final boolean enough = read.equals("none") || read.equals("part") && got.startsWith("500:")
+                || hidden && (a.packing.equals("garbage") || a.packing.equals("zeros")) && got.equals(brief(plain.toByteArray()));
+        if (early && last.equals("end") && !enough) wrong += "a part for the whole ";
+        if (!early && !(hidden && a.broken) && !last.isEmpty() && !last.equals("end") && !last.equals("no stream")) wrong += "an error at the end ";
+        return String.join(";", "" + number, how, a.how, early ? "early" : a.broken ? "broken" : "whole", hidden ? "hidden" : "", read, brief(plain.toByteArray()), "" + code, fails, got, last, headers.toString().replace(';', ','), wrong);
     }
 
     private static String name(IOException e) {
