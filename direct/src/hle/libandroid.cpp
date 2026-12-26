@@ -28,6 +28,7 @@
 #include <mutex>
 #include <set>
 #include <thread>
+#include <utility>
 
 namespace axrb::hle {
 using namespace linux_abi;
@@ -48,11 +49,11 @@ struct Looper {
         int events;
         uint64_t callback;
         uint64_t data;
-        std::function<bool(GuestThread&)> host;  // in place of `callback`
+        std::function<bool(GuestThread&, int happened)> host;  // in place of `callback`
     };
     std::mutex lock;
     std::map<int, Request> requests;
-    std::atomic<bool> watched{false};  // a watch must hear of new requests
+    int watch_fd = -1;  // eventfd that makes the LooperWatch wait anew. Only the watch reads it
 };
 
 namespace {
@@ -84,13 +85,26 @@ struct EpollEvent {
 };
 static_assert(sizeof(EpollEvent) == 16);
 
+int add_eventfd(Looper* l) {
+    const int fd = static_cast<int>(sys_raw(19, 0, O_NONBLOCK_ | O_CLOEXEC_));
+    EpollEvent ev{EPOLLIN_, 0, static_cast<uint64_t>(fd)};
+    sys_raw(21, static_cast<u64>(l->epoll_fd), EPOLL_CTL_ADD_, static_cast<u64>(fd), reinterpret_cast<u64>(&ev));
+    return fd;
+}
+void signal_eventfd(int fd) {
+    uint64_t one = 1;
+    sys_raw(64, static_cast<u64>(fd), reinterpret_cast<u64>(&one), 8);
+}
+void drain_eventfd(int fd) {
+    uint64_t count;
+    sys_raw(63, static_cast<u64>(fd), reinterpret_cast<u64>(&count), 8);
+}
+
 Looper* looper_new(bool allow_non_callbacks) {
     auto* l = new Looper();
     l->allow_non_callbacks = allow_non_callbacks;
     l->epoll_fd = static_cast<int>(sys_raw(20, O_CLOEXEC_));
-    l->wake_fd = static_cast<int>(sys_raw(19, 0, O_NONBLOCK_ | O_CLOEXEC_));
-    EpollEvent ev{EPOLLIN_, 0, static_cast<uint64_t>(l->wake_fd)};
-    sys_raw(21, static_cast<u64>(l->epoll_fd), EPOLL_CTL_ADD_, static_cast<u64>(l->wake_fd), reinterpret_cast<u64>(&ev));
+    l->wake_fd = add_eventfd(l);
     return l;
 }
 
@@ -108,23 +122,20 @@ void ALooper_release_(Looper* l) {
         delete l;
     }
 }
-void ALooper_wake_(Looper* l) {
-    uint64_t one = 1;
-    sys_raw(64, static_cast<u64>(l->wake_fd), reinterpret_cast<u64>(&one), 8);
-}
+void ALooper_wake_(Looper* l) { signal_eventfd(l->wake_fd); }
 int add_request(Looper* l, int fd, Looper::Request request) {
     std::lock_guard<std::mutex> held(l->lock);
-    const bool existing = l->requests.count(fd) != 0;
     const int events = request.events;
+    // Not EPOLL_CTL_MOD: the descriptor may have been closed since, and its number be another file's.
+    if (l->requests.count(fd)) sys_raw(21, static_cast<u64>(l->epoll_fd), EPOLL_CTL_DEL_, static_cast<u64>(fd), 0);
     l->requests[fd] = std::move(request);
     EpollEvent ev{to_epoll(events), 0, static_cast<uint64_t>(fd)};
-    const i64 r = sys_raw(21, static_cast<u64>(l->epoll_fd), existing ? EPOLL_CTL_MOD_ : EPOLL_CTL_ADD_, static_cast<u64>(fd),
-                          reinterpret_cast<u64>(&ev));
+    const i64 r = sys_raw(21, static_cast<u64>(l->epoll_fd), EPOLL_CTL_ADD_, static_cast<u64>(fd), reinterpret_cast<u64>(&ev));
     if (r < 0) {
         l->requests.erase(fd);
         return -1;
     }
-    if (l->watched) ALooper_wake_(l);
+    if (l->watch_fd >= 0) signal_eventfd(l->watch_fd);
     return 1;
 }
 int ALooper_addFd_(Looper* l, int fd, int ident, int events, uint64_t callback, uint64_t data) {
@@ -137,6 +148,7 @@ int ALooper_removeFd_(Looper* l, int fd) {
     std::lock_guard<std::mutex> held(l->lock);
     if (!l->requests.erase(fd)) return 0;
     sys_raw(21, static_cast<u64>(l->epoll_fd), EPOLL_CTL_DEL_, static_cast<u64>(fd), 0);
+    if (l->watch_fd >= 0) signal_eventfd(l->watch_fd);  // its wait keeps the file open, also when the descriptor is closed next
     return 1;
 }
 
@@ -151,8 +163,7 @@ int poll_once(GuestThread& t, int timeout, int* out_fd, int* out_events, uint64_
     for (i64 i = 0; i < n; ++i) {
         const int fd = static_cast<int>(events[i].data);
         if (fd == l->wake_fd) {
-            uint64_t count;
-            sys_raw(63, static_cast<u64>(fd), reinterpret_cast<u64>(&count), 8);
+            drain_eventfd(fd);
             continue;
         }
         Looper::Request request{};
@@ -164,7 +175,7 @@ int poll_once(GuestThread& t, int timeout, int* out_fd, int* out_events, uint64_
         }
         const int happened = from_epoll(events[i].events);
         if (request.host) {
-            if (!request.host(t)) ALooper_removeFd_(l, fd);
+            if (!request.host(t, happened)) ALooper_removeFd_(l, fd);
             result = kPollCallback;
         } else if (request.callback) {
             // int callback(int fd, int events, void* data); 0 removes it.
@@ -647,7 +658,7 @@ uint64_t AChoreographer_getInstance_() {
     if (!clock) {
         auto* c = new FrameClock();  // for the thread's life, as on Android
         c->timer = static_cast<int>(sys_raw(85, 1 /* CLOCK_MONOTONIC */, O_NONBLOCK_ | O_CLOEXEC_));
-        if (c->timer < 0 || !looper_add_host_fd(t_looper, c->timer, [c](GuestThread& t) { return run_frame(t, c); })) {
+        if (c->timer < 0 || !looper_add_host_fd(t_looper, c->timer, kEventInput, [c](GuestThread& t, int) { return run_frame(t, c); })) {
             delete c;
             return 0;
         }
@@ -707,11 +718,15 @@ Looper* thread_looper(bool prepare) {
     if (!t_looper && prepare) t_looper = looper_new(true);
     return t_looper;
 }
+void drop_thread_looper() {
+    // Another thread may have the last reference.
+    if (Looper* l = std::exchange(t_looper, nullptr)) ALooper_release_(l);
+}
 bool looper_add_fd(Looper* l, int fd, int ident, int events, uint64_t callback, uint64_t data) {
     return ALooper_addFd_(l, fd, ident, events, callback, data) == 1;
 }
-bool looper_add_host_fd(Looper* l, int fd, std::function<bool(GuestThread&)> host) {
-    return l && add_request(l, fd, {kPollCallback, kEventInput, 0, 0, std::move(host)}) == 1;
+bool looper_add_host_fd(Looper* l, int fd, int events, std::function<bool(GuestThread&, int)> host) {
+    return l && add_request(l, fd, {kPollCallback, events, 0, 0, std::move(host)}) == 1;
 }
 void looper_remove_fd(Looper* l, int fd) { ALooper_removeFd_(l, fd); }
 
@@ -723,10 +738,15 @@ struct LooperWatch {
 
     LooperWatch(Looper* l, SharedEvent w) : looper(l), wake(std::move(w)) {
         ALooper_acquire_(l);
-        l->watched = true;
+        std::lock_guard<std::mutex> held(l->lock);
+        l->watch_fd = add_eventfd(l);
     }
     ~LooperWatch() {
         os::event_close(resume);
+        {
+            std::lock_guard<std::mutex> held(looper->lock);
+            sys_raw(57, static_cast<u64>(std::exchange(looper->watch_fd, -1)));
+        }
         ALooper_release_(looper);
     }
     void run() {
@@ -736,6 +756,10 @@ struct LooperWatch {
             const i64 n = sys_raw(22, static_cast<u64>(looper->epoll_fd), reinterpret_cast<u64>(&event), 1, static_cast<u64>(i64{-1}), 0, 8);
             if (n < 0 && n != -EINTR_) return;
             if (n <= 0 || ended) continue;
+            if (event.data == static_cast<uint64_t>(looper->watch_fd)) {
+                drain_eventfd(looper->watch_fd);
+                continue;
+            }
             os::event_set(wake.get());
             os::event_wait(resume);  // until the loop has taken what is ready
         }
@@ -753,7 +777,7 @@ void looper_watch(std::shared_ptr<LooperWatch>& watch, const SharedEvent& wake) 
     // The loop's reference ends the watch.
     watch = std::shared_ptr<LooperWatch>(made.get(), [made](LooperWatch* w) {
         w->ended = true;
-        ALooper_wake_(w->looper);
+        signal_eventfd(w->looper->watch_fd);
         os::event_set(w->resume);
     });
 }

@@ -459,7 +459,13 @@ jlongArray JNICALL am_openNonAssetFd(JNIEnv* env, jclass, jstring text) {
 struct Queue {
     SharedEvent wake;
     bool main;  // the app's main thread, which takes the display's input
-    std::shared_ptr<LooperWatch> watch;  // of descriptors native code gave the thread's ALooper
+    std::shared_ptr<LooperWatch> watch;  // of descriptors the thread's ALooper has
+    // For MessageQueue's own listeners of descriptors.
+    os::ThreadId thread = os::thread_id();
+    Looper* looper = nullptr;  // the thread's, once there was one
+    bool made = false;         // for the queue
+    JNIEnv* env = nullptr;     // during nativePollOnce
+    jobject self = nullptr;
 };
 
 jlong JNICALL mq_init(JNIEnv*, jclass) {
@@ -470,9 +476,10 @@ jlong JNICALL mq_init(JNIEnv*, jclass) {
 }
 void JNICALL mq_destroy(JNIEnv*, jclass, jlong ptr) {
     auto* q = reinterpret_cast<Queue*>(ptr);
+    if (q->made) drop_thread_looper();
     delete q;
 }
-void JNICALL mq_pollOnce(JNIEnv* env, jclass, jlong ptr, jint timeout) {
+void JNICALL mq_pollOnce(JNIEnv* env, jobject self, jlong ptr, jint timeout) {
     auto* q = reinterpret_cast<Queue*>(ptr);
     if (!q) return;
     looper_watch(q->watch, q->wake);
@@ -482,7 +489,40 @@ void JNICALL mq_pollOnce(JNIEnv* env, jclass, jlong ptr, jint timeout) {
     } else {
         os::event_wait(q->wake.get(), timeout < 0 ? os::kForever : static_cast<int64_t>(timeout) * 1000000);
     }
-    if (q->watch && !env->ExceptionCheck()) looper_run_ready(*current_thread(), q->watch.get());
+    if (q->watch && !env->ExceptionCheck()) {
+        q->env = env;
+        q->self = self;
+        looper_run_ready(*current_thread(), q->watch.get());
+        q->self = nullptr;
+    }
+}
+// MessageQueue.dispatchEvents. Its events are ALOOPER_EVENT_INPUT and _OUTPUT, and one for all kinds of errors.
+void dispatch_fd(Queue* q, int fd, int happened) {
+    constexpr int kInputOutput = 3, kError = 4;
+    // Not now: another listener has thrown, or native code polls the looper itself. The descriptor stays ready.
+    if (!q->self || q->env->ExceptionCheck()) return;
+    static const jmethodID dispatch = q->env->GetMethodID(q->env->GetObjectClass(q->self), "dispatchEvents", "(II)V");
+    q->env->CallVoidMethod(q->self, dispatch, fd, (happened & kInputOutput) | (happened & ~kInputOutput ? kError : 0));
+}
+// Called with the MessageQueue's lock. False when the queue has to do it on its own thread, which has no looper yet.
+jboolean JNICALL mq_setFileDescriptorEvents(JNIEnv*, jclass, jlong ptr, jint fd, jint events) {
+    auto* q = reinterpret_cast<Queue*>(ptr);
+    if (!q->looper && q->thread != os::thread_id()) return JNI_FALSE;
+    if (!current_thread()) libc::adopt_current_thread();
+    if (!q->looper) {
+        q->made = !thread_looper(false);
+        q->looper = thread_looper(true);
+    }
+    if (events) {
+        looper_add_host_fd(q->looper, fd, events, [q, fd](GuestThread&, int happened) {
+            dispatch_fd(q, fd, happened);
+            return true;  // dispatchEvents has removed it if it is to go
+        });
+    } else {
+        looper_remove_fd(q->looper, fd);
+    }
+    os::event_set(q->wake.get());
+    return JNI_TRUE;
 }
 void JNICALL mq_wake(JNIEnv*, jclass, jlong ptr) {
     if (auto* q = reinterpret_cast<Queue*>(ptr)) os::event_set(q->wake.get());
@@ -636,6 +676,7 @@ bool register_framework_natives(JNIEnv* env) {
         {"android/os/MessageQueue", "nativeDestroy", "(J)V", (void*)&mq_destroy},
         {"android/os/MessageQueue", "nativePollOnce", "(JI)V", (void*)&mq_pollOnce},
         {"android/os/MessageQueue", "nativeWake", "(J)V", (void*)&mq_wake},
+        {"android/os/MessageQueue", "nativeSetFileDescriptorEvents", "(JII)Z", (void*)&mq_setFileDescriptorEvents},
         {"android/os/SystemClock", "uptimeMillis", "()J", (void*)&uptime_millis},
         {"android/os/Process", "nativeMyPid", "()I", (void*)&my_pid},
         {"android/os/Process", "nativeMyTid", "()I", (void*)&my_tid},
