@@ -120,6 +120,13 @@ int64_t socket_disconnect(Socket socket, int) {
     // (macOS does it, and complains.)
     return ::connect(socket, &nobody, sizeof nobody) == 0 || errno == EAFNOSUPPORT ? 0 : socket_errno();
 }
+void socket_connect_failed([[maybe_unused]] Socket socket) {
+#ifndef __APPLE__
+    sockaddr nobody{};
+    nobody.sa_family = AF_UNSPEC;
+    ::connect(socket, &nobody, sizeof nobody);
+#endif
+}
 
 int64_t socket_connect(Socket socket, const sockaddr* to, AddressLength length) {
     if (::connect(socket, to, length) == 0) return 0;
