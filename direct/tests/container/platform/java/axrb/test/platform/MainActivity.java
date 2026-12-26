@@ -64,7 +64,7 @@ import org.json.JSONTokener;
 
 /** The parts of Android's Java API that are more than a call to nowhere. Each area reports "ok" or what went wrong. */
 public class MainActivity extends Activity {
-    private interface Test {
+    interface Test {
         void run() throws Exception;
     }
 
@@ -89,11 +89,11 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static void same(Object got, Object want) {
+    static void same(Object got, Object want) {
         if (got == null ? want != null : !got.equals(want)) throw new AssertionError("got <" + got + ">, want <" + want + ">");
     }
 
-    private static void fails(Class<? extends Throwable> how, Test test) {
+    static void fails(Class<? extends Throwable> how, Test test) {
         try {
             test.run();
         } catch (Throwable e) {
@@ -127,6 +127,7 @@ public class MainActivity extends Activity {
             test("broadcasts", this::broadcasts);
             test("managers", this::managers);
             test("package", this::packages);
+            test("package_getters", () -> Packages.run(this));
             test("web", this::web);
             test("plugin", this::plugin);
             recreated = true;
@@ -527,7 +528,7 @@ public class MainActivity extends Activity {
         final PackageInfo info = pm.getPackageInfo(getPackageName(),
                 PackageManager.GET_SERVICES | PackageManager.GET_RECEIVERS | PackageManager.GET_SIGNING_CERTIFICATES);
         same(info.services.length + " " + info.receivers.length, "2 1");
-        same(info.signingInfo.getApkContentsSigners().length, 0);  // The test's APK is not signed.
+        same(info.signingInfo.getApkContentsSigners().length, 1);
         same(pm.getServiceInfo(new ComponentName(this, Counter.class), 0).name, Counter.class.getName());
         fails(PackageManager.NameNotFoundException.class, () -> pm.getServiceInfo(new ComponentName(this, "No"), 0));
         fails(PackageManager.NameNotFoundException.class, () -> pm.getPackageInfo("com.oculus.nothing", 0));
