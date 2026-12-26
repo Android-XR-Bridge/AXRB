@@ -15,6 +15,7 @@ test_preferences_written_like_before.
 
 import argparse
 import functools
+import ctypes
 import json
 import os
 import pathlib
@@ -181,8 +182,45 @@ class Run:
         return read_png(self.dir / name)
 
 
+class Desktop:
+    """What a person does to an app's window. Leaves the focus where it is."""
+
+    MINIMIZE, RESTORE = 7, 4  # SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE
+
+    def __init__(self, process):
+        self.user32, self.gdi32, self.window = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32"), None
+        self.user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))  # pixels are pixels
+        self.user32.FindWindowExW.restype = self.user32.GetDC.restype = ctypes.c_void_p
+        owner = ctypes.c_ulong()
+        while process.poll() is None:
+            self.window = ctypes.c_void_p(self.user32.FindWindowExW(None, self.window, "AXRBContainerWindow", None))
+            self.user32.GetWindowThreadProcessId(self.window, ctypes.byref(owner))
+            if self.window and owner.value == process.pid and self.user32.IsWindowVisible(self.window):
+                return
+            if not self.window:
+                time.sleep(0.01)
+
+    def show(self, how):
+        self.user32.ShowWindow(self.window, how)
+
+    def key(self, letter):
+        for message, how in ((0x100, 1), (0x101, 0xC0000001)):  # WM_KEYDOWN, WM_KEYUP
+            self.user32.PostMessageW(self.window, message, ord(letter), ctypes.c_ssize_t(how))
+
+    def close(self):
+        self.user32.PostMessageW(self.window, 0x10, 0, 0)  # WM_CLOSE
+
+    def colour(self, x, y):
+        """Of what the app's views and canvases show there."""
+        dc = ctypes.c_void_p(self.user32.GetDC(self.window))
+        pixel = self.gdi32.GetPixel(dc, x, y) & 0xFFFFFF
+        self.user32.ReleaseDC(self.window, dc)
+        return pixel & 255, pixel >> 8 & 255, pixel >> 16
+
+
 # What only some hosts have (docs/hle_runtime.md).
 needs_codecs = unittest.skipUnless(os.name == "nt", "the runtime's media codecs are Windows' Media Foundation")
+needs_window = unittest.skipUnless(os.name == "nt", "only Windows' window tells that it is minimised")
 needs_surfaces = unittest.skipIf(sys.platform.startswith("linux"), "the Linux build has no windows, so nothing shows native surfaces")
 
 
@@ -460,6 +498,78 @@ class ContainerTest(unittest.TestCase):
             self.assertIn(why, first)
             self.assertEqual(second, first)
         self.assertEqual(r["number"], ["42"])
+
+    WAYS = "views frames canvas sound gl timer".split()
+
+    def minimized(self, keys="", setting=None, module="none"):
+        """How often a second the app got round to each of WAYS: shown, minimised and shown again."""
+        phases, colours = [], []
+
+        def watch(process, log):
+            def results(name):
+                return re.findall(rf"RESULT {name}=(.*)", log.read_text(encoding="utf-8", errors="replace"))
+
+            def measure(settle):
+                """The mean of three lines, half a second each, after `settle` others: the first three during which the
+                computer has time for the app's timer, or the last ones."""
+                first, end = len(results("rates")) + settle, time.monotonic() + 15
+                while True:
+                    rates = [[int(n) for n in line.split()] for line in results("rates")[first:]]
+                    calm = [three for three in zip(rates, rates[1:], rates[2:]) if min(line[-1] for line in three) > 14]
+                    if calm or process.poll() is not None or time.monotonic() > end:
+                        break
+                    time.sleep(0.02)
+                three = calm[0] if calm else rates[-3:] or [[0] * len(self.WAYS)]
+                phases.append({way: sum(line[i] for line in three) / len(three) for i, way in enumerate(self.WAYS)})
+
+            measure(0)  # the app is there and has warmed up
+            phases.clear()
+            desktop = Desktop(process)
+            for letter in keys:
+                desktop.key(letter)
+            measure(2)
+            desktop.show(desktop.MINIMIZE)
+            measure(2)
+            desktop.key("A")
+            desktop.key("C")
+            end = time.monotonic() + 5
+            while not results("animated") and time.monotonic() < end:
+                time.sleep(0.02)
+            desktop.show(desktop.RESTORE)
+            measure(2)
+            colours.extend(desktop.colour(x, 300) for x in (40, 300, 500))
+            desktop.close()
+
+        run = Run("minimized", "wait 90000", label=f"minimized-{keys}-{setting}-{module}", limit=90, display="window", watch=watch,
+                  options=["--module", module], env={"AXRB_DIRECT_SLOW_WHEN_MINIMIZED": setting} if setting else {})
+        self.finished(run)
+        if "G" not in keys:  # views above OpenGL ES are in a window of their own
+            self.assertEqual(set(colours), {(0, 0, 255)}, "changed while the window was minimised")
+        self.assertLess(int(run.results["animated"][0]), 1500, "the end of an animation of 0.3 seconds")
+        shown, small, again = phases
+        self.assertGreater(small["sound"], 25, phases)
+        self.assertGreater(small["timer"], 13, phases)
+        for way in ("views", "frames", "canvas") + ("gl",) * ("G" in keys):
+            self.assertGreater(min(shown[way], again[way]), 20, (way, phases))
+        return small
+
+    @needs_window
+    def test_minimized_window(self):
+        """Nobody sees a minimised window, so the app draws ten times a second; what keeps time with sound or video does as before."""
+        small = self.minimized()
+        self.assertTrue(all(5 <= small[way] <= 12 for way in ("views", "frames", "canvas")), small)
+
+    @needs_window
+    def test_minimized_window_that_keeps_its_pace(self):
+        """While pictures go through a queue, when it is turned off, and for headset apps."""
+        for case in (("Q",), ("", "0"), ("", None, "xr")):
+            with self.subTest(case=case):
+                small = self.minimized(*case)
+                self.assertGreater(min(small[way] for way in ("views", "frames", "canvas")), 25, small)
+
+    @needs_window
+    def test_minimized_window_with_opengl_es(self):
+        self.assertTrue(5 <= self.minimized("G")["gl"] <= 12)
 
     @needs_surfaces
     def test_message_queue(self):

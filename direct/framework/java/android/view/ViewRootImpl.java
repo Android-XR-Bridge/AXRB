@@ -765,4 +765,7 @@ public final class ViewRootImpl implements ViewParent {
     static native void nativePresent(long surface);
 
     static native void nativeCloseWindow(long surface);
+
+    /** Whether frames of the calling thread are to come slowly: nobody sees the window (hle/display.h, display_draws_slowly). */
+    static native boolean nativeDrawsSlowly();
 }

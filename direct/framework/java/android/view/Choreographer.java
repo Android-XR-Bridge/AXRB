@@ -8,7 +8,8 @@ import java.util.ArrayList;
 /**
  * Coordinates input, animation and traversal work into frames. The desktop
  * host has no vsync signal; frames are paced at the display's rate on the looper's clock
- * (uptimeMillis), and only while callbacks are pending.
+ * (uptimeMillis), and only while callbacks are pending. While the app's window is
+ * minimised there are ten a second (hle/display.h, display_draws_slowly).
  */
 public final class Choreographer {
     public static final int CALLBACK_INPUT = 0;
@@ -19,6 +20,7 @@ public final class Choreographer {
     private static final int CALLBACK_LAST = CALLBACK_COMMIT;
 
     private static final long FRAME_INTERVAL_NANOS = (long) (1000000000.0 / Display.sRefreshRate);
+    private static final long SLOW_INTERVAL_NANOS = 100000000L;
     private static final Object FRAME_CALLBACK_TOKEN = new Object();
 
     private static final ThreadLocal<Choreographer> sThreadInstance = new ThreadLocal<Choreographer>() {
@@ -167,7 +169,8 @@ public final class Choreographer {
         if (mFrameScheduled) return;
         mFrameScheduled = true;
         final long nowMs = SystemClock.uptimeMillis();
-        final long nextFrameMs = (mLastFrameTimeNanos + FRAME_INTERVAL_NANOS) / 1000000L;
+        final long interval = ViewRootImpl.nativeDrawsSlowly() ? SLOW_INTERVAL_NANOS : FRAME_INTERVAL_NANOS;
+        final long nextFrameMs = (mLastFrameTimeNanos + interval) / 1000000L;
         mHandler.postAtTime(mFrameRunnable, Math.max(nowMs, nextFrameMs));
     }
 

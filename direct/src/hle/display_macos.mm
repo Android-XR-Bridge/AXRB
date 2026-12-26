@@ -923,6 +923,7 @@ void desktop_fit(DisplayOptions& options) {
 }
 
 bool desktop_is_open() { return desktop().open; }
+bool desktop_is_minimized() { return false; }  // not asked for yet: only the main thread may
 
 bool desktop_open(const std::string& title, int size[2], std::string& error) {
     Desktop& d = desktop();

@@ -8,6 +8,7 @@
   gles     the same drawing with EGL and OpenGL ES 3
   descriptors  Java only: how it gets file descriptors and lets go of them
   glprograms  native only: OpenGL ES programs whose binaries it keeps for its next start
+  minimized  views, canvases, sound and OpenGL ES that never rest, and count
   vulkan   the same drawing with a Vulkan swapchain
   libraries  native libraries that cannot be loaded
   glview   Java only: GLSurfaceView with OpenGL ES 2 and 1, EGL14 offscreen
@@ -60,6 +61,7 @@ APPS = {
     "gles": {"dir": "native", "define": "GLES", "flags": ["-lEGL", "-lGLESv3"]},
     "descriptors": {"dir": "descriptors", "native": {}, "flags": []},
     "glprograms": {"dir": "glprograms", "native": {"arm64-v8a": ["glprograms/main.cpp"]}, "define": "GLPROGRAMS", "flags": ["-lEGL", "-lGLESv3"]},
+    "minimized": {"dir": "minimized", "native": {}, "flags": []},
     "vulkan": {"dir": "native", "define": "VULKAN", "flags": ["-lvulkan"]},
     "video": {"dir": "video", "native": {}, "assets": "media/assets", "flags": []},
     "glview": {"dir": "glview", "native": {}, "flags": []},
