@@ -10,10 +10,21 @@
 
 namespace axrb::hle {
 
+// How OpenGL ES keeps ETC2 and EAC textures, which PC GPUs do not read
+// (angle_vulkan.cpp).
+enum class Etc2Textures {
+    kExact,  // decoded by the GPU, without loss
+    kSmall,  // as BC, in the size they have in the app, with a little loss
+    kOff,    // by ANGLE, which decodes them on the app's thread
+};
+const char* etc2_textures_name(Etc2Textures textures);
+bool parse_etc2_textures(const std::string& name, Etc2Textures& textures);
+
 struct ContainerRequest {
     std::string profile = "auto";  // or a device profile's name
     std::string module = "auto";   // "none", or module names separated by commas
     DisplayKind display = DisplayKind::kAuto;
+    Etc2Textures textures = Etc2Textures::kExact;
     int width = 0, height = 0, density = 0;  // 0: the profile's
     std::string audio = "auto";    // "device" (or its old name "wasapi") or "none"; auto is the device
 };
@@ -23,6 +34,7 @@ struct ContainerPlan {
     std::vector<const Module*> modules;
     std::string reason;     // why the modules were chosen
     DisplayKind display = DisplayKind::kWindow;
+    Etc2Textures textures = Etc2Textures::kExact;
     bool sized = false;     // the display's size or density was asked for: use it as it is
     bool audio = true;
 

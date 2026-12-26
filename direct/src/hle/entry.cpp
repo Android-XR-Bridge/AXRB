@@ -19,6 +19,7 @@ const char kOptionsUsage[] =
     "  --profile NAME      the device it sees (auto, desktop, phone, or a module's)\n"
     "  --module NAMES      optional parts of the runtime: auto (by what the APK contains), none, xr\n"
     "  --display KIND      auto, window, headless or none\n"
+    "  --textures KIND     ETC2 textures of OpenGL ES: exact, small (less memory, a little loss) or off (by ANGLE)\n"
     "  --size WxH, --density DPI, --audio auto|device|none, --time-limit SECONDS\n"
     "  --input-script FILE input for the display, one command per line; screenshots go beside it\n"
     "  --hle-jit-warm (or AXRB_DIRECT_HLE_JIT_WARM=1) translates ahead of execution in the HLE\n"
@@ -58,6 +59,7 @@ Parsed parse_option(const std::wstring& a, const std::function<std::wstring()>& 
     else if (a == L"--profile") h.container.profile = narrow(next());
     else if (a == L"--module") h.container.module = narrow(next());
     else if (a == L"--display") return parse_display_kind(narrow(next()).c_str(), h.container.display) ? Parsed::Taken : Parsed::Invalid;
+    else if (a == L"--textures") return parse_etc2_textures(narrow(next()), h.container.textures) ? Parsed::Taken : Parsed::Invalid;
     else if (a == L"--size") return parse_size(narrow(next()), h.container.width, h.container.height) ? Parsed::Taken : Parsed::Invalid;
     else if (a == L"--density") return number(h.container.density);
     else if (a == L"--audio") h.container.audio = narrow(next());

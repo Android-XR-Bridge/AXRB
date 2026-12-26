@@ -7,6 +7,7 @@
 #include "display.h"
 #include "hle.h"
 #include "libc.h"
+#include "libgles.h"
 #include "loader.h"
 #include "native_libs.h"
 #include "jni_bridge.h"
@@ -297,6 +298,7 @@ int run(const HleOptions& o, const ContainerPlan& plan) {
     fds().install_at(1, std::make_shared<ConsoleFile>(1), false);
     fds().install_at(2, std::make_shared<ConsoleFile>(2), false);
 
+    angle_etc2_textures(plan.textures);
     audio_init(plan.audio ? AudioOutput::kDevice : AudioOutput::kSilent);
     register_host_libraries(plan.modules);
     start_dump_thread();

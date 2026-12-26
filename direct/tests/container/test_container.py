@@ -449,6 +449,61 @@ class ContainerTest(unittest.TestCase):
                 for name in ("rgb", "srgb", "rgba", "srgba", "a1", "sa1") if setting == "exact" else ():
                     self.assertEqual(run.results[f"random_{name}"], off.results[f"random_{name}"], name)
 
+    @needs_surfaces
+    def test_etc2_setting_of_a_container(self):
+        jdk = build_apps.find_jdk(OPTIONS.jdk)
+        apk, name = build_app("gletc2", jdk), "axrb.test.gletc2"
+        self.tool("install", apk, "--display", OPTIONS.display, "--audio", "none", "--size", "800x600", "--jdk", jdk)
+        record = OPTIONS.work / "store" / name / "container.txt"
+        script = OPTIONS.work / "store" / "etc2.txt"
+        self.assertNotIn("textures=", record.read_text(encoding="utf-8"))  # as in a record from before there was the setting
+        before = {key: os.environ.pop(key, None) for key in ("AXRB_DIRECT_GLES_ETC2", "AXRB_DIRECT_GPU_ETC2")}
+        self.addCleanup(lambda: [os.environ.pop(key, None) if value is None else os.environ.update({key: value}) for key, value in before.items()])
+
+        def run(*settings, wait=3000, variable=""):
+            script.write_text(f"wait {wait}\nclose", encoding="utf-8")
+            os.environ["AXRB_DIRECT_GLES_ETC2"] = variable
+            out = self.tool("run", name, *settings, "--jdk", jdk, "--", "--input-script", script, "--time-limit", 30)
+            how = [kind for kind, words in (("small", "textures are stored as BC"), ("exact", "textures are decoded by the GPU"),
+                                            ("later", "textures are decoded by ANGLE in this run")) if words in out]
+            pixels = re.findall(r"RESULT random_(s?rgba?|s?a1)=([^\r\n]*)", out)
+            self.assertEqual(len(pixels), 6, out[-2000:])
+            return how, pixels
+
+        def shown():
+            return json.loads(self.tool("info", name, "--json"))["textures"]
+
+        how, _ = run()
+        if not how:
+            self.skipTest("a GPU that reads these textures, or another backend of ANGLE than Vulkan")
+        pixels = {}
+        # The stored setting, one after the other; "" is the default again.
+        for stored, kind in ((None, "exact"), ("small", "small"), ("off", "off"), ("exact", "exact"), ("small", "small"), ("", "exact")):
+            with self.subTest(stored):
+                if stored is not None:
+                    self.tool("set", name, "--textures", stored)
+                self.assertEqual(shown(), kind)
+                for turn in range(4):  # until the driver has the shader, see test_etc2_in_opengl_es
+                    how, got = run(wait=9000 if turn else 3000)
+                    if how != ["later"]:
+                        break
+                self.assertEqual(how, [] if kind == "off" else [kind])
+                self.assertEqual(pixels.setdefault(kind, got), got)
+        self.assertNotIn("textures=", record.read_text(encoding="utf-8"))
+        self.assertEqual(pixels["exact"], pixels["off"])   # what ANGLE makes of them
+        self.assertNotEqual(pixels["small"], pixels["off"])  # with a loss, so these were kept as BC
+
+        # For one run only, and the variable for tests before all of it.
+        self.assertEqual(run("--textures", "small")[0], ["small"])
+        self.assertEqual(shown(), "exact")
+        self.assertEqual(run("--textures", "small", variable="exact")[0], ["exact"])
+        for off in ("off", "0"):
+            self.assertEqual(run(variable=off)[0], [])
+        for command in ("set", "run"):
+            self.assertIn('unknown textures "tiny" (exact, small, off)', self.tool(command, name, "--textures", "tiny", code=1))
+        self.assertEqual(shown(), "exact")
+        self.tool("uninstall", name)
+
     def test_wrong_abi_is_refused(self):
         run = Run("x86", "close")
         self.assertEqual(run.code, 8)
@@ -468,8 +523,8 @@ class ContainerTest(unittest.TestCase):
         name = "axrb.test.views"
         self.assertEqual(json.loads(self.tool("list", "--json")), [])
         about = json.loads(self.tool("info", views, "--json"))
-        self.assertEqual((about["package"], about["profile"], about["modules"], about["display"], about["supported"]),
-                         (name, "desktop", [], "window", True))
+        self.assertEqual((about["package"], about["profile"], about["modules"], about["display"], about["textures"], about["supported"]),
+                         (name, "desktop", [], "window", "exact", True))
         self.assertFalse(json.loads(self.tool("info", x86, "--json"))["supported"])
         self.assertIn("x86_64", self.tool("install", x86, code=1))
         self.assertIn("profile", self.tool("install", views, "--profile", "toaster", code=1))

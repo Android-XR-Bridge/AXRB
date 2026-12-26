@@ -198,6 +198,19 @@ void records() {
     CHECK(!s.request(r, error));
     s.density.clear(), s.display = "hologram";
     CHECK(!s.request(r, error) && error.find("hologram") != std::string::npos);
+
+    s = {};  // how ETC2 textures are kept: without loss unless asked for
+    r = {};
+    CHECK(s.request(r, error) && r.textures == Etc2Textures::kExact && planned({}, r).textures == Etc2Textures::kExact);
+    for (Etc2Textures t : {Etc2Textures::kExact, Etc2Textures::kSmall, Etc2Textures::kOff}) {
+        s.textures = etc2_textures_name(t);
+        CHECK(s.request(r, error) && r.textures == t && planned({}, r).textures == t);
+        CHECK((s.arguments() == std::vector<std::string>{"--textures", s.textures}));
+    }
+    for (const char* unknown : {"0", "Small", "small ", "tiny"}) {
+        s.textures = unknown;
+        CHECK(!s.request(r, error) && error == "unknown textures \"" + s.textures + "\" (exact, small, off)");
+    }
 }
 
 void write(const fs::path& path, const std::string& text) {

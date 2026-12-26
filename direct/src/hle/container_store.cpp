@@ -28,6 +28,7 @@ constexpr LaunchSetting kSettings[] = {
     {"profile", "--profile", "auto|desktop|phone|...", &LaunchSettings::profile},
     {"module", "--module", "auto|none|...", &LaunchSettings::module},
     {"display", "--display", "auto|window|headless|none", &LaunchSettings::display},
+    {"textures", "--textures", "exact|small|off", &LaunchSettings::textures},
     {"size", "--size", "WIDTHxHEIGHT", &LaunchSettings::size},
     {"density", "--density", "DPI", &LaunchSettings::density},
     {"audio", "--audio", "auto|device|none", &LaunchSettings::audio},
@@ -67,6 +68,10 @@ bool LaunchSettings::request(ContainerRequest& request, std::string& error) cons
     if (!audio.empty()) r.audio = audio;
     if (!display.empty() && !parse_display_kind(display.c_str(), r.display)) {
         error = "unknown display \"" + display + "\" (auto, window, headless, none)";
+        return false;
+    }
+    if (!textures.empty() && !parse_etc2_textures(textures, r.textures)) {
+        error = "unknown textures \"" + textures + "\" (exact, small, off)";
         return false;
     }
     if (!size.empty() && !parse_size(size, r.width, r.height)) {

@@ -298,16 +298,22 @@ layers are not passed on, and multiview rendering is not multisampled.
 PC GPUs do not read ETC2 and EAC. In every app on OpenGL ES, headset or not,
 such textures (ETC1 too) go to a compute shader: ANGLE is told that the GPU
 reads them, and its images and uploads go through `vk_texture.cpp`. The app is
-not kept waiting while they are decoded. `AXRB_DIRECT_GLES_ETC2` says how they
-are stored:
+not kept waiting while they are decoded. How they are stored is a setting of the
+container (`--textures`, also an option of `axrb-direct`):
 
-- `small` (the default): as BC, as with Vulkan. A texture takes a quarter to an
-  eighth of the memory, and its colours differ a little.
-- `exact`: uncompressed, without loss, in as much memory as ANGLE takes.
-- `0`: ANGLE decodes them, on the app's thread. `AXRB_DIRECT_GPU_ETC2=0` does
-  the same.
+- `exact` (the default): uncompressed, without loss, in as much memory as ANGLE
+  takes.
+- `small`: as BC, as with Vulkan. A texture takes a quarter to an eighth of the
+  memory, and its colours differ a little. For apps that fill the graphics
+  memory.
+- `off`: ANGLE decodes them, on the app's thread.
 
-The log says "ETC2 and EAC textures are stored as BC" or "decoded by the GPU".
+On macOS, where ANGLE draws with Metal, the setting has no effect.
+
+For tests, `AXRB_DIRECT_GLES_ETC2` with one of these values (or `0` for `off`)
+goes before the setting, and `AXRB_DIRECT_GPU_ETC2=0` is `off` too.
+
+The log says "ETC2 and EAC textures are decoded by the GPU" or "stored as BC".
 "Decoded by ANGLE in this run" means that the driver has not built the shader
 yet, as after an update, or that the GPU got a test picture wrong. The shader is
 built five seconds after the start, for the next one. NVIDIA's driver keeps

@@ -90,8 +90,9 @@ VkInstance the_instance() {
 // PC GPUs do not read these formats. ANGLE then decodes such a texture on the
 // app's thread and keeps it uncompressed, at four to eight times the size.
 // Instead it is told here that the GPU reads them, and its images and uploads
-// go through ../vk_texture.cpp: the GPU transcodes the blocks to BC ones, as
-// for apps that use Vulkan themselves, or it decodes them ("exact").
+// go through ../vk_texture.cpp: the GPU decodes them, or it transcodes the
+// blocks to BC ones, as for apps that use Vulkan themselves. Which of the two
+// is the container's setting (Etc2Textures).
 //
 // Only the GPU does that as fast as an app may expect, so the formats are
 // offered only if the shader for it is there when the device is made, and the
@@ -104,11 +105,7 @@ VkInstance the_instance() {
 // in there write would come too late, so libgles.cpp reads pixel buffer objects
 // itself.
 
-// AXRB_DIRECT_GLES_ETC2: how these textures are stored.
-//   small  as BC, in the size they have in the app, with a little loss
-//   exact  uncompressed as by ANGLE, without loss
-//   0      by ANGLE, which decodes them. So does AXRB_DIRECT_GPU_ETC2=0.
-constexpr char kEtc2Default[] = "small";
+std::atomic<Etc2Textures> g_etc2_textures{Etc2Textures::kExact};  // the container's setting
 std::atomic<bool> g_etc2{false};     // the formats are offered
 bool g_etc2_exact = false;
 bool g_etc2_device = false;          // the device is known to vk_texture.cpp
@@ -121,11 +118,15 @@ struct Etc2Features {
 };
 // Whether the device about to be made can have them; asks for what they need.
 bool prepare_etc2(VkInstance instance, VkPhysicalDevice physical, VkDeviceCreateInfo& info, Etc2Features& added) {
-    const char *setting = std::getenv("AXRB_DIRECT_GLES_ETC2"), *const gpu = std::getenv("AXRB_DIRECT_GPU_ETC2");
-    if (!setting || !*setting) setting = kEtc2Default;
-    if (!vktex::enabled() || !std::strcmp(setting, "0") || (gpu && !std::strcmp(gpu, "0"))) return false;
+    // AXRB_DIRECT_GLES_ETC2, for tests, goes before the setting; "0" is "off".
+    // AXRB_DIRECT_GPU_ETC2=0 leaves these textures to ANGLE as well.
+    const char *const asked = std::getenv("AXRB_DIRECT_GLES_ETC2"), *const gpu = std::getenv("AXRB_DIRECT_GPU_ETC2");
+    Etc2Textures textures = g_etc2_textures;
+    if (asked && !std::strcmp(asked, "0")) textures = Etc2Textures::kOff;
+    else if (asked && *asked && !parse_etc2_textures(asked, textures)) LOGW("gles", "unknown AXRB_DIRECT_GLES_ETC2=%s (exact, small, off)", asked);
+    if (!vktex::enabled() || textures == Etc2Textures::kOff || (gpu && !std::strcmp(gpu, "0"))) return false;
     if (!info.queueCreateInfoCount || info.pQueueCreateInfos[0].flags) return false;  // for the GPU's test
-    g_etc2_exact = !std::strcmp(setting, "exact");
+    g_etc2_exact = textures == Etc2Textures::kExact;
     VkPhysicalDeviceFeatures supported{};
     reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(gipa()(instance, "vkGetPhysicalDeviceFeatures"))(physical, &supported);
     if (supported.textureCompressionETC2 || !supported.textureCompressionBC || !info.pEnabledFeatures) return false;
@@ -424,6 +425,7 @@ bool angle_hook_vulkan(void* gles_module) {
     return false;
 }
 
+void angle_etc2_textures(Etc2Textures textures) { g_etc2_textures = textures; }
 bool angle_etc2_on_gpu() { return g_etc2.load(std::memory_order_relaxed); }
 
 bool angle_vulkan(AngleVulkan* out) {

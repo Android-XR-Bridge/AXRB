@@ -2,6 +2,8 @@
 // The host's OpenGL ES (libgles.cpp), for the parts of the runtime that make
 // images for the app's contexts.
 
+#include "container_plan.h"
+
 #include <cstdint>
 #include <mutex>
 
@@ -25,6 +27,8 @@ struct AngleVulkan {
 // device for what OpenXR runtimes need of it. Before its first display.
 bool angle_hook_vulkan(void* gles_module);
 bool angle_vulkan(AngleVulkan* out);
+// How it keeps ETC2 and EAC textures. Before the first display as well.
+void angle_etc2_textures(Etc2Textures textures);
 // Whether ANGLE's ETC2 and EAC textures are transcoded by the GPU, in front of
 // the command buffer that has the upload.
 bool angle_etc2_on_gpu();

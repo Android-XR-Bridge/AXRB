@@ -333,6 +333,7 @@ int info(const ContainerStore& store, const Arguments& a, const std::string& wha
     rows.emplace_back("modules", json(modules));
     text("modulesReason", plan.reason);
     text("display", display_kind_name(plan.display));
+    text("textures", etc2_textures_name(plan.textures));
     text("size", size);
     rows.emplace_back("density", std::to_string(plan.profile.density));
     text("audio", plan.audio ? host::kAudioDevice : "none");
