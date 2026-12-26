@@ -280,6 +280,7 @@ function(axrb_guest_test name library api)  # further arguments: flags
   endif()
 endfunction()
 axrb_guest_test(local-message local_message 29 -std=c++20)
+axrb_guest_test(descriptor-passing descriptor_passing 29 -std=c++20)
 axrb_guest_test(socket-shutdown socket_shutdown 29 -std=c++20)
 if(NOT APPLE)  # macOS has no 127.0.0.2, and refuses clients when the queue is full
   axrb_guest_test(socket-timeout socket_timeout 29 -std=c++20)
