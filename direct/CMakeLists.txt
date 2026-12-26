@@ -367,3 +367,16 @@ if(AXRB_BUILD_ARM_SERVICE)
     DEPENDS x64/arm_service_guest.c VERBATIM)
   add_custom_target(native-arm-helper ALL DEPENDS "${CMAKE_BINARY_DIR}/native-arm-helper")
 endif()
+
+# UDP to a port where nobody listens (tests/hle/udp_refused_test.cpp).
+set(_udp_refused_so "${CMAKE_BINARY_DIR}/tests/libaxrb_udp_refused_test.so")
+add_custom_command(OUTPUT "${_udp_refused_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -std=c++20 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_udp_refused_test.so "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/udp_refused_test.cpp" -o "${_udp_refused_so}"
+  DEPENDS tests/hle/udp_refused_test.cpp VERBATIM)
+add_custom_target(axrb-udp-refused-test ALL DEPENDS "${_udp_refused_so}")
+add_dependencies(axrb-udp-refused-test axrb-direct)
+add_test(NAME udp-refused COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/udp-refused-data"
+  --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --hle "${_udp_refused_so}" --hle-entry axrb_udp_refused_test)
+set_tests_properties(udp-refused PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "udp refused test: 0 failure")
