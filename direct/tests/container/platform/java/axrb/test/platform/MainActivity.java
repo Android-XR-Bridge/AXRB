@@ -126,6 +126,8 @@ public class MainActivity extends Activity {
     public View onCreateView(View parent, String name, Context context, AttributeSet attrs) {
         final View own = LayoutTags.create(parent, name, context, attrs);
         return own != null ? own : super.onCreateView(parent, name, context, attrs);
+    }
+
     @Override
     public void onConfigurationChanged(Configuration changed) {
         super.onConfigurationChanged(changed);
