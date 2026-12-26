@@ -205,6 +205,10 @@ public class RectF implements Parcelable {
         return "RectF(" + left + ", " + top + ", " + right + ", " + bottom + ")";
     }
 
+    public String toShortString() {
+        return "[" + left + "," + top + "][" + right + "," + bottom + "]";
+    }
+
     public static final Parcelable.Creator<RectF> CREATOR = new Parcelable.Creator<RectF>() {
         @Override
         public RectF createFromParcel(Parcel in) {
