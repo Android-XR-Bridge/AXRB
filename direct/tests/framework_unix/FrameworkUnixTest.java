@@ -85,6 +85,7 @@ public final class FrameworkUnixTest {
         guestFiles(work + "/guest");
         nio(work + "/guest");
         descriptors(work + "/guest");
+        programs();
         // The JDK's own files, opened when the mapping is on: /dev/urandom, java.security, cacerts.
         new SecureRandom().nextBytes(new byte[16]);
         SecureRandom.getInstance("NativePRNG").nextBytes(new byte[16]);
@@ -221,14 +222,27 @@ public final class FrameworkUnixTest {
         } catch (FileNotFoundException e) {
             checks++;
         }
-        // The host's programs are not the app's.
-        for (final String program : new String[] {"sh", "/bin/sh", "/bin/rm"}) {
-            try {
-                Runtime.getRuntime().exec(new String[] {program});
-                throw new AssertionError(program + " ran");
-            } catch (IOException e) {
-                check(e.getMessage().contains("No such file"), program);
-            }
+    }
+
+    /** The host's programs are not the app's. The environment, which the JDK keeps with them, can be read. */
+    private static void programs() {
+        final ProcessBuilder shell = new ProcessBuilder("sh");
+        same(shell.environment(), System.getenv(), "the environment of a program");
+        same(shell.environment().get("PATH"), System.getenv("PATH"), "PATH");
+        shell.environment().put("NAME", "value");
+        final Runtime runtime = Runtime.getRuntime();
+        noProgram(shell::start, "sh with an environment");
+        noProgram(() -> runtime.exec("sh", new String[] {"NAME=value"}), "sh with only one variable");
+        for (final String program : new String[] {"sh", "/bin/sh", "/bin/rm"}) noProgram(() -> runtime.exec(new String[] {program}), program);
+    }
+
+    private static void noProgram(Action start, String what) {
+        try {
+            start.run();
+        } catch (IOException e) {
+            check(e.getMessage().contains("No such file"), what);
+            return;
         }
+        throw new AssertionError(what + " ran");
     }
 }
