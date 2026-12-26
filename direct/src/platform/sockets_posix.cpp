@@ -5,6 +5,7 @@
 #include "sockets.h"
 
 #include "../linux.h"
+#include "../linux_sockets.h"
 #include "../log.h"
 #include "os.h"
 
@@ -171,7 +172,9 @@ SocketState socket_state(Socket socket) {
     state.writable = (p.revents & POLLOUT) != 0;
     state.hung_up = (p.revents & POLLHUP) != 0;
     state.failed = (p.revents & (POLLERR | POLLNVAL)) != 0;
-#ifdef __APPLE__
+#ifndef __APPLE__
+    state.peer_finished = linux_sockets && (p.revents & POLLRDHUP) != 0;
+#else
     // Darwin reports a refused connect as POLLHUP without POLLERR. SO_ERROR is
     // left unread here: reading it would clear the pending error.
     if (!state.failed && state.hung_up && !state.writable) state.failed = true;

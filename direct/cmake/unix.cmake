@@ -288,6 +288,9 @@ if(TEST socket-shutdown)  # and the ART-based mode's shutdown, see socket_shutdo
   set_tests_properties(socket-shutdown-host PROPERTIES TIMEOUT 300 ENVIRONMENT "AXRB_DIRECT_LINUX_SHUTDOWN=0")
   set_tests_properties(socket-shutdown socket-shutdown-host PROPERTIES PASS_REGULAR_EXPRESSION "socket shutdown test: 0 failure")
 endif()
+if(NOT APPLE)  # macOS has no POLLRDHUP
+  axrb_guest_test(poll-hangup poll_hangup 29 -std=c++20)
+endif()
 axrb_guest_test(syscall-gate syscall_gate 29)
 axrb_guest_test(generated-code generated_code 29)
 axrb_guest_test(poll-writable poll_writable 29 -std=c++20)
