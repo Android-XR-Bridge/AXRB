@@ -19,6 +19,7 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <d3d11_4.h>
+#include <dxgi1_3.h>
 #include <mfapi.h>
 #include <mferror.h>
 #include <mfidl.h>
@@ -28,6 +29,7 @@
 #include <wmcodecdsp.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -729,6 +731,34 @@ inline void copy_planes(const uint8_t* luma, ptrdiff_t pitch, const uint8_t* chr
     copy(out.bytes.data() + size_t(out.width) * out.height, chroma, out.height / 2);
 }
 
+// Whether decoded pictures may stay on the GPU. After a failure of Direct3D they
+// go through the CPU for the rest of the session: `work` is false.
+struct GpuPictures {
+    std::atomic<bool> work{true};
+    // Tests: the `fail`-th call fails, all of them from there on, or every
+    // `fail`-th, after which the GPU is tried again soon.
+    std::atomic<int> fail{0};
+    enum { kOnce, kFromThere, kEvery } how = kOnce;
+    std::atomic<int> calls{0};
+
+    // Passes on what a call returned.
+    HRESULT called(HRESULT hr) {
+        const int n = fail.load(std::memory_order_relaxed);
+        if (!n) return hr;
+        const int call = ++calls;
+        return call == n || (call > n && how == kFromThere) || (how == kEvery && call % n == 0) ? DXGI_ERROR_DEVICE_REMOVED : hr;
+    }
+    // False, for the caller to return.
+    bool failed(const char* what, HRESULT hr) {
+        if (work.exchange(false)) LOGW("display", "video goes through the CPU: %s (0x%08lx)", what, static_cast<unsigned long>(hr));
+        return false;
+    }
+};
+inline GpuPictures& gpu_pictures() {
+    static GpuPictures g;
+    return g;
+}
+
 // A decoded picture that stays on the GPU: a copy of the decoder's texture,
 // which has few and needs them back.
 class GpuPicture final : public PictureMemory {
@@ -751,10 +781,12 @@ public:
             ID3D11Device* const device = decoder_gpu().device;
             const CD3D11_SHADER_RESOURCE_VIEW_DESC y(D3D11_SRV_DIMENSION_TEXTURE2D, ten_bit ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM, 0, 1);
             const CD3D11_SHADER_RESOURCE_VIEW_DESC uv(D3D11_SRV_DIMENSION_TEXTURE2D, ten_bit ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM, 0, 1);
-            if (FAILED(device->CreateTexture2D(&want, nullptr, texture.put())) || FAILED(device->CreateShaderResourceView(texture.p, &y, luma.put())) ||
-                FAILED(device->CreateShaderResourceView(texture.p, &uv, chroma.put()))) {
+            HRESULT hr = gpu_pictures().called(device->CreateTexture2D(&want, nullptr, texture.put()));
+            if (SUCCEEDED(hr)) hr = gpu_pictures().called(device->CreateShaderResourceView(texture.p, &y, luma.put()));
+            if (SUCCEEDED(hr)) hr = gpu_pictures().called(device->CreateShaderResourceView(texture.p, &uv, chroma.put()));
+            if (FAILED(hr)) {
                 texture.reset();
-                return false;
+                return gpu_pictures().failed("no texture", hr);
             }
         }
         decoder_gpu().context->CopySubresourceRegion(texture.p, 0, 0, 0, 0, from, index, nullptr);
@@ -768,11 +800,13 @@ public:
         desc.BindFlags = 0;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         Com<ID3D11Texture2D> staging;
-        if (FAILED(decoder_gpu().device->CreateTexture2D(&desc, nullptr, staging.put()))) return false;
+        HRESULT hr = gpu_pictures().called(decoder_gpu().device->CreateTexture2D(&desc, nullptr, staging.put()));
+        if (FAILED(hr)) return gpu_pictures().failed("a picture cannot be read", hr);
         ID3D11DeviceContext* const context = decoder_gpu().context;
         context->CopyResource(staging.p, texture.p);
         D3D11_MAPPED_SUBRESOURCE map{};
-        if (FAILED(context->Map(staging.p, 0, D3D11_MAP_READ, 0, &map))) return false;
+        hr = gpu_pictures().called(context->Map(staging.p, 0, D3D11_MAP_READ, 0, &map));
+        if (FAILED(hr)) return gpu_pictures().failed("a picture cannot be read", hr);
         const auto* data = static_cast<const uint8_t*>(map.pData);
         copy_planes(data, map.RowPitch, data + size_t{map.RowPitch} * desc.Height, ten_bit, out);
         context->Unmap(staging.p, 0);
@@ -810,7 +844,7 @@ public:
 
     const char* mime() const { return mime_->mime; }
     // Pictures come from a pool instead of new memory. Before the first one.
-    void reuse_pictures() { pool_ = std::make_shared<Pool<Picture>>(); }
+    void reuse_pictures() { pool_ = std::make_shared<Pool<Picture>>(3); }
     // Pictures the GPU decodes from now on have their pixels there only
     // (Picture::gpu), where it can.
     void keep_on_gpu(bool on) { on_gpu_ = on; }
@@ -1015,6 +1049,13 @@ private:
     void shutdown() {
         reset_state();
         transform_.reset();
+        if (!textures_) return;
+        // The driver keeps the memory of textures that are gone, more with every video.
+        textures_.reset();
+        copied_.reset();
+        Com<IDXGIDevice3> device;
+        decoder_gpu().context->Flush();
+        if (SUCCEEDED(decoder_gpu().device->QueryInterface(IID_PPV_ARGS(device.put())))) device->Trim();
     }
 
     bool create() {
@@ -1259,16 +1300,26 @@ private:
         D3D11_TEXTURE2D_DESC desc{};
         texture->GetDesc(&desc);
         if (desc.Width < width_ || desc.Height < height_) return nullptr;
-        if (!textures_) textures_ = std::make_shared<Pool<GpuPicture>>();
+        if (!textures_) textures_ = std::make_shared<Pool<GpuPicture>>(1);
         ID3D11DeviceContext* const context = decoder_gpu().context;
-        // One picture ahead of the GPU, no more: with many the decoder finds the
-        // hardware busy. While a video plays, the last one is long finished.
-        if (copied_)
-            while (context->GetData(copied_.p, nullptr, 0, 0) == S_FALSE) SwitchToThread();
+        if (copied_) {
+            // One picture ahead of the GPU, no more: with many the decoder finds the
+            // hardware busy. While a video plays, the last one is long finished.
+            const ULONGLONG start = GetTickCount64();
+            for (int i = 0; context->GetData(copied_.p, nullptr, 0, 0) == S_FALSE && GetTickCount64() - start < 1000; ++i)
+                i < 200 ? static_cast<void>(SwitchToThread()) : Sleep(1);
+        } else {
+            const D3D11_QUERY_DESC event{D3D11_QUERY_EVENT, 0};
+            const HRESULT hr = gpu_pictures().called(decoder_gpu().device->CreateQuery(&event, copied_.put()));
+            if (FAILED(hr)) {
+                copied_.reset();
+                gpu_pictures().failed("no query", hr);
+                return nullptr;
+            }
+        }
         auto kept = textures_->take();
         if (!kept->store(texture.p, index)) return nullptr;
-        const D3D11_QUERY_DESC event{D3D11_QUERY_EVENT, 0};
-        if (copied_ || SUCCEEDED(decoder_gpu().device->CreateQuery(&event, copied_.put()))) context->End(copied_.p);
+        context->End(copied_.p);
         auto out = std::make_shared<Picture>();
         describe(*out, time_us);
         out->gpu = std::move(kept);
@@ -1278,7 +1329,7 @@ private:
     // Tightly packed NV12 (stride = width, slice height = height).
     std::shared_ptr<Picture> picture(IMFSample* sample, int64_t time_us) {
         if (!width_ || !height_) return nullptr;
-        if (on_gpu_)
+        if (on_gpu_ && gpu_pictures().work)
             if (auto out = picture_on_gpu(sample, time_us)) return out;
         auto out = pool_ ? pool_->take() : std::make_shared<Picture>();
         describe(*out, time_us);

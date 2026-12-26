@@ -9,6 +9,7 @@
   glview   Java only: GLSurfaceView with OpenGL ES 2 and 1, EGL14 offscreen
   keepalive  Java only: HttpURLConnection's idle connections, with servers of its own
   media    android.media and the NDK's media library on a small clip
+  video    a video beneath views, which moves, hides and is covered by others
   platform  the Java API beside windows and media: databases, JSON, system calls,
            services, broadcasts
   prefs    preferences that apply() leaves to be written later, and ways to end before that
@@ -46,6 +47,7 @@ APPS = {
     "software": {"dir": "native", "define": "SOFTWARE", "flags": []},
     "gles": {"dir": "native", "define": "GLES", "flags": ["-lEGL", "-lGLESv3"]},
     "vulkan": {"dir": "native", "define": "VULKAN", "flags": ["-lvulkan"]},
+    "video": {"dir": "video", "native": {}, "assets": "media/assets", "flags": []},
     "glview": {"dir": "glview", "native": {}, "flags": []},
     "keepalive": {"dir": "keepalive", "native": {}, "flags": []},
     "media": {"dir": "media", "native": {"arm64-v8a": ["media/native.cpp", "media/microphone.cpp"]}, "lib": "mediatest", "flags": ["-lmediandk", "-landroid", "-llog", "-laaudio", "-lOpenSLES"]},

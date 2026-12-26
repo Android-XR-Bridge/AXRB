@@ -144,6 +144,8 @@ void surface_post(uint64_t surface, int width, int height, const std::function<v
 // A codec's picture for a surface without a queue (media/surface_queue.h),
 // converted when and where it shows. Takes its turn.
 void surface_show(uint64_t surface, std::shared_ptr<const media::Picture> picture);
+// Whether it does. With AXRB_DIRECT_VIDEO_WINDOW=0 it converts them at once, all of them, for surface_post.
+bool surfaces_keep_pictures();
 // Whether pictures for the surface had best stay on the GPU (media::Picture::gpu).
 bool surface_shows_gpu_pictures(uint64_t surface);
 // Writes what the display shows as a PNG; an error text or "".

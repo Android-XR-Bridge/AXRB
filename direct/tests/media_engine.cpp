@@ -5,17 +5,29 @@
 // What the HLE runtime does with pictures that stay on the GPU
 // (src/hle/video_layer_windows.h) is compared with the CPU's pixels.
 
+// --shaders FILE compiles the shaders in video_layer_shaders.h again and writes
+// them into it.
+
+#include "../src/hle/video_layer_shaders.h"
 #include "../src/hle/video_layer_windows.h"
 #include "../src/media_engine.h"
+
+#include <d3dcompiler.h>
 
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <random>
 
+static int warnings = 0;
+static bool quiet = false;
 namespace axrb {  // log.h
-void log_write(LogLevel, const char* tag, const char* format, ...) {
+void log_write(LogLevel level, const char* tag, const char* format, ...) {
+    warnings += level == LogLevel::Warn;
+    if (quiet) return;
     va_list args;
     va_start(args, format);
     std::printf("[%s] ", tag);
@@ -206,7 +218,7 @@ static std::vector<uint32_t> scaled(const Picture& p, int width, int height) {
 }
 
 static void test_reuse() {
-    const auto pool = std::make_shared<Pool<Picture>>();
+    const auto pool = std::make_shared<Pool<Picture>>(3);
     auto first = pool->take(), second = pool->take();
     CHECK(first && second && first != second);
     first->bytes.assign(1000, 7);
@@ -300,6 +312,66 @@ static void test_window(const std::vector<PicturePtr>& pictures) {
     }
 }
 
+// The first `count` pictures of a clip in a window that changes its size, and
+// one of them is read in between, as for a screenshot. Every picture must be
+// shown or have the pixels of `wanted`. Returns how many could do neither.
+static int play(Extractor& x, uint64_t index, const std::vector<std::shared_ptr<Picture>>& wanted, size_t count, HWND window) {
+    const auto& track = *x.track(index);
+    Codec codec(mime_named(track.info.mime));
+    codec.reuse_pictures();
+    CodecConfig config{track.info.width, track.info.height};
+    for (size_t i = 0; i < track.csd.size() && i < 2; ++i) config.csd[i] = reinterpret_cast<uint64_t>(track.csd[i].data()), config.csd_size[i] = static_cast<int32_t>(track.csd[i].size());
+    CHECK(!codec.configure(config, 0) && !codec.start());
+    x.seek(0);
+    x.select(index, true);
+    size_t seen = 0;
+    int lost = 0;
+    for (bool more = x.current(); more && seen < count; more = x.advance()) {
+        codec.keep_on_gpu(hle::video_layers_work_at(window));
+        CHECK(codec.input(x.sample().data(), x.sample().size(), x.time_us(), 0) == 0);
+        Codec::Frame frame;
+        while (seen < count && codec.take(frame)) {
+            const size_t i = seen++;
+            CHECK(frame.picture && frame.picture->time_us == wanted[i]->time_us);
+            if (i == 3) picture_in_memory(frame.picture);
+            if (frame.picture->gpu && hle::video_layer_show(window, *frame.picture, i < 5 ? 320 : 200, 180)) continue;
+            const PicturePtr whole = picture_in_memory(frame.picture);
+            lost += !whole;
+            CHECK(!whole || whole->bytes == wanted[i]->bytes);
+        }
+    }
+    x.select(index, false);
+    hle::video_layer_close(window);
+    CHECK(seen == count);
+    return lost;
+}
+
+// Every call of Direct3D fails once, alone and with all that come after it.
+static void test_failures(Extractor& x, uint64_t index, const std::vector<std::shared_ptr<Picture>>& wanted) {
+    const HWND window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"", WS_POPUP | WS_DISABLED, -30000, -30000, 320, 180, nullptr, nullptr, nullptr, nullptr);
+    ShowWindow(window, SW_SHOWNOACTIVATE);
+    GpuPictures& g = gpu_pictures();
+    quiet = true;
+    for (const auto how : {g.kOnce, g.kFromThere}) {
+        int n = 1;
+        for (;; ++n) {
+            g.fail = n, g.how = how, g.calls = 0;
+            const int before = warnings, lost = play(x, index, wanted, 10, window);
+            const bool failed = !g.work;
+            g.work = true;
+            if (!failed) break;
+            CHECK(warnings == before + 1);  // says so once
+            CHECK(lost <= (how == g.kOnce ? 0 : 1));
+        }
+        CHECK(n > 30);
+        std::printf("%d calls of Direct3D for 10 pictures\n", n - 1);
+    }
+    g.fail = 0;
+    quiet = false;
+    CHECK(play(x, index, wanted, 10, window) == 0 && g.work);
+    DestroyWindow(window);
+}
+
 static void test_clip() {
     wchar_t folder[MAX_PATH], path[MAX_PATH];
     GetTempPathW(MAX_PATH, folder);
@@ -331,6 +403,8 @@ static void test_clip() {
         }
         // The same pictures when they stay on the GPU.
         if (decoder_gpu().manager) {
+            if (hle::video_layers_work_at(GetDesktopWindow())) test_failures(x, video, v.pictures);
+            else std::printf("SKIPPED: failures, the monitor has another GPU\n");
             x.seek(0);
             const Decoded g = decode(x, video, ~size_t{0}, true);
             CHECK(g.pictures.size() == v.pictures.size());
@@ -359,14 +433,46 @@ static void test_clip() {
     DeleteFileW(path);
 }
 
+static bool write_shaders(const char* path) {
+    const HMODULE library = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const auto compile = library ? reinterpret_cast<pD3DCompile>(GetProcAddress(library, "D3DCompile")) : nullptr;
+    std::ifstream in(path, std::ios::binary);
+    std::string text{std::istreambuf_iterator<char>(in), {}};
+    in.close();
+    constexpr char kMarker[] = "// --- made by axrb-media-engine-test --shaders ---";
+    const auto strip = library ? reinterpret_cast<decltype(&D3DStripShader)>(GetProcAddress(library, "D3DStripShader")) : nullptr;
+    const size_t at = text.find(kMarker);
+    if (!compile || !strip || at == text.npos) return false;
+    const auto source = hle::kShaderSource;
+    char line[128];
+    snprintf(line, sizeof line, "%s\ninline constexpr uint64_t kShaderHash = 0x%016llx;\n", kMarker, hle::shader_source_hash(source));
+    text = text.substr(0, at) + line;
+    for (const auto& [name, entry, target] : {std::tuple{"kVertexShader", "vertex", "vs_4_0"}, {"kPixelShader", "pixel", "ps_4_0"}}) {
+        Com<ID3DBlob> whole, code, errors;
+        if (FAILED(compile(source.data(), source.size(), nullptr, nullptr, nullptr, entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, whole.put(), errors.put())) ||
+            FAILED(strip(whole->GetBufferPointer(), whole->GetBufferSize(), D3DCOMPILER_STRIP_REFLECTION_DATA | D3DCOMPILER_STRIP_DEBUG_INFO, code.put()))) {
+            std::printf("%s\n", errors ? static_cast<const char*>(errors->GetBufferPointer()) : entry);
+            return false;
+        }
+        text += std::string("inline constexpr uint8_t ") + name + "[] = {";
+        const auto* bytes = static_cast<const uint8_t*>(code->GetBufferPointer());
+        for (size_t i = 0; i < code->GetBufferSize(); ++i) text += (i % 32 ? "" : "\n    ") + std::to_string(bytes[i]) + ",";
+        text += "\n};\n";
+    }
+    std::ofstream(path, std::ios::binary) << text << "\n}  // namespace axrb::hle\n";
+    return true;
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (argc == 3 && !std::strcmp(argv[1], "--shaders")) return write_shaders(argv[2]) ? 0 : 1;
+    CHECK(hle::shader_source_hash(hle::kShaderSource) == hle::kShaderHash);  // else: --shaders
     if (argc < 2) {
         test_conversion();
         test_reuse();
-        test_shaders();
         test_clip();
+        test_shaders();
     }
     for (int i = 1; i < argc; ++i) {
         Extractor x;
