@@ -62,6 +62,10 @@ public:
     // about fewer pages. Off unless the HLE runtime turns it on, before the
     // first guest thread.
     void set_join_mappings(bool join) { join_mappings_ = join; }
+    // mremap and madvise of a range that is not exactly one mapping, or of one
+    // that cannot be read, do what Linux does. Off unless the HLE runtime turns
+    // it on, before the first guest thread.
+    void set_linux_ranges(bool on) { linux_ranges_ = on; }
     uint64_t arena_base() const { return base_; }
     uint64_t arena_end() const { return end_; }
     // Includes ART's optional low reservations. Host buffers outside all guest
@@ -176,6 +180,7 @@ private:
     std::atomic<bool> has_shared_files_{false}, has_file_views_{false};
     std::map<os::FileId, std::weak_ptr<SharedFile>> shared_files_;
     bool join_mappings_ = false;
+    bool linux_ranges_ = false;
 };
 
 AddressSpace& address_space();

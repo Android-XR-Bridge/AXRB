@@ -254,6 +254,7 @@ axrb_test(platform SOURCES tests/hle/platform_test.cpp src/log.cpp src/vfs.cpp $
 axrb_test(code-areas SOURCES tests/hle/code_areas_test.cpp src/code_areas.cpp src/memory.cpp src/log.cpp ${AXRB_PLATFORM_SOURCES})
 axrb_test(shared-files SOURCES tests/hle/shared_files_test.cpp src/memory.cpp src/log.cpp ${AXRB_PLATFORM_SOURCES})
 axrb_test(address-space SOURCES tests/hle/address_space_test.cpp src/memory.cpp src/log.cpp ${AXRB_PLATFORM_SOURCES})
+axrb_test(remap SOURCES tests/hle/remap_test.cpp src/memory.cpp src/log.cpp ${AXRB_PLATFORM_SOURCES})
 
 # arm64 programs in the runtime, as on Windows.
 set(_tests "${CMAKE_BINARY_DIR}/tests")

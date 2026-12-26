@@ -181,6 +181,7 @@ int hle_main(const HleOptions& input) {
         // AXRB_DIRECT_JOIN_MAPPINGS=0: mappings stay split, as in the ART-based mode.
         const char* join = std::getenv("AXRB_DIRECT_JOIN_MAPPINGS");
         address_space().set_join_mappings(!(join && join[0] == '0'));
+        address_space().set_linux_ranges(true);
     }
     configure_hle_textures();
     // AXRB_DIRECT_LINUX_EPOLL=0: the ART-based mode's epoll, without EPOLLET.
