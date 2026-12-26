@@ -14,7 +14,6 @@ public class StatFs {
 
     public void restat(String path) {
         try {
-            Os.stat(path);  // statvfs answers for paths that do not exist as well
             mStat = Os.statvfs(path);
         } catch (ErrnoException e) {
             throw new IllegalArgumentException("Invalid path: " + path, e);
