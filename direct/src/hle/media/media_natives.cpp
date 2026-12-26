@@ -13,6 +13,7 @@
 
 #include "../jni_bridge.h"
 #include "../jni_util.h"
+#include "../video_texture.h"
 
 #include "../../files.h"
 #include "../../kernel.h"
@@ -216,8 +217,9 @@ void JNICALL picture_release(JNIEnv*, jclass, jlong id) { handles<HeldPicture>()
 
 // --- queues ------------------------------------------------------------------------------
 
-jlong JNICALL queue_create(JNIEnv*, jclass, jlong surface, jint capacity) {
+jlong JNICALL queue_create(JNIEnv*, jclass, jlong surface, jint capacity, jboolean textures) {
     auto queue = std::make_shared<PictureQueue>(static_cast<size_t>(std::max<jint>(capacity, 1)));
+    queue->takes_gpu_pictures = textures;  // for textureShow (libgles.cpp)
     surface_set_queue(static_cast<uint64_t>(surface), queue);
     return handles<PictureQueue>().add(std::move(queue));
 }
@@ -244,6 +246,7 @@ void JNICALL queue_close(JNIEnv*, jclass, jlong surface, jlong id) {
     if (surface_queue(static_cast<uint64_t>(surface)) == queue) surface_set_queue(static_cast<uint64_t>(surface), nullptr);
     queue->close();
     queue->set_listener({});
+    video_textures_trim();
 }
 
 // --- demuxer -----------------------------------------------------------------------------
@@ -479,7 +482,7 @@ bool register_media_natives(JNIEnv* env) {
         {kHost, "pictureInfo", "(J[J)V", (void*)&picture_info},
         {kHost, "pictureBytes", "(JZ)Ljava/nio/ByteBuffer;", (void*)&picture_bytes},
         {kHost, "pictureRelease", "(J)V", (void*)&picture_release},
-        {kHost, "queueCreate", "(JI)J", (void*)&queue_create},
+        {kHost, "queueCreate", "(JIZ)J", (void*)&queue_create},
         {kHost, "queueListen", "(JZ)V", (void*)&queue_listen},
         {kHost, "queueNext", "(JZ)J", (void*)&queue_next},
         {kHost, "queueClose", "(JJ)V", (void*)&queue_close},

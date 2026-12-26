@@ -20,6 +20,7 @@ void* gles_function(const char* name);
 struct AngleVulkan {
     uint64_t instance = 0, physical = 0, device = 0, queue = 0;  // VkInstance, ...
     uint32_t family = 0;
+    uint32_t serial = 0;  // another one for every device: eglTerminate destroys it
 };
 // Makes ANGLE use the Vulkan loader of the rest of the runtime and ask its
 // device for what OpenXR runtimes need of it. Before its first display.

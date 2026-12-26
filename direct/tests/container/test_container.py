@@ -438,6 +438,32 @@ class ContainerTest(unittest.TestCase):
                 self.assertFalse(holes, f"{setting}: of {len(seen)} pictures, see {run.dir}")
                 self.assertEqual(run.log.count("video goes through the CPU") > 1, setting == "fail:37*")
 
+    @needs_codecs
+    def test_video_textures(self):
+        """Each picture of a SurfaceTexture has the pixels the CPU makes of it, and the context is left as it was."""
+        for key in "12":
+            wanted = None
+            for name, value in (("TEXTURE", "0"), ("TEXTURE", "1"), ("WINDOW", "fail:5"), ("WINDOW", "fail:18"), ("WINDOW", "fail:301"), ("WINDOW", "fail:40+")):
+                with self.subTest(key=key, name=name, value=value):
+                    run = Run("video", f"wait 300\nkey {key}\nwait 60000", label=f"texture{key}-{name}-{value}".translate({58: "-", 43: "x"}), limit=60,
+                              env={f"AXRB_DIRECT_VIDEO_{name}": value})
+                    self.finished(run)
+                    self.assertNotIn("texture_state", run.results)
+                    pictures = run.results["texture"]
+                    self.assertEqual(len(pictures), 200)
+                    wanted = wanted or pictures
+                    wrong = [(a, b) for a, b in zip(pictures, wanted) if a != b]
+                    # With the GPU go the pictures it still had: the decoder is up to 12 ahead (kVideoOutputs), and
+                    # each texture has its last ones. Those before them stay.
+                    self.assertLessEqual(len(wrong), 16 if value.endswith("+") else 0, f"of 200 pictures: {wrong[:3]}, see {run.dir}")
+                    self.assertGreater(len({p.split()[2] for p in pictures}), 30)
+                    if value == "0":
+                        self.assertNotIn("video stays on the GPU", run.log)
+                    elif not re.search("video stays on the GPU|through the CPU:", run.log):
+                        self.skipTest("no GPU that decodes")
+                    elif value == "1":
+                        self.assertNotIn("SurfaceTexture: video goes through the CPU: the pixels", run.log)
+
     def test_platform(self):
         run = Run("platform", "wait 20000", limit=40)
         self.finished(run)

@@ -61,7 +61,7 @@ VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo* info, const VkAl
     const VkResult r = create(&copy, allocator, out);
     if (r == VK_SUCCESS) {
         std::lock_guard<std::mutex> held(g_lock);
-        g_vulkan = {};
+        g_vulkan = {.serial = g_vulkan.serial};
         g_vulkan.instance = reinterpret_cast<uint64_t>(*out);
     }
     return r;
@@ -97,6 +97,7 @@ VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, const VkDeviceCreat
         g_vulkan.physical = reinterpret_cast<uint64_t>(physical);
         g_vulkan.device = reinterpret_cast<uint64_t>(*out);
         g_vulkan.queue = 0;
+        ++g_vulkan.serial;
     }
     return r;
 }

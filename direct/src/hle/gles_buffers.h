@@ -11,8 +11,17 @@
 namespace axrb::hle {
 
 // Puts pixels into a plain texture that it makes when *texture is 0, and
-// leaves the context's state as it was. Needs a current context.
+// leaves the context's state as it was. Needs a current context. Without pixels
+// it only makes the texture.
 void gles_upload(uint32_t* texture, uint32_t width, uint32_t height, const uint8_t* rgba);
+
+// Whether the current context can do the two below: OpenGL ES 1 cannot.
+bool gles_can_copy();
+// Copies an EGLImage of a VkImage onto a plain texture of its size. `layout` is
+// the image's, as glReleaseTexturesANGLE names it, before and after.
+bool gles_copy_image(uint64_t image, uint32_t* layout, uint32_t texture, uint32_t width, uint32_t height);
+// The pixels of a plain texture.
+bool gles_read_texture(uint32_t texture, uint32_t width, uint32_t height, uint8_t* rgba);
 
 // Desktop ANGLE on Metal has neither GL_OES_EGL_image_external nor
 // EGL_KHR_gl_texture_2D_image. There an app's external textures are plain 2D
