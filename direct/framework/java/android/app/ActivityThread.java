@@ -36,14 +36,28 @@ public final class ActivityThread {
      */
     private static final class Record {
         Activity activity;
-        final Record resultTo;
+        Record resultTo;
         final int requestCode;
         android.view.View decor;
+        /** Of activities that have ended, for when this one is in front again. */
+        final java.util.ArrayList<Result> results = new java.util.ArrayList<Result>();
 
         Record(Activity activity, Record resultTo, int requestCode) {
             this.activity = activity;
             this.resultTo = resultTo;
             this.requestCode = requestCode;
+        }
+    }
+
+    private static final class Result {
+        final int requestCode;
+        final int resultCode;
+        final Intent data;
+
+        Result(int requestCode, int resultCode, Intent data) {
+            this.requestCode = requestCode;
+            this.resultCode = resultCode;
+            this.data = data;
         }
     }
 
@@ -196,11 +210,24 @@ public final class ActivityThread {
         }
         final Intent launch = new Intent(intent);
         launch.setComponent(new ComponentName(mInfo.packageName, ri.activityInfo.name));
-        final Record resultTo = caller != null && requestCode >= 0 ? find(caller) : null;
+        final Record from = caller != null ? find(caller) : null;
+        final Record resultTo;
+        final int code;
+        if (from == null || (intent.getFlags() & Intent.FLAG_ACTIVITY_FORWARD_RESULT) == 0) {
+            resultTo = requestCode >= 0 ? from : null;
+            code = requestCode;
+        } else if (requestCode >= 0) {
+            throw new android.util.AndroidRuntimeException("FORWARD_RESULT_FLAG used while also requesting a result");
+        } else {
+            // The new one answers instead, unless the caller already has with finish().
+            resultTo = caller.mFinished ? null : from.resultTo;
+            code = from.requestCode;
+            if (!caller.mFinished) from.resultTo = null;
+        }
         mH.post(new Runnable() {
             public void run() {
                 try {
-                    performLaunch(launch, resultTo, requestCode);
+                    performLaunch(launch, resultTo, code);
                 } catch (Exception e) {
                     throw new RuntimeException("Unable to start activity " + launch.getComponent(), e);
                 }
@@ -361,16 +388,22 @@ public final class ActivityThread {
             activity.performPause();
         }
         mStack.remove(r);
+        if (r.resultTo != null) {
+            r.resultTo.results.add(new Result(r.requestCode, activity.getResultCode(), activity.getResultData()));
+        }
         Record next = wasTop ? top() : null;
         if (next != null && !next.activity.mDestroyed) {
-            // The activity below comes back, with the finished one's result.
+            // The activity below comes back, with the results it waited for.
             Activity below = next.activity;
             if (below.mStopped) {
                 below.performRestart();
                 below.performStart();
             }
-            if (r.resultTo == next && r.requestCode >= 0) {
-                below.dispatchActivityResult(r.requestCode, activity.getResultCode(), activity.getResultData());
+            if (!below.mFinished) {
+                for (Result result : next.results) {
+                    below.dispatchActivityResult(result.requestCode, result.resultCode, result.data);
+                }
+                next.results.clear();
             }
             below.performResume();
             if (!below.mFinished) below.onWindowFocusChanged(true);

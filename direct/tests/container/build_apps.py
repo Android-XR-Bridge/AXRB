@@ -12,7 +12,7 @@
   buffers  native only: AHardwareBuffers, of video as well, in Vulkan
   glbuffers  native only: AHardwareBuffers and an ImageReader with OpenGL ES
   x86      a copy of views with x86_64 code only, which must be refused
-  results  activities that wait for a result and are made again meanwhile
+  results  activities that wait for results, are made again and end meanwhile
 
 usage: build_apps.py --out DIR [--only NAME]...
 Needs the Android SDK (platform, build-tools), an NDK and a JDK, as the

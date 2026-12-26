@@ -5,12 +5,13 @@ import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.AndroidRuntimeException;
 import android.util.Log;
 
 /**
- * Activities A, B and C that start each other for a result, and are made again
- * while others are above them. Each plan begins and ends with A alone, and tells
- * the calls that came meanwhile in their order.
+ * Activities A, B and C that start each other for a result, are made again while
+ * others are above them, and end below others. Each plan begins and ends with A
+ * alone, and tells the calls that came meanwhile in their order.
  */
 public class MainActivity extends Activity {
     public static class Second extends MainActivity {}
@@ -19,7 +20,10 @@ public class MainActivity extends Activity {
 
     private static final Class<?>[] KINDS = {MainActivity.class, Second.class, Third.class};
 
-    /** A name, then the steps: the front one opens the next or closes, or one is made again. What "&" joins happens at once. */
+    /**
+     * A name, then the steps. The front one opens the next for a result, goes on to it without, forwards to it (it shall
+     * answer instead) or closes; A asks C; one is made again or ends. What "&" joins happens at once.
+     */
     private static final String[] PLANS = {
         "below, open, again A, close",
         "middle, open, open, again B, close, close",
@@ -30,6 +34,17 @@ public class MainActivity extends Activity {
         "while_it_starts, open & again A, close",
         "while_it_ends, open, open, again B & close, close",
         "after_it_ends, open, open, close & again B, close",
+        "goes_on, open, go & end B, close",
+        "ends_later, open, go, end B, close",
+        "made_again_meanwhile, open, go & end B, again A, close",
+        "two, open & ask C, end B, close",
+        "two_from_the_top, open & ask C, close, close",
+        "asker_ends, open, open, end B, close",
+        "asker_ends_at_once, open, open, close & end B",
+        "forwards, open, forward & end B, close",
+        "forwards_and_stays, open, forward, close, close",
+        "ends_and_forwards, open, end B & forward, close",
+        "forwards_and_asks, open, forward for a result, close",
     };
 
     private static final Handler handler = new Handler(Looper.getMainLooper());
@@ -47,6 +62,15 @@ public class MainActivity extends Activity {
         return pages[2] != null ? pages[2] : pages[1] != null ? pages[1] : pages[0];
     }
 
+    /** The one that an action names at its end. */
+    private static MainActivity page(String action) {
+        return pages[action.charAt(action.length() - 1) - 'A'];
+    }
+
+    private Intent to(int place) {
+        return new Intent(this, KINDS[place]);
+    }
+
     private static void next() {
         final String[] steps = PLANS[plan].split(", ");
         if (step == 1) calls.setLength(0);
@@ -54,19 +78,32 @@ public class MainActivity extends Activity {
             Log.i("Test", "RESULT " + steps[0] + "=" + calls);
             step = 1;
             if (++plan == PLANS.length) {
-                pages[0].finish();
+                for (MainActivity page : pages) if (page != null) page.finish();
                 return;
             }
         } else {
             for (String action : steps[step++].split(" & ")) {
                 final MainActivity front = front();
                 if (action.equals("open")) {
-                    front.startActivityForResult(new Intent(front, KINDS[front.place + 1]), front.place + 1);
-                } else if (action.equals("close")) {
-                    front.setResult(10 + front.place);
-                    front.finish();
+                    front.startActivityForResult(front.to(front.place + 1), front.place + 1);
+                } else if (action.equals("ask C")) {
+                    pages[0].startActivityForResult(front.to(2), 2);
+                } else if (action.equals("go")) {
+                    front.startActivity(front.to(front.place + 1));
+                } else if (action.equals("forward")) {
+                    front.startActivity(front.to(front.place + 1).addFlags(Intent.FLAG_ACTIVITY_FORWARD_RESULT));
+                } else if (action.equals("forward for a result")) {
+                    try {
+                        front.startActivityForResult(front.to(front.place + 1).addFlags(Intent.FLAG_ACTIVITY_FORWARD_RESULT), 5);
+                    } catch (AndroidRuntimeException e) {
+                        front.tell("refused");
+                    }
+                } else if (action.startsWith("again")) {
+                    page(action).recreate();
                 } else {
-                    pages[action.charAt(6) - 'A'].recreate();
+                    final MainActivity ending = action.equals("close") ? front : page(action);
+                    ending.setResult(10 + ending.place);
+                    ending.finish();
                 }
             }
         }
