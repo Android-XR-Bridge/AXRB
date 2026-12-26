@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace axrb::hle::libc {
@@ -114,5 +115,22 @@ std::string error_string(int e);
 std::string format(const char* fmt, ArgSource& args);
 // scanf-family parsing of a string; returns the conversion count or -1 (EOF).
 int scan(const char* input, const char* fmt, ArgSource& args, size_t* consumed = nullptr);
+// The same from a stream, which gives its characters in pieces.
+class ScanInput {
+public:
+    int peek() { return at_ < end_ || more() ? *at_ : -1; }  // the next character, -1 at the end
+    void take() { ++at_; }                                   // after peek() saw one
+    // Makes `text`, the characters taken last, the next ones again.
+    virtual void give_back(std::string_view text) = 0;
+
+protected:
+    ~ScanInput() = default;
+    // Everything up to end_ was taken: the next piece, false at the end.
+    virtual bool more() = 0;
+    const uint8_t *at_ = nullptr, *end_ = nullptr;
+};
+int scan(ScanInput& input, const char* fmt, ArgSource& args);
+// AXRB_DIRECT_SCANF=0: numbers and streams are read the old way.
+bool old_scanf();
 
 }  // namespace axrb::hle::libc
