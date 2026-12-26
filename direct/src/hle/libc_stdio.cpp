@@ -63,6 +63,19 @@ GuestFile* new_file(Stream* stream, GuestFile* at = nullptr) {
     return f;
 }
 
+// read or write for a stream. Interrupted by a signal whose handler has
+// SA_RESTART it is made again behind the handler: the stream's function cannot
+// be, part of its work is done.
+int64_t stream_call(u64 nr, const Stream& s, u64 data, size_t n) {
+    const u64 fd = static_cast<u64>(static_cast<i64>(s.fd));
+    i64 r;
+    while ((r = sys_raw(nr, fd, data, n)) == -EINTR_ && !host_call_in_jit() && restarts_after_signal(self(), nr, fd, 0, 0))
+        deliver_signals_now(self());
+    if (r >= 0) return r;
+    set_errno(static_cast<int>(-r));
+    return -1;
+}
+
 int64_t raw_write(Stream& s, const uint8_t* data, size_t n) {
     size_t done = 0;
     while (done < n) {
@@ -71,7 +84,7 @@ int64_t raw_write(Stream& s, const uint8_t* data, size_t n) {
             if (!s.write_fn) return -1;
             r = static_cast<int32_t>(call_guest(self(), s.write_fn, {s.cookie, reinterpret_cast<u64>(data + done), n - done}));
         } else {
-            r = sys(64, static_cast<u64>(static_cast<i64>(s.fd)), reinterpret_cast<u64>(data + done), n - done);
+            r = stream_call(64, s, reinterpret_cast<u64>(data + done), n - done);
         }
         if (r <= 0) {
             s.error = true;
@@ -87,7 +100,7 @@ int64_t raw_read(Stream& s, uint8_t* data, size_t n) {
         if (!s.read_fn) return -1;
         return static_cast<int32_t>(call_guest(self(), s.read_fn, {s.cookie, reinterpret_cast<u64>(data), n}));
     }
-    return sys(63, static_cast<u64>(static_cast<i64>(s.fd)), reinterpret_cast<u64>(data), n);
+    return stream_call(63, s, reinterpret_cast<u64>(data), n);
 }
 
 bool flush_locked(Stream& s) {

@@ -287,6 +287,52 @@ long raw_syscall(long nr, long a0, long a1, long a2, long a3) {
 long raw_syscall(long nr, long a0, long a1, long a2, long a3) { return syscall(nr, a0, a1, a2, a3); }
 #endif
 
+// connect() to a port that opens after three signals. Windows tries a closed port
+// again for two seconds (on 127.0.0.1 the runtime tells it not to), so it still
+// waits then and gets through; Linux and macOS refuse at once.
+void test_interrupted_connect(sockaddr_in address) {
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK + 1);
+    address.sin_port = 0;
+    socklen_t size = sizeof address;
+    auto* to = reinterpret_cast<sockaddr*>(&address);
+    const int late = socket(AF_INET, SOCK_STREAM, 0);
+    if (bind(late, to, size) != 0) return void(close(late));  // macOS has 127.0.0.1 only
+    CHECK(getsockname(late, to, &size) == 0);
+    struct sigaction sa {}, old {};
+    sa.sa_handler = on_usr1;
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGUSR1, &sa, &old);
+    struct Shared {
+        const sockaddr_in& address;
+        std::atomic<bool> done{false};
+        int error = 0;
+    } shared{address};
+    pthread_t t;
+    pthread_create(&t, nullptr, [](void* arg) -> void* {
+        auto& s = *static_cast<Shared*>(arg);
+        const int client = socket(AF_INET, SOCK_STREAM, 0);
+        if (connect(client, reinterpret_cast<const sockaddr*>(&s.address), sizeof s.address) != 0) s.error = errno;
+        else if (send(client, "", 1, 0) != 1) s.error = -1;
+        s.done.store(true);
+        close(client);
+        return nullptr;
+    }, &shared);
+    for (int i = 0; i < 3; ++i) {
+        usleep(20000);
+        pthread_kill(t, SIGUSR1);
+    }
+    usleep(20000);
+    const bool waits = !shared.done.load();
+    CHECK(listen(late, 1) == 0);
+    pthread_join(t, nullptr);
+    if (shared.error != (waits ? 0 : ECONNREFUSED)) {
+        ++failures;
+        printf("FAIL connect with SA_RESTART: %s after three signals, then error %d\n", waits ? "still waited" : "returned", shared.error);
+    }
+    sigaction(SIGUSR1, &old, nullptr);
+    close(late);
+}
+
 void test_interrupted_calls() {
     int fds[2], unix_pair[2];
     CHECK(pipe(fds) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, unix_pair) == 0);
@@ -303,24 +349,30 @@ void test_interrupted_calls() {
     interrupted("svc read", true, [&] { return hello(raw_syscall(SYS_read, fds[0], reinterpret_cast<long>(text), 5, 0)); }, send_hello);
     iovec parts[2] = {{text, 2}, {text + 2, 3}};
     interrupted("readv", true, [&] { return hello(readv(fds[0], parts, 2)); }, send_hello);
-    interrupted("write", true, [&] {
+    // Streams make the same calls.
+    FILE* in = fdopen(fds[0], "r");
+    FILE* out = fdopen(fds[1], "w");
+    setvbuf(out, nullptr, _IONBF, 0);
+    interrupted("fread", true, [&] { return clearerr(in), hello(static_cast<long>(fread(text, 1, 5, in))); }, send_hello);
+    interrupted("fgets", true, [&] { return clearerr(in), fgets(text, 6, in) && hello(5); }, send_hello);
+    const auto fill_pipe = [&] {
         fcntl(fds[1], F_SETFL, O_NONBLOCK);
         const char fill[4096] = {};
         while (write(fds[1], fill, sizeof fill) > 0) {}
         while (write(fds[1], fill, 1) > 0) {}
         fcntl(fds[1], F_SETFL, 0);
         errno = 0;
-        return write(fds[1], "hello", 5) == 5;
-    }, [&] {
+    };
+    const auto empty_pipe = [&] {
         static char all[1 << 20];
-        for (long left = fcntl(fds[0], F_GETPIPE_SZ) > 0 ? fcntl(fds[0], F_GETPIPE_SZ) : 65536; left > 0;) {
-            const long n = read(fds[0], all, static_cast<size_t>(left));
-            if (n <= 0) break;
-            left -= n;
-        }
-    });
-    close(fds[0]);
-    close(fds[1]);
+        fcntl(fds[0], F_SETFL, O_NONBLOCK);
+        while (read(fds[0], all, sizeof all) > 0) {}
+        fcntl(fds[0], F_SETFL, 0);
+    };
+    interrupted("write", true, [&] { return fill_pipe(), write(fds[1], "hello", 5) == 5; }, empty_pipe);
+    interrupted("fwrite", true, [&] { return fill_pipe(), clearerr(out), fwrite("hello", 1, 5, out) == 5; }, empty_pipe);
+    fclose(in);
+    fclose(out);
 
     const auto send_unix = [&] {
         memset(text, 0, sizeof text);
@@ -374,6 +426,8 @@ void test_interrupted_calls() {
     CHECK(setsockopt(server, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit) == 0);
     interrupted("recv with SO_RCVTIMEO", false, [&] { return hello(recv(server, text, 5, 0)); }, send_tcp);
     interrupted("read with SO_RCVTIMEO", false, [&] { return hello(read(server, text, 5)); }, send_tcp);
+
+    test_interrupted_connect(address);
 
     // Waits that never go on.
     pollfd wanted{server, POLLIN, 0};

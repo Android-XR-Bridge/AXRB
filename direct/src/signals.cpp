@@ -159,7 +159,7 @@ bool restarts_after_signal(GuestThread& thread, uint64_t nr, uint64_t a0, uint64
         // write, writev, sendto, sendmsg, sendmmsg
         case 64: case 66: case 206: case 211: case 269: timeout = SO_SNDTIMEO_; break;
         // connect (203) is missing: made again, it would find the socket busy
-        // connecting instead of waiting for it.
+        // connecting instead of waiting for it. libc's function does that.
         default: return false;
     }
     if (timeout) {
