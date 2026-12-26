@@ -292,6 +292,7 @@ public class MainActivity extends Activity {
             test("progress_bars", () -> ProgressBars.run(this));
             test("many_threads", this::manyThreads);
             test("large_method", this::largeMethod);
+            test("motion_history", MotionHistory::run);
             recreated = true;
             runOnUiThread(() -> {
                 Configurations.setHebrew(this);

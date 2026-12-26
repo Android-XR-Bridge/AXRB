@@ -244,6 +244,7 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual(r["checked"], ["true"])
         self.assertIn("true", r["scrolled"])
         self.assertEqual((r["text_lines"], r["text_typing"], r["text_strips"]), (["ok"], ["ok"], ["ok"]))
+        self.assertEqual(r["moves"], ["18 true true"])  # the swipe's 18 steps, in fewer events
         self.assertEqual(r["jnigraphics"], ["4:ff112233"])
         self.assertEqual([r[name] for name in ("bitmap_configs", "bitmap_reuse", "bitmap_parcels", "color_filters")], [["ok"]] * 4)
         if os.name == "nt":  # the other renderers paint a plain colour, and that of Linux leaves out some shapes

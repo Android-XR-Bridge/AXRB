@@ -1,6 +1,7 @@
 package android.view;
 
 import android.graphics.Matrix;
+import java.util.Arrays;
 
 /**
  * A single-pointer motion event (the desktop host has one mouse pointer, which
@@ -112,6 +113,9 @@ public final class MotionEvent extends InputEvent {
     private float vscroll;
     private float hscroll;
     private int source = InputDevice.SOURCE_TOUCHSCREEN;
+    private int historySize;
+    private long[] historyTimes;
+    private float[] history;  // x, y, raw x, raw y of each
 
     private MotionEvent() {}
 
@@ -146,6 +150,16 @@ public final class MotionEvent extends InputEvent {
     }
 
     public static MotionEvent obtain(MotionEvent other) {
+        final MotionEvent ev = obtainNoHistory(other);
+        if (other.historySize > 0) {
+            ev.historySize = other.historySize;
+            ev.historyTimes = Arrays.copyOf(other.historyTimes, other.historySize);
+            ev.history = Arrays.copyOf(other.history, other.historySize * 4);
+        }
+        return ev;
+    }
+
+    public static MotionEvent obtainNoHistory(MotionEvent other) {
         if (other == null) throw new IllegalArgumentException("other motion event must not be null");
         MotionEvent ev = new MotionEvent();
         ev.downTime = other.downTime;
@@ -163,10 +177,6 @@ public final class MotionEvent extends InputEvent {
         ev.hscroll = other.hscroll;
         ev.source = other.source;
         return ev;
-    }
-
-    public static MotionEvent obtainNoHistory(MotionEvent other) {
-        return obtain(other);
     }
 
     /** A wheel event at (x, y): vertical/horizontal scroll in lines. */
@@ -332,28 +342,81 @@ public final class MotionEvent extends InputEvent {
         return 0f;
     }
 
+    // The history: positions since the last event, oldest first; the event's own is the newest.
+
     public int getHistorySize() {
-        return 0;
+        return historySize;
     }
 
-    public float getHistoricalX(int pos) {
-        throw new IllegalArgumentException("historyPos out of range");
-    }
-
-    public float getHistoricalY(int pos) {
-        throw new IllegalArgumentException("historyPos out of range");
-    }
-
-    public float getHistoricalX(int pointerIndex, int pos) {
-        throw new IllegalArgumentException("historyPos out of range");
-    }
-
-    public float getHistoricalY(int pointerIndex, int pos) {
-        throw new IllegalArgumentException("historyPos out of range");
+    private void checkHistory(int pointerIndex, int pos) {
+        checkPointer(pointerIndex);
+        if (pos < 0 || pos >= historySize) throw new IllegalArgumentException("historyPos out of range");
     }
 
     public long getHistoricalEventTime(int pos) {
-        throw new IllegalArgumentException("historyPos out of range");
+        checkHistory(0, pos);
+        return historyTimes[pos];
+    }
+
+    public float getHistoricalX(int pos) {
+        return getHistoricalX(0, pos);
+    }
+
+    public float getHistoricalY(int pos) {
+        return getHistoricalY(0, pos);
+    }
+
+    public float getHistoricalX(int pointerIndex, int pos) {
+        checkHistory(pointerIndex, pos);
+        return history[pos * 4];
+    }
+
+    public float getHistoricalY(int pointerIndex, int pos) {
+        checkHistory(pointerIndex, pos);
+        return history[pos * 4 + 1];
+    }
+
+    /** In the window, as getRawX and getRawY. */
+    float getHistoricalRawX(int pos) {
+        return history[pos * 4 + 2];
+    }
+
+    float getHistoricalRawY(int pos) {
+        return history[pos * 4 + 3];
+    }
+
+    public float getHistoricalPressure(int pos) {
+        return getHistoricalPressure(0, pos);
+    }
+
+    public float getHistoricalPressure(int pointerIndex, int pos) {
+        checkHistory(pointerIndex, pos);
+        return getPressure();
+    }
+
+    public float getHistoricalSize(int pos) {
+        return getHistoricalSize(0, pos);
+    }
+
+    public float getHistoricalSize(int pointerIndex, int pos) {
+        checkHistory(pointerIndex, pos);
+        return getSize();
+    }
+
+    public float getHistoricalAxisValue(int axis, int pos) {
+        return getHistoricalAxisValue(axis, 0, pos);
+    }
+
+    public float getHistoricalAxisValue(int axis, int pointerIndex, int pos) {
+        checkHistory(pointerIndex, pos);
+        return axis == AXIS_X ? getHistoricalX(pos) : axis == AXIS_Y ? getHistoricalY(pos) : getAxisValue(axis);
+    }
+
+    public void getHistoricalPointerCoords(int pointerIndex, int pos, PointerCoords outPointerCoords) {
+        checkHistory(pointerIndex, pos);
+        getPointerCoords(pointerIndex, outPointerCoords);
+        outPointerCoords.x = getHistoricalX(pos);
+        outPointerCoords.y = getHistoricalY(pos);
     }
 
     public int getMetaState() {
@@ -406,9 +469,14 @@ public final class MotionEvent extends InputEvent {
     public void offsetLocation(float deltaX, float deltaY) {
         x += deltaX;
         y += deltaY;
+        for (int i = 0; i < historySize * 4; i += 4) {
+            history[i] += deltaX;
+            history[i + 1] += deltaY;
+        }
     }
 
     public void setLocation(float x, float y) {
+        offsetLocation(x - this.x, y - this.y);
         this.x = x;
         this.y = y;
     }
@@ -418,13 +486,34 @@ public final class MotionEvent extends InputEvent {
         matrix.mapPoints(pts);
         x = pts[0];
         y = pts[1];
+        for (int i = 0; i < historySize * 4; i += 4) matrix.mapPoints(history, i, history, i, 1);
     }
 
+    /** A newer position, in the coordinates of getRawX; the present one goes to the history. */
     public void addBatch(long eventTime, float x, float y, float pressure, float size, int metaState) {
+        if (historySize == 0) {
+            historyTimes = new long[8];
+            history = new float[32];
+        } else if (historySize == historyTimes.length) {
+            historyTimes = Arrays.copyOf(historyTimes, historySize * 2);
+            history = Arrays.copyOf(history, historySize * 8);
+        }
+        final int i = historySize++;
+        historyTimes[i] = this.eventTime;
+        history[i * 4] = this.x;
+        history[i * 4 + 1] = this.y;
+        history[i * 4 + 2] = rawX;
+        history[i * 4 + 3] = rawY;
         this.eventTime = eventTime;
-        this.x = x;
-        this.y = y;
-        this.metaState = metaState;
+        this.x += x - rawX;
+        this.y += y - rawY;
+        rawX = x;
+        rawY = y;
+        this.metaState |= metaState;
+    }
+
+    public void addBatch(long eventTime, PointerCoords[] pointerCoords, int metaState) {
+        addBatch(eventTime, pointerCoords[0].x, pointerCoords[0].y, 1, 0, metaState);
     }
 
     private static void checkPointer(int pointerIndex) {

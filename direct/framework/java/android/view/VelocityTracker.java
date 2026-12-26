@@ -39,21 +39,38 @@ public final class VelocityTracker {
     public void addMovement(MotionEvent event) {
         final int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_HOVER_ENTER) clear();
-        final long time = event.getEventTime();
-        final int newest = (mHead - 1 + HISTORY) % HISTORY;
-        if (mCount > 0 && time - mTimes[newest] > STOPPED_MS) mCount = 0;
         // The end of a touch repeats the last position: that is not a movement that became slower.
         if (action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_MOVE
-                && action != MotionEvent.ACTION_HOVER_ENTER && action != MotionEvent.ACTION_HOVER_MOVE) return;
-        if (mCount > 0 && time == mTimes[newest]) {
-            mHead = newest;
-            mCount--;
+                && action != MotionEvent.ACTION_HOVER_ENTER && action != MotionEvent.ACTION_HOVER_MOVE) {
+            stopped(event.getEventTime());
+            return;
         }
         // Samples are in raw (window) coordinates so that scrolling the view
         // under the pointer does not feed back into the velocity.
+        for (int i = 0; i < event.getHistorySize(); i++) {
+            add(event.getHistoricalEventTime(i), event.getHistoricalRawX(i), event.getHistoricalRawY(i));
+        }
+        add(event.getEventTime(), event.getRawX(), event.getRawY());
+    }
+
+    private int newest() {
+        return (mHead - 1 + HISTORY) % HISTORY;
+    }
+
+    /** Forgets the movement before a pause that ends at `time`. */
+    private void stopped(long time) {
+        if (mCount > 0 && time - mTimes[newest()] > STOPPED_MS) mCount = 0;
+    }
+
+    private void add(long time, float x, float y) {
+        stopped(time);
+        if (mCount > 0 && time == mTimes[newest()]) {
+            mHead = newest();
+            mCount--;
+        }
         mTimes[mHead] = time;
-        mX[mHead] = event.getRawX();
-        mY[mHead] = event.getRawY();
+        mX[mHead] = x;
+        mY[mHead] = y;
         mHead = (mHead + 1) % HISTORY;
         if (mCount < HISTORY) mCount++;
     }
