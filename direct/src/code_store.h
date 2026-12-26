@@ -47,6 +47,9 @@ std::unique_ptr<Dynarmic::A64::BlockStore> code_store_attach(Dynarmic::A64::User
 
 // Where the loader is to map a library, over whatever is there, or 0: anywhere.
 uint64_t code_store_library_address(const std::string& path, uint64_t size);
+// The library did not stay (its dlopen failed): the place is free for it again.
+// The caller keeps other mappings out of it as before. False: it is no such place.
+bool code_store_library_gone(uint64_t start);
 
 // Executable mappings changed.
 void code_store_code_changed();

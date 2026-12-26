@@ -390,7 +390,11 @@ public:
         l.next_tls_offset = tls_offset_before_;
         for (const auto& [start, length] : reserved_) {
             invalidate_code(start, length);  // IFUNC resolvers may have run
-            address_space().munmap(start, length);
+            // Its place among the libraries (code_store.h) stays closed to other mappings.
+            if (!code_store_library_gone(start) ||
+                address_space().mmap(start, length, PROT_NONE_, MAP_PRIVATE_ | MAP_ANONYMOUS_ | MAP_NORESERVE_ | MAP_FIXED_, nullptr, 0,
+                                     "[anon:libraries]") < 0)
+                address_space().munmap(start, length);
         }
     }
 

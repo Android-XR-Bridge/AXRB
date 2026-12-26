@@ -810,22 +810,29 @@ std::unique_ptr<Dynarmic::A64::BlockStore> code_store_attach(Dynarmic::A64::User
     return store;
 }
 
+// Where libraries are.
+static std::mutex g_places_lock;
+static std::vector<std::pair<uint64_t, uint64_t>> g_places;
+
 uint64_t code_store_library_address(const std::string& path, uint64_t size) {
     if (!g_store || size >= kLibrariesSize) return 0;
     // By the path's hash: the order in which libraries are loaded matters only
     // to those that would overlap.
     constexpr uint64_t kStep = 64ull << 10;
     const uint64_t places = (kLibrariesSize - size) / kStep + 1;
-    static std::mutex lock;
-    static std::vector<std::pair<uint64_t, uint64_t>> taken;
-    std::lock_guard<std::mutex> held(lock);
+    std::lock_guard<std::mutex> held(g_places_lock);
     for (uint64_t attempt = 0; attempt < 256; ++attempt) {
         const uint64_t start = kLibraries + checksum(path.data(), path.size(), attempt) % places * kStep, end = start + size;
-        if (std::any_of(taken.begin(), taken.end(), [&](const auto& other) { return start < other.second && end > other.first; })) continue;
-        taken.push_back({start, end});
+        if (std::any_of(g_places.begin(), g_places.end(), [&](const auto& other) { return start < other.second && end > other.first; })) continue;
+        g_places.push_back({start, end});
         return start;
     }
     return 0;
+}
+
+bool code_store_library_gone(uint64_t start) {
+    std::lock_guard<std::mutex> held(g_places_lock);
+    return std::erase_if(g_places, [&](const auto& place) { return place.first == start; }) != 0;
 }
 
 void code_store_report() {
@@ -857,6 +864,7 @@ namespace axrb {
 void code_store_start(const std::wstring&, const std::string&, const std::string&) {}
 std::unique_ptr<Dynarmic::A64::BlockStore> code_store_attach(Dynarmic::A64::UserConfig&) { return nullptr; }
 uint64_t code_store_library_address(const std::string&, uint64_t) { return 0; }
+bool code_store_library_gone(uint64_t) { return false; }
 void code_store_code_changed() {}
 void code_store_count_loaded(uint64_t) {}
 void code_store_report() {}
