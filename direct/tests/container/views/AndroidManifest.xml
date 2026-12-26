@@ -10,5 +10,6 @@
             </intent-filter>
         </activity>
         <activity android:name=".SurfaceActivity"/>
+        <activity android:name=".RedrawActivity"/>
     </application>
 </manifest>

@@ -149,6 +149,7 @@ class Run:
             command += ["--size", size]
         command += options
         environment = {k: v for k, v in os.environ.items() if not k.startswith("AXRB_") or k == "AXRB_DIRECT_PAGE_GRANULE"}
+        environment["AXRB_DIRECT_REDRAW"] = "check"  # every frame is also drawn as a whole, and compared
         environment.update(env or {})
         with open(self.dir / "log.txt", "wb") as log:
             process = subprocess.Popen([str(c) for c in command], stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=environment)
@@ -181,6 +182,7 @@ class ContainerTest(unittest.TestCase):
         self.assertNotIn("FATAL EXCEPTION", run.log)
         self.assertNotRegex(run.log, "NoSuch(Method|Field)Error")
         self.assertNotIn("time limit", run.log)
+        self.assertNotIn("wrong pixels", run.log)
 
     def near(self, image, x, y, colour, what):
         got = image[2](x, y)
@@ -213,6 +215,8 @@ class ContainerTest(unittest.TestCase):
         ]))
         self.finished(run)
         r = run.results
+        if os.name == "nt":
+            self.assertRegex(run.log, r"frames checked, [1-9]\d* drawn in part, 0 wrong")
         self.assertEqual(r["application"], ["true"])
         self.assertEqual(r["title"], ["Container test"])
         self.assertEqual(r["model"], ["AXRB/AXRB Container"])
@@ -230,6 +234,9 @@ class ContainerTest(unittest.TestCase):
         self.assertIn("true", r["scrolled"])
         self.assertEqual((r["text_lines"], r["text_typing"], r["text_strips"]), (["ok"], ["ok"], ["ok"]))
         self.assertEqual(r["jnigraphics"], ["4:ff112233"])
+        self.assertEqual([r[name] for name in ("bitmap_configs", "bitmap_reuse", "bitmap_parcels", "color_filters")], [["ok"]] * 4)
+        if os.name == "nt":  # the other renderers paint a plain colour, and that of Linux leaves out some shapes
+            self.assertEqual((r["bitmap_shaders"], r["mixed_shaders"], r["xfermodes"], r["clip_paths"], r["view_alphas"]), (["ok"],) * 5)
         self.assertEqual(r["native"], ["ok"])
         self.assertEqual((r["looper"], r["frames"]), (["ping"], ["ok"]))
         self.assertEqual((r["runs"], r["external"], r["asset"]), (["1"], ["1"], ["asset text"]))
@@ -249,8 +256,54 @@ class ContainerTest(unittest.TestCase):
         self.near(surface, 200, 300, (0, 0xC0, 0), "the surface's background")
         self.near(surface, 400, 350, (255, 0, 0), "the surface's rectangle")
         self.near(surface, 100, 150, (0, 0, 255), "the view above the surface")
+        self.near(surface, 610, 210, (255, 0, 0), "a small window")
+        self.near(surface, 640, 240, (255, 255, 255), "what a hole in that window shows")
+        if os.name == "nt": self.near(surface, 602, 202, (255, 255, 255), "outside of its round corners")
         self.assertNotEqual(run.image("dialog.png")[2](20, 80), (255, 255, 255), "a dialog dims what is behind it")
         self.assertEqual(run.image("small.png")[:2], (640, 480))
+
+    @unittest.skipUnless(os.name == "nt", "only the canvas of Windows is checked this closely")
+    def test_drawing_without_modes(self):
+        run = Run("views", "wait 300\ntap 100 406\nwait 400\nscreenshot surface.png\nclose", label="views-no-modes", env={"AXRB_DIRECT_BLEND": "0"})
+        self.finished(run)
+        self.assertEqual((run.results["xfermodes"], run.results["view_alphas"], run.results["mixed_shaders"]), (["ok"],) * 3)
+        self.near(run.image("surface.png"), 400, 350, (255, 0, 0), "the surface through its hole")
+
+    @unittest.skipUnless(os.name == "nt", "the other systems draw all of the views")
+    def test_redraw_with_modes(self):
+        """Transfer modes, layers and bitmaps that change: frames drawn in part are those drawn as a whole."""
+        script = "wait 4500\nscreenshot last.png\nclose"
+        checked, whole = (Run("views", script, label=f"views-redraw-{setting}", env={"AXRB_TEST_REDRAW": "1", "AXRB_DIRECT_REDRAW": setting}) for setting in ("check", "0"))
+        for run in (checked, whole):
+            self.finished(run)
+            self.assertEqual(run.results["redrawn"], ["120"])
+        self.assertRegex(checked.log, r"\b32 frames checked, [1-9]\d* drawn in part, 0 wrong")
+        self.assertNotIn("as a whole from now on", checked.log)
+        first, second = checked.image("last.png"), whole.image("last.png")
+        self.assertTrue(all(first[2](x, y) == second[2](x, y) for y in range(first[1]) for x in range(first[0])), "the last frames differ")
+
+    @unittest.skipUnless(os.name == "nt", "only the canvas of Windows is checked this closely")
+    def test_clip_paths(self):
+        """Without them, and in the way of the systems whose canvas leaves them out."""
+        for setting in ("0", "pixels"):
+            run = Run("views", "wait 300\nclose", label=f"views-clip-{setting}", env={"AXRB_DIRECT_CLIP_PATHS": setting})
+            self.finished(run)
+            self.assertEqual((run.results["clip_paths"], run.results["xfermodes"], run.results["view_alphas"]), (["ok"],) * 3)
+
+    def test_pixels_in_one_pass(self):
+        """Bitmaps copied the quick way and the old one: the same bytes in buffers, in native code and in textures."""
+        def both(app, names):
+            old, quick = (Run(app, "wait 4000\nclose", label=f"{app}-pixels-{setting}", env={"AXRB_DIRECT_QUICK_PIXELS": setting}) for setting in "01")
+            for run in (old, quick):
+                self.finished(run)
+                self.assertNotIn("in one pass", run.log)
+            for name in names:
+                self.assertEqual(old.results[name], quick.results[name], name)
+            return quick.results
+
+        self.assertEqual(both("views", ["pixel_buffers", "pixel_locks"])["pixel_threads"], ["0"])
+        if not sys.platform.startswith("linux"):
+            self.assertRegex(both("glview", ["bitmap_textures"])["bitmap_textures"][0], "^[0-9a-f]+/0/0/0$")
 
     def test_second_run_keeps_data(self):
         Run("views", "close", label="views-twice")
@@ -367,6 +420,10 @@ class ContainerTest(unittest.TestCase):
         self.assertNotIn("shader", r)
         self.assertIn("OpenGL ES", r["version"][0])
         self.assertEqual((r["log"], r["linked"], r["attribute"]), (["true"], ["1"], ["1 corner true"]))
+        # Internal format, type and two pixels (0x80ff0000 and white) of a bitmap in each Bitmap.Config.
+        self.assertEqual(r["config_textures"][0].split(" ", 2)[:2], ["ALPHA_8:1906,1401,80,ff", "RGB_565:1907,8363,840000ff,ffffffff"])
+        self.assertEqual(r["config_textures"][0].split(" ", 2)[2], "ARGB_4444:1908,1401,80000080,ffffffff ARGB_8888:1908,1401,80000080,"
+                         "ffffffff,invalid Bitmap format RGBA_F16:881a,140b,80000080,ffffffff,invalid Bitmap format 0")
         self.assertEqual((r["left"], r["right"]), (["400x600", "320x400"], ["400x600", "320x400"]))
         self.assertEqual(r["turn_thread"], ["true"])
         self.assertLess(len(r["left_frame"]), 12)  # on demand
@@ -466,7 +523,7 @@ class ContainerTest(unittest.TestCase):
             for seed in range(1 if setting else 2):
                 with self.subTest(setting=setting, seed=seed):
                     choose = random.Random(f"{setting} {seed}")
-                    changes = [f"key {k}" for k in "CSMMVGTDN"] + [f"resize {choose.randrange(200, 640)} {choose.randrange(200, 480)}" for _ in range(2)]
+                    changes = [f"key {k}" for k in "CSMMVGTDNLLL"] + [f"resize {choose.randrange(200, 640)} {choose.randrange(200, 480)}" for _ in range(2)]
                     script, pictures = ["wait 1000"], {}
                     for step in range(0, 16, 2):  # P: pause and play
                         for name, then in ((f"{step:02}", ["wait 100"]), (f"{step + 1:02}", ["key P", "wait 150"])):

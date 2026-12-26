@@ -1,6 +1,6 @@
 package android.graphics;
 
-/** A tint: SRC_IN / SRC_ATOP replace the color and keep the alpha; others pass through. */
+/** Blends a color with every pixel; the color is the source, the pixel the destination. */
 public class PorterDuffColorFilter extends ColorFilter {
     private final int mColor;
     private final PorterDuff.Mode mMode;
@@ -19,25 +19,23 @@ public class PorterDuffColorFilter extends ColorFilter {
     }
 
     @Override
-    int filter(int argb) {
-        switch (mMode) {
-            case SRC:
-                return mColor;
-            case SRC_IN:
-            case SRC_ATOP: {
-                int a = ((argb >>> 24) * (mColor >>> 24)) / 255;
-                if (mMode == PorterDuff.Mode.SRC_ATOP) a = argb >>> 24;
-                return (a << 24) | (mColor & 0xFFFFFF);
-            }
-            case MULTIPLY: {
-                int a = ((argb >>> 24) * (mColor >>> 24)) / 255;
-                int r = (((argb >> 16) & 0xff) * ((mColor >> 16) & 0xff)) / 255;
-                int g = (((argb >> 8) & 0xff) * ((mColor >> 8) & 0xff)) / 255;
-                int b = ((argb & 0xff) * (mColor & 0xff)) / 255;
-                return (a << 24) | (r << 16) | (g << 8) | b;
-            }
-            default:
-                return argb;
-        }
+    int[] spec() {
+        return blend(mMode.ordinal(), mColor);
+    }
+
+    @Override
+    boolean scales() {
+        return scales(mMode.ordinal());
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        return o instanceof PorterDuffColorFilter && ((PorterDuffColorFilter) o).mColor == mColor
+                && ((PorterDuffColorFilter) o).mMode == mMode;
+    }
+
+    @Override
+    public int hashCode() {
+        return 31 * mMode.hashCode() + mColor;
     }
 }

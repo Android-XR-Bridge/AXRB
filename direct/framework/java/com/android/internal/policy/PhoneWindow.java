@@ -38,6 +38,7 @@ public class PhoneWindow extends Window {
     private Drawable mBackground;
     private boolean mBackgroundSet;
     private boolean mFloating;
+    private boolean mClipToOutline;
     private boolean mCloseOnTouchOutside;
     private SurfaceView mTakenSurface;
     private android.view.InputQueue.Callback mTakenInputQueue;
@@ -64,6 +65,7 @@ public class PhoneWindow extends Window {
         if (!mBackgroundSet) mBackground = a.getDrawable(android.R.styleable.Window_windowBackground);
         mCloseOnTouchOutside = a.getBoolean(android.R.styleable.Window_windowCloseOnTouchOutside, false);
         mFloating = a.getBoolean(android.R.styleable.Window_windowIsFloating, false);
+        mClipToOutline = a.getBoolean(android.R.styleable.Window_windowClipToOutline, false);
         if (mFloating) {
             final WindowManager.LayoutParams p = getAttributes();
             if (p.width == ViewGroup.LayoutParams.MATCH_PARENT) p.width = ViewGroup.LayoutParams.WRAP_CONTENT;
@@ -123,6 +125,7 @@ public class PhoneWindow extends Window {
             mDecor.addView(content, new FrameLayout.LayoutParams(fill, fill));
         }
         if (mBackground != null) mDecor.setBackground(mBackground);
+        mDecor.setClipToOutline(mClipToOutline);
         mContentParent = content;
     }
 

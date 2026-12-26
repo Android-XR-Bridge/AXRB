@@ -84,8 +84,24 @@ public class MainActivity extends Activity {
         Report.result("text_strips", TextLayout.strips(this));
         Bitmap bitmap = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888);
         Report.result("jnigraphics", fillBitmap(bitmap, 0xff112233) + ":" + Integer.toHexString(bitmap.getPixel(3, 3)));
+        BitmapConfigs.report();
+        BitmapReuse.report(this);
+        BitmapParcels.report(this);
+        ColorFilters.report(this);
+        BitmapShaders.report(this);
+        Xfermodes.report(this);
+        MixedShaders.report();
+        ClipPaths.report(this);
+        ViewAlphas.report(this);
+        if (System.getenv("AXRB_DIRECT_QUICK_PIXELS") != null) PixelCopies.report();
         Report.result("native", selfTest(getFilesDir().getAbsolutePath()));
         watchLooper();
+        if (System.getenv("AXRB_TEST_REDRAW") != null) {
+            findViewById(R.id.next).postDelayed(() -> {
+                startActivity(new Intent(this, RedrawActivity.class));
+                finish();
+            }, 200);
+        }
         storage();
         network();
     }

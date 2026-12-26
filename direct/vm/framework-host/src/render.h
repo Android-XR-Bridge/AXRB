@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -45,7 +46,19 @@ struct DrawState {
   float m[6] = {1, 0, 0, 1, 0, 0};
   int clip[4] = {0, 0, 0, 0};
   float alpha = 1;
+  // Paths that clip as well, one after the other: [flags, left, top, right,
+  // bottom, n, n numbers as for DrawPath]..., in pixels and moved by
+  // `paths_at`. The rectangle is the clip from before the path, and what is
+  // drawn lies in it. Only on Windows; elsewhere they are left out.
+  // With kClipGroup the two numbers are no path but how opaque all that is
+  // drawn in there is as one, and any number that the group next to it has not.
+  std::span<const float> paths;
+  float paths_at[2] = {0, 0};
 };
+constexpr int kClipEvenOdd = 0x1;
+constexpr int kClipOut = 0x2;   // to all but the path
+constexpr int kClipHard = 0x4;  // without antialiasing
+constexpr int kClipGroup = 0x8;
 
 // A paint as the Java side packs it.
 struct PaintSpec {
@@ -54,6 +67,10 @@ struct PaintSpec {
   float stroke_width = 0;
   float miter = 4;
   std::span<const float> shader;  // empty: solid color
+  // With the shader [3, tile x, tile y, m0..m5, filter]: the colours are those
+  // of this bitmap. Only on Windows; elsewhere, and if the bitmap is gone or
+  // the one that is drawn into, it is `color`.
+  NativeBitmap* bitmap = nullptr;
 };
 constexpr int kPaintAntiAlias = 0x1;
 constexpr int kPaintStyleShift = 8;   // 0 fill, 1 stroke, 2 fill and stroke
@@ -115,6 +132,11 @@ class Graphics {
   bool Pinned(NativeBitmap* b);
   // Resizes (contents are lost; filled with `argb`).
   bool Resize(NativeBitmap* b, int width, int height, std::uint32_t argb, std::string* error);
+  // For a bitmap that is drawn into for every frame and into no other (render.cc only).
+  // Direct2D draws into it in place if its width and height are even; of all others it
+  // copies every pixel out and back for each batch. So an odd one gets an unused column
+  // or row, now and when it is resized.
+  void KeepEven(NativeBitmap* b);
 
   // Unpremultiplied ARGB access.
   bool GetPixels(NativeBitmap* b, int x, int y, int w, int h, std::uint32_t* out, int stride);
@@ -125,7 +147,14 @@ class Graphics {
   // Premultiplied top-down 0xAARRGGBB copies as stored: the whole bitmap out,
   // and pixels of the bitmap's size (`stride` in pixels) in.
   bool CopyPixels(NativeBitmap* b, std::vector<std::uint32_t>* out);
+  // Such pixels of a part of the bitmap, without gaps between its rows (render.cc only).
+  bool CopyPart(NativeBitmap* b, int x, int y, int w, int h, std::vector<std::uint32_t>* out);
   bool StorePixels(NativeBitmap* b, const std::uint32_t* in, int stride);
+  // Hands `use` every row of premultiplied 0xAARRGGBB as stored, to read or, with `write`,
+  // to replace. The lock is held, so it must not call Graphics. False, without a call, if
+  // `b` is not (or no longer) a live bitmap of this size, or cannot be reached.
+  using RowUse = std::function<void(int y, std::uint32_t* row, bool has_alpha)>;
+  bool ForEachRow(NativeBitmap* b, int width, int height, bool write, const RowUse& use);
   // format: 0 JPEG, 1 PNG. Empty on failure.
   std::vector<std::uint8_t> Encode(NativeBitmap* b, int format, int quality, std::string* error);
   std::string WritePng(NativeBitmap* b, const std::filesystem::path& path);

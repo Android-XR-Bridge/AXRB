@@ -84,6 +84,24 @@ public class Path {
         return mCount == 0;
     }
 
+    /** Whether the path is one rectangle with upright sides, which is then put into `rect`. */
+    public boolean isRect(RectF rect) {
+        final float[] x = new float[5], y = new float[5];
+        int corners = 0;
+        for (int i = 0; i < mCount; i += 3) {
+            if (mOps[i] == VERB_CLOSE && i == mCount - 1) break;
+            if (corners == 5 || mOps[i] != (corners == 0 ? VERB_MOVE : VERB_LINE)) return false;
+            x[corners] = mOps[i + 1];
+            y[corners++] = mOps[i + 2];
+        }
+        if (corners == 5 && x[4] == x[0] && y[4] == y[0]) corners = 4;
+        final boolean across = y[0] == y[1] && x[1] == x[2] && y[2] == y[3] && x[3] == x[0];
+        final boolean down = x[0] == x[1] && y[1] == y[2] && x[2] == x[3] && y[3] == y[0];
+        if (corners != 4 || !(across || down)) return false;
+        if (rect != null) rect.set(Math.min(x[0], x[2]), Math.min(y[0], y[2]), Math.max(x[0], x[2]), Math.max(y[0], y[2]));
+        return true;
+    }
+
     public boolean isConvex() {
         return false;
     }

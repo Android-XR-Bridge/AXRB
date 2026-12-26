@@ -3,7 +3,6 @@ package android.view;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.PixelFormat;
-import android.graphics.PorterDuff;
 import android.graphics.Rect;
 import android.util.AttributeSet;
 import java.util.ArrayList;
@@ -138,7 +137,7 @@ public class SurfaceView extends View {
     private void punchHole(Canvas canvas) {
         final int save = canvas.save();
         canvas.clipRect(getScrollX(), getScrollY(), getScrollX() + getWidth(), getScrollY() + getHeight());
-        canvas.drawColor(0, PorterDuff.Mode.CLEAR);
+        canvas.punchHole();
         canvas.restoreToCount(save);
     }
 

@@ -8,6 +8,7 @@ import android.content.res.TypedArray;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Matrix;
+import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.PorterDuff;
 import android.graphics.Rect;
@@ -602,6 +603,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     private boolean mMatrixDirty = true;
     private ViewOutlineProvider mOutlineProvider = ViewOutlineProvider.BACKGROUND;
     private boolean mClipToOutline;
+    private Outline mOutline;  // of mClipToOutline; null: the provider has to be asked again
     private Rect mClipBounds;
 
     private boolean mVerticalScrollBarEnabled;
@@ -2220,7 +2222,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
     @Override
     public void invalidateDrawable(Drawable drawable) {
-        if (verifyDrawable(drawable)) invalidate();
+        if (!verifyDrawable(drawable)) return;
+        invalidate();
+        mOutline = null;
     }
 
     @Override
@@ -2923,6 +2927,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public void setLayerType(int layerType, Paint paint) {
+        mLayerPaint = layerType != LAYER_TYPE_NONE ? paint : null;
+        if (mLayerType != layerType || paint != null) invalidate();
         mLayerType = layerType;
     }
 
@@ -2930,7 +2936,44 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         return mLayerType;
     }
 
-    public void setLayerPaint(Paint paint) {}
+    public void setLayerPaint(Paint paint) {
+        if (mLayerType != LAYER_TYPE_NONE) setLayerType(mLayerType, paint);
+    }
+
+    private Paint mLayerPaint;
+    private boolean mHasDrawn, mBlends;
+
+    /**
+     * Draws this view for its parent, or for its window: then `over` is whether there are others below. Every frame draws all views
+     * again, so a layer only costs time unless it shows: with a paint, or if the view changes what is already there, as that has to be
+     * the layer and not what lies below. The first drawing finds that out. With an alpha what overlaps in it is mixed as one:
+     * RenderProperties::promotedToLayer() in hwui.
+     */
+    final void draw(Canvas canvas, float alpha, boolean over) {
+        final boolean separate = over || mLayerType != LAYER_TYPE_NONE;
+        final boolean layer = Canvas.canBlend() && (mLayerPaint != null || (separate ? mBlends || !mHasDrawn : mBlends && alpha < 1f));
+        if (layer) {
+            final Paint paint = mLayerPaint != null ? new Paint(mLayerPaint) : new Paint();
+            paint.setAlpha((int) (paint.getAlpha() * alpha));
+            canvas.saveLayer(mScrollX, mScrollY, mScrollX + mRight - mLeft, mScrollY + mBottom - mTop, paint);
+        } else if (alpha < 1f && hasOverlappingRendering()) {
+            canvas.saveGroup(mScrollX, mScrollY, mScrollX + mRight - mLeft, mScrollY + mBottom - mTop, (int) (alpha * 255));
+        } else if (alpha < 1f) {
+            canvas.saveFaded((int) (alpha * 255));
+        }
+        final int blends = canvas.blends();
+        computeScroll();
+        if (skipsDraw()) {
+            dispatchDraw(canvas);
+        } else {
+            draw(canvas);
+        }
+        mHasDrawn = true;
+        if (canvas.blends() != blends && !mBlends) {
+            mBlends = true;
+            if (!layer && (separate || alpha < 1f)) invalidate();
+        }
+    }
 
     public void buildLayer() {}
 
@@ -2943,7 +2986,23 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         invalidateOutline();
     }
 
-    public void invalidateOutline() {}
+    public void invalidateOutline() {
+        mOutline = null;
+        if (mClipToOutline) invalidate();
+    }
+
+    /** Runtime-internal: for this view's parent or window, before the scroll position is in the canvas. */
+    final void clipToOutline(Canvas canvas) {
+        if (!mClipToOutline || mOutlineProvider == null || !Canvas.clipsPaths()) return;
+        setBackgroundBounds();
+        if (mOutline == null) {
+            final Outline outline = new Outline();
+            outline.setAlpha(1f);
+            mOutlineProvider.getOutline(this, outline);
+            mOutline = outline;
+        }
+        canvas.clipOutline(mOutline);
+    }
 
     public final boolean getClipToOutline() {
         return mClipToOutline;
@@ -3609,13 +3668,17 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         return mWillNotDraw && mBackground == null && mForeground == null;
     }
 
+    private void setBackgroundBounds() {
+        if (!mBackgroundSizeChanged || mBackground == null) return;
+        mBackground.setBounds(0, 0, mRight - mLeft, mBottom - mTop);
+        mBackgroundSizeChanged = false;
+        mOutline = null;
+    }
+
     private void drawBackground(Canvas canvas) {
         final Drawable background = mBackground;
         if (background == null) return;
-        if (mBackgroundSizeChanged) {
-            background.setBounds(0, 0, mRight - mLeft, mBottom - mTop);
-            mBackgroundSizeChanged = false;
-        }
+        setBackgroundBounds();
         final int scrollX = mScrollX;
         final int scrollY = mScrollY;
         if ((scrollX | scrollY) == 0) {

@@ -1,6 +1,6 @@
 package android.graphics;
 
-/** The shape of a view for shadows and clipping (the runner draws no shadows). */
+/** The shape of a view for shadows, which are not drawn, and clipping: Canvas.clipOutline(). */
 public final class Outline {
     public Rect mRect;
     public float mRadius;

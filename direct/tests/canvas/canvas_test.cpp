@@ -16,6 +16,9 @@
 #include "image_turns.h"
 #include "render.h"
 
+#include "../../src/hle/bitmap_pixels.h"
+#include "../../src/hle/color_filter.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -28,6 +31,7 @@
 #include <limits>
 #include <memory>
 #include <numbers>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -199,6 +203,52 @@ static void test_bitmaps() {
     CHECK(!g->Validate(handle));
 }
 
+#ifdef _WIN32
+// A bitmap with an unused column and row has the same pixels as others.
+static void test_keep_even() {
+    std::minstd_rand random(1);
+    const auto up_to = [&](int n) { return static_cast<int>(random() % static_cast<unsigned>(n)); };
+    std::string error;
+    for (int round = 0; round < (out_folder.empty() ? 300 : 3); ++round) {
+        int width = 1 + up_to(90), height = 1 + up_to(90);
+        Canvas plain(width, height, 0, round % 2 != 0), even(width, height, 0, round % 2 != 0);
+        const auto draw = [&](Canvas& c, unsigned seed) {
+            random.seed(seed);
+            for (int i = 0; i < 6; ++i) {
+                PaintSpec p = paint(random() | (up_to(2) ? 0xff000000 : 0), up_to(2) ? kFill : kStroke);
+                const auto x = [&] { return static_cast<float>(up_to(width * 12) - width) / 10; };
+                const auto y = [&] { return static_cast<float>(up_to(height * 12) - height) / 10; };
+                const float at[] = {x(), y(), x(), y()};
+                c.s.m[1] = up_to(3) ? 0 : 0.2f;
+                switch (up_to(5)) {
+                    case 0: g->Clear(c.b, c.s, p.color, up_to(2) != 0); break;
+                    case 1: g->DrawRect(c.b, c.s, at[0], at[1], at[2], at[3], 3, 3, p); break;
+                    case 2: g->DrawOval(c.b, c.s, at[0], at[1], at[2], at[3], p); break;
+                    case 3: g->DrawLine(c.b, c.s, at[0], at[1], at[2], at[3], p); break;
+                    case 4: g->DrawText(c.b, c.s, u"Ag", at[0], at[1], {}, p); break;
+                }
+            }
+        };
+        const auto both = [&] {
+            const unsigned seed = 1 + random();
+            draw(plain, seed);
+            draw(even, seed);
+            CHECK(plain.stored() == even.stored());
+        };
+        if (up_to(4)) both();
+        g->KeepEven(even.b);  // keeps what is drawn already
+        both();
+        width = 1 + up_to(90), height = 1 + up_to(90);
+        for (Canvas* c : {&plain, &even}) {
+            CHECK(g->Resize(c->b, width, height, 0x80402010, &error) && g->Width(c->b) == width && g->Height(c->b) == height);
+            c->width = c->s.clip[2] = width, c->height = c->s.clip[3] = height;
+        }
+        both();
+        both();
+    }
+}
+#endif
+
 static void test_pixels() {
     Canvas c(4, 2);
     // Premultiplied with rounding and back.
@@ -234,6 +284,244 @@ static void test_pixels() {
     CHECK(g->HasAlpha(o.b) && g->EraseColor(o.b, 0x80ff0000) && o.at(0, 0) == 0x80ff0000);
     g->SetHasAlpha(o.b, false);
     CHECK(o.at(0, 0) == kRed);
+}
+
+// The bytes of a texture (GLUtils.pixels) by way of GetPixels, as android.opengl.GLUtils still makes
+// them if it has to: what the pass over the rows of the canvas is compared with.
+static std::vector<uint8_t> texture_by_pixels(const Canvas& c, int size, bool premultiplied) {
+    std::vector<uint32_t> argb(static_cast<size_t>(c.width) * c.height);
+    CHECK(g->GetPixels(c.b, 0, 0, c.width, c.height, argb.data(), c.width));
+    const bool opaque = !g->HasAlpha(c.b) || !premultiplied;
+    std::vector<uint8_t> out;
+    for (const uint32_t p : argb) {
+        const uint32_t a = p >> 24;
+        uint32_t channels[3] = {p >> 16 & 255, p >> 8 & 255, p & 255};
+        if (size == 1) {
+            out.push_back(static_cast<uint8_t>(a));
+            continue;
+        }
+        if (size == 2) {
+            const auto word = static_cast<uint16_t>(channels[0] >> 3 << 11 | channels[1] >> 2 << 5 | channels[2] >> 3);
+            const auto* bytes = reinterpret_cast<const uint8_t*>(&word);
+            out.insert(out.end(), bytes, bytes + 2);
+            continue;
+        }
+        for (uint32_t& v : channels) {
+            if (!opaque && a != 255) v = (v * a + 127) / 255;
+            out.push_back(static_cast<uint8_t>(v));
+        }
+        if (size == 4) out.push_back(static_cast<uint8_t>(a));
+    }
+    return out;
+}
+static std::vector<uint8_t> rgba_by_pixels(const Canvas& c) {
+    std::vector<uint8_t> out;
+    for (const uint32_t p : c.stored())
+        for (const int shift : {16, 8, 0, 24}) out.push_back(static_cast<uint8_t>(p >> shift));
+    return out;
+}
+
+// Reads the canvas in every format, and writes pixels to it, in one pass and
+// the old way: the same bytes, and none beside them. `shift`: how far the memory
+// is from an aligned address.
+static void one_pass(const Canvas& c, const std::vector<uint32_t>& to_write, size_t shift) {
+    using namespace axrb::hle;
+    const size_t count = static_cast<size_t>(c.width) * c.height;
+    const uint64_t generation = g->Generation(c.b);
+    auto read = [&](int size, Colours colours) {
+        std::vector<uint8_t> memory(shift + count * bytes_of(size) + 8, 0xa5);
+        CHECK(g->ForEachRow(c.b, c.width, c.height, false, [&](int y, uint32_t* row, bool has_alpha) {
+            read_row(row, c.width, has_alpha, colours, memory.data() + shift + static_cast<size_t>(y) * c.width * bytes_of(size), size);
+        }));
+        CHECK(std::all_of(memory.begin(), memory.begin() + shift, [](uint8_t v) { return v == 0xa5; }));
+        CHECK(std::all_of(memory.end() - 8, memory.end(), [](uint8_t v) { return v == 0xa5; }));
+        return std::vector<uint8_t>(memory.begin() + shift, memory.end() - 8);
+    };
+    for (const bool premultiplied : {true, false}) {
+        const Colours colours = premultiplied ? Colours::kPremultiplied : Colours::kStraight;
+        CHECK(read(4, colours) == texture_by_pixels(c, 4, premultiplied));
+        CHECK(read(3, colours) == texture_by_pixels(c, 3, premultiplied));
+    }
+    CHECK(read(2, Colours::kStraight) == texture_by_pixels(c, 2, true));
+    CHECK(read(1, Colours::kStored) == texture_by_pixels(c, 1, true));
+    CHECK(read(4, Colours::kStored) == rgba_by_pixels(c));
+    auto halves = [](const std::vector<uint8_t>& values, size_t from) {
+        std::vector<uint8_t> out(from);
+        for (size_t i = from; i < values.size(); ++i) {
+            const uint16_t half = half_of(values[i]);
+            out.push_back(static_cast<uint8_t>(half));
+            out.push_back(static_cast<uint8_t>(half >> 8));
+        }
+        return out;
+    };
+    CHECK(read(8, Colours::kStored) == halves(rgba_by_pixels(c), 0));
+    CHECK(g->Generation(c.b) == generation);
+
+    // `to_write` once as R, G, B, A bytes in one pass, then as the words that StorePixels takes.
+    std::vector<uint8_t> bytes(shift);
+    std::vector<uint32_t> words;
+    for (const uint32_t p : to_write) {
+        for (const int s : {0, 8, 16, 24}) bytes.push_back(static_cast<uint8_t>(p >> s));
+        words.push_back((p & 0xff00ff00) | (p & 0xff) << 16 | (p >> 16 & 0xff));
+    }
+    CHECK(g->ForEachRow(c.b, c.width, c.height, true, [&](int y, uint32_t* row, bool has_alpha) {
+        write_row(bytes.data() + shift + static_cast<size_t>(y) * c.width * 4, c.width, has_alpha, row);
+    }));
+    CHECK(g->Generation(c.b) > generation);
+    // The words of the canvas itself: CopyPixels would hide a wrong alpha in a bitmap without alpha,
+    // which shows as soon as the bitmap gets one.
+    auto words_of_canvas = [&] {
+        std::vector<uint32_t> all;
+        CHECK(g->ForEachRow(c.b, c.width, c.height, false, [&](int, uint32_t* row, bool) { all.insert(all.end(), row, row + c.width); }));
+        return all;
+    };
+    const std::vector<uint32_t> written = words_of_canvas();
+    CHECK(g->StorePixels(c.b, words.data(), c.width) && words_of_canvas() == written);
+    std::vector<uint8_t> memory = halves(bytes, shift);
+    // Reading and writing back changes nothing.
+    bytes = read(4, Colours::kStored);
+    CHECK(g->ForEachRow(c.b, c.width, c.height, true, [&](int y, uint32_t* row, bool has_alpha) {
+        write_row(bytes.data() + static_cast<size_t>(y) * c.width * 4, c.width, has_alpha, row);
+    }));
+    CHECK(words_of_canvas() == written);
+
+    // The bytes of the other configs: ALPHA_8, RGB_565, RGBA_F16 and RGBA_1010102.
+    const bool alpha = g->HasAlpha(c.b);
+    const uint32_t opaque = alpha ? 0 : 0xff000000u;
+    auto write = [&](const std::vector<uint8_t>& from, int size) {
+        CHECK(g->ForEachRow(c.b, c.width, c.height, true, [&](int y, uint32_t* row, bool has_alpha) {
+            write_row(from.data() + shift + static_cast<size_t>(y) * c.width * bytes_of(size), c.width, has_alpha, row, size);
+        }));
+        return words_of_canvas();
+    };
+    CHECK(g->ForEachRow(c.b, c.width, c.height, true, [&](int, uint32_t* row, bool) { std::fill_n(row, c.width, 0x01020304u); }));
+    CHECK(write(memory, 8) == written);
+    auto words_1010102 = [&](const std::vector<uint8_t>& rgba, size_t from) {
+        std::vector<uint8_t> out(from);
+        for (size_t i = from; i < rgba.size(); i += 4) {
+            const uint32_t word = static_cast<uint32_t>(std::lround(rgba[i] * 1023 / 255.0) | std::lround(rgba[i + 1] * 1023 / 255.0) << 10) |
+                                  static_cast<uint32_t>(std::lround(rgba[i + 2] * 1023 / 255.0)) << 20 | static_cast<uint32_t>(std::lround(rgba[i + 3] / 85.0)) << 30;
+            for (const int s : {0, 8, 16, 24}) out.push_back(static_cast<uint8_t>(word >> s));
+        }
+        return out;
+    };
+    CHECK(read(kFormat1010102, Colours::kStored) == words_1010102(rgba_by_pixels(c), 0));
+    memory = words_1010102(bytes, 0);
+    memory.insert(memory.begin(), shift, 0);
+    const std::vector<uint32_t> tens = write(memory, kFormat1010102);
+    for (size_t i = 0; i < count; ++i)
+        CHECK((tens[i] & 0x00ffffff) == (written[i] & 0x00ffffff) && tens[i] >> 24 == ((std::lround((written[i] >> 24) / 85.0) * 85) | opaque >> 24));
+    memory.assign(shift, 0);
+    std::vector<uint32_t> colours;
+    for (const uint32_t p : to_write) {
+        const uint32_t r = p >> 11 & 31, green = p >> 5 & 63, b = p & 31;
+        memory.push_back(static_cast<uint8_t>(p));
+        memory.push_back(static_cast<uint8_t>(p >> 8));
+        colours.push_back(0xff000000u | r * 255 / 31 << 16 | green * 255 / 63 << 8 | b * 255 / 31);
+    }
+    const std::vector<uint32_t> before = words_of_canvas(), after = write(memory, 2);
+    const std::vector<uint8_t> packed = read(2, Colours::kStored);
+    CHECK(std::equal(packed.begin(), packed.end(), memory.begin() + shift));
+    for (size_t i = 0; i < count; ++i) {
+        const bool kept = (after[i] & 0x00ffffff) == (before[i] & 0x00ffffff);
+        bool close = after[i] >> 24 == 255;
+        for (const int s : {0, 8, 16}) close &= std::abs(static_cast<int>(after[i] >> s & 255) - static_cast<int>(colours[i] >> s & 255)) <= (kept ? 8 : 1);
+        CHECK(close);
+    }
+    memory.assign(shift, 0);
+    for (const uint32_t p : to_write) memory.push_back(static_cast<uint8_t>(p >> 9));
+    const std::vector<uint32_t> alphas = write(memory, 1);
+    for (size_t i = 0; i < count; ++i) CHECK(alphas[i] == (static_cast<uint32_t>(memory[shift + i]) << 24 | opaque));
+}
+
+// 16-bit floats against a plain calculation.
+static void test_half_floats() {
+    using namespace axrb::hle;
+    auto value = [](uint32_t half) {
+        const int exponent = half >> 10 & 31;
+        const double v = std::ldexp((half & 1023) + (exponent ? 1024 : 0), (exponent ? exponent : 1) - 25);
+        return half & 0x8000 ? -v : v;
+    };
+    for (uint32_t v = 0; v < 256; ++v) {
+        const uint32_t half = half_of(v);
+        const double error = std::abs(value(half) - v / 255.0);
+        CHECK(error <= std::abs(value(half + 1) - v / 255.0) && (!half || error <= std::abs(value(half - 1) - v / 255.0)));
+        CHECK(byte_of(half) == v);
+    }
+    for (uint32_t half = 0; half < 0x10000; ++half) {
+        const bool number = (half & 0x7fff) <= 0x7c00;
+        CHECK(byte_of(half) == (number ? static_cast<int>(std::clamp(value(half), 0.0, 1.0) * 255 + 0.5) : 0));
+    }
+}
+
+static void test_one_pass() {
+    // Every colour with every alpha in each channel: as they come, also colours above their alpha,
+    // which only native code can store, and only those that a premultiplied pixel may have.
+    std::vector<uint32_t> all;
+    for (uint32_t a = 0; a < 256; ++a)
+        for (uint32_t v = 0; v < 256; ++v) all.push_back(a << 24 | v << 16 | ((v * 7 + 13) & 255) << 8 | (255 - v));
+    for (const bool valid : {false, true}) {
+        if (valid)
+            for (uint32_t& p : all) p = axrb::hle::at_most_alpha(p);
+        for (const bool alpha : {true, false}) {
+            Canvas c(256, 256);
+            CHECK(g->StorePixels(c.b, all.data(), 256));
+            g->SetHasAlpha(c.b, alpha);
+            one_pass(c, all, 0);
+        }
+    }
+
+    uint32_t state = 1;
+    auto random = [&](uint32_t below) {
+        state = state * 1664525 + 1013904223;
+        return static_cast<uint32_t>(static_cast<uint64_t>(state) * below >> 32);
+    };
+    const int edges[] = {1, 2, 3, 255, 256, 257, 511, 512, 513, 700};
+    for (int i = 0; i < 400; ++i) {
+        const int width = i % 2 ? edges[random(10)] : 1 + static_cast<int>(random(300));
+        const int height = i % 5 ? 1 + static_cast<int>(random(12)) : edges[random(10)];
+        Canvas c(width, height, 0, random(4) != 0);
+        // Opaque, premultiplied, anything, and opaque but for a few.
+        const uint32_t kind = random(4);
+        std::vector<uint32_t> pixels(static_cast<size_t>(width) * height), others(pixels.size());
+        for (uint32_t& p : pixels) {
+            p = random(~0u);
+            if (kind == 0 || (kind == 3 && random(200))) p |= 0xff000000u;
+            if (kind != 2) p = axrb::hle::at_most_alpha(p);
+        }
+        for (uint32_t& p : others) p = random(~0u);
+        CHECK(g->StorePixels(c.b, pixels.data(), width));
+        // What drawing leaves, still in its batch when it is read.
+        if (random(2)) c.rect(random(20) * 0.3f, 0.4f, width * 0.7f, height * 0.8f, paint(random(~0u)), 3, 3);
+        if (random(8) == 0) g->SetHasAlpha(c.b, !g->HasAlpha(c.b));
+        one_pass(c, others, random(16));
+    }
+
+    // Not a bitmap of that size, or none any more: `use` is not called.
+    std::string error;
+    NativeBitmap* b = g->CreateBitmap(4, 3, true, &error);
+    int calls = 0;
+    auto count = [&](int, uint32_t*, bool) { ++calls; };
+    CHECK(!g->ForEachRow(b, 3, 3, false, count) && !g->ForEachRow(b, 4, 4, true, count) && !calls);
+    CHECK(g->ForEachRow(b, 4, 3, false, count) && calls == 3);
+    g->Free(b);
+    CHECK(!g->ForEachRow(b, 4, 3, false, count) && !g->ForEachRow(nullptr, 4, 3, true, count) && calls == 3);
+
+    // A pass sees a bitmap that another thread draws to as it is between two draws.
+    Canvas c(300, 200, kRed);
+    std::thread other([&] {
+        for (int i = 0; i < 300; ++i) g->EraseColor(c.b, i % 2 ? kRed : 0x80004000);
+    });
+    int mixed = 0;
+    for (int i = 0; i < 300; ++i) {
+        uint32_t first = 0;
+        CHECK(g->ForEachRow(c.b, 300, 200, false, [&](int y, uint32_t* row, bool) {
+            if (y == 0) first = row[0];
+            mixed += std::any_of(row, row + 300, [&](uint32_t p) { return p != first; });
+        }));
+    }
+    other.join();
+    CHECK(mixed == 0);
 }
 
 static void test_clear() {
@@ -1123,6 +1411,201 @@ static void test_text_shapes() {
 
 // --- threads --------------------------------------------------------------------------------------
 
+// Every word and colour that a filter gives, against its formula. All modes: tests/container/views/.../ColorFilters.java.
+static void test_color_filters() {
+    using axrb::hle::ColorFilter;
+    std::vector<uint32_t> all;
+    for (uint32_t a = 0; a < 256; ++a)
+        for (uint32_t v = 0; v <= a; ++v) all.push_back(a << 24 | v << 16 | (a - v) << 8 | v / 2);
+    auto filtered = [&](const std::vector<int32_t>& spec) {
+        std::vector<uint32_t> out = all;
+        ColorFilter(spec).words(out.data(), static_cast<int>(out.size()));
+        return out;
+    };
+    const auto part = [](uint32_t p, int shift) { return static_cast<double>(p >> shift & 255); };
+    // The same words come back from what changes nothing: no filter, DST, SRC_ATOP without a colour, the plain matrix.
+    std::vector<int32_t> plain(20);
+    const float one = 1;
+    for (const int i : {0, 6, 12, 18}) std::memcpy(&plain[static_cast<size_t>(i)], &one, 4);
+    CHECK(filtered({}) == all && filtered({2, -1}) == all && filtered({9, 0x00ffffff}) == all && filtered(plain) == all);
+    const uint32_t color = 0xc0ff8020;
+    const std::vector<uint32_t> in = filtered({5, static_cast<int32_t>(color)}), atop = filtered({9, static_cast<int32_t>(color)}),
+                                added = filtered({16, static_cast<int32_t>(color)});
+    for (size_t i = 0; i < all.size(); ++i) {
+        const double a = part(all[i], 24);
+        for (const int shift : {0, 8, 16, 24}) {
+            const double s = (shift == 24 ? 255 : part(color, shift)) * 0xc0 / 255.0, d = part(all[i], shift);
+            NEAR(part(in[i], shift), s * a / 255, 0.51);
+            NEAR(part(atop[i], shift), s * a / 255 + d * (255 - 0xc0) / 255.0, 0.51);
+            NEAR(part(added[i], shift), std::min({255.0, s + d}), 0.51);
+        }
+    }
+    CHECK(ColorFilter({5, static_cast<int32_t>(0xff123456)}).color(0x40ffffff) == 0x40123456);
+    CHECK(ColorFilter({2, 0}).color(0x01fe7f03) == 0x01fe7f03 && ColorFilter({0, 0}).color(kRed) == 0);
+}
+
+#ifdef _WIN32
+// Pictures as paints. Which pixels an app sees: tests/container/views/.../BitmapShaders.java.
+static void test_bitmap_shaders() {
+    Canvas source(2, 2), other(2, 2, kGreen);
+    source.set({kRed, kBlue, 0x80ffffff, kWhite});
+    PaintSpec p = paint(0xff123456, kPaintAntiAlias);
+    const float repeat[] = {3, 1, 1, 1, 0, 0, 1, 0, 0, 0}, clamp[] = {3, 0, 0, 2, 0, 0, 2, 4, 0, 0};
+    p.shader = repeat;
+    p.bitmap = source.b;
+    Canvas c(8, 8);
+    c.rect(0, 0, 8, 8, p);
+    PIXEL(c, 0, 0, kRed, 0), PIXEL(c, 5, 6, kBlue, 0), PIXEL(c, 2, 7, 0x80ffffff, 1), PIXEL(c, 7, 7, kWhite, 0);
+    p.shader = clamp;
+    p.color = 0x80000000;
+    Canvas d(8, 8);
+    d.rect(0, 0, 8, 8, p);
+    PIXEL(d, 0, 0, 0x80ff0000, 1), PIXEL(d, 5, 1, 0x80ff0000, 1), PIXEL(d, 6, 1, 0x800000ff, 1), PIXEL(d, 7, 7, 0x80ffffff, 1);
+    // What is changed in between, by drawing or not, shows at once.
+    source.rect(0, 0, 2, 2, paint(kGreen));
+    d.rect(0, 0, 8, 8, p);
+    p.color = 0xff000000;
+    Canvas e(4, 4);
+    e.rect(0, 0, 4, 4, p);
+    PIXEL(e, 1, 1, kGreen, 0);
+    // The canvas itself, a bitmap that is gone and a shader that is cut short: the plain colour.
+    p.bitmap = e.b;
+    e.rect(0, 0, 4, 4, p);
+    PIXEL(e, 1, 1, 0xff000000, 0);
+    std::string error;
+    NativeBitmap* gone = g->CreateBitmap(2, 2, true, &error);
+    g->Free(gone);
+    p.bitmap = gone;
+    p.color = kBlue;
+    e.rect(0, 0, 4, 4, p);
+    PIXEL(e, 1, 1, kBlue, 0);
+    p.bitmap = other.b;
+    p.shader = std::span<const float>(clamp, 9);
+    p.color = kRed;
+    e.rect(0, 0, 4, 4, p);
+    PIXEL(e, 1, 1, kRed, 0);
+}
+
+// DrawState::paths. A pixel that a path covers in part gets that much of what all calls under it draw together.
+static void test_clip_paths() {
+    constexpr int kSize = 32;
+    const std::vector<float> star = {0, 16, 1, 1, 25, 30, 1, 2, 12, 1, 30, 12, 1, 7, 30, 4}, kite = {0, 3, 28, 1, 6, 9, 1, 29, 5, 1, 26, 21, 4};
+    const auto entry = [](int flags, const std::vector<float>& path) {
+        std::vector<float> out = {static_cast<float>(flags), 0, 0, kSize, kSize, static_cast<float>(path.size())};
+        out.insert(out.end(), path.begin(), path.end());
+        return out;
+    };
+    const auto shares = [&](int flags, const std::vector<float>& path) {
+        Canvas c(kSize, kSize);
+        g->DrawPath(c.b, c.s, path, (flags & kClipEvenOdd) != 0, paint(kBlack, flags & kClipHard ? 0 : kPaintAntiAlias));
+        std::vector<uint32_t> covered = c.stored();
+        for (uint32_t& p : covered) p = flags & kClipOut ? 255 - (p >> 24) : p >> 24;
+        return covered;
+    };
+    // `one` with that much of `other` over it. No curves, of which a shape is up to a quarter of a pixel off, and in the edges Direct2D finds a little more or less for a layer than for a shape.
+    const auto check = [&](int line, const char* what, const Canvas& c, uint32_t one, uint32_t other, const std::vector<uint32_t>& share, uint32_t by = 255) {
+        const std::vector<uint32_t> got = c.stored();
+        for (int i = 0; i < kSize * kSize; ++i) {
+            const double part = share[i] * by / 65025.0;
+            for (int shift = 0; shift < 32; shift += 8) {
+                const double expected = (one >> shift & 255) * (1 - part) + (other >> shift & 255) * part;
+                if (std::abs(expected - static_cast<double>(got[i] >> shift & 255)) <= (share[i] % 255 ? 20 : 5)) continue;
+                ++failures;
+                std::printf("FAILED line %d, %s at %d,%d: %08x, not %.0f of 255\n", line, what, i % kSize, i / kSize, got[i], expected);
+                return;
+            }
+        }
+    };
+    for (int flags = 0; flags < 8; ++flags) {
+        const std::vector<float> path = entry(flags, star);
+        std::vector<uint32_t> share = shares(flags, star);
+        const auto halves = [&](const Canvas& on) {  // without smooth edges either is right where a line meets the centre of a pixel
+            const std::vector<uint32_t> smooth = shares(flags & ~kClipHard, star), got = on.stored();
+            for (int i = 0; i < kSize * kSize; ++i)
+                if (flags & kClipHard && smooth[i] > 96 && smooth[i] < 160) share[i] = 255 - (got[i] >> 16 & 255);
+        };
+        Canvas c(kSize, kSize, kWhite);
+        c.s.paths = path;
+        for (int i = 0; i < 8; ++i) c.rect(static_cast<float>(4 * i), 0, static_cast<float>(4 * i + 4), kSize, paint(kBlue, 0));  // one layer for all
+        halves(c);
+        check(__LINE__, "in pieces", c, kWhite, kBlue, share);
+        // The same shape elsewhere, by moving it.
+        Canvas d(kSize, kSize, kWhite);
+        std::vector<float> moved = path;
+        for (size_t i : {1, 3}) moved[i] += 100;
+        for (size_t i = 7; i < moved.size(); i += 3) moved[i] += 100;  // x follows its verb
+        d.s.paths = moved;
+        d.s.paths_at[0] = -100;
+        g->Clear(d.b, d.s, kBlue, false);
+        halves(d);
+        check(__LINE__, "moved", d, kWhite, kBlue, share);
+    }
+    // Without a look in between: another path of the same length, and the same one moved.
+    std::vector<float> upside_down = star;
+    for (size_t i = 2; i < star.size(); i += 3) upside_down[i] = kSize - star[i];
+    const std::vector<float> star_path = entry(0, star), other_path = entry(0, upside_down);
+    for (const bool other : {true, false}) {
+        Canvas c(kSize, kSize, kWhite);
+        c.s.paths = star_path;
+        c.rect(0, 0, 16, kSize, paint(kBlue, 0));
+        if (other) c.s.paths = other_path; else c.s.paths_at[0] = 5;
+        c.rect(16, 0, kSize, kSize, paint(kBlue, 0));
+        std::vector<uint32_t> share = shares(0, star);
+        const std::vector<uint32_t> right = other ? shares(0, upside_down) : share;
+        for (int i = 0; i < kSize * kSize; ++i)
+            if (i % kSize >= 16) share[i] = right[other ? i : i - 5];
+        check(__LINE__, other ? "another path" : "the same path moved", c, kWhite, kBlue, share);
+    }
+    const std::vector<float> outer = entry(0, star), inner = entry(kClipOut, kite);
+    std::vector<float> nested = outer;
+    nested.insert(nested.end(), inner.begin(), inner.end());
+    std::vector<uint32_t> outer_share = shares(0, star), share = shares(kClipOut, kite);
+    for (int i = 0; i < kSize * kSize; ++i) share[i] = (share[i] * outer_share[i] + 127) / 255;
+    // Into the second path and out of it again; a look at the pixels in between ends the layers, and they come back.
+    Canvas c(kSize, kSize, kWhite), d(kSize, kSize, kWhite), e(kSize, kSize, kWhite);
+    for (Canvas* on : {&c, &d}) {
+        const auto look = [&] { if (on == &d) d.at(0, 0); };
+        on->s.paths = outer;
+        on->rect(0, 0, kSize, 16, paint(kBlue, 0));
+        look();
+        on->rect(0, 16, kSize, kSize, paint(kBlue, 0));
+        check(__LINE__, "outer", *on, kWhite, kBlue, outer_share);
+        on->s.paths = {};
+        on->rect(0, 0, kSize, kSize, paint(kWhite, 0));
+        on->s.paths = nested;
+        on->rect(0, 0, 16, kSize, paint(kBlue, 0));
+        look();
+        on->rect(16, 0, kSize, kSize, paint(kBlue, 0));
+        check(__LINE__, "nested", *on, kWhite, kBlue, share);
+        on->s.paths = inner;
+        on->rect(0, 0, kSize, kSize, paint(kWhite, 0));
+        on->s.paths = {};
+        on->rect(0, 0, kSize, kSize, paint(kWhite, 0));
+        check(__LINE__, "none", *on, kWhite, kWhite, share);
+    }
+    // Half of it, and a picture that is itself drawn into between two uses.
+    Canvas picture(kSize, kSize, kRed);
+    e.s.paths = outer;
+    e.s.alpha = 0.5f;
+    const float all[4] = {0, 0, kSize, kSize};
+    g->DrawBitmap(e.b, e.s, picture.b, all, all, 255, true);
+    check(__LINE__, "half a picture", e, kWhite, kRed, outer_share, 128);
+    picture.rect(0, 0, kSize, kSize, paint(kBlue, 0));
+    e.s.alpha = 1;
+    g->DrawBitmap(e.b, e.s, picture.b, all, all, 255, true);
+    PIXEL(e, 16, 14, kBlue, 0);
+    // What is cut short or no path clips no further than the rectangles.
+    const std::vector<float> broken = {0, 4, 4, 8, 8, 9, 0, 1};
+    e.s.paths = broken;
+    e.rect(0, 0, kSize, kSize, paint(kGreen, 0));
+    PIXEL(e, 20, 20, kGreen, 0);
+    const std::vector<float> none = {0, 0, 0, 4, 4, 2, 9, 1};
+    e.s.paths = none;
+    e.rect(0, 0, 4, 4, paint(kRed, 0));
+    PIXEL(e, 1, 1, kRed, 0);
+}
+#endif
+
 static void test_threads() {
     Canvas shared(64, 64, kWhite);
     std::vector<std::thread> threads;
@@ -1585,7 +2068,12 @@ int main(int argc, char** argv) {
         bool basic;  // in every implementation
     } tests[] = {
         {"bitmaps", test_bitmaps, true},
+#ifdef _WIN32
+        {"keep-even", test_keep_even, false},
+#endif
         {"pixels", test_pixels, true},
+        {"half-floats", test_half_floats, true},
+        {"one-pass", test_one_pass, true},
         {"clear", test_clear, true},
         {"rects", test_rects, true},
         {"clip", test_clip, true},
@@ -1613,6 +2101,11 @@ int main(int argc, char** argv) {
         {"fonts", test_fonts, false},
         {"text-ink", test_text_ink, true},
         {"text-shapes", test_text_shapes, false},
+        {"color-filters", test_color_filters, true},
+#ifdef _WIN32  // the other renderers paint the plain colour
+        {"bitmap-shaders", test_bitmap_shaders, false},
+        {"clip-paths", test_clip_paths, false},
+#endif
         {"threads", test_threads, true},
         {"busy-threads", test_busy_threads, true},
         {"turns", test_turns, true},

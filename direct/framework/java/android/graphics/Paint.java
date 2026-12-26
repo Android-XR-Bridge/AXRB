@@ -287,6 +287,17 @@ public class Paint {
         return xfermode;
     }
 
+    public BlendMode getBlendMode() {
+        for (BlendMode mode : BlendMode.values()) {
+            if (xfermode != null && mode.host == xfermode.mode) return mode;
+        }
+        return null;
+    }
+
+    public void setBlendMode(BlendMode blendmode) {
+        xfermode = blendmode != null ? blendmode.getXfermode() : null;
+    }
+
     public Object setPathEffect(Object effect) {
         return effect;
     }
@@ -384,9 +395,9 @@ public class Paint {
         return typeface != null && typeface.isItalic();
     }
 
-    /** The color after the color filter. */
+    /** The color after the color filter. Of a shader's paint only the alpha counts, and the filter is in the shader's colors. */
     final int hostColor() {
-        return colorFilter != null ? colorFilter.filter(color) : color;
+        return colorFilter != null && (shader == null || shader.nativeSpec() == null) ? colorFilter.filter(color) : color;
     }
 
     final int hostFlags() {
@@ -400,18 +411,18 @@ public class Paint {
         return f;
     }
 
+    /** The number of a mode in src/hle/color_filter.h. */
+    final int hostMode() {
+        return xfermode != null ? xfermode.mode : PorterDuff.Mode.SRC_OVER.ordinal();
+    }
+
+    /** Whether a layer with this paint changes what is below its empty pixels: blends_empty() in src/hle/color_filter.h. */
+    final boolean changesEmpty() {
+        return (0b100_0100_1110_0011 >> hostMode() & 1) != 0 || colorFilter != null && colorFilter.filter(0) != 0;
+    }
+
     final float[] hostShader() {
-        if (shader == null) return null;
-        float[] spec = shader.nativeSpec();
-        if (spec == null) return null;
-        if (colorFilter != null) {
-            int n = (int) spec[2];
-            int c = spec.length - 2 * n;
-            for (int i = 0; i < n; i++) {
-                spec[c + i] = Float.intBitsToFloat(colorFilter.filter(Float.floatToRawIntBits(spec[c + i])));
-            }
-        }
-        return spec;
+        return shader != null ? shader.nativeSpec(color, colorFilter) : null;
     }
 
     // --- text measurement -----------------------------------------------------------

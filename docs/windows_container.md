@@ -140,10 +140,67 @@ OpenXR headers and `openxr_loader.dll`.
 - `none`: views are laid out but not drawn, for apps that show themselves
   elsewhere. The XR module uses it.
 
+Direct2D draws into a bitmap in place only if its width and height are even.
+All others it copies out and back for every frame. So the bitmap of the views,
+and that of a `SurfaceView`'s canvas, get an unused column or row if theirs are
+odd (`Graphics::KeepEven`). `AXRB_DIRECT_EVEN_CANVAS=0` turns this off.
+
 A picture has layers: the views of all windows, and the surfaces beneath them
 (`SurfaceView`, `NativeActivity`) that software, Vulkan or OpenGL ES fill.
+The framework draws all views again for every frame, but on Windows only the part
+that differs is really drawn, copied and shown: the calls of the canvas are kept
+until the frame is complete and compared with those of the frame before
+(`ui_frame.h`). `AXRB_DIRECT_REDRAW=0` turns this off, and `check` also draws every
+frame as a whole and logs pixels that differ.
+
 Every producer of frames is held to the display's refresh rate with two frames
 ahead (`display_frame_turn`), as Android's queue of buffers does.
+
+Bitmaps are kept as Direct2D has them, with blue first. For OpenGL ES textures
+(`GLUtils`), `copyPixelsToBuffer`, `copyPixelsFromBuffer` and
+`AndroidBitmap_lockPixels` they are converted in one pass
+(`hle/bitmap_pixels.h`). `AXRB_DIRECT_QUICK_PIXELS=0` converts them step by
+step, as before; the bytes are the same.
+
+The host has 32 bits per pixel whatever the `Bitmap.Config`. Apps get the sizes
+and bytes of Android: one byte for `ALPHA_8`, two for `RGB_565`, eight for
+`RGBA_F16`. `RGBA_1010102` has Android's layout too, but only the host's eight
+bits of each colour. An `ALPHA_8` bitmap is drawn in the colour of the paint.
+`Bitmap.reconfigure` and `BitmapFactory.Options.inBitmap` keep the `Bitmap`
+and the size of its allocation; the host gets new pixels if width or height
+change.
+
+A colour filter or tint draws a filtered copy of the bitmap
+(`hle/color_filter.h`), kept until the bitmap, the part of it or the filter
+is another. `BitmapShader` is a bitmap brush of Direct2D; the renderers of macOS
+and Linux paint the plain colour instead. For a `ComposeShader` the canvas draws
+its two shaders into a bitmap as large as the shape, and paints with that.
+
+The host's canvas only knows `SRC_OVER`. With another `Xfermode` or `BlendMode` a call
+draws into a bitmap of its own, which `graphics_natives.cpp` blends with what is
+there. `Canvas.saveLayer` draws into a bitmap until `restore`. A view with a layer
+type, and a window over another, get such a layer only if they have a layer paint
+or use a mode themselves (`View.draw`): every frame draws all views again, so
+other layers would only cost time. `AXRB_DIRECT_BLEND=0` turns all of this off:
+modes and `ComposeShader` are ignored, and a layer only gives its alpha to what is
+drawn in it.
+
+`Canvas.clipPath` and a view's `setClipToOutline` clip to the shape itself, with
+smooth edges. `Canvas.java` keeps the paths of the clip and hands them on with
+each call (`DrawState::paths`). On Windows `render.cc` makes one Direct2D layer
+for each path, which stays for as long as the calls have that path. The renderer
+for macOS leaves the paths out, so there `graphics_natives.cpp` puts back what lies
+outside after each call. The one for Linux draws no paths and clips to their
+bounds. As on Android only outlines that are rectangles or have one corner radius
+clip a view. A window clips to its background if the theme sets
+`windowClipToOutline`, as `Theme.Material` does. `AXRB_DIRECT_CLIP_PATHS=0` clips to the bounds everywhere and leaves
+outlines alone; `pixels` makes Windows do as macOS does, for tests.
+
+The alpha of a view belongs to all of it: what lies below in the view does not
+show through what lies above. As on Android that goes for views whose
+`hasOverlappingRendering` says so; the others put the alpha into each call. On
+Windows a layer of Direct2D mixes such a group (`kClipGroup` in `render.h`),
+elsewhere a bitmap. `AXRB_DIRECT_BLEND=0` turns this off too.
 
 Java's message loop also serves the descriptors native code gives its thread's
 `ALooper`, and `AChoreographer` (`looper_watch`).
@@ -224,14 +281,14 @@ SDK, an NDK and a JDK), runs them with scripts and checks what they report and
 the pixels of their screenshots: views, dialogs and a second activity; a
 `SurfaceView`; native code with files, sockets and threads; `NativeActivity`
 with software, Vulkan and OpenGL ES; Java-only OpenGL ES; video and audio;
-hardware buffers; databases, services, broadcasts, system calls and DEX loaded
-at run time; hundreds of Java threads that call native code and end; both
-profiles; saved data, also when an app ends right after changing it; expansion
-files; an app for another processor; the conversion of code in several DEX
-files (whole, broken, compared with dex2jar's own, failing and interrupted); and
-`axrb-container` from install to uninstall. The
-tests of Vulkan and OpenGL ES measure frame rates and fail while the monitor
-sleeps: Windows then composes about 4 frames a second.
+hardware buffers; bitmaps in buffers, native code and textures; databases,
+services, broadcasts, system calls and DEX loaded at run time; hundreds of Java
+threads that call native code and end; both profiles; saved data, also when an
+app ends right after changing it; expansion files; an app for another processor;
+the conversion of code in several DEX files (whole, broken, compared with
+dex2jar's own, failing and interrupted); and `axrb-container` from install to
+uninstall. The tests of Vulkan and OpenGL ES measure frame rates and fail while
+the monitor sleeps: Windows then composes about 4 frames a second.
 
 The XR side is checked with `direct/tests/xr/test_xr.py` and, for whole games,
 `direct/tools/hle/run_game.py` (`hle_runtime.md`).

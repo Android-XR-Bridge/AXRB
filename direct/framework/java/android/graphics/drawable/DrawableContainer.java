@@ -2,6 +2,7 @@ package android.graphics.drawable;
 
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
+import android.graphics.Outline;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import java.util.ArrayList;
@@ -207,5 +208,11 @@ public class DrawableContainer extends Drawable implements Drawable.Callback {
     public boolean onLayoutDirectionChanged(int layoutDirection) {
         for (Drawable d : mChildren) d.setLayoutDirection(layoutDirection);
         return false;
+    }
+
+    @Override
+    public void getOutline(Outline outline) {
+        final Drawable d = current();
+        if (d != null) d.getOutline(outline);
     }
 }
