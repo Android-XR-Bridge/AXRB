@@ -275,6 +275,7 @@ public:
     bool tells() const override { return true; }
     uint64_t edges(uint32_t events) override;
     void shutdown(int how);
+    size_t room();  // bytes that a write takes without waiting
     bool is_socket() const { return socket_; }
     // sendmsg() on a socket, with MSG_NOSIGNAL and MSG_DONTWAIT; `files` are sent along.
     int64_t send(GuestThread& t, const std::vector<linux_abi::kiovec>& vecs, int flags, OpenFiles files = {});
@@ -448,6 +449,11 @@ private:
 };
 
 FdTable& fds();
+
+// sendfile as on Linux, for the HLE runtime, which calls this before the app
+// runs: into anything that can be written to, and the source moves on by what
+// was sent. Without it (the ART-based mode) only files can be written to.
+void use_linux_sendfile();
 
 // Device nodes with a host implementation beyond DeviceFile's.
 void register_device(const std::string& name, std::function<std::shared_ptr<OpenFile>()> make);
