@@ -1,7 +1,6 @@
 package android.view;
 
 import android.graphics.Outline;
-import android.graphics.Rect;
 import android.graphics.drawable.Drawable;
 
 public abstract class ViewOutlineProvider {
@@ -10,8 +9,7 @@ public abstract class ViewOutlineProvider {
         public void getOutline(View view, Outline outline) {
             Drawable background = view.getBackground();
             if (background != null) {
-                Rect b = background.getBounds();
-                outline.setRect(b.left, b.top, b.right, b.bottom);
+                background.getOutline(outline);
             } else {
                 outline.setRect(0, 0, view.getWidth(), view.getHeight());
                 outline.setAlpha(0.0f);

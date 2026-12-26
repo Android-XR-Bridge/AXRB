@@ -44,7 +44,16 @@ struct DrawState {
   float m[6] = {1, 0, 0, 1, 0, 0};
   int clip[4] = {0, 0, 0, 0};
   float alpha = 1;
+  // Paths that clip as well, one after the other: [flags, left, top, right,
+  // bottom, n, n numbers as for DrawPath]..., in pixels and moved by
+  // `paths_at`. The rectangle is the clip from before the path, and what is
+  // drawn lies in it. Only on Windows; elsewhere they are left out.
+  std::span<const float> paths;
+  float paths_at[2] = {0, 0};
 };
+constexpr int kClipEvenOdd = 0x1;
+constexpr int kClipOut = 0x2;   // to all but the path
+constexpr int kClipHard = 0x4;  // without antialiasing
 
 // A paint as the Java side packs it.
 struct PaintSpec {

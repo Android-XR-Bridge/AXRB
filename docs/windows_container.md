@@ -155,6 +155,16 @@ or use a mode themselves (`View.draw`): every frame draws all views again, so
 other layers would only cost time. `AXRB_DIRECT_BLEND=0` turns all of this off:
 modes are ignored, and a layer only gives its alpha to what is drawn in it.
 
+`Canvas.clipPath` and a view's `setClipToOutline` clip to the shape itself, with
+smooth edges. `Canvas.java` keeps the paths of the clip and hands them on with
+each call (`DrawState::paths`). On Windows `render.cc` makes one Direct2D layer
+for each path, which stays for as long as the calls have that path. The renderer
+for macOS leaves the paths out, so there `graphics_natives.cpp` puts back what lies
+outside after each call. The one for Linux draws no paths and clips to their
+bounds. As on Android only outlines that are rectangles or have one corner radius
+clip a view. `AXRB_DIRECT_CLIP_PATHS=0` clips to the bounds everywhere and leaves
+outlines alone; `pixels` makes Windows do as macOS does, for tests.
+
 Java's message loop also serves the descriptors native code gives its thread's
 `ALooper`, and `AChoreographer` (`looper_watch`).
 

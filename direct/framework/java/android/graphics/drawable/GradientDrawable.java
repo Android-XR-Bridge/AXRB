@@ -6,6 +6,7 @@ import android.content.res.TypedArray;
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
 import android.graphics.LinearGradient;
+import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
@@ -552,6 +553,33 @@ public class GradientDrawable extends Drawable {
         TypedValue tv = a.peekValue(index);
         if (tv == null) return defaultValue;
         return tv.type == TypedValue.TYPE_FRACTION ? tv.getFraction(1.0f, 1.0f) : tv.getFloat();
+    }
+
+    @Override
+    public void getOutline(Outline outline) {
+        final Rect b = getBounds();
+        outline.setAlpha(getOpacity() == PixelFormat.OPAQUE ? mAlpha / 255.0f : 0);
+        switch (mShape) {
+            case RECTANGLE:
+                if (mRadiusArray != null) {
+                    final Path path = new Path();
+                    path.addRoundRect(new RectF(b), mRadiusArray, Path.Direction.CW);
+                    outline.setPath(path);
+                } else {
+                    outline.setRoundRect(b, Math.min(mRadius, Math.min(b.width(), b.height()) * 0.5f));
+                }
+                break;
+            case OVAL:
+                outline.setOval(b);
+                break;
+            case LINE: {
+                final float half = Math.max(mStrokeWidth * 0.5f, 0.0001f), y = b.centerY();
+                outline.setRect(b.left, (int) Math.floor(y - half), b.right, (int) Math.ceil(y + half));
+                break;
+            }
+            default:
+                break;
+        }
     }
 
     @Override

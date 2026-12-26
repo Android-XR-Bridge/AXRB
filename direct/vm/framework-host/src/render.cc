@@ -98,6 +98,10 @@ struct NativeBitmap {
   bool drawing = false;
   std::uint64_t generation = 1;
   std::vector<Upload> uploads;  // this bitmap uploaded to other targets
+  // DrawState::paths of the last call, and where each of the layers on the target ends in it.
+  std::vector<float> paths;
+  std::vector<std::size_t> path_ends;
+  float paths_at[2] = {0, 0};
 };
 
 struct Graphics::Impl {
@@ -127,13 +131,14 @@ struct Graphics::Impl {
     return SUCCEEDED(b->target->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), b->brush.put()));
   }
 
-  // Starts (or continues) a drawing batch on `b`.
-  ID2D1RenderTarget* Begin(NativeBitmap* b) {
+  // Starts (or continues) a drawing batch on `b`, within the clip paths of `s`.
+  ID2D1RenderTarget* Begin(NativeBitmap* b, const DrawState& s) {
     if (!EnsureTarget(b)) return nullptr;
     if (!b->drawing) {
       b->target->BeginDraw();
       b->drawing = true;
     }
+    if (!s.paths.empty() || !b->path_ends.empty()) SetPaths(b, s);
     ++b->generation;
     return b->target.get();
   }
@@ -142,6 +147,7 @@ struct Graphics::Impl {
   void Flush(NativeBitmap* b) {
     if (!b->drawing) return;
     b->drawing = false;
+    PopPaths(b, 0);
     const HRESULT hr = b->target->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) {
       b->target.reset();
@@ -295,6 +301,128 @@ struct Graphics::Impl {
     const int style = Style(p);
     if (style == 0 || style == 2) rt->FillGeometry(geometry, brush.get());
     if (style == 1 || style == 2) rt->DrawGeometry(geometry, brush.get(), StrokeWidth(p), Stroke(p));
+  }
+
+  // Path ops as for DrawPath; null if they are not a path.
+  Com<ID2D1PathGeometry> Geometry(std::span<const float> ops, bool even_odd) {
+    Com<ID2D1PathGeometry> geometry;
+    Com<ID2D1GeometrySink> sink;
+    if (FAILED(d2d->CreatePathGeometry(geometry.put())) || FAILED(geometry->Open(sink.put()))) return {};
+    sink->SetFillMode(even_odd ? D2D1_FILL_MODE_ALTERNATE : D2D1_FILL_MODE_WINDING);
+    bool open = false;
+    D2D1_POINT_2F last{0, 0};
+    std::size_t i = 0;
+    bool bad = false;
+    auto need = [&](std::size_t n) {
+      if (i + n > ops.size()) bad = true;
+      return !bad;
+    };
+    auto ensure_open = [&]() {
+      if (!open) {
+        sink->BeginFigure(last, D2D1_FIGURE_BEGIN_FILLED);
+        open = true;
+      }
+    };
+    while (i < ops.size() && !bad) {
+      const int verb = static_cast<int>(ops[i++]);
+      switch (verb) {
+        case 0:
+          if (!need(2)) break;
+          if (open) sink->EndFigure(D2D1_FIGURE_END_OPEN);
+          open = false;
+          last = D2D1::Point2F(ops[i], ops[i + 1]);
+          i += 2;
+          break;
+        case 1:
+          if (!need(2)) break;
+          ensure_open();
+          last = D2D1::Point2F(ops[i], ops[i + 1]);
+          sink->AddLine(last);
+          i += 2;
+          break;
+        case 2:
+          if (!need(4)) break;
+          ensure_open();
+          sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(D2D1::Point2F(ops[i], ops[i + 1]),
+                                                                D2D1::Point2F(ops[i + 2], ops[i + 3])));
+          last = D2D1::Point2F(ops[i + 2], ops[i + 3]);
+          i += 4;
+          break;
+        case 3:
+          if (!need(6)) break;
+          ensure_open();
+          sink->AddBezier(D2D1::BezierSegment(D2D1::Point2F(ops[i], ops[i + 1]), D2D1::Point2F(ops[i + 2], ops[i + 3]),
+                                              D2D1::Point2F(ops[i + 4], ops[i + 5])));
+          last = D2D1::Point2F(ops[i + 4], ops[i + 5]);
+          i += 6;
+          break;
+        case 4:
+          if (open) sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+          open = false;
+          break;
+        default:
+          bad = true;
+          break;
+      }
+    }
+    if (open) sink->EndFigure(D2D1_FIGURE_END_OPEN);
+    if (FAILED(sink->Close()) || bad) return {};
+    return geometry;
+  }
+
+  // --- clip paths ------------------------------------------------------------------
+  // Each is a layer of Direct2D, which stays for as long as the calls have the
+  // path: that costs a view with round corners one layer, whatever is in it.
+
+  void PushPath(NativeBitmap* b, const float* path) {
+    const int flags = static_cast<int>(path[0]);
+    const D2D1_RECT_F bounds = D2D1::RectF(path[1], path[2], path[3], path[4]);
+    Com<ID2D1PathGeometry> shape = Geometry({path + 6, static_cast<std::size_t>(path[5])}, (flags & kClipEvenOdd) != 0);
+    if (shape && (flags & kClipOut)) {
+      Com<ID2D1RectangleGeometry> all;
+      Com<ID2D1PathGeometry> rest;
+      Com<ID2D1GeometrySink> sink;
+      if (SUCCEEDED(d2d->CreateRectangleGeometry(bounds, all.put())) && SUCCEEDED(d2d->CreatePathGeometry(rest.put())) &&
+          SUCCEEDED(rest->Open(sink.put())) &&
+          // Curves become lines that are less than this far away; the 0.25 of old would show in the edges.
+          SUCCEEDED(all->CombineWithGeometry(shape.get(), D2D1_COMBINE_MODE_EXCLUDE, nullptr, 0.02f, sink.get())) &&
+          SUCCEEDED(sink->Close())) {
+        shape = std::move(rest);
+      } else {
+        shape.reset();
+      }
+    }
+    const D2D1_MATRIX_3X2_F moved = D2D1::Matrix3x2F::Translation(b->paths_at[0], b->paths_at[1]);
+    b->target->SetTransform(moved);
+    b->target->PushLayer(D2D1::LayerParameters(bounds, shape.get(),
+                                               flags & kClipHard ? D2D1_ANTIALIAS_MODE_ALIASED : D2D1_ANTIALIAS_MODE_PER_PRIMITIVE),
+                         nullptr);
+  }
+
+  void PopPaths(NativeBitmap* b, std::size_t keep) {
+    for (; b->path_ends.size() > keep; b->path_ends.pop_back()) b->target->PopLayer();
+  }
+
+  // The layers of the calls before make way for those of `s`.
+  void SetPaths(NativeBitmap* b, const DrawState& s) {
+    const auto start = [b](std::size_t i) { return i == 0 ? std::size_t{0} : b->path_ends[i - 1]; };
+    std::size_t same = 0;
+    if (std::equal(b->paths_at, b->paths_at + 2, s.paths_at)) {
+      while (same < b->path_ends.size() && b->path_ends[same] <= s.paths.size() &&
+             std::equal(b->paths.begin() + start(same), b->paths.begin() + b->path_ends[same], s.paths.begin() + start(same))) {
+        ++same;
+      }
+    }
+    PopPaths(b, same);
+    std::size_t at = start(same);
+    if (at == s.paths.size()) return;
+    std::copy(s.paths_at, s.paths_at + 2, b->paths_at);
+    b->paths.assign(s.paths.begin(), s.paths.end());
+    while (b->paths.size() - at > 6 && b->paths[at + 5] <= b->paths.size() - at - 6) {
+      PushPath(b, b->paths.data() + at);
+      at += 6 + static_cast<std::size_t>(b->paths[at + 5]);
+      b->path_ends.push_back(at);
+    }
   }
 
   // --- text ------------------------------------------------------------------------
@@ -822,7 +950,7 @@ std::string Graphics::WritePng(NativeBitmap* b, const std::filesystem::path& pat
 
 void Graphics::Clear(NativeBitmap* t, const DrawState& s, std::uint32_t argb, bool src_mode) {
   std::lock_guard<std::mutex> hold(impl_->lock);
-  ID2D1RenderTarget* rt = impl_->Begin(t);
+  ID2D1RenderTarget* rt = impl_->Begin(t, s);
   if (rt == nullptr || s.clip[0] >= s.clip[2] || s.clip[1] >= s.clip[3]) return;
   rt->SetTransform(D2D1::Matrix3x2F::Identity());
   const D2D1_RECT_F clip = D2D1::RectF(static_cast<float>(s.clip[0]), static_cast<float>(s.clip[1]),
@@ -842,7 +970,7 @@ void Graphics::DrawRect(NativeBitmap* t, const DrawState& s, float l, float top,
                         const PaintSpec& p) {
   if (!Finite({l, top, r, b, rx, ry})) return;
   std::lock_guard<std::mutex> hold(impl_->lock);
-  ID2D1RenderTarget* rt = impl_->Begin(t);
+  ID2D1RenderTarget* rt = impl_->Begin(t, s);
   if (rt == nullptr || !impl_->Apply(rt, s, (p.flags & kPaintAntiAlias) != 0)) return;
   Com<ID2D1Brush> brush = impl_->Brush(t, s, p);
   if (brush) {
@@ -863,7 +991,7 @@ void Graphics::DrawRect(NativeBitmap* t, const DrawState& s, float l, float top,
 void Graphics::DrawOval(NativeBitmap* t, const DrawState& s, float l, float top, float r, float b, const PaintSpec& p) {
   if (!Finite({l, top, r, b})) return;
   std::lock_guard<std::mutex> hold(impl_->lock);
-  ID2D1RenderTarget* rt = impl_->Begin(t);
+  ID2D1RenderTarget* rt = impl_->Begin(t, s);
   if (rt == nullptr || !impl_->Apply(rt, s, (p.flags & kPaintAntiAlias) != 0)) return;
   Com<ID2D1Brush> brush = impl_->Brush(t, s, p);
   if (brush) {
@@ -886,7 +1014,7 @@ void Graphics::DrawArc(NativeBitmap* t, const DrawState& s, float l, float top, 
     sweep = sweep > 0 ? 359.99f : -359.99f;
   }
   std::lock_guard<std::mutex> hold(impl_->lock);
-  ID2D1RenderTarget* rt = impl_->Begin(t);
+  ID2D1RenderTarget* rt = impl_->Begin(t, s);
   if (rt == nullptr || !impl_->Apply(rt, s, (p.flags & kPaintAntiAlias) != 0)) return;
   const float cx = (l + r) / 2, cy = (top + b) / 2, rx = (r - l) / 2, ry = (b - top) / 2;
   auto point = [&](float deg) {
@@ -915,7 +1043,7 @@ void Graphics::DrawLine(NativeBitmap* t, const DrawState& s, float x0, float y0,
                         const PaintSpec& p) {
   if (!Finite({x0, y0, x1, y1})) return;
   std::lock_guard<std::mutex> hold(impl_->lock);
-  ID2D1RenderTarget* rt = impl_->Begin(t);
+  ID2D1RenderTarget* rt = impl_->Begin(t, s);
   if (rt == nullptr || !impl_->Apply(rt, s, (p.flags & kPaintAntiAlias) != 0)) return;
   Com<ID2D1Brush> brush = impl_->Brush(t, s, p);
   if (brush) rt->DrawLine(D2D1::Point2F(x0, y0), D2D1::Point2F(x1, y1), brush.get(), Impl::StrokeWidth(p), impl_->Stroke(p));
@@ -925,71 +1053,9 @@ void Graphics::DrawLine(NativeBitmap* t, const DrawState& s, float x0, float y0,
 void Graphics::DrawPath(NativeBitmap* t, const DrawState& s, std::span<const float> ops, bool even_odd,
                         const PaintSpec& p) {
   std::lock_guard<std::mutex> hold(impl_->lock);
-  ID2D1RenderTarget* rt = impl_->Begin(t);
+  ID2D1RenderTarget* rt = impl_->Begin(t, s);
   if (rt == nullptr || !impl_->Apply(rt, s, (p.flags & kPaintAntiAlias) != 0)) return;
-  Com<ID2D1PathGeometry> geometry;
-  Com<ID2D1GeometrySink> sink;
-  if (SUCCEEDED(impl_->d2d->CreatePathGeometry(geometry.put())) && SUCCEEDED(geometry->Open(sink.put()))) {
-    sink->SetFillMode(even_odd ? D2D1_FILL_MODE_ALTERNATE : D2D1_FILL_MODE_WINDING);
-    bool open = false;
-    D2D1_POINT_2F last{0, 0};
-    std::size_t i = 0;
-    bool bad = false;
-    auto need = [&](std::size_t n) {
-      if (i + n > ops.size()) bad = true;
-      return !bad;
-    };
-    auto ensure_open = [&]() {
-      if (!open) {
-        sink->BeginFigure(last, D2D1_FIGURE_BEGIN_FILLED);
-        open = true;
-      }
-    };
-    while (i < ops.size() && !bad) {
-      const int verb = static_cast<int>(ops[i++]);
-      switch (verb) {
-        case 0:
-          if (!need(2)) break;
-          if (open) sink->EndFigure(D2D1_FIGURE_END_OPEN);
-          open = false;
-          last = D2D1::Point2F(ops[i], ops[i + 1]);
-          i += 2;
-          break;
-        case 1:
-          if (!need(2)) break;
-          ensure_open();
-          last = D2D1::Point2F(ops[i], ops[i + 1]);
-          sink->AddLine(last);
-          i += 2;
-          break;
-        case 2:
-          if (!need(4)) break;
-          ensure_open();
-          sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(D2D1::Point2F(ops[i], ops[i + 1]),
-                                                                D2D1::Point2F(ops[i + 2], ops[i + 3])));
-          last = D2D1::Point2F(ops[i + 2], ops[i + 3]);
-          i += 4;
-          break;
-        case 3:
-          if (!need(6)) break;
-          ensure_open();
-          sink->AddBezier(D2D1::BezierSegment(D2D1::Point2F(ops[i], ops[i + 1]), D2D1::Point2F(ops[i + 2], ops[i + 3]),
-                                              D2D1::Point2F(ops[i + 4], ops[i + 5])));
-          last = D2D1::Point2F(ops[i + 4], ops[i + 5]);
-          i += 6;
-          break;
-        case 4:
-          if (open) sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-          open = false;
-          break;
-        default:
-          bad = true;
-          break;
-      }
-    }
-    if (open) sink->EndFigure(D2D1_FIGURE_END_OPEN);
-    if (SUCCEEDED(sink->Close()) && !bad) impl_->Paint(t, s, geometry.get(), p);
-  }
+  if (const Com<ID2D1PathGeometry> geometry = impl_->Geometry(ops, even_odd)) impl_->Paint(t, s, geometry.get(), p);
   Impl::Unapply(rt);
 }
 
@@ -997,7 +1063,7 @@ void Graphics::DrawBitmap(NativeBitmap* t, const DrawState& s, NativeBitmap* src
                           const float dst[4], int alpha, bool filter) {
   if (src == t || !Finite({srcr[0], srcr[1], srcr[2], srcr[3], dst[0], dst[1], dst[2], dst[3]})) return;
   std::lock_guard<std::mutex> hold(impl_->lock);
-  ID2D1RenderTarget* rt = impl_->Begin(t);
+  ID2D1RenderTarget* rt = impl_->Begin(t, s);
   if (rt == nullptr) return;
   ID2D1Bitmap* bmp = impl_->UploadTo(src, rt);
   if (bmp == nullptr || !impl_->Apply(rt, s, true)) return;
@@ -1012,7 +1078,7 @@ void Graphics::DrawText(NativeBitmap* t, const DrawState& s, std::u16string_view
                         const FontSpec& f, const PaintSpec& p) {
   if (text.empty() || !Finite({x, y, f.size})) return;
   std::lock_guard<std::mutex> hold(impl_->lock);
-  ID2D1RenderTarget* rt = impl_->Begin(t);
+  ID2D1RenderTarget* rt = impl_->Begin(t, s);
   if (rt == nullptr) return;
   Com<IDWriteTextLayout> layout = impl_->Layout(text, f);
   if (!layout || !impl_->Apply(rt, s, true)) return;
