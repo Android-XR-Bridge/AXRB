@@ -478,6 +478,9 @@ class ContainerTest(unittest.TestCase):
 
         self.tool("install", views, "--display", OPTIONS.display, "--audio", "none", "--size", "640x480", "--jdk", jdk)
         self.assertEqual([c["name"] for c in json.loads(self.tool("list", "--json"))], [name])
+        record = OPTIONS.work / "store" / name / "container.txt"
+        stored = lambda: record.read_text(encoding="utf-8").split("converter=")[1].splitlines()[1:]
+        self.assertEqual(stored(), [f"display={OPTIONS.display}", "size=640x480", "audio=none"])
         script = OPTIONS.work / "store" / "script.txt"
         script.write_text("wait 100\nclose", encoding="utf-8")
         for runs in ("1", "2"):  # in the foreground; what it saved is there again
@@ -487,6 +490,7 @@ class ContainerTest(unittest.TestCase):
 
         self.tool("set", name, "--profile", "phone", "--size", "")
         self.assertEqual(json.loads(self.tool("info", name, "--json"))["size"], "450x900")
+        self.assertEqual(stored(), ["profile=phone", f"display={OPTIONS.display}", "audio=none"])
         self.tool("run", name, "--detach", "--jdk", jdk, "--", "--time-limit", 60)
         log = OPTIONS.work / "store" / name / "log.txt"
         for _ in range(100):
