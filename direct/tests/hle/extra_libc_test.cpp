@@ -317,6 +317,43 @@ void test_zlib() {
     unlink("/data/local/tmp/extra.gz");
 }
 
+// The process has more memory in use than a device has (here one small file
+// mapped many times; on a computer also what the runtime needs for itself).
+// /proc/self/status keeps the blank before the number, where Unreal Engine's
+// GameActivity cuts the line.
+void test_resident_size() {
+    constexpr size_t kSize = 64 << 20;
+    const int file = memfd_create("resident", MFD_CLOEXEC);
+    CHECK(file >= 0 && ftruncate(file, kSize) == 0);
+    static char* views[164];  // 10.25 GB
+    long sum = 0;
+    for (char*& view : views) {
+        view = static_cast<char*>(mmap(nullptr, kSize, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0));
+        CHECK(view != MAP_FAILED);
+        for (size_t i = 0; view != MAP_FAILED && i < kSize; i += 4096) sum += view[i];
+    }
+    CHECK(sum == 0);
+    struct sysinfo info {};
+    CHECK(sysinfo(&info) == 0);
+    int found = 0;
+    char line[256];
+    FILE* f = fopen("/proc/self/status", "re");
+    CHECK(f);
+    while (f && fgets(line, sizeof line, f)) {
+        if (strncmp(line, "VmHWM:", 6) && strncmp(line, "VmRSS:", 6) && strncmp(line, "RssAnon:", 8)) continue;
+        ++found;
+        char* unit = strrchr(line, ' ');
+        CHECK(unit && !strcmp(unit, " kB\n"));
+        if (unit) *unit = 0;
+        const char* number = strrchr(line, ' ');
+        CHECK(number && atoll(number) > 1 << 20 && atoll(number) * 1024 <= static_cast<long long>(info.totalram));
+    }
+    CHECK(found == 3);
+    if (f) fclose(f);
+    for (char* view : views) munmap(view, kSize);
+    close(file);
+}
+
 void test_configuration() {
     AConfiguration *a = AConfiguration_new(), *b = AConfiguration_new();
     AConfiguration_setDensity(b, AConfiguration_getDensity(a) + 40);
@@ -413,6 +450,7 @@ extern "C" __attribute__((visibility("default"))) int axrb_extra_libc_test() {
     test_time();
     test_zlib();
     test_configuration();
+    test_resident_size();
     test_epoll_grows();
     test_timer_wakes();
     warnx("own");

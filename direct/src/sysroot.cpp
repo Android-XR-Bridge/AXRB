@@ -128,6 +128,15 @@ std::string thread_stat(int tid, const std::string& name) {
 std::string process_status(int tid, const std::string& name) {
     const os::MemoryStatus memory = os::memory_status();
     uint64_t vm = address_space().mapped_bytes() / 1024;
+    uint64_t peak = memory.process_peak / 1024, resident = memory.process_resident / 1024;
+    if (process().cap_resident) {
+        // An eighth digit takes the place of the blank before the number, as
+        // on Linux. Unreal Engine's GameActivity cuts VmRSS there and ends the
+        // app if there is none.
+        const uint64_t most = std::min<uint64_t>(guest_total_memory() / 1024, 9999999);
+        peak = std::min(peak, most);
+        resident = std::min(resident, most);
+    }
     return format(
         "Name:\t%s\nUmask:\t0077\nState:\tR (running)\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t1\nTracerPid:\t0\n"
         "Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nFDSize:\t256\nGroups:\t%u\nVmPeak:\t%8llu kB\nVmSize:\t%8llu kB\n"
@@ -140,8 +149,8 @@ std::string process_status(int tid, const std::string& name) {
         "nonvoluntary_ctxt_switches:\t0\n",
         name.c_str(), process().pid, tid, process().uid, process().uid, process().uid, process().uid, process().gid,
         process().gid, process().gid, process().gid, process().gid, (unsigned long long)vm, (unsigned long long)vm,
-        (unsigned long long)(memory.process_peak / 1024), (unsigned long long)(memory.process_resident / 1024),
-        (unsigned long long)(memory.process_resident / 1024), (unsigned long long)vm, process().threads.size(),
+        (unsigned long long)peak, (unsigned long long)resident, (unsigned long long)resident, (unsigned long long)vm,
+        process().threads.size(),
         guest_cpu_count() - 1);
 }
 
