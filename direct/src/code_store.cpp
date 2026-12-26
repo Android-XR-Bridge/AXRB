@@ -40,13 +40,15 @@ constexpr uint64_t kSizeLimit = 512ull << 20;         // of one app's file
 constexpr uint64_t kDiskReserve = 1ull << 30;         // left free on the drive
 constexpr size_t kQueueLimit = 64u << 20;             // translated and not written yet
 constexpr size_t kChunkBytes = 512u << 10;
-constexpr size_t kCheckedAtOnce = 200;  // blocks of the file that are translated again, about every second
+// Blocks of the file that are translated again, about every second: while the
+// game loads, and when it needs few new ones.
+constexpr size_t kChecked = 200, kCheckedWhenQuiet = 1000;
 constexpr int64_t kFineAfter = 180;    // seconds, after which a run that is killed was not a bad one
 constexpr uint64_t kPrefetch = 8ull << 20;
 // Blocks contain guest addresses, so libraries have to lie where they lay when
 // the blocks were made. Windows puts something of its own at random places
 // below 2^39 in four of ten processes; the arena is the larger part of what it
-// leaves, which has the middle in it.
+// leaves, which has the middle in it, except in one of about 200 processes.
 constexpr uint64_t kLibraries = 253ull << 30, kLibrariesSize = 4ull << 30;
 
 std::atomic<bool> g_check{false};
@@ -401,6 +403,13 @@ void load(Store& s) {
     s.ready.store(true, std::memory_order_release);
 }
 
+// Whether code in this mapping is stored, and stored code used for it: as
+// jit_warm.h's settled_code_only has it, and in no shared mapping, which another
+// one may write to. (Code that is used is compared with the memory in any case.)
+bool settled_mapping(const Vma& vma) {
+    return !(vma.flags & linux_abi::MAP_SHARED_) && warm_mapping_eligible(vma.prot, vma.file != nullptr, vma.name, true);
+}
+
 // The libraries' files, to compare code with.
 class LibraryCode {
 public:
@@ -411,7 +420,7 @@ public:
         if (generation != generation_ || first < mapping_.start || first + bytes > mapping_.end) {
             generation_ = generation;
             mapping_ = {};
-            if (!address_space().find(first, mapping_) || !warm_mapping_eligible(mapping_.prot, mapping_.file != nullptr, mapping_.name, true) ||
+            if (!address_space().find(first, mapping_) || !settled_mapping(mapping_) ||
                 first + bytes > mapping_.end) {
                 mapping_ = {};
                 return false;
@@ -600,8 +609,7 @@ public:
     }
 
 private:
-    // In a mapping as jit_warm.h's settled_code_only has it. The last few are
-    // remembered until executable mappings change.
+    // The last few mappings are remembered until executable ones change.
     bool settled(uint64_t first, uint64_t bytes) {
         const uint64_t generation = g_code_generation.load(std::memory_order_acquire);
         if (generation != generation_) {
@@ -611,7 +619,7 @@ private:
         for (const Range& range : ranges_)
             if (first >= range.start && first < range.end) return bytes <= range.end - first;
         Vma vma;
-        if (!address_space().find(first, vma) || !warm_mapping_eligible(vma.prot, vma.file != nullptr, vma.name, true)) return false;
+        if (!address_space().find(first, vma) || !settled_mapping(vma)) return false;
         ranges_[next_++ % ranges_.size()] = {vma.start, vma.end};
         return bytes <= vma.end - first;
     }
@@ -639,14 +647,15 @@ void throw_away(Store& s, uint64_t location, const char* what) {
 
 // Translates the file's blocks again, a few at a time from a random place on,
 // and compares: a wrong one that has its checksum would do its harm at every
-// start. All of them take an hour or more; each run begins at another place.
+// start. All of a large file take a quarter of an hour; each run begins at
+// another place.
 class Checker {
 public:
     explicit Checker(Store& s) : s_(s), own_(s), at_(mix(s.header.id ^ static_cast<uint64_t>(os::ticks_now()))) {}
 
-    void next() {
+    void next(size_t most) {
         if (!s_.ready.load(std::memory_order_relaxed)) return;
-        for (size_t blocks = 0; blocks < kCheckedAtOnce && looked_at_ < s_.index.slots(); ++looked_at_) {
+        for (size_t blocks = 0; blocks < most && looked_at_ < s_.index.slots(); ++looked_at_) {
             const Record* record = s_.index.in_slot(at_++);
             uint64_t location;
             if (!record || !Index::read(&location, &record->location, sizeof location)) continue;
@@ -685,7 +694,7 @@ void work(Store& s) {
     const int64_t second = os::ticks_per_second(), started = os::ticks_now();
     int64_t checked = started, looked = started;
     uint64_t busy = 0;
-    bool reported = false;
+    bool reported = false, quiet = false;
     for (;;) {
         queue.clear();
         if (queue.capacity() > (4u << 20)) std::vector<uint8_t>().swap(queue);
@@ -698,7 +707,7 @@ void work(Store& s) {
         const int64_t now = os::ticks_now();
         if (now - checked > second) {
             checked = now;
-            checker.next();
+            checker.next(quiet ? kCheckedWhenQuiet : kChecked);
         }
         if (now - started > kFineAfter * second) mark(s, Session::kFine);
         if (!reported && now - started > 30 * second) {
@@ -708,7 +717,8 @@ void work(Store& s) {
         if (now - looked < 10 * second) continue;
         // When little of the file is used any more.
         const uint64_t used = g_loaded.load() + g_written.load();
-        if (used - busy < 20000) give_back_memory(s);
+        quiet = used - busy < 20000;
+        if (quiet) give_back_memory(s);
         looked = now;
         busy = used;
     }

@@ -34,9 +34,12 @@ without --new-env FUZZ_CALLS=1) have a test and a benchmark of their own too:
 programs as translated, then stored in a file, then taken from the file by
 another process, then taken and compared with a fresh translation, then with one
 bit changed, which has to be found, and at last on a processor without AVX, which
-must not take any. FUZZ_FEATURES=<mask> runs all of it as on an older processor.
-The special
-tests above run with blocks from a file too (FUZZ_STORE, see jitfuzz.cpp), and
+must not take any. Those that take blocks run a copy of the program: Windows puts
+it at another address, as it does with every program after a restart of the PC.
+FUZZ_FEATURES=<mask> runs all of it as on an older processor.
+--taken-env K=V applies only where blocks are taken: the options that a stored
+block does not depend on (FUZZ_TABLES, FUZZ_FALLBACKS) may differ there.
+The special tests above run with blocks from a file too (FUZZ_STORE, see jitfuzz.cpp), and
     FUZZ_STORE=<file> build/jitfuzz-new/Release/jitfuzz.exe stored-damage [SEED] [TIMES]
 reads damaged copies of a file's blocks.
 """
@@ -46,6 +49,7 @@ import concurrent.futures
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -62,20 +66,20 @@ def run(exe, seed, count, env, index=None):
     return result.returncode, result.stdout, result.stderr
 
 
-def store_test(seed, count, env):
+def store_test(seed, count, env, taken_env, copy):
     """What is wrong with one seed, or None, and the blocks taken from the file."""
     with tempfile.TemporaryDirectory() as folder:
         store = {**env, "FUZZ_STORE": str(pathlib.Path(folder) / "blocks")}
         code, expected, errors = run(NEW, seed, count, env)
         if code or len(expected.splitlines()) != count:
             return f"translated: exit {code} {errors[-300:]}", 0
-        taken = 0
+        taken, places = 0, set()
         features = int(env.get("FUZZ_FEATURES", "ffffffffffffffff"), 16)
         for name, extra in (("stored", {"FUZZ_STORE_WRITE": "1"}), ("taken", {}), ("checked", {"FUZZ_STORE_CHECK": "1"}),
                             ("sampled", {"FUZZ_STORE_SAMPLE": "1"}), ("another processor", {"FUZZ_FEATURES": f"{features ^ AVX:x}"})):
             if name == "another processor":  # the unsafe optimizations of FUZZ_FASTFP are not as exact on each
                 _, expected, _ = run(NEW, seed, count, {**env, **extra})
-            code, out, errors = run(NEW, seed, count, {**store, **extra})
+            code, out, errors = run(NEW if name == "stored" else copy, seed, count, {**store, **({} if name == "stored" else taken_env), **extra})
             if code:
                 return f"{name}: exit {code} {out[-300:] if code == 5 else ''} {errors[-300:]}", taken
             different = [i for i, (x, y) in enumerate(zip(expected.splitlines(), out.splitlines())) if x != y]
@@ -87,6 +91,9 @@ def store_test(seed, count, env):
                     return f"{name}: {found[1]} blocks were taken", taken
                 break
             taken = int(found[1]) if found else 0
+            places.add(re.search(r"program at (\w+)", errors)[1])
+            if name != "stored" and len(places) < 2:
+                return f"{name}: the program lay at the same address", taken
             if name == "sampled" and "translated again" not in errors:
                 return f"{name}: no block was translated again", taken
             if name != "stored" and not taken:
@@ -115,6 +122,7 @@ def main():
     parser.add_argument("--count", type=int, default=3000)
     parser.add_argument("--env", action="append", default=[])
     parser.add_argument("--new-env", action="append", default=[])
+    parser.add_argument("--taken-env", action="append", default=[])
     parser.add_argument("--show", type=int, default=1, help="differing programs shown in full")
     parser.add_argument("--store", action="store_true", help="blocks taken from a file against translated ones, AXRB's side only")
     parser.add_argument("--decode", action="store_true", help="only report how many generated words a disassembler rejects")
@@ -157,8 +165,10 @@ def main():
 
     if args.store:
         failures = 0
-        with concurrent.futures.ThreadPoolExecutor(max(1, min(len(seeds), (os.cpu_count() or 4) // 2))) as pool:
-            for seed, (wrong, taken) in zip(seeds, pool.map(lambda s: store_test(s, args.count, new_env), seeds)):
+        taken_env = dict(item.split("=", 1) for item in args.taken_env)
+        with tempfile.TemporaryDirectory() as folder, concurrent.futures.ThreadPoolExecutor(max(1, min(len(seeds), (os.cpu_count() or 4) // 2))) as pool:
+            copy = shutil.copy(NEW, folder)
+            for seed, (wrong, taken) in zip(seeds, pool.map(lambda s: store_test(s, args.count, new_env, taken_env, copy), seeds)):
                 print(f"seed {seed}: " + (wrong or f"the same, {taken} blocks taken from the file"))
                 failures += wrong is not None
         return 1 if failures else 0

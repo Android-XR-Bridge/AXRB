@@ -20,6 +20,7 @@
 //   FUZZ_STORE=file               UserConfig::block_store: blocks that are in the
 //                                 file are taken from it instead of translated,
 //                                 whatever the command (run.py --store)
+//                                 (only one of the same build: it does not say)
 //   FUZZ_STORE_WRITE=1            and the file has the others afterwards
 //   FUZZ_STORE_CHECK=1            each block taken is translated and compared;
 //                                 exit code 5 if one differs
@@ -1191,8 +1192,9 @@ public:
         std::lock_guard<std::mutex> held(lock_);
         std::string refusals;
         for (const auto& [reason, count] : refused_) refusals += "; " + std::to_string(count) + " " + reason;
-        std::fprintf(stderr, "store: %llu blocks taken, %zu in it, %llu new, %llu not storable%s\n", static_cast<unsigned long long>(loaded.load()),
-                     blocks_.size(), static_cast<unsigned long long>(added_), static_cast<unsigned long long>(refusals_), refusals.c_str());
+        std::fprintf(stderr, "store: %llu blocks taken, %zu in it, %llu new, %llu not storable%s; program at %p\n", static_cast<unsigned long long>(loaded.load()),
+                     blocks_.size(), static_cast<unsigned long long>(added_), static_cast<unsigned long long>(refusals_), refusals.c_str(),
+                     static_cast<const void*>(program_));
         if (sampled_)
             std::fprintf(stderr, "store: %llu blocks translated again; a changed bit in each was found, %llu of them could have run\n",
                          static_cast<unsigned long long>(sampled_), static_cast<unsigned long long>(sampled_used_));

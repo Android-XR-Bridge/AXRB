@@ -1135,12 +1135,15 @@ A thread that needs a block copies it out of the mapping, and uses the copy if
 
 - the file's header names this very build (a hash of the program's code), and
   the same processor model, features and translator options
-  (`Jit::BlockStoreKey`, which does not compile when an option is missing in it);
+  (`Jit::BlockStoreKey`, which does not compile when an option is missing in it).
+  `compact_tables` and `memory_fallbacks_on_demand` are not among them: they
+  change what is noted about a block and where it lies, not the block;
 - its checksum is right, and every offset and size in it is within bounds;
 - all instructions the translation was made from are in memory now, in a
-  mapping of a file that is executable and no longer writable. Code a game
-  generates, or a library it has patched, is translated as before and never
-  written: the writer compares a block's instructions with the library's file.
+  mapping of a file that is executable, no longer writable and not shared (which
+  another mapping could write to). Code a game generates, or a library it has
+  patched, is translated as before and never written: the writer compares a
+  block's instructions with the library's file.
 
 From there on the block is one the translator made itself: it is linked,
 patched when an access faults, and thrown away by `mprotect`, `munmap`, an
@@ -1148,7 +1151,8 @@ instruction cache flush or a full code buffer in the same way.
 
 Blocks have guest addresses in them, so the loader puts each library at an
 address that depends on its path alone, in 4 GiB at 253 GiB that are kept free
-for that. If Windows has put something there, the run has no store.
+for that. If Windows has put something there, as it does in one of about 200
+starts, the run has no store and starts as slowly as without it.
 
 **Protection.** The file holds x64 code that runs as it is. The app's file
 system has no path that leads to it: there is no store if the folder lies in a
@@ -1169,13 +1173,13 @@ file is not trusted for longer than it works:
   until one ends well. A game that crashes by itself therefore loses its file,
   and one that is killed in its first minutes too.
 - While the game runs, the store's thread translates blocks of the file again,
-  200 per second (0.3 % of one processor, below normal priority), and compares.
-  One difference, and the file is not used any more: all threads discard their
+  below normal priority, and compares: 200 per second while the game loads
+  (0.3 % of one processor), then 1,000 (1.5 %) until all were looked at. One
+  difference, and the file is not used any more: all threads discard their
   translations, the game goes on with fresh ones, and the next start makes
   another file. If one block in a thousand is wrong, that is found within
-  seconds. A single one among Pinball's 900,000 is found for certain in a
-  session of 75 minutes, and with a chance of one in five in one of 15: each
-  begins at a random place.
+  seconds, and a single one among Pinball's 900,000 within 15 minutes. Shorter
+  sessions find it by chance: each begins at a random place.
 
 Each of these says so in one line of the log (`code cache: ...`).
 
@@ -1197,10 +1201,11 @@ taken, and got 30 % of its time instead of 62 % on a busy machine.)
 Tests: `direct/tests/code_store_file.cpp` (the format, every bit and every
 length), `direct/tests/hle/test_code_store.py` (a guest program killed while it
 writes, crashing, started several times at once, with damaged files, with wrong
-blocks that have the right checksum, with fewer processor features, with files
-that others hold or that cannot be read any more, with another library of the
-same name), `run.py --store` and `jitfuzz stored-damage` in
-`direct/tests/jitfuzz`.
+blocks that have the right checksum, with fewer processor features, with each
+kind of the translator's tables, as a copy of `axrb-direct.exe` that Windows puts
+at another address, with files that others hold or that cannot be read any more,
+with another library of the same name), `run.py --store` and
+`jitfuzz stored-damage` in `direct/tests/jitfuzz`.
 
 Limitations:
 

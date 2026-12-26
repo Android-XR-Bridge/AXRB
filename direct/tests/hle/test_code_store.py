@@ -4,9 +4,11 @@ file what happens to files.
 
 usage: test_code_store.py --program axrb-direct.exe --companion libaxrb_libc.so
                           --library libaxrb_code_store_test.so --work FOLDER [--only NAME,...]
+                          [--env AXRB_DIRECT_...=VALUE]...
 
 Every start must end with the same hash and no failure, whatever became of the
-file. Prints CODE_STORE_PASS at the end; two to four minutes.
+file. Prints CODE_STORE_PASS at the end; two to four minutes. --env is for all
+starts, for instance --env AXRB_DIRECT_COMPACT_TABLES=check.
 """
 
 import argparse
@@ -36,6 +38,18 @@ class Failure(Exception):
     pass
 
 
+class NoPlace(Exception):
+    """Windows has put something where the libraries go, as it does in about one of
+    200 starts. That run has no store: the test starts again."""
+
+
+def output(process):
+    text = process.communicate(timeout=120)[0].decode("utf-8", "replace")
+    if "code cache: off in this run, the libraries' addresses are in use" in text:
+        raise NoPlace
+    return text
+
+
 def expect(condition, what):
     if not condition:
         raise Failure(what)
@@ -46,7 +60,7 @@ class App:
 
     def __init__(self, options, name, library=None):
         self.options = options
-        self.data = options.work / name
+        self.data = options.work / f"{name}{options.turn or ''}"
         self.library = library or options.library_copy
         shutil.rmtree(self.data, ignore_errors=True)
         self.data.mkdir(parents=True)
@@ -57,8 +71,9 @@ class App:
         return [str(o.program), "--data", str(self.data), "--hle-companion", str(o.companion), "--env", f"CODE_STORE_TEST_WAIT_MS={wait_ms}",
                 *(() if reachable else ("--env", f"CODE_STORE_TEST_FOLDER={self.cache}")), *extra, "--hle", str(self.library), "--hle-entry", "axrb_code_store_test"]
 
-    def spawn(self, mode=None, wait_ms=0, extra=(), reachable=False, translator=None, features=None, crash=False):
+    def spawn(self, mode=None, wait_ms=0, extra=(), reachable=False, translator=None, features=None, crash=False, options=(), program=None):
         env = {k: v for k, v in os.environ.items() if not k.startswith("AXRB_DIRECT_")}
+        env.update(item.split("=", 1) for item in (*self.options.env, *options))
         if mode is not None:
             env["AXRB_DIRECT_CODE_CACHE"] = mode
         if translator is not None:
@@ -67,11 +82,15 @@ class App:
             env["AXRB_DIRECT_HOST_FEATURES"] = f"{features:x}"
         if crash:
             extra = (*extra, "--env", "CODE_STORE_TEST_CRASH=1")
-        return subprocess.Popen(self.command(wait_ms, extra, reachable), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+        command = self.command(wait_ms, extra, reachable)
+        if program is not None:  # its libraries are beside the original
+            command[0] = str(program)
+            env["PATH"] = f"{self.options.program.parent}{os.pathsep}{env['PATH']}"
+        return subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
 
     def result(self, process):
         try:
-            text = process.communicate(timeout=120)[0].decode("utf-8", "replace")
+            text = output(process)
         except subprocess.TimeoutExpired:
             process.kill()
             raise Failure("does not end")
@@ -87,12 +106,15 @@ class App:
     def run(self, *args, **kw):
         return self.result(self.spawn(*args, **kw))
 
-    # Ends in a crash; what the log says of the store.
+    # Ends in a crash; what the log says of the store, unless a block of the file
+    # was the reason: those are used from the first part of it on that is read.
     def crash(self, asked=True, **kw):
         process = self.spawn(crash=asked, **kw)
-        text = process.communicate(timeout=120)[0].decode("utf-8", "replace")
+        text = output(process)
         expect(process.returncode and "failure(s)" not in text, "did not crash")
-        return re.search(r"code cache: (.*)", text)[1]
+        said = re.search(r"code cache: (.*)", text)
+        expect(said or not asked, "the log says nothing of the store")
+        return said and said[1]
 
     # Until the blocks are in the file. On a busy machine the store's thread, of
     # low priority, may need more than one run for that.
@@ -154,13 +176,17 @@ def killed(o):
     """Ended at any moment while the file is written: the next run starts another."""
     def one(number):
         rng = random.Random(number)
-        app = App(o, f"killed{number}")
+        app, bad = App(o, f"killed{number}"), 0
         for _ in range(6):
             process = app.spawn(wait_ms=3000)
             time.sleep(rng.uniform(0.05, 2.2))
             process.kill()
             process.wait()
-            expect(app.run("check", wait_ms=rng.choice((0, 1300)))["state"] != "off", "the store is not used after one bad end")
+            bad += 1
+            out = app.run("check", wait_ms=rng.choice((0, 1300)))
+            expect(out["state"] != "off" or bad > 1, f"the store is not used after one bad end:\n{out['text'][-1500:]}")
+            if out["state"]:  # on a busy machine a run may be over before it has the file, and changes nothing then
+                bad = 0
         app.fill()
         app.used("check")
     with concurrent.futures.ThreadPoolExecutor(RUNS) as pool:
@@ -275,6 +301,51 @@ def processors(o):
     with concurrent.futures.ThreadPoolExecutor(RUNS) as pool:
         list(pool.map(one, PROCESSORS))
     return ", ".join(PROCESSORS)
+
+
+def settings(o):
+    """What is noted about blocks is kept in one of two ways, and routines are made
+    before or when they are needed: the same blocks for all of these."""
+    kinds = {"compact": (), "maps": ("AXRB_DIRECT_COMPACT_TABLES=0",), "both compared": ("AXRB_DIRECT_COMPACT_TABLES=check",),
+             "routines first": ("AXRB_DIRECT_FAST_THREAD_START=0",), "maps, routines first": ("AXRB_DIRECT_COMPACT_TABLES=0", "AXRB_DIRECT_FAST_THREAD_START=0")}
+
+    def one(kind):
+        app = App(o, f"settings-{kind}")
+        app.fill(options=kinds[kind])
+        for other in kinds:
+            for mode in ("check", None):
+                app.used(mode, options=kinds[other])
+    with concurrent.futures.ThreadPoolExecutor(RUNS) as pool:
+        list(pool.map(one, kinds))
+    return "; ".join(kinds)
+
+
+def base_of(process):
+    """Where Windows has put a process's program."""
+    info, base = (ctypes.c_void_p * 6)(), ctypes.c_uint64()
+    handle = ctypes.c_void_p(int(process._handle))
+    ctypes.WinDLL("ntdll").NtQueryInformationProcess(handle, 0, info, ctypes.sizeof(info), None)
+    expect(ctypes.WinDLL("kernel32").ReadProcessMemory(handle, ctypes.c_void_p(info[1] + 16), ctypes.byref(base), ctypes.c_size_t(8), None), "no base")
+    return base.value
+
+
+def elsewhere(o):
+    """The program lies at another address after a restart of the PC, and so does a
+    copy of it: nothing in a block may depend on that."""
+    app, copies = App(o, "elsewhere"), []
+    app.fill()
+    for number in range(3):
+        copies.append(app.data / f"copy{number}.exe")
+        shutil.copy(o.program, copies[-1])
+    bases = set()
+    for program in (o.program, *copies):
+        for mode in ("check", None):
+            process = app.spawn(mode, program=program)
+            bases.add(base_of(process))
+            expect(app.result(process)["state"] not in ("new", "off"), "the file is not used")
+            app.used(mode, program=program)
+    expect(len(bases) > 1, "the program lay at the same address each time")
+    return f"{len(bases)} addresses"
 
 
 def damaged(o):
@@ -546,7 +617,7 @@ def refused(o):
     return "not used"
 
 
-TESTS = [starts, together, killed, crashed, wrong, damaged, changed, processors, locked, threads, refused]
+TESTS = [starts, together, killed, crashed, wrong, damaged, changed, processors, settings, elsewhere, locked, threads, refused]
 
 
 def main():
@@ -554,6 +625,7 @@ def main():
     for name in ("program", "companion", "library", "work"):
         parser.add_argument("--" + name, type=pathlib.Path, required=True)
     parser.add_argument("--only")
+    parser.add_argument("--env", action="append", default=[])
     options = parser.parse_args()
     for name in ("program", "companion", "library", "work"):
         setattr(options, name, getattr(options, name).resolve())
@@ -561,18 +633,24 @@ def main():
     options.library_copy = options.work / "library" / options.library.name
     options.library_copy.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(options.library, options.library_copy)
-    options.hash = None
+    options.hash, options.turn = None, 0
     options.hash = App(options, "plain").run("0")["hash"]
     failures = 0
     for test in TESTS:
         if options.only and test.__name__ not in options.only.split(","):
             continue
         started = time.monotonic()
-        try:
-            result = test(options)
-        except Failure as failure:
-            failures += 1
-            result = f"FAILED: {failure}"
+        while True:
+            try:
+                result = test(options)
+            except NoPlace:
+                print(f"{test.__name__}: again, no place for the libraries", flush=True)
+                options.turn += 1  # in other folders: this turn may have files open
+                continue
+            except Failure as failure:
+                failures += 1
+                result = f"FAILED: {failure}"
+            break
         print(f"{test.__name__}: {result} ({time.monotonic() - started:.1f} s)", flush=True)
     if not failures:
         shutil.rmtree(options.work, ignore_errors=True)
