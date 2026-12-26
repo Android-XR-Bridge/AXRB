@@ -14,7 +14,7 @@ namespace axrb::hle {
 
 class ColorFilter {
 public:
-    // ColorFilter.spec(): the ordinal of a PorterDuff.Mode and a colour,
+    // ColorFilter.spec(): the ordinal of a PorterDuff.Mode (18 is BlendMode.MULTIPLY) and a colour,
     // or the 20 floats of a ColorMatrix. Anything else changes nothing.
     explicit ColorFilter(const std::vector<int32_t>& spec) {
         if (spec.size() == 2) {
@@ -101,6 +101,7 @@ private:
                 return each([sa](float s, float d, float da) {
                     return s * (1 - da) + d * (1 - sa) + (2 * d <= da ? 2 * s * d : sa * da - 2 * (da - d) * (sa - s));
                 });
+            case 18: return each([sa](float s, float d, float da) { return s * d + s * (1 - da) + d * (1 - sa); });    // BlendMode.MULTIPLY
             default: return;                                                                                           // DST
         }
     }
