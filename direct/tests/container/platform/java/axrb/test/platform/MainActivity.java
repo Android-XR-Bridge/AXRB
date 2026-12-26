@@ -65,7 +65,12 @@ import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
+import java.util.EnumMap;
+import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -173,6 +178,7 @@ public class MainActivity extends Activity {
             return;
         }
         new Thread(() -> {
+            test("objects", this::objects);
             test("json", this::json);
             test("sqlite_large", new LargeDatabaseTest(this)::run);
             test("xml_text", () -> XmlText.run(this));
@@ -368,6 +374,25 @@ public class MainActivity extends Activity {
                 default: throw new IllegalStateException(file.getName());
             }
         }
+    }
+    private enum Size { SMALL, LARGE }
+
+    private static class Words extends ArrayList<String> {}
+
+    /** The constructors of these only call the superclass's, and R8 removes some of them. */
+    private void objects() {
+        final List<String> words = new Words();
+        words.addAll(Arrays.asList("b", "a"));
+        words.sort(new Comparator<String>() {
+            @Override
+            public int compare(String a, String b) {
+                return a.compareTo(b);
+            }
+        });
+        same(words.toString() + words.getClass().getSuperclass().getName(), "[a, b]java.util.ArrayList");
+        final Map<Size, String> sizes = new EnumMap<>(Size.class);
+        for (Size size : Size.values()) sizes.computeIfAbsent(size, s -> s.name() + s.ordinal());
+        same(sizes.toString(), "{SMALL=SMALL0, LARGE=LARGE1}");
     }
 
     private void json() throws Exception {

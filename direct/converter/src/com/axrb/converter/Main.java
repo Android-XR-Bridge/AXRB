@@ -1,6 +1,7 @@
 package com.axrb.converter;
 
 import com.googlecode.d2j.dex.Dex2jar;
+import com.googlecode.d2j.reader.MultiDexFileReader;
 import com.sun.management.OperatingSystemMXBean;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
@@ -208,13 +209,13 @@ public final class Main {
         Path work = Files.createTempDirectory("axrb-dex2jar"), converted = work.resolve("classes.jar");
         try {
             for (Callable<byte[]> dex : dexes) {
-                Dex2jar.from(dex.call()).computeFrames(true).skipDebug(false).to(converted);
+                Dex2jar.from(Constructors.marked(MultiDexFileReader.open(dex.call()))).computeFrames(true).skipDebug(false).to(converted);
                 try (ZipFile zip = new ZipFile(converted.toFile())) {
                     for (Enumeration<? extends ZipEntry> e = zip.entries(); e.hasMoreElements();) {
                         ZipEntry entry = e.nextElement();
                         // Earlier dex files win for duplicate classes (Android's order).
                         if (!entry.getName().endsWith(".class") || !classes.add(entry.getName())) continue;
-                        byte[] bytes = readAll(zip.getInputStream(entry)), patched = rewrite(bytes);
+                        byte[] bytes = Constructors.restore(readAll(zip.getInputStream(entry))), patched = rewrite(bytes);
                         write(jar, entry.getName(), patched);
                         if (patched != bytes) ++rewritten;
                     }
@@ -272,7 +273,7 @@ public final class Main {
                     List<Converted> done = new ArrayList<>();
                     for (Map.Entry<String, Integer> e : part) {
                         if (Thread.interrupted()) throw new InterruptedException();
-                        byte[] converted = dex.convert(e.getValue()), patched = rewrite(converted);
+                        byte[] converted = Constructors.restore(dex.convert(e.getValue())), patched = rewrite(converted);
                         done.add(new Converted(e.getKey(), patched, patched != converted));
                     }
                     return done;

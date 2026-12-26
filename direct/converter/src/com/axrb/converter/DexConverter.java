@@ -102,13 +102,14 @@ final class DexConverter extends ExDex2Asm {
         return names;
     }
 
-    /** Class `index` as a class file. */
+    /** Class `index` as a class file, with its constructor calls marked (Constructors.restore). */
     byte[] convert(int index) throws IOException {
         BaseDexFileReader reader = readers.poll();
         if (reader == null) reader = MultiDexFileReader.open(dex);
         DexFileNode file = new DexFileNode();
         reader.accept(file, index, CONFIG);
         readers.add(reader);
+        Constructors.mark(file.clzs.get(0));
         byte[][] result = {null};
         convertClass(version, file.clzs.get(0), name -> writer(result), infos);
         String name = new ClassReader(result[0]).getClassName() + ".class";
