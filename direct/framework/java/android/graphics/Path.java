@@ -356,7 +356,11 @@ public class Path {
     }
 
     public boolean op(Path path, Op op) {
-        return false;  // boolean path ops are not implemented
+        return op(this, path, op);
+    }
+
+    public boolean op(Path path1, Path path2, Op op) {
+        return PathOps.op(path1, path2, op, this);
     }
 
     public void computeBounds(RectF bounds, boolean exact) {
