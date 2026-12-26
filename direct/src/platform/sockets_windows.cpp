@@ -159,7 +159,7 @@ bool primary_interface(uint32_t& address, uint32_t& mask) {
     return false;
 }
 
-SocketWatch::SocketWatch(Socket socket, std::function<void(int)> changed) : socket_(socket), changed_(std::move(changed)) {
+SocketWatch::SocketWatch(Socket socket, std::function<void(int, uint32_t)> changed) : socket_(socket), changed_{std::move(changed)} {
     event_ = WSACreateEvent();
     WSAEventSelect(socket_, event_, FD_READ | FD_WRITE | FD_ACCEPT | FD_CONNECT | FD_CLOSE | FD_OOB);
     RegisterWaitForSingleObject(&wait_, event_, &SocketWatch::on_event, this, INFINITE, WT_EXECUTEINWAITTHREAD);
@@ -174,9 +174,13 @@ void CALLBACK SocketWatch::on_event(void* param, BOOLEAN) {
     auto* self = static_cast<SocketWatch*>(param);
     WSANETWORKEVENTS events{};
     int error = 0;
-    if (WSAEnumNetworkEvents(self->socket_, self->event_, &events) == 0 && (events.lNetworkEvents & FD_CONNECT))
-        error = events.iErrorCode[FD_CONNECT_BIT];
-    self->changed_(error);
+    uint32_t ready = ~0u;
+    if (WSAEnumNetworkEvents(self->socket_, self->event_, &events) == 0) {
+        if (events.lNetworkEvents & FD_CONNECT) error = events.iErrorCode[FD_CONNECT_BIT];
+        if (!(events.lNetworkEvents & ~(FD_READ | FD_WRITE)))
+            ready = (events.lNetworkEvents & FD_READ ? POLLIN_ : 0) | (events.lNetworkEvents & FD_WRITE ? POLLOUT_ : 0);
+    }
+    self->changed_(error, ready);
 }
 
 }  // namespace axrb::os
