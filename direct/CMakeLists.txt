@@ -261,6 +261,19 @@ if(AXRB_HLE_XR)
       COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AXRB_OPENXR_LOADER_DLL}" "$<TARGET_FILE_DIR:axrb-direct>/openxr_loader.dll")
   endif()
 endif()
+# What the peer gets after close(2) (tests/hle/socket_close_test.cpp).
+set(_socket_close_so "${CMAKE_BINARY_DIR}/tests/libaxrb_socket_close_test.so")
+add_custom_command(OUTPUT "${_socket_close_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -std=c++20 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_socket_close_test.so "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/socket_close_test.cpp" -o "${_socket_close_so}"
+  DEPENDS tests/hle/socket_close_test.cpp VERBATIM)
+add_custom_target(axrb-socket-close-test ALL DEPENDS "${_socket_close_so}")
+add_dependencies(axrb-socket-close-test axrb-direct)
+add_test(NAME socket-close COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/socket-close-data"
+  --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --hle "${_socket_close_so}" --hle-entry axrb_socket_close_test)
+set_tests_properties(socket-close PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "socket close test: 0 failure")
+
 # JNI headers of the JDK the HLE runtime embeds (headers only; jvm.dll is loaded at run time).
 set(AXRB_JDK "$ENV{AXRB_JDK}" CACHE PATH "JDK 21 for the HLE runtime's JNI headers")
 if(NOT AXRB_JDK)

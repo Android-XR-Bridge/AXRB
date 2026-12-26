@@ -3,6 +3,7 @@
 #include "sockets.h"
 
 #include "../linux.h"
+#include "../linux_sockets.h"
 #include "../log.h"
 
 #include <iphlpapi.h>
@@ -68,7 +69,29 @@ int64_t socket_accept(Socket listener, Socket& out, sockaddr_storage& from, Addr
     return out == INVALID_SOCKET ? socket_errno() : 0;
 }
 
-void socket_close(Socket socket) { closesocket(socket); }
+// The peer has not read all that was sent, or this side has not: close() of a
+// socket that does not block needs help then to end as on Linux.
+void socket_close(Socket socket) {
+    char unread[16384];
+    linger how{};
+    int length = sizeof how;
+    if (linux_sockets && recv(socket, unread, 1, MSG_PEEK) > 0 &&
+        getsockopt(socket, SOL_SOCKET, SO_LINGER, reinterpret_cast<char*>(&how), &length) == 0 && (!how.l_onoff || how.l_linger)) {
+        // Windows resets the connection for what was not read, and a peer on
+        // Windows loses the answer that it has not read yet. It keeps what
+        // comes with a regular end. (Up to 1 MB; a peer may go on sending.)
+        ::shutdown(socket, SD_SEND);
+        for (int i = 0; i < 64 && recv(socket, unread, sizeof unread, 0) > 0; ++i) {
+        }
+    }
+    if (closesocket(socket) == 0 || !linux_sockets || WSAGetLastError() != WSAEWOULDBLOCK) return;
+    // SO_LINGER, and data that the peer has no room for: the socket is still
+    // open. Without the option Windows closes it and sends the rest by itself,
+    // as Linux does when the seconds are over.
+    how = {};
+    setsockopt(socket, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&how), sizeof how);
+    closesocket(socket);
+}
 
 int64_t socket_connect(Socket socket, const sockaddr* to, AddressLength length) {
     if (to->sa_family == AF_INET && reinterpret_cast<const sockaddr_in*>(to)->sin_addr.s_addr == htonl(INADDR_LOOPBACK)) {
