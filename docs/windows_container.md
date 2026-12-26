@@ -97,7 +97,8 @@ A packaged launcher carries the runtime in `resources\hle`:
 bin\           axrb-container.exe, axrb-direct.exe, openxr_loader.dll
 framework\     framework.jar, framework-res.apk, java-base-patch.jar,
                axrb-converter.jar and its libraries in lib\
-guest\lib64\   libaxrb_libc.so, libaxrb_extra.so, libaxrb_nativeactivity.so
+guest\lib64\   libaxrb_libc.so, libaxrb_extra.so, libaxrb_nativeactivity.so,
+               libaaudio.so, libOpenSLES.so
 ```
 
 `scripts/build/build_hle.ps1` builds and stages it in `out\hle`, and

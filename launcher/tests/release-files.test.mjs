@@ -39,10 +39,19 @@ test('files of the ART-based mode and of the emulator do not belong in a release
   const old = [...directRuntimeFiles.map(name => `runtime/${name}`), 'licenses/AOSP-NOTICE.xml.gz',
     ...['out/android/runtime-arm64-v8a/axrb-openxr-runtime-debug.apk', 'out/host/bin/Release/axrb-host-bridge.exe', 'out/gpu/Release/axrb_gpu_layer.dll', 'out/clock/Release/axrb_whpx_clock.dll',
       'scripts/run/run_windows_game.ps1', 'scripts/emulator/windows_android_emulator.ps1'].map(name => `runtime/${name}`),
-    // Of guest/lib64 only AXRB's own three libraries: the rest stands in for Android's in the ART mode.
-    ...['libandroid.so', 'libvulkan.so', 'libEGL.so', 'libGLESv2.so', 'libaaudio.so', 'libOpenSLES.so', 'libopenxr_runtime.so'].map(name => `hle/guest/lib64/${name}`),
+    ...['libandroid.so', 'libvulkan.so', 'libEGL.so', 'libGLESv2.so', 'libopenxr_runtime.so'].map(name => `hle/guest/lib64/${name}`),
     'hle/bin/axrb-direct.pdb', 'hle/framework/framework-work/sources.txt'];
   for (const name of old) assert.deepEqual(releaseProblems([...complete, name]), [`does not belong in a release: ${name}`]);
+});
+
+test('a guest library is left out only if the HLE runtime has it on the host', async () => {
+  const direct = path.join(path.dirname(launcher), 'direct'), hle = path.join(direct, 'src/hle');
+  const names = (text, pattern) => [...text.matchAll(pattern)].map(match => match[1]);
+  const built = names(await fs.readFile(path.join(direct, 'guest/CMakeLists.txt'), 'utf8'), /lib64\/(lib\w+\.so)/g);
+  const host = new Set();
+  for (const file of (await fs.readdir(hle)).filter(name => /^lib.*\.cpp$/.test(name))) for (const name of names(await fs.readFile(path.join(hle, file), 'utf8'), /"(lib\w+\.so)"/g)) host.add(name);
+  assert.ok(built.length > 8 && host.has('libvulkan.so'));
+  assert.deepEqual(hleFiles.filter(name => name.startsWith('hle/guest/')).map(name => path.posix.basename(name)).sort(), built.filter(name => !host.has(name)).sort());
 });
 
 test('the release has the files where the launcher looks for them', async t => {

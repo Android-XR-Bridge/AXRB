@@ -42,8 +42,9 @@ New-Item -ItemType Directory -Force "$stage/bin", "$stage/framework/lib", "$stag
 foreach ($name in 'axrb-container.exe', 'axrb-direct.exe') { Copy-Item -LiteralPath (Join-Path $BuildDirectory "Release/$name") -Destination "$stage/bin" }
 foreach ($name in 'framework.jar', 'framework-res.apk', 'java-base-patch.jar', 'axrb-converter.jar') { Copy-Item -LiteralPath (Join-Path $BuildDirectory "framework/$name") -Destination "$stage/framework" }
 Copy-Item -Path (Join-Path $BuildDirectory 'framework/lib/*.jar') -Destination "$stage/framework/lib"
-# The other libraries of guest/lib64 stand in for Android's own in the ART-based mode.
-foreach ($name in 'libaxrb_libc.so', 'libaxrb_extra.so', 'libaxrb_nativeactivity.so') { Copy-Item -LiteralPath (Join-Path $BuildDirectory "guest/lib64/$name") -Destination "$stage/guest/lib64" }
+# The other libraries of guest/lib64 are for the ART-based mode: the HLE runtime has
+# those on the host. Of AAudio and OpenSL ES only the output is there (hle/entry.cpp).
+foreach ($name in 'libaxrb_libc.so', 'libaxrb_extra.so', 'libaxrb_nativeactivity.so', 'libaaudio.so', 'libOpenSLES.so') { Copy-Item -LiteralPath (Join-Path $BuildDirectory "guest/lib64/$name") -Destination "$stage/guest/lib64" }
 
 $dex2jar = @(Get-ChildItem -LiteralPath (Join-Path $AxrbRoot 'third_party/dex2jar') -Directory -Filter 'dex-tools-*')
 if ($dex2jar.Count -ne 1) { throw 'third_party/dex2jar must hold one release.' }

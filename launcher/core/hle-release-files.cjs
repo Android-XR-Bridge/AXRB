@@ -6,7 +6,7 @@ const hleFiles = [
   ...['axrb-container.exe', 'axrb-direct.exe', 'openxr_loader.dll'].map(name => `hle/bin/${name}`),
   // framework/lib has the DEX converter's libraries, whose names carry versions.
   ...['framework.jar', 'framework-res.apk', 'java-base-patch.jar', 'axrb-converter.jar'].map(name => `hle/framework/${name}`),
-  ...['libaxrb_libc.so', 'libaxrb_extra.so', 'libaxrb_nativeactivity.so'].map(name => `hle/guest/lib64/${name}`),
+  ...['libaxrb_libc.so', 'libaxrb_extra.so', 'libaxrb_nativeactivity.so', 'libaaudio.so', 'libOpenSLES.so'].map(name => `hle/guest/lib64/${name}`),
 ];
 const converterLibraries = ['asm-tree', 'd2j-external', 'dex-ir', 'dex-reader', 'dex-reader-api', 'dex-tools', 'dex-translator'];
 // What the launcher itself needs to read APKs.
