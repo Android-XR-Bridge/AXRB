@@ -132,6 +132,7 @@ public class MainActivity extends Activity {
             test("path_op", Unions::run);
             test("region", Regions::run);
             test("provider_client", () -> Providers.run(this));
+            test("path_interpolator", () -> Easings.run(this));
             test("web", this::web);
             test("plugin", this::plugin);
             recreated = true;
