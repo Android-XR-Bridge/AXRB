@@ -118,6 +118,8 @@ public class MainActivity extends Activity {
             test("json", this::json);
             test("xml_text", () -> XmlText.run(this));
             test("xml_pull", XmlPull::run);
+            test("preferences", () -> SmallClasses.preferences(this));
+            test("uri_matcher", SmallClasses::uris);
             test("sqlite", this::sqlite);
             test("sqlite_helper", this::helper);
             test("sqlite_threads", this::threads);
