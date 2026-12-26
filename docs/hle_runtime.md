@@ -271,6 +271,8 @@ supported), encoders, HLS and DASH in `MediaPlayer` (players that parse them
 themselves, as ExoPlayer does, only need `MediaCodec`), metadata tags, and the
 rotation a file asks for. A changed playback speed changes the pitch. Formats
 depend on the codecs Windows has installed (HEVC and AV1 come from the Store).
+Windows is asked for all its decoders at once (`hle/media/decoder_list.h`);
+`AXRB_DIRECT_CODEC_LIST=0` asks for each type, which takes 0.3 s.
 
 ### OpenGL ES
 

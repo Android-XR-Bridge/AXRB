@@ -96,6 +96,13 @@ target_compile_definitions(axrb-media-engine-test PRIVATE NOMINMAX _CRT_SECURE_N
 target_compile_options(axrb-media-engine-test PRIVATE /W3 /utf-8 /EHsc)
 target_link_libraries(axrb-media-engine-test PRIVATE ole32)
 add_test(NAME media-engine COMMAND axrb-media-engine-test)
+# Which types have a decoder, asked at once and one by one (src/hle/media/decoder_list.h).
+add_executable(axrb-decoder-list-test tests/hle/decoder_list_test.cpp)
+target_include_directories(axrb-decoder-list-test PRIVATE src)
+target_compile_definitions(axrb-decoder-list-test PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_options(axrb-decoder-list-test PRIVATE /W3 /utf-8 /EHsc)
+target_link_libraries(axrb-decoder-list-test PRIVATE ole32)
+add_test(NAME decoder-list COMMAND axrb-decoder-list-test)
 # The Vulkan dispatch caches (src/vk_cache.h).
 add_executable(axrb-vk-cache-test tests/vk_cache.cpp)
 target_include_directories(axrb-vk-cache-test PRIVATE src)
