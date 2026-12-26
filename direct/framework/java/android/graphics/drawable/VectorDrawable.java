@@ -125,6 +125,7 @@ public class VectorDrawable extends Drawable {
     }
 
     static final class VPath extends Node {
+        PathParser.PathData data;
         Path path;
         float trimStart, trimEnd = 1, trimOffset;
         Path trimmed;  // the part to draw, or null: all of it
@@ -140,6 +141,10 @@ public class VectorDrawable extends Drawable {
         float miter = 4;
         boolean evenOdd;
 
+        void setData(PathParser.PathData data) {
+            this.data = data;
+            path = data.toPath();
+        }
 
         void trim() {
             trimmed = VectorDrawable.trim(path, trimStart, trimEnd, trimOffset);
@@ -148,7 +153,7 @@ public class VectorDrawable extends Drawable {
         @Override
         Object get(String property) {
             return switch (property) {
-
+                case "pathData" -> data;
                 case "fillColor" -> fillColor != null ? fillColor.getDefaultColor() : 0;
                 case "fillAlpha" -> fillAlpha;
                 case "strokeColor" -> strokeColor != null ? strokeColor.getDefaultColor() : 0;
@@ -164,7 +169,7 @@ public class VectorDrawable extends Drawable {
         @Override
         void set(String property, Object value) {
             switch (property) {
-
+                case "pathData" -> setData((PathParser.PathData) value);
                 case "fillColor" -> fillColor = ColorStateList.valueOf((Integer) value);
                 case "fillAlpha" -> fillAlpha = (Float) value;
                 case "strokeColor" -> strokeColor = ColorStateList.valueOf((Integer) value);
@@ -175,7 +180,7 @@ public class VectorDrawable extends Drawable {
                 case "trimPathOffset" -> trimOffset = (Float) value;
                 default -> { }
             }
-            if (property.startsWith("trim")) trim();
+            if (property.equals("pathData") || property.startsWith("trim")) trim();
         }
     }
 
@@ -393,14 +398,14 @@ public class VectorDrawable extends Drawable {
         p.clip = clip;
         if (clip) {
             final TypedArray a = obtainAttributes(r, theme, attrs, android.R.styleable.VectorDrawableClipPath);
-            p.path = PathParser.createPathFromPathData(a.getString(android.R.styleable.VectorDrawableClipPath_pathData));
+            p.setData(new PathParser.PathData(a.getString(android.R.styleable.VectorDrawableClipPath_pathData)));
             p.name = a.getString(android.R.styleable.VectorDrawableClipPath_name);
             a.recycle();
             return p;
         }
         final TypedArray a = obtainAttributes(r, theme, attrs, android.R.styleable.VectorDrawablePath);
         p.name = a.getString(android.R.styleable.VectorDrawablePath_name);
-        p.path = PathParser.createPathFromPathData(a.getString(android.R.styleable.VectorDrawablePath_pathData));
+        p.setData(new PathParser.PathData(a.getString(android.R.styleable.VectorDrawablePath_pathData)));
         Object fill = complexColor(r, theme, a, android.R.styleable.VectorDrawablePath_fillColor);
         if (fill instanceof Shader) p.fillShader = (Shader) fill; else p.fillColor = (ColorStateList) fill;
         Object stroke = complexColor(r, theme, a, android.R.styleable.VectorDrawablePath_strokeColor);

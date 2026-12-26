@@ -187,7 +187,13 @@ public class AnimatorInflater {
     private static PropertyValuesHolder values(TypedArray a, String name, int type, int from, int to) {
         final TypedValue start = a.peekValue(from), end = a.peekValue(to);
         if (type == NONE) type = isColor(start) || isColor(end) ? COLOR : FLOAT;
-        if (type == PATH) return null;  // only for vector drawables
+        if (type == PATH) {
+            final PathParser.PathData first = start == null ? null : new PathParser.PathData(a.getString(from)), last = end == null ? null : new PathParser.PathData(a.getString(to));
+            if (first == null && last == null) return null;
+            if (first != null && last != null && !first.canMorph(last)) throw new InflateException(" Can't morph from " + a.getString(from) + " to " + a.getString(to));
+            final TypeEvaluator<PathParser.PathData> between = (t, x, y) -> x.towards(y, t);
+            return PropertyValuesHolder.ofObject(name, between, first == null || last == null ? new Object[] {first == null ? last : first} : new Object[] {first, last});
+        }
         final int[] both = start == null ? new int[] {to} : end == null ? new int[] {from} : new int[] {from, to};
         if (type == FLOAT) {
             final float[] values = new float[both.length];
