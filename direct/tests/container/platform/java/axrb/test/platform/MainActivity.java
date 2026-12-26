@@ -203,6 +203,8 @@ public class MainActivity extends Activity {
             test("os_renames", () -> Renames.run(this));
             test("atomic_file", () -> Saving.atomicFile(this));
             test("base64_streams", Saving::base64);
+            test("path_measure", Measures::run);
+            test("path_trim", () -> Trims.run(this));
             test("os_sockets", this::sockets);
             test("file_ways", () -> FileWays.run(this));
             test("text", this::text);
@@ -231,12 +233,30 @@ public class MainActivity extends Activity {
             test("app_languages", () -> Languages.choose(this));
             test("process_name", this::processName);
             test("package", this::packages);
-            test("manifest_properties", () -> Properties.read(this));
             test("package_flags", () -> PackageFlags.getters(this));
+            test("path", Outlines::run);
+            test("path_op", Unions::run);
+            test("region", Regions::run);
+            test("provider_client", () -> Providers.run(this));
+            test("path_interpolator", () -> Easings.run(this));
+            test("path_animation", () -> PathAnimations.run(this));
+            test("package_getters", () -> Packages.run(this));
+            test("manifest_properties", () -> Properties.read(this));
             test("intents_in_xml", () -> Links.run(this));
+            test("keyframes", () -> Keyframes.run(this));
+            test("xml_animators", () -> XmlAnimators.run(this));
+            test("animator_starts", () -> AnimatorStarts.run(this));
+            test("state_animators", () -> StateAnimators.run(this));
+            test("hidden_setters", HiddenSetters::run);
+            test("moving_vectors", () -> MovingVectors.run(this));
             test("web", this::web);
             test("bundles", () -> Bundles.run(this));
             test("plugin", this::plugin);
+            test("scrollers", () -> Scrolls.run(this));
+            test("velocities", Velocities::run);
+            test("edge_effect", () -> Edges.run(this));
+            test("public_members", PublicMembers::run);
+            test("progress_bars", () -> ProgressBars.run(this));
             recreated = true;
             runOnUiThread(() -> {
                 Configurations.setHebrew(this);
@@ -763,7 +783,7 @@ public class MainActivity extends Activity {
         final PackageInfo info = pm.getPackageInfo(getPackageName(),
                 PackageManager.GET_SERVICES | PackageManager.GET_RECEIVERS | PackageManager.GET_SIGNING_CERTIFICATES);
         same(info.services.length + " " + info.receivers.length, "3 1");
-        same(info.signingInfo.getApkContentsSigners().length, 0);  // The test's APK is not signed.
+        same(info.signingInfo.getApkContentsSigners().length, 1);
         same(pm.getServiceInfo(new ComponentName(this, Counter.class), 0).name, Counter.class.getName());
         fails(PackageManager.NameNotFoundException.class, () -> pm.getServiceInfo(new ComponentName(this, "No"), 0));
         fails(PackageManager.NameNotFoundException.class, () -> pm.getPackageInfo("com.oculus.nothing", 0));

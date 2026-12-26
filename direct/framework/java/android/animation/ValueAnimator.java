@@ -339,6 +339,16 @@ public class ValueAnimator extends Animator implements AnimationHandler.Animatio
         start(false);
     }
 
+    /** One that asks its target for the start does so when its turn comes, not before. */
+    @Override
+    public void rewind() {
+        for (int i = 0; !mInitialized && mValues != null && i < mValues.length; i++) {
+            if (mValues[i].asksTarget()) return;
+        }
+        initAnimation();
+        animateValue(0);
+    }
+
     @Override
     public void cancel() {
         if (mAnimationEndRequested) return;

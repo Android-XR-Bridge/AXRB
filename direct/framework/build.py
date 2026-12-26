@@ -3,12 +3,13 @@
 Output (in --out):
   framework.jar        android.* and com.axrb.runtime classes, for the desktop JVM
   framework-res.apk    the framework resource package (@android:... resources)
-  java-base-patch.jar  java.io with Android path semantics (--patch-module java.base)
+  java-base-patch.jar  java.io with Android path semantics, and public members of classes
+                       that are not public open to reflection (--patch-module java.base)
   axrb-converter.jar   the DEX-to-JVM converter (direct/converter) and its libraries in lib/
                        (two of dex2jar's are changed, see Main.patchDex2jar)
 
 java-base-patch.jar is made for one system (Windows, or macOS and Linux) and from
-the stream classes of one JDK: the JDK of the build, or the one named by
+classes of one JDK: the JDK of the build, or the one named by
 --target-jdk, which may be another system's. The other files are the same
 everywhere.
 
@@ -177,7 +178,7 @@ def main():
     tool("jar", "cf", jar, "-C", classes, ".")
     shutil.copyfile(resources, out / "framework-res.apk")
 
-    # The converter (also patches the JDK's java.io streams).
+    # The converter (also patches classes of the JDK).
     conv_classes = work / "converter-classes"
     if conv_classes.exists():
         shutil.rmtree(conv_classes)
@@ -193,7 +194,7 @@ def main():
         else:
             shutil.copyfile(lib, lib_out / lib.name)
 
-    # java.base patch: our java.io file system and the rewritten streams.
+    # java.base patch: our java.io file system and the rewritten classes.
     target = jdk_home(args.target_jdk).resolve() if args.target_jdk else jdk
     system = jdk_release(target).get("OS_NAME")
     if not system:

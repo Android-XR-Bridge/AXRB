@@ -36,6 +36,9 @@ public abstract class Animator implements Cloneable {
 
     public void start() {}
 
+    /** Runtime-internal: everything that it moves goes to where it starts, without starting it. */
+    public void rewind() {}
+
     public void cancel() {}
 
     public void end() {}

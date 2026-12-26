@@ -51,7 +51,7 @@ APPS = {
     "glview": {"dir": "glview", "native": {}, "flags": []},
     "keepalive": {"dir": "keepalive", "native": {}, "flags": []},
     "media": {"dir": "media", "native": {"arm64-v8a": ["media/native.cpp", "media/microphone.cpp"]}, "lib": "mediatest", "flags": ["-lmediandk", "-landroid", "-llog", "-laaudio", "-lOpenSLES"]},
-    "platform": {"dir": "platform", "native": {}, "flags": [], "plugin": "platform/plugin"},
+    "platform": {"dir": "platform", "native": {}, "flags": [], "plugin": "platform/plugin", "signed": True},
     "prefs": {"dir": "prefs", "native": {"arm64-v8a": ["prefs/native.cpp"]}, "lib": "prefstest", "flags": []},
     "threads": {"dir": "threads", "native": {"arm64-v8a": ["threads/native.cpp"]}, "lib": "threadstest", "flags": ["-landroid", "-llog"]},
     "buffers": {"dir": "buffers", "native": {"arm64-v8a": ["buffers/main.cpp"]}, "define": "BUFFERS", "assets": "media/assets",
@@ -181,6 +181,11 @@ def build(name, out, jdk):
             z.write(library, f"lib/arm64-v8a/{file_name}", zipfile.ZIP_STORED)
     if app.get("numbers"):
         write_numbers(work / "base.apk")
+    if app.get("signed"):  # with a key of its own, made now
+        key_store = work / "test.keystore"
+        run([jdk / "bin" / f"keytool{EXE}", "-genkeypair", "-keystore", key_store, "-storepass", "android", "-alias", "test", "-keyalg", "EC",
+             "-validity", "10000", "-dname", "CN=AXRB container tests"])
+        run([jdk / "bin" / f"java{EXE}", "-jar", tools / "lib" / "apksigner.jar", "sign", "--ks", key_store, "--ks-pass", "pass:android", work / "base.apk"])
     shutil.copyfile(work / "base.apk", apk)
     stamp.write_text(key)
     return apk
