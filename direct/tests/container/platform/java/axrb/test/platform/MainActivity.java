@@ -123,6 +123,7 @@ public class MainActivity extends Activity {
             test("sqlite_errors", this::errors);
             test("os_files", this::files);
             test("os_sockets", this::sockets);
+            test("file_ways", () -> FileWays.run(this));
             test("text", this::text);
             test("containers", Containers::run);
             test("services", this::services);
