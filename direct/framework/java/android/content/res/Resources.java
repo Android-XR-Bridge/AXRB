@@ -58,6 +58,9 @@ public class Resources {
     /** What was laid over the display's configuration when this was made, null for nothing. */
     private Configuration mOverride;
 
+    /** The app's own, with nothing laid over them: native code gets their configuration too. */
+    private boolean mOfApp;
+
     private static final java.util.ArrayList<java.lang.ref.WeakReference<Resources>> sDisplayResources =
             new java.util.ArrayList<java.lang.ref.WeakReference<Resources>>();
 
@@ -76,7 +79,12 @@ public class Resources {
         final Configuration config = new Configuration(system.mConfiguration);
         if (override != null) config.updateFrom(override);
         final Resources res = new Resources(new AssetManager(), system.mMetrics, config);
-        if (override != null) res.mOverride = new Configuration(override);
+        if (override != null) {
+            res.mOverride = new Configuration(override);
+        } else {
+            res.mOfApp = true;
+            res.tellNativeCode();
+        }
         trackDisplay(res);
         return res;
     }
@@ -187,11 +195,22 @@ public class Resources {
                 Math.min(mMetrics.widthPixels, mMetrics.heightPixels), mConfiguration.smallestScreenWidthDp,
                 mConfiguration.screenWidthDp, mConfiguration.screenHeightDp, layout,
                 mConfiguration.uiMode, 0, android.os.Build.VERSION.SDK_INT);
+        if (mOfApp) tellNativeCode();
         synchronized (mDrawableCache) {
             mDrawableCache.clear();
             mColorStateListCache.clear();
         }
     }
+
+    /** What AConfiguration_fromAssetManager says from now on. */
+    private void tellNativeCode() {
+        final Configuration c = mConfiguration;
+        nativeSetAppConfiguration(locale().getLanguage(), locale().getCountry(), c.mcc, c.mnc, c.orientation, c.touchscreen, c.densityDpi,
+                c.keyboard, c.navigation, c.smallestScreenWidthDp, c.screenWidthDp, c.screenHeightDp, c.screenLayout, c.uiMode);
+    }
+
+    private static native void nativeSetAppConfiguration(String language, String country, int mcc, int mnc, int orientation, int touchscreen,
+            int density, int keyboard, int navigation, int smallestDp, int widthDp, int heightDp, int screenLayout, int uiMode);
 
     public final Theme newTheme() {
         return new Theme();

@@ -141,6 +141,7 @@ public class MainActivity extends Activity {
             test("configuration_update", () -> Configurations.update(this));
             test("configuration_contexts", () -> Configurations.contexts(this));
             test("configuration_threads", () -> Configurations.contextThreads(this));
+            test("native_configuration", () -> NativeConfiguration.run(this));
             test("app_languages", () -> Languages.choose(this));
             test("package", this::packages);
             test("web", this::web);

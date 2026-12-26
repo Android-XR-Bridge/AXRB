@@ -188,6 +188,14 @@ void JNICALL am_setConfiguration(JNIEnv* env, jclass, jint mcc, jint mnc, jintAr
     g_res->locale_ranks = std::move(ranks);  // no lookup reads the old ones any more
 }
 
+// Resources.java: the configuration of the app's resources, for native code.
+void JNICALL res_setAppConfiguration(JNIEnv* env, jclass, jstring language, jstring country, jint mcc, jint mnc, jint orientation,
+                                     jint touchscreen, jint density, jint keyboard, jint navigation, jint smallest_dp, jint width_dp,
+                                     jint height_dp, jint screen_layout, jint ui_mode) {
+    set_app_configuration({utf8(env, language), utf8(env, country), mcc, mnc, orientation, touchscreen, density, keyboard, navigation,
+                           smallest_dp, width_dp, height_dp, screen_layout, ui_mode});
+}
+
 jboolean JNICALL am_getResourceValue(JNIEnv* env, jclass, jint resid, jint density, jboolean resolve, jintArray out) {
     if (!init_resources() || !out || env->GetArrayLength(out) < arun::res::kStyleNumEntries) return JNI_FALSE;
     auto v = g_res->assets.GetResource(static_cast<uint32_t>(resid), true, static_cast<uint16_t>(density));
@@ -656,6 +664,7 @@ bool register_framework_natives(JNIEnv* env) {
         {"android/content/res/AssetManager", "nativeList", "(Ljava/lang/String;)[Ljava/lang/String;", (void*)&am_list},
         {"android/content/res/AssetManager", "nativeOpenAssetFd", "(Ljava/lang/String;)[J", (void*)&am_openAssetFd},
         {"android/content/res/AssetManager", "nativeOpenNonAssetFd", "(Ljava/lang/String;)[J", (void*)&am_openNonAssetFd},
+        {"android/content/res/Resources", "nativeSetAppConfiguration", "(Ljava/lang/String;Ljava/lang/String;IIIIIIIIIIII)V", (void*)&res_setAppConfiguration},
         {"android/os/MessageQueue", "nativeInit", "()J", (void*)&mq_init},
         {"android/os/MessageQueue", "nativeDestroy", "(J)V", (void*)&mq_destroy},
         {"android/os/MessageQueue", "nativePollOnce", "(JI)V", (void*)&mq_pollOnce},
