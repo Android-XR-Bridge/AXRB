@@ -2,6 +2,7 @@ package android.content;
 
 import android.content.res.Resources;
 import android.net.Uri;
+import android.os.Bundle;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileNotFoundException;
@@ -50,7 +51,11 @@ public abstract class ContentResolver {
 
     private static ContentProvider localProvider(Uri uri) {
         if (uri == null || !SCHEME_CONTENT.equals(uri.getScheme()) || uri.getAuthority() == null) return null;
-        String authority = uri.getAuthority();
+        return localProvider(uri.getAuthority());
+    }
+
+    private static ContentProvider localProvider(String authority) {
+        if (authority == null) return null;
         int at = authority.lastIndexOf('@');  // userId@authority
         return sLocalProviders.get(at >= 0 ? authority.substring(at + 1) : authority);
     }
@@ -79,7 +84,7 @@ public abstract class ContentResolver {
         if (SCHEME_FILE.equals(scheme)) return new FileInputStream(new File(uri.getPath()));
         ContentProvider provider = localProvider(uri);
         if (provider != null) {
-            android.content.res.AssetFileDescriptor fd = provider.openAssetFile(uri, "r");
+            android.content.res.AssetFileDescriptor fd = openAssetFileDescriptor(uri, "r");
             if (fd == null) throw new FileNotFoundException("No file for " + uri);
             try {
                 return fd.createInputStream();
@@ -92,6 +97,11 @@ public abstract class ContentResolver {
 
     public final android.content.res.AssetFileDescriptor openAssetFileDescriptor(Uri uri, String mode)
             throws FileNotFoundException {
+        return openAssetFileDescriptor(uri, mode, null);
+    }
+
+    public final android.content.res.AssetFileDescriptor openAssetFileDescriptor(Uri uri, String mode,
+            android.os.CancellationSignal cancellationSignal) throws FileNotFoundException {
         final String scheme = uri.getScheme();
         if (SCHEME_ANDROID_RESOURCE.equals(scheme)) {
             if (!"r".equals(mode)) throw new FileNotFoundException("Can't write resources: " + uri);
@@ -107,24 +117,39 @@ public abstract class ContentResolver {
         }
         final ContentProvider provider = localProvider(uri);
         if (provider == null) throw new FileNotFoundException("No content provider: " + uri);
-        return provider.openAssetFile(uri, mode);
+        if (cancellationSignal != null) cancellationSignal.throwIfCanceled();
+        if ("r".equals(mode)) return provider.openTypedAssetFile(uri, "*/*", null, cancellationSignal);
+        return provider.openAssetFile(uri, mode, cancellationSignal);
     }
 
-    public final android.content.res.AssetFileDescriptor openAssetFileDescriptor(Uri uri, String mode,
+    public final android.content.res.AssetFileDescriptor openTypedAssetFile(Uri uri, String mimeTypeFilter, Bundle opts,
+            android.os.CancellationSignal signal) throws FileNotFoundException {
+        return openTypedAssetFileDescriptor(uri, mimeTypeFilter, opts, signal);
+    }
+
+    public final android.content.res.AssetFileDescriptor openTypedAssetFileDescriptor(Uri uri, String mimeType, Bundle opts)
+            throws FileNotFoundException {
+        return openTypedAssetFileDescriptor(uri, mimeType, opts, null);
+    }
+
+    public final android.content.res.AssetFileDescriptor openTypedAssetFileDescriptor(Uri uri, String mimeType, Bundle opts,
             android.os.CancellationSignal cancellationSignal) throws FileNotFoundException {
-        return openAssetFileDescriptor(uri, mode);
+        final ContentProvider provider = localProvider(uri);
+        if (provider == null) throw new FileNotFoundException("No content provider: " + uri);
+        if (cancellationSignal != null) cancellationSignal.throwIfCanceled();
+        return provider.openTypedAssetFile(uri, mimeType, opts, cancellationSignal);
     }
 
     public final android.os.ParcelFileDescriptor openFileDescriptor(Uri uri, String mode) throws FileNotFoundException {
-        final android.content.res.AssetFileDescriptor afd = openAssetFileDescriptor(uri, mode);
-        if (afd == null) return null;
-        if (afd.getDeclaredLength() < 0) return afd.getParcelFileDescriptor();
-        throw new FileNotFoundException("Not a whole file");
+        return openFileDescriptor(uri, mode, null);
     }
 
     public final android.os.ParcelFileDescriptor openFileDescriptor(Uri uri, String mode,
             android.os.CancellationSignal cancellationSignal) throws FileNotFoundException {
-        return openFileDescriptor(uri, mode);
+        final android.content.res.AssetFileDescriptor afd = openAssetFileDescriptor(uri, mode, cancellationSignal);
+        if (afd == null) return null;
+        if (afd.getDeclaredLength() < 0) return afd.getParcelFileDescriptor();
+        throw new FileNotFoundException("Not a whole file");
     }
 
     public final OutputStream openOutputStream(Uri uri) throws FileNotFoundException {
@@ -164,38 +189,107 @@ public abstract class ContentResolver {
         throw new FileNotFoundException("More than two path segments: " + uri);
     }
 
+    /** What the provider's methods with a Bundle get for these; null if there is nothing. */
+    static Bundle sqlArguments(String selection, String[] selectionArgs, String sortOrder) {
+        if (selection == null && selectionArgs == null && sortOrder == null) return null;
+        final Bundle args = new Bundle();
+        if (selection != null) args.putString(QUERY_ARG_SQL_SELECTION, selection);
+        if (selectionArgs != null) args.putStringArray(QUERY_ARG_SQL_SELECTION_ARGS, selectionArgs);
+        if (sortOrder != null) args.putString(QUERY_ARG_SQL_SORT_ORDER, sortOrder);
+        return args;
+    }
+
     public final android.database.Cursor query(Uri uri, String[] projection, String selection,
             String[] selectionArgs, String sortOrder) {
-        ContentProvider provider = localProvider(uri);
-        return provider != null ? provider.query(uri, projection, selection, selectionArgs, sortOrder) : null;
+        return query(uri, projection, selection, selectionArgs, sortOrder, null);
     }
 
     public final android.database.Cursor query(Uri uri, String[] projection, String selection,
             String[] selectionArgs, String sortOrder, android.os.CancellationSignal cancellationSignal) {
-        return query(uri, projection, selection, selectionArgs, sortOrder);
+        return query(uri, projection, sqlArguments(selection, selectionArgs, sortOrder), cancellationSignal);
     }
 
-    public final android.database.Cursor query(Uri uri, String[] projection, android.os.Bundle queryArgs,
+    public final android.database.Cursor query(Uri uri, String[] projection, Bundle queryArgs,
             android.os.CancellationSignal cancellationSignal) {
-        return query(uri, projection, null, null, null);
+        ContentProvider provider = localProvider(uri);
+        if (provider == null) return null;
+        if (cancellationSignal != null) cancellationSignal.throwIfCanceled();
+        return provider.query(uri, projection, queryArgs, cancellationSignal);
+    }
+
+    private static ContentProvider provider(Uri uri, String unknown) {
+        final ContentProvider provider = localProvider(uri);
+        if (provider == null) throw new IllegalArgumentException(unknown + uri);
+        return provider;
     }
 
     public final Uri insert(Uri url, ContentValues values) {
-        ContentProvider provider = localProvider(url);
-        if (provider != null) return provider.insert(url, values);
-        throw new IllegalArgumentException("Unknown URL " + url);
+        return insert(url, values, null);
+    }
+
+    public final Uri insert(Uri url, ContentValues values, Bundle extras) {
+        return provider(url, "Unknown URL ").insert(url, values, extras);
+    }
+
+    public final int bulkInsert(Uri url, ContentValues[] values) {
+        return provider(url, "Unknown URL ").bulkInsert(url, values);
     }
 
     public final int update(Uri uri, ContentValues values, String where, String[] selectionArgs) {
-        ContentProvider provider = localProvider(uri);
-        if (provider != null) return provider.update(uri, values, where, selectionArgs);
-        throw new IllegalArgumentException("Unknown URI " + uri);
+        return update(uri, values, sqlArguments(where, selectionArgs, null));
+    }
+
+    public final int update(Uri uri, ContentValues values, Bundle extras) {
+        return provider(uri, "Unknown URI ").update(uri, values, extras);
     }
 
     public final int delete(Uri url, String where, String[] selectionArgs) {
-        ContentProvider provider = localProvider(url);
-        if (provider != null) return provider.delete(url, where, selectionArgs);
-        throw new IllegalArgumentException("Unknown URL " + url);
+        return delete(url, sqlArguments(where, selectionArgs, null));
+    }
+
+    public final int delete(Uri url, Bundle extras) {
+        return provider(url, "Unknown URL ").delete(url, extras);
+    }
+
+    public String[] getStreamTypes(Uri url, String mimeTypeFilter) {
+        final ContentProvider provider = localProvider(url);
+        return provider != null ? provider.getStreamTypes(url, mimeTypeFilter) : null;
+    }
+
+    public final Uri canonicalize(Uri url) {
+        final ContentProvider provider = localProvider(url);
+        return provider != null ? provider.canonicalize(url) : null;
+    }
+
+    public final Uri uncanonicalize(Uri url) {
+        final ContentProvider provider = localProvider(url);
+        return provider != null ? provider.uncanonicalize(url) : null;
+    }
+
+    public final boolean refresh(Uri url, Bundle extras, android.os.CancellationSignal cancellationSignal) {
+        final ContentProvider provider = localProvider(url);
+        if (provider == null) return false;
+        if (cancellationSignal != null) cancellationSignal.throwIfCanceled();
+        return provider.refresh(url, extras, cancellationSignal);
+    }
+
+    /** Null if there is no such provider. Stable or not makes no difference: all providers run in the app's process. */
+    public final ContentProviderClient acquireContentProviderClient(Uri uri) {
+        final ContentProvider provider = localProvider(java.util.Objects.requireNonNull(uri, "uri"));
+        return provider != null ? new ContentProviderClient(provider, uri.getAuthority()) : null;
+    }
+
+    public final ContentProviderClient acquireContentProviderClient(String name) {
+        final ContentProvider provider = localProvider(java.util.Objects.requireNonNull(name, "name"));
+        return provider != null ? new ContentProviderClient(provider, name) : null;
+    }
+
+    public final ContentProviderClient acquireUnstableContentProviderClient(Uri uri) {
+        return acquireContentProviderClient(uri);
+    }
+
+    public final ContentProviderClient acquireUnstableContentProviderClient(String name) {
+        return acquireContentProviderClient(name);
     }
 
     public final void registerContentObserver(Uri uri, boolean notifyForDescendants,
@@ -205,10 +299,15 @@ public abstract class ContentResolver {
 
     public void notifyChange(Uri uri, android.database.ContentObserver observer) {}
 
-    public final android.os.Bundle call(Uri uri, String method, String arg, android.os.Bundle extras) {
-        ContentProvider provider = localProvider(uri);
-        if (provider == null) throw new IllegalArgumentException("Unknown URI " + uri);
-        return provider.call(uri.getAuthority(), method, arg, extras);
+    public final Bundle call(Uri uri, String method, String arg, Bundle extras) {
+        return call(uri.getAuthority(), method, arg, extras);
+    }
+
+    public final Bundle call(String authority, String method, String arg, Bundle extras) {
+        java.util.Objects.requireNonNull(authority, "authority");
+        final ContentProvider provider = localProvider(authority);
+        if (provider == null) throw new IllegalArgumentException("Unknown authority " + authority);
+        return provider.call(authority, method, arg, extras);
     }
 
     public void takePersistableUriPermission(Uri uri, int modeFlags) {
