@@ -597,13 +597,25 @@ public final class SQLiteDatabase extends SQLiteClosable {
         if (length < mLogLimit) return;
         mLogLimit = length + LOG_STEP;
         try {
-            // The reads that are running have to end, as every write waited for them once. Then the next write begins the log anew
-            // and cuts the file. It waits for no other program: with one that reads, the log grows on.
+            // If all of the log is in the file, the next write begins it anew and cuts it. Until there is one, nothing has to wait,
+            // or an app that only reads after a large import would, again and again. Else the reads that are running have to end, as
+            // every write waited for them once. It waits for no other program: with one that reads, the log grows on.
+            final String checkpoint = "PRAGMA wal_checkpoint(PASSIVE)";
             onMain(DatabaseUtils.STATEMENT_PRAGMA, "PRAGMA journal_size_limit = " + LOG_STEP / 4, null, null, SQLiteHost::step);
-            onMain(DatabaseUtils.STATEMENT_PRAGMA, "PRAGMA wal_checkpoint(PASSIVE)", null, null, SQLiteHost::step);
+            if (run(mMain, checkpoint, null, null, SQLiteDatabase::isComplete)
+                    || onMain(DatabaseUtils.STATEMENT_PRAGMA, checkpoint, null, null, SQLiteDatabase::isComplete)) {
+                // Not only once the log is seen short: with much to write it is long again by then.
+                mLogLimit = LOG_STEP;
+            }
         } catch (SQLiteException e) {
             Log.w(TAG, "The log of " + mPath + " stays at " + length + " bytes", e);
         }
+    }
+
+    /** Runs a checkpoint. Its row: whether it was refused, the length of the log and how much of that is in the file. */
+    private static boolean isComplete(long db, long statement) {
+        return SQLiteHost.step(db, statement) && SQLiteHost.columnLong(statement, 0) == 0
+                && SQLiteHost.columnLong(statement, 1) == SQLiteHost.columnLong(statement, 2);
     }
 
     private static void bind(long db, long statement, int index, Object value) {
