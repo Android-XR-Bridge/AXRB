@@ -327,3 +327,4 @@ if(TEST epoll-random)  # and with every signal of the host's sockets lost
     PASS_REGULAR_EXPRESSION "signals are missing.*epoll random test: 0 failure")
 endif()
 axrb_guest_test(dual-stack dual_stack 29 -std=c++20)
+axrb_guest_test(socket-close socket_close 29 -std=c++20)
