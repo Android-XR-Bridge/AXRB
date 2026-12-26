@@ -12,6 +12,7 @@
 #include <cstring>
 #include <format>
 #include <numbers>
+#include <utility>
 
 namespace arun::fw {
 namespace {
@@ -96,6 +97,7 @@ struct NativeBitmap {
   Com<ID2D1RenderTarget> target;
   Com<ID2D1SolidColorBrush> brush;
   bool drawing = false;
+  bool even = false;  // KeepEven
   std::uint64_t generation = 1;
   std::vector<Upload> uploads;  // this bitmap uploaded to other targets
 };
@@ -573,6 +575,13 @@ bool Graphics::Pinned(NativeBitmap* b) {
   return b->pinned;
 }
 
+void Graphics::KeepEven(NativeBitmap* b) {
+  if (std::exchange(b->even, true) || !((b->width | b->height) & 1)) return;
+  std::vector<std::uint32_t> pixels;
+  std::string error;
+  if (CopyPixels(b, &pixels) && Resize(b, b->width, b->height, 0, &error)) StorePixels(b, pixels.data(), b->width);
+}
+
 bool Graphics::Resize(NativeBitmap* b, int width, int height, std::uint32_t argb, std::string* error) {
   EnsureCom();
   if (width <= 0 || height <= 0 || width > 16384 || height > 16384) {
@@ -587,7 +596,8 @@ bool Graphics::Resize(NativeBitmap* b, int width, int height, std::uint32_t argb
     b->brush.reset();
     b->uploads.clear();
     Com<IWICBitmap> fresh;
-    const HRESULT hr = impl_->wic->CreateBitmap(static_cast<UINT>(width), static_cast<UINT>(height),
+    const int more = b->even ? 1 : 0;
+    const HRESULT hr = impl_->wic->CreateBitmap(static_cast<UINT>(width + (width & more)), static_cast<UINT>(height + (height & more)),
                                                 GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, fresh.put());
     if (FAILED(hr)) {
       *error = Hr("IWICImagingFactory::CreateBitmap", hr);
@@ -703,6 +713,21 @@ bool Graphics::CopyPixels(NativeBitmap* b, std::vector<std::uint32_t>* out) {
       const auto* src = reinterpret_cast<const std::uint32_t*>(data + static_cast<std::size_t>(row) * row_bytes);
       std::uint32_t* dst = out->data() + static_cast<std::size_t>(row) * width;
       for (std::size_t col = 0; col < width; ++col) dst[col] = src[col] | opaque;
+    }
+  });
+}
+
+bool Graphics::CopyPart(NativeBitmap* b, int x, int y, int w, int h, std::vector<std::uint32_t>* out) {
+  std::lock_guard<std::mutex> hold(impl_->lock);
+  if (x < 0 || y < 0 || w < 0 || h < 0 || x + w > b->width || y + h > b->height) return false;
+  impl_->Flush(b);
+  out->resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
+  const std::uint32_t opaque = b->has_alpha ? 0 : 0xff000000u;
+  return WithPixels(b->wic.get(), b->width, b->height, WICBitmapLockRead, [&](BYTE* data, UINT row_bytes) {
+    for (int row = 0; row < h; ++row) {
+      const auto* src = reinterpret_cast<const std::uint32_t*>(data + static_cast<std::size_t>(y + row) * row_bytes) + x;
+      std::uint32_t* dst = out->data() + static_cast<std::size_t>(row) * static_cast<std::size_t>(w);
+      for (int col = 0; col < w; ++col) dst[col] = src[col] | opaque;
     }
   });
 }

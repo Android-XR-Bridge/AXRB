@@ -7,6 +7,7 @@
 
 #include "hle.h"
 #include "jni_bridge.h"
+#include "ui_frame.h"
 
 #include "../log.h"
 
@@ -63,22 +64,16 @@ bool draw_state(JNIEnv* env, jfloatArray array, arun::fw::DrawState& s) {
     return true;
 }
 
-// A paint with the shader array it points into.
-struct Paint {
-    PaintSpec spec;
-    std::vector<float> shader;
-    Paint(JNIEnv* env, jint color, jint flags, jfloat stroke, jfloat miter, jfloatArray shader_array) {
-        spec.color = static_cast<uint32_t>(color);
-        spec.flags = flags;
-        spec.stroke_width = std::isfinite(stroke) && stroke > 0 ? stroke : 0;
-        spec.miter = std::isfinite(miter) ? miter : 4;
-        if (shader_array) {
-            shader.resize(static_cast<size_t>(env->GetArrayLength(shader_array)));
-            env->GetFloatArrayRegion(shader_array, 0, static_cast<jsize>(shader.size()), shader.data());
-            spec.shader = shader;
-        }
+void paint(JNIEnv* env, DrawCall& c, jint color, jint flags, jfloat stroke, jfloat miter, jfloatArray shader) {
+    c.paint.color = static_cast<uint32_t>(color);
+    c.paint.flags = flags;
+    c.paint.stroke_width = std::isfinite(stroke) && stroke > 0 ? stroke : 0;
+    c.paint.miter = std::isfinite(miter) ? miter : 4;
+    if (shader) {
+        c.shader.resize(static_cast<size_t>(env->GetArrayLength(shader)));
+        env->GetFloatArrayRegion(shader, 0, static_cast<jsize>(c.shader.size()), c.shader.data());
     }
-};
+}
 
 FontSpec font(jfloat size, jint weight, jint family, jboolean italic) {
     FontSpec f;
@@ -89,59 +84,77 @@ FontSpec font(jfloat size, jint weight, jint family, jboolean italic) {
     return f;
 }
 
-// The target and state every draw call starts with.
-#define CANVAS(target, state)                                  \
-    arun::fw::DrawState s;                                     \
-    NativeBitmap* t = bitmap(env, target);                     \
-    if (!t || !draw_state(env, state, s)) return
+// The target and state every draw call starts with, and its end.
+#define CANVAS(kind_, ...)                                    \
+    NativeBitmap* t = bitmap(env, target);                    \
+    DrawCall c{.kind = DrawCall::kind_, .numbers = {__VA_ARGS__}}; \
+    if (!t || !draw_state(env, state, c.state)) return
+#define DRAW() ui_frame().draw(*graphics(), t, std::move(c))
 
 // --- Canvas ----------------------------------------------------------------------------
 
 void JNICALL canvas_clear(JNIEnv* env, jclass, jlong target, jfloatArray state, jint color, jboolean src) {
-    CANVAS(target, state);
-    graphics()->Clear(t, s, static_cast<uint32_t>(color), src != 0);
+    CANVAS(kClear);
+    c.paint.color = static_cast<uint32_t>(color);
+    c.flag = src != 0;
+    DRAW();
 }
 void JNICALL canvas_rect(JNIEnv* env, jclass, jlong target, jfloatArray state, jfloat l, jfloat top, jfloat r, jfloat b, jfloat rx, jfloat ry,
                          jint color, jint flags, jfloat stroke, jfloat miter, jfloatArray shader) {
-    CANVAS(target, state);
-    graphics()->DrawRect(t, s, l, top, r, b, rx, ry, Paint(env, color, flags, stroke, miter, shader).spec);
+    CANVAS(kRect, l, top, r, b, rx, ry);
+    paint(env, c, color, flags, stroke, miter, shader);
+    DRAW();
 }
 void JNICALL canvas_oval(JNIEnv* env, jclass, jlong target, jfloatArray state, jfloat l, jfloat top, jfloat r, jfloat b, jint color,
                          jint flags, jfloat stroke, jfloat miter, jfloatArray shader) {
-    CANVAS(target, state);
-    graphics()->DrawOval(t, s, l, top, r, b, Paint(env, color, flags, stroke, miter, shader).spec);
+    CANVAS(kOval, l, top, r, b);
+    paint(env, c, color, flags, stroke, miter, shader);
+    DRAW();
 }
 void JNICALL canvas_arc(JNIEnv* env, jclass, jlong target, jfloatArray state, jfloat l, jfloat top, jfloat r, jfloat b, jfloat start,
                         jfloat sweep, jboolean center, jint color, jint flags, jfloat stroke, jfloat miter, jfloatArray shader) {
-    CANVAS(target, state);
-    graphics()->DrawArc(t, s, l, top, r, b, start, sweep, center != 0, Paint(env, color, flags, stroke, miter, shader).spec);
+    CANVAS(kArc, l, top, r, b, start, sweep);
+    c.flag = center != 0;
+    paint(env, c, color, flags, stroke, miter, shader);
+    DRAW();
 }
 void JNICALL canvas_line(JNIEnv* env, jclass, jlong target, jfloatArray state, jfloat x0, jfloat y0, jfloat x1, jfloat y1, jint color,
                          jint flags, jfloat stroke, jfloat miter, jfloatArray shader) {
-    CANVAS(target, state);
-    graphics()->DrawLine(t, s, x0, y0, x1, y1, Paint(env, color, flags, stroke, miter, shader).spec);
+    CANVAS(kLine, x0, y0, x1, y1);
+    paint(env, c, color, flags, stroke, miter, shader);
+    DRAW();
 }
 void JNICALL canvas_path(JNIEnv* env, jclass, jlong target, jfloatArray state, jfloatArray ops, jint count, jboolean even_odd, jint color,
                          jint flags, jfloat stroke, jfloat miter, jfloatArray shader) {
-    CANVAS(target, state);
+    CANVAS(kPath);
     if (!ops || count < 0 || env->GetArrayLength(ops) < count) return throw_new(env, "java/lang/IllegalArgumentException", "path");
-    std::vector<float> path(static_cast<size_t>(count));
-    env->GetFloatArrayRegion(ops, 0, count, path.data());
-    graphics()->DrawPath(t, s, path, even_odd != 0, Paint(env, color, flags, stroke, miter, shader).spec);
+    c.path.resize(static_cast<size_t>(count));
+    env->GetFloatArrayRegion(ops, 0, count, c.path.data());
+    c.flag = even_odd != 0;
+    paint(env, c, color, flags, stroke, miter, shader);
+    DRAW();
 }
 void JNICALL canvas_bitmap(JNIEnv* env, jclass, jlong target, jfloatArray state, jlong source, jfloat sl, jfloat st, jfloat sr, jfloat sb,
                            jfloat dl, jfloat dt, jfloat dr, jfloat db, jint alpha, jboolean filter) {
-    CANVAS(target, state);
-    NativeBitmap* b = bitmap(env, source);
-    if (!b) return;
-    const float from[4] = {sl, st, sr, sb}, to[4] = {dl, dt, dr, db};
-    graphics()->DrawBitmap(t, s, b, from, to, alpha, filter != 0);
+    CANVAS(kBitmap, sl, st, sr, sb, dl, dt, dr, db);
+    c.source = bitmap(env, source);
+    if (!c.source) return;
+    c.generation = graphics()->Generation(c.source);
+    c.source_alpha = graphics()->HasAlpha(c.source);
+    c.alpha = alpha;
+    c.flag = filter != 0;
+    DRAW();
 }
 void JNICALL canvas_text(JNIEnv* env, jclass, jlong target, jfloatArray state, jstring text, jfloat x, jfloat y, jfloat size, jint weight,
                          jint family, jboolean italic, jint color, jint flags, jfloatArray shader) {
-    CANVAS(target, state);
-    graphics()->DrawText(t, s, text16(env, text), x, y, font(size, weight, family, italic), Paint(env, color, flags, 0, 4, shader).spec);
+    CANVAS(kText, x, y);
+    c.text = text16(env, text);
+    c.font = font(size, weight, family, italic);
+    paint(env, c, color, flags, 0, 4, shader);
+    DRAW();
 }
+#undef CANVAS
+#undef DRAW
 
 // --- Paint -----------------------------------------------------------------------------
 
@@ -183,7 +196,10 @@ jlong JNICALL bitmap_copy(JNIEnv* env, jclass, jlong handle, jint x, jint y, jin
 }
 // Bitmap.nativeFree: the owner is unreachable (com.axrb.runtime.NativeCleaner).
 void JNICALL bitmap_free(JNIEnv*, jclass, jlong handle) {
-    if (NativeBitmap* b = graphics() ? graphics()->Validate(handle) : nullptr; b && !graphics()->Pinned(b)) graphics()->Free(b);
+    if (NativeBitmap* b = graphics() ? graphics()->Validate(handle) : nullptr; b && !graphics()->Pinned(b)) {
+        ui_frame().before_change(b, true);
+        graphics()->Free(b);
+    }
 }
 
 bool pixel_range(JNIEnv* env, jintArray pixels, jint offset, jint stride, jint w, jint h) {
@@ -212,6 +228,7 @@ void JNICALL bitmap_set_pixels(JNIEnv* env, jclass, jlong handle, jintArray pixe
     std::vector<uint32_t> copy(static_cast<size_t>(w) * h);
     for (jint row = 0; row < h; ++row)
         env->GetIntArrayRegion(pixels, offset + row * stride, w, reinterpret_cast<jint*>(copy.data() + static_cast<size_t>(row) * w));
+    ui_frame().before_change(b);
     if (!graphics()->SetPixels(b, x, y, w, h, copy.data(), w)) throw_new(env, "java/lang/IllegalArgumentException", "pixel region");
 }
 // Bitmap.copyPixelsTo/FromBuffer: premultiplied R, G, B, A bytes, as ARGB_8888 is in memory.
@@ -225,6 +242,7 @@ void write_rgba(NativeBitmap* b, const uint32_t* in) {
     const int width = graphics()->Width(b), height = graphics()->Height(b);
     std::vector<uint32_t> argb(static_cast<size_t>(width) * height);
     for (size_t i = 0; i < argb.size(); ++i) argb[i] = swap_red_blue(in[i]);
+    ui_frame().before_change(b);
     graphics()->StorePixels(b, argb.data(), width);
 }
 void JNICALL bitmap_read_rgba(JNIEnv* env, jclass, jlong handle, jbyteArray out) {
@@ -246,14 +264,20 @@ void JNICALL bitmap_write_rgba(JNIEnv* env, jclass, jlong handle, jbyteArray in)
     write_rgba(b, rgba.data());
 }
 void JNICALL bitmap_erase(JNIEnv* env, jclass, jlong handle, jint color) {
-    if (NativeBitmap* b = bitmap(env, handle)) graphics()->EraseColor(b, static_cast<uint32_t>(color));
+    if (NativeBitmap* b = bitmap(env, handle)) {
+        ui_frame().before_change(b);
+        graphics()->EraseColor(b, static_cast<uint32_t>(color));
+    }
 }
 jboolean JNICALL bitmap_has_alpha(JNIEnv* env, jclass, jlong handle) {
     NativeBitmap* b = bitmap(env, handle);
     return b && graphics()->HasAlpha(b) ? JNI_TRUE : JNI_FALSE;
 }
 void JNICALL bitmap_set_has_alpha(JNIEnv* env, jclass, jlong handle, jboolean alpha) {
-    if (NativeBitmap* b = bitmap(env, handle)) graphics()->SetHasAlpha(b, alpha != 0);
+    if (NativeBitmap* b = bitmap(env, handle)) {
+        ui_frame().before_change(b);
+        graphics()->SetHasAlpha(b, alpha != 0);
+    }
 }
 jlong JNICALL bitmap_generation(JNIEnv* env, jclass, jlong handle) {
     NativeBitmap* b = bitmap(env, handle);

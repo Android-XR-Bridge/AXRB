@@ -53,6 +53,7 @@ void JNICALL surface_resized(JNIEnv*, jclass, jlong handle, jint width, jint hei
     native_window_resized(static_cast<uint64_t>(handle), width, height);
 }
 void JNICALL surface_post_bitmap(JNIEnv*, jclass, jlong handle, jlong bitmap) {
+    display_prepare_canvas(bitmap);  // for the next frame
     std::string error;
     arun::fw::Graphics* g = arun::fw::Graphics::Get(&error);
     arun::fw::NativeBitmap* b = g ? g->Validate(bitmap) : nullptr;

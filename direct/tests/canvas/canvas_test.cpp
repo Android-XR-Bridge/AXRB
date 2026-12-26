@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <limits>
 #include <numbers>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -187,6 +188,52 @@ static void test_bitmaps() {
     g->Free(b);
     CHECK(!g->Validate(handle));
 }
+
+#ifdef _WIN32
+// A bitmap with an unused column and row has the same pixels as others.
+static void test_keep_even() {
+    std::minstd_rand random(1);
+    const auto up_to = [&](int n) { return static_cast<int>(random() % static_cast<unsigned>(n)); };
+    std::string error;
+    for (int round = 0; round < (out_folder.empty() ? 300 : 3); ++round) {
+        int width = 1 + up_to(90), height = 1 + up_to(90);
+        Canvas plain(width, height, 0, round % 2 != 0), even(width, height, 0, round % 2 != 0);
+        const auto draw = [&](Canvas& c, unsigned seed) {
+            random.seed(seed);
+            for (int i = 0; i < 6; ++i) {
+                PaintSpec p = paint(random() | (up_to(2) ? 0xff000000 : 0), up_to(2) ? kFill : kStroke);
+                const auto x = [&] { return static_cast<float>(up_to(width * 12) - width) / 10; };
+                const auto y = [&] { return static_cast<float>(up_to(height * 12) - height) / 10; };
+                const float at[] = {x(), y(), x(), y()};
+                c.s.m[1] = up_to(3) ? 0 : 0.2f;
+                switch (up_to(5)) {
+                    case 0: g->Clear(c.b, c.s, p.color, up_to(2) != 0); break;
+                    case 1: g->DrawRect(c.b, c.s, at[0], at[1], at[2], at[3], 3, 3, p); break;
+                    case 2: g->DrawOval(c.b, c.s, at[0], at[1], at[2], at[3], p); break;
+                    case 3: g->DrawLine(c.b, c.s, at[0], at[1], at[2], at[3], p); break;
+                    case 4: g->DrawText(c.b, c.s, u"Ag", at[0], at[1], {}, p); break;
+                }
+            }
+        };
+        const auto both = [&] {
+            const unsigned seed = 1 + random();
+            draw(plain, seed);
+            draw(even, seed);
+            CHECK(plain.stored() == even.stored());
+        };
+        if (up_to(4)) both();
+        g->KeepEven(even.b);  // keeps what is drawn already
+        both();
+        width = 1 + up_to(90), height = 1 + up_to(90);
+        for (Canvas* c : {&plain, &even}) {
+            CHECK(g->Resize(c->b, width, height, 0x80402010, &error) && g->Width(c->b) == width && g->Height(c->b) == height);
+            c->width = c->s.clip[2] = width, c->height = c->s.clip[3] = height;
+        }
+        both();
+        both();
+    }
+}
+#endif
 
 static void test_pixels() {
     Canvas c(4, 2);
@@ -1146,6 +1193,9 @@ int main(int argc, char** argv) {
         bool basic;  // in every implementation
     } tests[] = {
         {"bitmaps", test_bitmaps, true},
+#ifdef _WIN32
+        {"keep-even", test_keep_even, false},
+#endif
         {"pixels", test_pixels, true},
         {"clear", test_clear, true},
         {"rects", test_rects, true},

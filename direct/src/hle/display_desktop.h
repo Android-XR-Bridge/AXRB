@@ -97,9 +97,12 @@ struct LayerPlace {
 #ifdef _WIN32
 bool desktop_shows_pictures();
 bool desktop_layer_show(void* layer, const media::Picture& picture, int width, int height);
+// Where only `part` of the views' picture is new.
+void desktop_update_overlay(const Rect& part);
 // desktop_update_overlay, and in the same step these layers get their places.
 void desktop_place_with_overlay(const std::vector<LayerPlace>& layers);
 #else
+inline void desktop_update_overlay(const Rect&) { desktop_update_overlay(); }
 inline void desktop_place_with_overlay(const std::vector<LayerPlace>&) {}
 inline bool desktop_shows_pictures() { return false; }
 inline bool desktop_layer_show(void*, const media::Picture&, int, int) { return false; }
