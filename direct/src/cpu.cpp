@@ -646,7 +646,7 @@ public:
             invalidate_code(value & ~63ull, 64);
             // CTR_EL0 above says that the cache goes by physical addresses:
             // code written through another view may be flushed there.
-            if (address_space().has_file_views())
+            if (address_space().has_executable_views())
                 address_space().executable_views(untag(value) & ~63ull, 64, [](uint64_t at, uint64_t bytes) { invalidate_code(at, bytes); });
         } else {
             invalidate_code(address_space().arena_base(), address_space().arena_end() - address_space().arena_base());
