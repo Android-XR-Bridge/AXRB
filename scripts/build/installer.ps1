@@ -10,7 +10,13 @@ Push-Location $AxrbRoot
 try {
     & "$PSScriptRoot/branding.ps1"
     if (!$?) { throw 'Branding build failed' }
-    if (!$SkipBuild) {
+    # What this build plays games with (launcher/core/build-profile.mjs).
+    $usesHle = & node '--input-type=module' '-e' "import { windowsUsesHle } from './launcher/core/build-profile.mjs'; console.log(windowsUsesHle());"
+    if ($LASTEXITCODE -ne 0 -or $usesHle -notin 'true', 'false') { throw 'Could not read launcher/core/build-profile.mjs.' }
+    if (!$SkipBuild -and $usesHle -eq 'true') {
+        & "$AxrbRoot/scripts/build/build_hle.ps1"
+        if (!$?) { throw 'HLE runtime build failed' }
+    } elseif (!$SkipBuild) {
         Run cmake @('-S', '.', '-B', 'out/distribution/build-host', '-G', 'Visual Studio 17 2022', '-A', 'x64', '-DAXRB_BUILD_ANDROID_RUNTIME=OFF', '-DAXRB_BUILD_TESTS=OFF', '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded', "-DAXRB_ENABLE_PERFORMANCE_OVERLAY=$(if ($PerformanceOverlay) { 'ON' } else { 'OFF' })")
         Run cmake @('--build', 'out/distribution/build-host', '--config', 'Release', '--parallel', '2')
         foreach ($component in @('gpu', 'clock')) {
@@ -38,7 +44,7 @@ try {
             $package = Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json
             $unpacked = Join-Path $AxrbRoot 'out/releases/win-unpacked'
             $archive = Join-Path $AxrbRoot "out/releases/AXRB-Emulatorless-Portable-$($package.version).zip"
-            Set-Content -LiteralPath (Join-Path $unpacked 'AXRB-Emulatorless.portable') -Value 'Settings, downloads and the Android runtime are stored in this folder.' -Encoding ascii
+            Set-Content -LiteralPath (Join-Path $unpacked 'AXRB-Emulatorless.portable') -Value 'Settings, downloads, installed games and their saves are stored in this folder.' -Encoding ascii
             if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
             Add-Type -AssemblyName System.IO.Compression.FileSystem
             [IO.Compression.ZipFile]::CreateFromDirectory($unpacked, $archive, [IO.Compression.CompressionLevel]::Optimal, $false)

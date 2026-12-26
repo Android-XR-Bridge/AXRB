@@ -67,11 +67,70 @@ not bundled. Download tokens remain in the main process and are not persisted.
 
 ## Packaged runtime dependencies
 
+What a package contains depends on what it plays games with
+(`core/build-profile.mjs`). Releases for Windows carry AXRB's HLE runtime. The
+parts named under "Only in builds with an older backend" below are not in them.
+
 The embedded Python 3.14.3 distribution includes its PSF license as
-`runtime/tools/python/LICENSE.txt`. The clock adapter includes MinHook's BSD
-license in `runtime/licenses/MinHook.txt`. Khronos OpenXR and Vulkan headers are
+`runtime/tools/python/LICENSE.txt`. Khronos OpenXR and Vulkan headers are
 used under Apache-2.0 (Copyright 2015-2026 The Khronos Group Inc.); see
 `licenses/Apache-2.0.txt`.
+
+### The HLE runtime
+
+`axrb-direct.exe` contains, built from source with AXRB's patches in
+`direct/patches`:
+
+- Dynarmic (0BSD, `licenses/dynarmic.txt`) with the libraries it vendors: fmt,
+  mcl, robin-map, xbyak, Zycore and Zydis (`licenses/fmt.txt`, `mcl.txt`,
+  `robin-map.txt`, `xbyak.txt`, `zycore.txt`, `zydis.txt`), and Boost headers
+  (Boost Software License, `licenses/boost.txt`).
+- Digitalis/Berberis's ARM64 interpreter, lite JIT and optimizing translator
+  (Apache-2.0, copyright The Android Open Source Project and 2026 utzcoz), from
+  https://github.com/DigitalisX64/platform_frameworks_libs_binary_translation
+  at f5f1c90b17d0c1df9e9be41534c653a3e74bfc64. AXRB supplies the Windows platform
+  glue in `direct/digitalis`. The AOSP native_bridge_support ARM64 CPU-state
+  declaration is also Apache-2.0. Source headers retain their individual
+  copyright notices. The Android NativeBridge is not included.
+- mimalloc 2.1.7 (MIT, copyright Microsoft Corporation and Daan Leijen,
+  `licenses/mimalloc.txt`) and zlib 1.3.1 (zlib license, copyright Jean-loup
+  Gailly and Mark Adler, `licenses/zlib.txt`).
+- The texture conversion code described above.
+
+`framework/lib` holds the libraries of dex2jar 2.4.38
+(https://github.com/ThexXTURBOXx/dex2jar, Apache-2.0, `licenses/dex2jar.txt` and
+`dex2jar-NOTICE.txt`), unmodified, which convert a game's DEX code. Among them are
+Android's dx (Apache-2.0), ASM 9 (3-clause BSD, copyright INRIA, France Telecom)
+and the ANTLR 3 and 4 runtimes (3-clause BSD, copyright Terence Parr and The
+ANTLR Project); the texts are in `licenses/dex2jar-libraries.txt`.
+
+`framework/java-base-patch.jar` contains three classes of OpenJDK 21,
+`java.io.FileInputStream`, `FileOutputStream` and `RandomAccessFile`, changed by
+`direct/converter` when AXRB was built. They are under the GNU General Public
+License version 2 with the Classpath Exception. The license, the exact version
+and the unchanged sources of the classes are in `licenses/openjdk`.
+
+`framework/framework.jar` and `framework-res.apk` are AXRB's own. They repeat
+the names and numbers of Android's public API, taken from the Android SDK's
+`android.jar` when AXRB was built, and contain no code of Android.
+
+The guest library `libaxrb_extra.so` contains objects of bionic
+(`libc.a`, `libm.a`) and zlib (`libz.a`) from the static libraries of NDK
+29.0.14206865, for functions few apps use. Bionic is under BSD and Apache-2.0
+licenses, zlib under the zlib license. The NDK's complete notices are in
+`licenses/NDK-NOTICE.txt`, copied verbatim. SHA-256:
+`faf0dc52cf6ce9ab09a04b0c074a378dd2565ee1ed9bc1179d83793bcdba012e`.
+
+Setup downloads two things from their publishers after asking, when they are not
+on the computer; neither is in the installer. Eclipse Temurin 21 (GPLv2 with the
+Classpath Exception) comes from https://github.com/adoptium/temurin21-binaries.
+ANGLE is taken out of Google's Android Emulator package after acceptance of the
+Android SDK license. Both keep their notices.
+
+### Only in builds with an older backend
+
+The clock adapter includes MinHook's BSD license in
+`runtime/licenses/MinHook.txt`.
 
 The Android runtime library, the Vulkan layer and the guest compatibility
 adapters are compiled with the Android NDK's Clang toolchain, which links the
@@ -95,7 +154,7 @@ redistributed. The NDK's other build tools are used to compile AXRB and are not
 redistributed, so the copyleft terms in the NDK's whole-toolchain notice cover
 nothing that AXRB ships.
 
-Direct mode additionally bundles the matched AOSP NDK frontend from the official
+The ART-based direct mode additionally bundles the matched AOSP NDK frontend from the official
 Android 16 ARM64 r02 image as `out/direct/art/lib64/libaxrbndk.so`. Its SONAME is
 renamed from `libandroid.so`; exported Android implementations are retained, with
 AXRB's host adapter forwarding to them. The image's complete system notice file
@@ -104,6 +163,12 @@ is preserved as `licenses/AOSP-NOTICE.xml.gz` and
 fonts and APEX modules is downloaded from Google during Direct-mode setup rather
 than embedded in the installer. AOSP source: https://android.googlesource.com/.
 
+Google's Android emulator, platform tools, build tools and Google APIs system image
+are downloaded directly from Google after acceptance of the Android SDK license;
+they are not embedded in the installer. Their archives retain their notices.
+
+### In every Windows package
+
 The Windows x64 desktop `openxr_loader.dll` is redistributed unmodified from
 Khronos Group's `OpenXR.Loader.1.1.60.nupkg`, matching the OpenXR header version.
 Source and release: https://github.com/KhronosGroup/OpenXR-SDK/releases/tag/release-1.1.60
@@ -111,8 +176,8 @@ Source and release: https://github.com/KhronosGroup/OpenXR-SDK/releases/tag/rele
 The Khronos loader portions are dual-licensed under `Apache-2.0 OR MIT`;
 AXRB selects Apache-2.0, whose text is included in `licenses/Apache-2.0.txt`.
 Package SHA-256: `93c800cfe3269a19683fe6fef51236c16a164c641a6903eff84c6b2816afe556`.
-Only `native/x64/release/bin/openxr_loader.dll` is included, beside the host
-executable. The loader discovers the system's active OpenXR runtime; no SteamVR
+Only `native/x64/release/bin/openxr_loader.dll` is included, beside the program
+that loads it. The loader discovers the system's active OpenXR runtime; no SteamVR
 loader binary is redistributed.
 
 The loader incorporates JsonCpp for manifest parsing, vendored as version 1.9.6
@@ -124,32 +189,11 @@ The incorporated JsonCpp sources additionally carry these notices:
 Copyright 2007-2011 Baptiste Lepilleur and The JsonCpp Authors;
 Copyright (C) 2016 InfoTeCS JSC. All rights reserved.
 
-Google's Android emulator, platform tools, build tools and Google APIs system image
-are downloaded directly from Google after acceptance of the Android SDK license;
-they are not embedded in the installer. Their archives retain their notices.
-
 The standalone AAPT2 8.6.1-11315950 APK reader from Google's Maven repository
 is embedded in the launcher so APK inspection needs no installed Android SDK
 or Java. It is distributed under Apache-2.0 with its complete upstream and
 third-party notices in `licenses/aapt2-NOTICE.txt` and `runtime/tools/aapt2/NOTICE`.
 Upstream: https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/tools/aapt2/
-
-The HLE runtime's guest library `libaxrb_extra.so` contains objects of bionic
-(`libc.a`, `libm.a`) and zlib (`libz.a`) from the static libraries of NDK
-29.0.14206865, for functions few apps use. Bionic is under BSD and Apache-2.0
-licenses, zlib under the zlib license. The NDK's complete notices are in
-`licenses/NDK-NOTICE.txt`, copied verbatim. SHA-256:
-`\faf0dc52cf6ce9ab09a04b0c074a378dd2565ee1ed9bc1179d83793bcdba012`.
-
-AXRB Direct includes Digitalis/Berberis's ARM64 lite JIT and interpreter under
-Apache-2.0, copyright The Android Open Source Project and 2026 utzcoz.
-Source: https://github.com/DigitalisX64/platform_frameworks_libs_binary_translation
-at f5f1c90b17d0c1df9e9be41534c653a3e74bfc64. AXRB supplies Windows platform glue
-in direct/digitalis; the upstream translator sources are unmodified.
-The AOSP native_bridge_support ARM64 CPU-state declaration is also Apache-2.0.
-The license is included in licenses/Apache-2.0.txt; source headers retain their
-individual copyright notices. The Android NativeBridge and heavy optimizer
-are not included in this build.
 
 The launcher uses jose 6.2.12 (MIT, copyright 2018 Filip Skokan) for OpenID Connect token validation. Its license is included in licenses/jose.txt. https://github.com/panva/jose
 

@@ -5,7 +5,8 @@ const { promisify } = require('node:util');
 const execFile = promisify(require('node:child_process').execFile);
 module.exports = async context => {
   await verify(null, context.appOutDir);
-  const { buildProfile } = await import('./core/build-profile.mjs');
+  const { buildProfile, windowsUsesHle } = await import('./core/build-profile.mjs');
+  const usesHle = windowsUsesHle(buildProfile);
   if (!buildProfile.emulatorEnabled) {
     const fs = require('node:fs/promises');
     for (const name of ['scripts/emulator/windows_android_emulator.ps1', 'scripts/run/run_windows_game.ps1', 'out/clock/Release/axrb_clock_launcher.exe']) {
@@ -21,12 +22,28 @@ module.exports = async context => {
   // Exercise the shipped reader with only Windows on PATH, no SDK or Java.
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(path|android_home|android_sdk_root|java_home|pythonpath|pythonhome)$/i.test(key)));
   env.PATH = `${process.env.SystemRoot}\\System32;${process.env.SystemRoot}`;
-  const { stdout } = await execFile(path.join(root, 'tools/aapt2/aapt2.exe'), ['dump', 'badging',
-    path.join(root, 'out/android/runtime-arm64-v8a/axrb-openxr-runtime-debug.apk')], { env, windowsHide: true });
-  if (!/^package: name='com.axrb.openxrruntime'/m.test(stdout)) throw new Error('Bundled APK reader failed its SDK-free smoke test.');
+  const [sample, name] = usesHle ? [path.join(context.appOutDir, 'resources/hle/framework/framework-res.apk'), 'android']
+    : [path.join(root, 'out/android/runtime-arm64-v8a/axrb-openxr-runtime-debug.apk'), 'com.axrb.openxrruntime'];
+  const { stdout } = await execFile(path.join(root, 'tools/aapt2/aapt2.exe'), ['dump', 'badging', sample], { env, windowsHide: true });
+  if (!new RegExp(`^package: name='${name}'`, 'm').test(stdout)) throw new Error('Bundled APK reader failed its SDK-free smoke test.');
   await execFile(path.join(root, 'tools/python/python.exe'), ['-c',
     'from android_tools import find_aapt2; import subprocess; subprocess.run([str(find_aapt2()), "version"], check=True)'], { env, windowsHide: true });
-  await execFile(path.join(root, 'tools/python/python.exe'),
+  if (usesHle) await verifyHle(path.join(context.appOutDir, 'resources/hle/bin'), env);
+  else await execFile(path.join(root, 'tools/python/python.exe'),
     [path.join(root, 'direct/tools/prepare_art_session.py'), '--help'], { env, windowsHide: true });
   console.log('Bundled APK reader verified without SDK, Java or system Python on PATH.');
 };
+// Both programs start with nothing but Windows on PATH: no Visual C++ runtime,
+// no Java, and the framework and guest libraries found from where they are.
+async function verifyHle(bin, env) {
+  const fs = require('node:fs/promises'), os = require('node:os');
+  const containers = await fs.mkdtemp(path.join(os.tmpdir(), 'axrb-package-'));
+  try {
+    const { stdout } = await execFile(path.join(bin, 'axrb-container.exe'), ['--root', containers, 'list', '--json'], { env, windowsHide: true });
+    if (JSON.parse(stdout).length !== 0) throw new Error('axrb-container listed apps in an empty folder.');
+    // Without arguments the runner prints its usage and ends with 2.
+    const usage = await execFile(path.join(bin, 'axrb-direct.exe'), [], { env, windowsHide: true }).then(() => null, error => error);
+    if (usage?.code !== 2) throw new Error(`axrb-direct did not start: ${usage?.message || 'unexpected exit code 0'}`);
+  } finally { await fs.rm(containers, { recursive: true, force: true }); }
+  console.log('HLE runtime starts from the packaged app.');
+}
