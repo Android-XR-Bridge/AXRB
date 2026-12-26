@@ -331,6 +331,99 @@ void test_configuration() {
 
 // A descriptor another thread adds while epoll_wait sleeps counts at once.
 // Unity 6 adds its choreographer's pipe so and waits for the answer.
+// Streams with "a". Android's own libc gives the same answers.
+void test_appending() {
+    const char* path = "/data/local/tmp/extra-append.txt";
+    const auto digits = [&] {
+        FILE* f = fopen(path, "w");
+        fputs("0123456789", f);
+        fclose(f);
+    };
+    const auto text = [&] {
+        char all[64];
+        FILE* f = fopen(path, "r");
+        const size_t n = fread(all, 1, sizeof all, f);
+        fclose(f);
+        return std::string(all, n);
+    };
+    char two[3] = {};
+
+    // fdopen makes the descriptor append, and leaves its position alone.
+    for (const char* mode : {"a", "a+"}) {
+        digits();
+        const int fd = open(path, O_RDWR);
+        FILE* f = fdopen(fd, mode);
+        CHECK(f && ftell(f) == 0 && (fcntl(fd, F_GETFL) & O_APPEND));
+        if (mode[1]) CHECK(fread(two, 1, 2, f) == 2 && !strcmp(two, "01") && ftell(f) == 2 && !fseek(f, 0, SEEK_CUR));
+        fputs("ab", f);
+        CHECK(ftell(f) == 12);
+        rewind(f);
+        fputc('c', f);
+        CHECK(fclose(f) == 0 && text() == "0123456789abc");
+    }
+    // Two of them, and one without a buffer.
+    digits();
+    FILE *f = fdopen(open(path, O_WRONLY), "a"), *g = fopen(path, "a");
+    setvbuf(g, nullptr, _IONBF, 0);
+    fputs("f1", f);
+    fputs("g1", g);
+    CHECK(ftell(f) == 14 && ftell(g) == 12);
+    fputs("g2", g);
+    fputs("f2", f);
+    fclose(f);
+    fclose(g);
+    CHECK(text() == "0123456789g1f1g2f2");
+    // An open descriptor or none at all.
+    CHECK(!fdopen(-1, "a") && errno == EBADF && !fdopen(-1, "r") && errno == EBADF);
+    // The mode has to fit the descriptor, which stays open and as it is if it does not.
+    for (const int access : {O_RDONLY, O_WRONLY, O_RDWR}) {
+        for (const char* mode : {"r", "w", "a", "r+", "w+", "a+", "re", "wb"}) {
+            const int fd = open(path, access);
+            const bool fits = access == O_RDWR || (!strchr(mode, '+') && (mode[0] == 'r') == (access == O_RDONLY));
+            errno = 0;
+            FILE* opened = fdopen(fd, mode);
+            CHECK(fits ? opened != nullptr : !opened && errno == EINVAL);
+            CHECK(!opened || (fgetc(opened) == '0') == (mode[0] == 'r' || (access == O_RDWR && strchr(mode, '+'))));
+            CHECK(opened ? !fclose(opened) : (fcntl(fd, F_GETFL) & (O_ACCMODE | O_APPEND)) == access && !close(fd));
+        }
+    }
+    for (const char* mode : {"r", "w", "a", "r+"}) {
+        f = fdopen(dup(1), mode);
+        CHECK(f && !fclose(f));
+    }
+
+    // fopen starts at the end, for reading too.
+    digits();
+    f = fopen(path, "a+");
+    CHECK(ftell(f) == 10 && fgetc(f) == EOF && !fseek(f, 3, SEEK_SET) && fgetc(f) == '3');
+    fseek(f, 0, SEEK_CUR);
+    fputs("ab", f);
+    CHECK(ftell(f) == 12);
+    // freopen as well. Without a path it opens the same file again.
+    for (const char* again : {path, static_cast<const char*>(nullptr)}) {
+        f = freopen(again, "r+", f);
+        CHECK(f && fread(two, 1, 2, f) == 2 && !strcmp(two, "01"));
+        f = freopen(again, "a", f);
+        const long end = ftell(f);
+        fputc('c', f);
+        CHECK(end >= 12 && ftell(f) == end + 1);
+    }
+    CHECK(text() == "0123456789abcc");
+    f = freopen(nullptr, "w", f);
+    fputs("new", f);
+    fclose(f);
+    CHECK(text() == "new");
+    // What cannot be opened again goes on.
+    int ends[2];
+    pipe(ends);
+    f = fdopen(ends[1], "a");
+    CHECK(f && fputs("ab", f) >= 0 && fflush(f) == 0 && read(ends[0], two, 2) == 2 && !strcmp(two, "ab"));
+    fclose(f);
+    close(ends[0]);
+    CHECK(freopen(nullptr, "w", stdout) == stdout);
+    unlink(path);
+}
+
 void test_epoll_grows() {
     struct State {
         int epoll = epoll_create1(0);
@@ -411,6 +504,7 @@ extern "C" __attribute__((visibility("default"))) int axrb_extra_libc_test() {
     test_search();
     test_math();
     test_time();
+    test_appending();
     test_zlib();
     test_configuration();
     test_epoll_grows();
