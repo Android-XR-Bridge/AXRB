@@ -387,7 +387,7 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual(r["pool"], ["ok, signalled, stopped"])
         self.assertEqual(r["done"], ["0 wrong"])
         # A thread that ends the app has not ended itself.
-        run = Run("threads", "wait 15000", label="threads-exit", env={"EXIT": "1"})
+        run = Run("threads", "wait 15000", label="threads-exit", options=("--env", "EXIT=1"))
         self.assertEqual(run.code, 5, run.log[-3000:])
 
     def test_hardware_buffers_in_vulkan(self):

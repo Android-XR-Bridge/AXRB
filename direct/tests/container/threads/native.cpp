@@ -1,4 +1,5 @@
 // What native code leaves on a thread, and what it does to threads that end.
+#include <android/log.h>
 #include <android/looper.h>
 #include <dirent.h>
 #include <errno.h>
@@ -36,7 +37,9 @@ struct Left {
 };
 std::mutex g_lock;  // of the table, as everything here
 std::set<Left*> g_table;
-std::atomic<int> g_stops{0}, g_epoch{0};
+std::atomic<bool> g_collecting{false};
+std::atomic<int> g_stops{0}, g_epoch{1};
+std::atomic<int> g_confirmed[1 << 16];  // by thread id: the stop it confirmed last
 sem_t g_stopped;
 
 // As engines write it: the thread's last native code takes a lock, uses JNI
@@ -74,8 +77,9 @@ thread_local Local t_local;
 void on_signal(int) { ++g_signals; }
 void on_stop(int) {
     const int epoch = g_epoch;
+    g_confirmed[gettid() & 0xffff] = epoch;
     sem_post(&g_stopped);
-    while (g_epoch == epoch) usleep(50);
+    while (g_collecting && g_epoch == epoch) usleep(50);
 }
 
 int on_pipe(int fd, int, void* other) {
@@ -103,6 +107,12 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
 
 #define NATIVE(result, name) extern "C" JNIEXPORT result JNICALL Java_axrb_test_threads_MainActivity_##name
 
+NATIVE(jstring, setting)(JNIEnv* env, jclass, jstring name) {
+    const char* chars = env->GetStringUTFChars(name, nullptr);
+    const char* value = getenv(chars);
+    env->ReleaseStringUTFChars(name, chars);
+    return value ? env->NewStringUTF(value) : nullptr;
+}
 NATIVE(jint, use)(JNIEnv* env, jclass, jobject object) {
     if (pthread_getspecific(g_key)) return -1;  // another thread's value
     leave(env, object, true);
@@ -171,14 +181,13 @@ NATIVE(void, signalAll)(JNIEnv*, jclass, jboolean on) {
 // Stops the world and starts it again, over and over, as a garbage collector
 // does: every thread of the table has to confirm the signal.
 NATIVE(void, collect)(JNIEnv*, jclass, jboolean on) {
-    static std::atomic<bool> collecting;
-    collecting = on;
+    g_collecting = on;
     if (!on) {
         g_collector.join();
         return;
     }
     g_collector = std::thread([] {
-        while (collecting) {
+        while (g_collecting) {
             {
                 std::lock_guard<std::mutex> held(g_lock);
                 for (Left* left : g_table) {
@@ -188,12 +197,18 @@ NATIVE(void, collect)(JNIEnv*, jclass, jboolean on) {
                 timespec until;
                 clock_gettime(CLOCK_REALTIME, &until);
                 until.tv_sec += 10;
-                for (size_t i = 0; i < g_table.size(); ++i)
-                    if (sem_timedwait(&g_stopped, &until) != 0) {
-                        ++g_wrong;
-                        collecting = false;
-                        break;
-                    }
+                for (size_t i = 0; i < g_table.size(); ++i) {
+                    int confirmed;  // signalAll signals this thread too
+                    do confirmed = sem_timedwait(&g_stopped, &until);
+                    while (confirmed != 0 && errno == EINTR);
+                    if (confirmed == 0) continue;
+                    ++g_wrong;
+                    for (Left* left : g_table)
+                        if (g_confirmed[left->tid & 0xffff] != g_epoch)
+                            __android_log_print(ANDROID_LOG_ERROR, "ContainerTest", "thread %d did not stop", left->tid);
+                    g_collecting = false;
+                    break;
+                }
                 g_stops += !g_table.empty();
                 ++g_epoch;
             }

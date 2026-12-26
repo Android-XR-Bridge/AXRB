@@ -18,6 +18,9 @@ public class MainActivity extends Activity {
         System.loadLibrary("threadstest");
     }
 
+    /** An environment variable (--env), or null. */
+    static native String setting(String name);
+
     static native int use(Object object);
 
     static native void work(int microseconds);
@@ -79,7 +82,7 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             try {
                 left();
-                if (System.getenv("EXIT") != null) {
+                if (setting("EXIT") != null) {
                     use(this);
                     exiting();
                     System.exit(5);
@@ -95,7 +98,22 @@ public class MainActivity extends Activity {
 
     private static void test() throws Exception {
         final int before = count();
+        if (setting("BURSTS") == null) {
+            oneAtATime(before);
+            pool(before, 25);
+        } else {
+            pool(before, Integer.parseInt(setting("BURSTS")));
+        }
 
+        // Still in native code when the process ends.
+        for (int i = 0; i < 4; i++) {
+            Thread t = worker(MainActivity::sleep);
+            t.setDaemon(true);
+            t.start();
+        }
+    }
+
+    private static void oneAtATime(int before) throws Exception {
         // More, one after the other, than there may be at a time (512).
         for (int i = 0; i < 600; i++) {
             Thread t = worker(null);
@@ -106,9 +124,19 @@ public class MainActivity extends Activity {
         result("one_by_one", settled(before));
 
         // The native code that runs last may need a lock of whoever joins.
-        Thread locked = worker(null);
-        lock(true);
+        CountDownLatch used = new CountDownLatch(1), end = new CountDownLatch(1);
+        Thread locked = worker(() -> {
+            used.countDown();
+            try {
+                end.await();
+            } catch (InterruptedException e) {
+                sWrong.incrementAndGet();
+            }
+        });
         locked.start();
+        used.await();
+        lock(true);
+        end.countDown();
         locked.join(5000);
         String joined = locked.isAlive() ? "join waits for a destructor" : "joined";
         lock(false);
@@ -163,15 +191,16 @@ public class MainActivity extends Activity {
         }
         settled(before);
         result("looper", pipes() + " pipes, " + (count() - before) + " more threads");
+    }
 
+    private static void pool(int before, int bursts) throws Exception {
         // Bursts on a pool whose threads end in between, all of them signalled
         // and stopped by a garbage collector.
-        String bursts = System.getenv("BURSTS");
         signalAll(true);
         collect(true);
         Random random = new Random(1);
         ThreadPoolExecutor pool = new ThreadPoolExecutor(0, 64, 1, TimeUnit.MILLISECONDS, new SynchronousQueue<>());
-        for (int i = 0; i < (bursts == null ? 25 : Integer.parseInt(bursts)); i++) {
+        for (int i = 0; i < bursts; i++) {
             CountDownLatch tasks = new CountDownLatch(8);
             for (int k = 0; k < 8; k++) {
                 final int time = random.nextInt(2000);
@@ -191,12 +220,5 @@ public class MainActivity extends Activity {
         String end = settled(before);
         result("pool", (end.matches("(\\d+) keys, \\1 locals, 0 wrong, 0 more threads") ? "ok" : end) + ", " + (signals() > 0 ? "signalled" : "no signals") + ", " + (stops() > 0 ? "stopped" : "never stopped"));
         Log.i("ContainerTest", signals() + " signals, " + stops() + " stops");
-
-        // Still in native code when the process ends.
-        for (int i = 0; i < 4; i++) {
-            Thread t = worker(MainActivity::sleep);
-            t.setDaemon(true);
-            t.start();
-        }
     }
 }
