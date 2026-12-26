@@ -101,7 +101,7 @@ struct GuestThread {
     // Host side.
     os::Thread host_thread = nullptr;
     os::ThreadId host_tid = 0;
-    int processor_id = 0;
+    int processor_id = -1;  // none yet
     int call_depth = 0;  // nested host -> guest calls in progress
     uint64_t host_calls = 0;  // statistics: host functions called (owner thread only)
     // Statistics (owner thread only): futex waits, those that slept, the time

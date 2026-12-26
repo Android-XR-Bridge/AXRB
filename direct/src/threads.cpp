@@ -555,6 +555,10 @@ static int64_t do_clone(GuestThread& parent, uint64_t flags, uint64_t newsp, uin
     child->tpidr = (flags & CLONE_SETTLS_) ? tls : parent.tpidr;
     child->sigmask = parent.sigmask;
     child->name = parent.name;
+    if (!reserve_cpu(*child)) {
+        delete child;
+        return -EAGAIN_;
+    }
     if (flags & CLONE_CHILD_CLEARTID_) child->clear_child_tid = ctid;
     auto* start = new CpuContext();
     save_context(parent, *start);
@@ -565,6 +569,7 @@ static int64_t do_clone(GuestThread& parent, uint64_t flags, uint64_t newsp, uin
     if (flags & CLONE_CHILD_SETTID_) guest_write(ctid, &child->tid, 4);
     os::Thread h = os::thread_start(thread_entry, child, kHostStack, true, &child->host_tid);
     if (!h) {
+        unreserve_cpu(*child);
         delete start;
         delete child;
         return -EAGAIN_;

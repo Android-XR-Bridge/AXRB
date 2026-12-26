@@ -71,19 +71,36 @@ constexpr size_t kPrecompileReserve = 512ull << 20;
 thread_local bool t_precompiling = false;
 thread_local uint64_t t_unreadable = 0;
 
+// Whether this is the HLE runtime (configure_hle_cpu).
+std::atomic<bool> g_hle_cpu{false};
+
 std::mutex g_processor_lock;
 std::vector<bool> g_processor_used;
 constexpr size_t kProcessors = 512;
+// The HLE runtime has a few more: the first half of them for Java threads that
+// call native code, all of them for its own threads that call the app.
+constexpr size_t kExtraProcessors = 32;
+size_t processor_count() { return kProcessors + (g_hle_cpu.load() ? kExtraProcessors : 0); }
+// How many threads the HLE runtime lets the app start. AXRB_DIRECT_THREAD_LIMIT
+// lowers it, to test what happens at the limit without the memory of 512.
+size_t thread_limit() {
+    static const size_t limit = [] {
+        const char* text = std::getenv("AXRB_DIRECT_THREAD_LIMIT");
+        return text ? std::clamp<size_t>(std::strtoull(text, nullptr, 10), 1, kProcessors) : kProcessors;
+    }();
+    return limit;
+}
 
-int allocate_processor() {
+// The first free one below `limit`, or -1.
+int allocate_processor(size_t limit) {
     std::lock_guard<std::mutex> held(g_processor_lock);
-    if (g_processor_used.empty()) g_processor_used.resize(kProcessors);
-    for (size_t i = 0; i < kProcessors; ++i)
+    if (g_processor_used.empty()) g_processor_used.resize(processor_count());
+    for (size_t i = 0; i < limit; ++i)
         if (!g_processor_used[i]) {
             g_processor_used[i] = true;
             return static_cast<int>(i);
         }
-    fatal("more than %zu guest threads", kProcessors);
+    return -1;
 }
 
 void release_processor(int id) {
@@ -92,7 +109,7 @@ void release_processor(int id) {
 }
 
 Dynarmic::ExclusiveMonitor& monitor() {
-    static Dynarmic::ExclusiveMonitor instance(kProcessors);
+    static Dynarmic::ExclusiveMonitor instance(processor_count());
     return instance;
 }
 
@@ -191,9 +208,6 @@ static const bool g_call_stats = [] {
 static std::atomic<uint64_t>* g_call_counts = new std::atomic<uint64_t>[1 << 17]();
 
 static std::atomic<bool> g_top_byte_ignore{true};
-// The HLE runtime's defaults for the settings below that differ from the
-// ART-based mode's (configure_hle_cpu). Independent of Top Byte Ignore.
-static std::atomic<bool> g_hle_cpu{false};
 void set_top_byte_ignore(bool enabled) { g_top_byte_ignore.store(enabled); }
 void configure_hle_cpu(bool top_byte_ignore) {
     g_hle_cpu.store(true);
@@ -808,8 +822,20 @@ void install_translator_fault_handler() {
 }
 #endif
 
+bool reserve_cpu(GuestThread& thread, bool for_java) {
+    if (!g_hle_cpu.load()) return true;
+    thread.processor_id = allocate_processor(thread_limit() + (for_java ? kExtraProcessors / 2 : 0));
+    return thread.processor_id >= 0;
+}
+
+void unreserve_cpu(GuestThread& thread) {
+    release_processor(thread.processor_id);
+    thread.processor_id = -1;
+}
+
 void attach_cpu(GuestThread& thread) {
-    thread.processor_id = allocate_processor();
+    if (thread.processor_id < 0) thread.processor_id = allocate_processor(processor_count());
+    if (thread.processor_id < 0) fatal("more than %zu guest threads", processor_count());
     // A thread is in the thread table before it attaches (clone registers the
     // child, then resumes it), and whoever signals it reads `cpu` with the
     // table locked (kick_thread). So the pointer changes under that lock only;
