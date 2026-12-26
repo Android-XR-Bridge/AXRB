@@ -60,7 +60,7 @@ function WaydroidSettings({ state, run, pending, notify }) {
 function HleSettings({ state, run, pending }) {
   const [accepted, setAccepted] = useState(false);
   const hle = state.setup?.hle, windows = state.platform === 'windows';
-  return <div className="space-y-3 border-b pb-4" data-hle-settings>
+  return <div className={windows ? 'space-y-3' : 'space-y-3 border-b pb-4'} data-hle-settings>
     <div className="flex items-center justify-between gap-4">
       <div>HLE runtime</div>
       <Button type="button" variant="outline" size="sm" disabled={pending.has('hle-check')} onClick={() => run('hle-check', () => call('setupCheck'))}><RefreshCw className={pending.has('hle-check') ? 'animate-spin' : ''} />Check again</Button>
@@ -71,7 +71,7 @@ function HleSettings({ state, run, pending }) {
       <Button type="button" variant="outline" size="sm" disabled={!accepted || pending.has('hle-angle') || state.busy || Boolean(state.running)}
         onClick={() => run('hle-angle', () => call('setupStart', { accepted: true }))}>Download</Button>
     </div>}
-    {windows ? <p className="break-all text-xs text-muted-foreground" data-hle-containers>Installed games and their saves are in {hle?.containers || 'the runtime data folder'}. VR games use the PC's active OpenXR runtime.</p> : <><p className="text-xs text-muted-foreground">Games are installed into containers in {hle?.containers || '~/Library/Application Support/AXRB/containers'} and keep their saves there. VR games stream to your headset through RinCast's streamer on this Mac.</p>
+    {windows ? <p className="break-words text-xs text-muted-foreground" data-hle-containers>Installed games and their saves are in {hle?.containers || 'the runtime data folder'}. VR games use the PC's active OpenXR runtime.</p> : <><p className="text-xs text-muted-foreground">Games are installed into containers in {hle?.containers || '~/Library/Application Support/AXRB/containers'} and keep their saves there. VR games stream to your headset through RinCast's streamer on this Mac.</p>
     <label className="flex items-center justify-between gap-4" htmlFor="gameplay-window">
       <span>Gameplay window<span className="block text-xs text-muted-foreground">Shows what the headset shows in a window on this Mac. Closing it ends the game. Applies on the next game launch.</span></span>
       <input id="gameplay-window" type="checkbox" role="switch" checked={state.settings.gameplayWindow !== false} disabled={pending.has('gameplayWindow')}
