@@ -236,6 +236,11 @@ bool scan_store_int(ArgSource& args, int length, bool suppress, uint64_t value) 
 }  // namespace
 
 int scan(const char* input, const char* fmt, ArgSource& args, size_t* consumed) {
+    // AXRB_DIRECT_SCANF=0: the old way.
+    static const bool copy_always = [] {
+        const char* setting = std::getenv("AXRB_DIRECT_SCANF");
+        return setting && setting[0] == '0';
+    }();
     const char* s = input;
     int count = 0;
     bool any_input = false;
@@ -285,27 +290,31 @@ int scan(const char* input, const char* fmt, ArgSource& args, size_t* consumed) 
             break;
         }
         const size_t max = width ? static_cast<size_t>(width) : SIZE_MAX;
+        // The text of a number for strto*, which find its end themselves: only a
+        // width needs a copy. Copying the rest of the text for each number would
+        // make reading a long text quadratic.
         std::string field;
+        const auto number = [&] { return width || copy_always ? field.assign(s, strnlen(s, max)).c_str() : s; };
         switch (conv) {
             case 'd': case 'i': case 'u': case 'x': case 'X': case 'o': case 'p': {
                 int base = conv == 'd' || conv == 'u' ? 10 : conv == 'o' ? 8 : conv == 'i' ? 0 : 16;
-                field.assign(s, strnlen(s, max));
+                const char* const text = number();
                 char* end = nullptr;
-                const uint64_t value = conv == 'd' || conv == 'i' ? static_cast<uint64_t>(std::strtoll(field.c_str(), &end, base))
-                                                                  : std::strtoull(field.c_str(), &end, base);
-                if (end == field.c_str()) goto done;
-                s += end - field.c_str();
+                const uint64_t value = conv == 'd' || conv == 'i' ? static_cast<uint64_t>(std::strtoll(text, &end, base))
+                                                                  : std::strtoull(text, &end, base);
+                if (end == text) goto done;
+                s += end - text;
                 any_input = true;
                 if (conv == 'p') length = 3;
                 if (scan_store_int(args, length, suppress, value)) ++count;
                 break;
             }
             case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A': {
-                field.assign(s, strnlen(s, max));
+                const char* const text = number();
                 char* end = nullptr;
-                const double value = std::strtod(field.c_str(), &end);
-                if (end == field.c_str()) goto done;
-                s += end - field.c_str();
+                const double value = std::strtod(text, &end);
+                if (end == text) goto done;
+                s += end - text;
                 any_input = true;
                 if (!suppress) {
                     const uint64_t address = untag(args.next_int());
