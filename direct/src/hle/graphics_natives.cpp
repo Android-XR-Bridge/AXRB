@@ -9,6 +9,7 @@
 #include "color_filter.h"
 #include "hle.h"
 #include "jni_bridge.h"
+#include "sweep_gradient.h"
 #include "ui_frame.h"
 
 #include "../log.h"
@@ -119,9 +120,15 @@ FontSpec font(jfloat size, jint weight, jint family, jboolean italic) {
 // --- Canvas ----------------------------------------------------------------------------
 
 // AXRB_DIRECT_BLEND=0 draws as before there were modes and layers: Canvas.java then asks for neither.
-jboolean JNICALL canvas_blends(JNIEnv*, jclass) {
+// 2: a shader can also be a bitmap, which only the renderer of Windows paints.
+jint JNICALL canvas_blends(JNIEnv*, jclass) {
     const char* setting = std::getenv("AXRB_DIRECT_BLEND");
-    return setting && setting[0] == '0' ? JNI_FALSE : JNI_TRUE;
+    if (setting && setting[0] == '0') return 0;
+#if defined(_WIN32)
+    return 2;
+#else
+    return 1;
+#endif
 }
 jint JNICALL canvas_clips_paths(JNIEnv*, jclass) { return static_cast<jint>(clip_paths()); }
 void JNICALL canvas_clear(JNIEnv* env, jclass, jlong target, jfloatArray state, jint color) {
@@ -444,6 +451,19 @@ jlong JNICALL bitmap_filtered(JNIEnv* env, jclass, jlong handle, jint x, jint y,
     if (filtered) graphics()->StorePixels(filtered, pixels.data(), w);
     return created(env, filtered, error);
 }
+void JNICALL bitmap_sweep(JNIEnv* env, jclass, jlong handle, jfloatArray matrix, jintArray colours, jfloatArray positions) {
+    NativeBitmap* b = bitmap(env, handle);
+    if (!b) return;
+    float m[6];
+    env->GetFloatArrayRegion(matrix, 0, 6, m);
+    const std::vector<int32_t> words = filter_spec(env, colours);
+    std::vector<float> at(positions ? words.size() : 0);
+    if (positions) env->GetFloatArrayRegion(positions, 0, static_cast<jsize>(at.size()), at.data());
+    const SweepGradient sweep(words.data(), positions ? at.data() : nullptr, static_cast<int>(words.size()), m);
+    const int width = graphics()->Width(b), height = graphics()->Height(b);
+    ui_frame().before_change(b);
+    graphics()->ForEachRow(b, width, height, true, [&](int y, uint32_t* p, bool) { sweep.row(y, width, p); });
+}
 // Bitmap.reconfigure. The canvas has no bitmaps with room to spare, so another size means new pixels: Android
 // promises nothing about them. Whoever has the handle still has the bitmap.
 void JNICALL bitmap_reconfigure(JNIEnv* env, jclass, jlong handle, jint width, jint height, jboolean alpha) {
@@ -637,7 +657,7 @@ bool register_graphics_natives(JNIEnv* env) {
                       kFactory[] = "android/graphics/BitmapFactory", kGlUtils[] = "android/opengl/GLUtils",
                       kColorFilter[] = "android/graphics/ColorFilter";
     const Native natives[] = {
-        {kCanvas, "nativeBlends", "()Z", (void*)&canvas_blends},
+        {kCanvas, "nativeBlends", "()I", (void*)&canvas_blends},
         {kCanvas, "nativeClipsPaths", "()I", (void*)&canvas_clips_paths},
         {kCanvas, "nativeClear", "(J[FI)V", (void*)&canvas_clear},
         {kCanvas, "nativeDrawRect", "(J[FFFFFFFIIFF[F)V", (void*)&canvas_rect},
@@ -665,6 +685,7 @@ bool register_graphics_natives(JNIEnv* env) {
         {kGlUtils, "nativePixels", "(JIIIZ)Ljava/nio/ByteBuffer;", (void*)&glutils_pixels},
         {kGlUtils, "nativeDone", "(Ljava/nio/ByteBuffer;)V", (void*)&glutils_done},
         {kBitmap, "nativeErase", "(JI)V", (void*)&bitmap_erase},
+        {kBitmap, "nativeSweep", "(J[F[I[F)V", (void*)&bitmap_sweep},
         {kBitmap, "nativeHasAlpha", "(J)Z", (void*)&bitmap_has_alpha},
         {kBitmap, "nativeSetHasAlpha", "(JZ)V", (void*)&bitmap_set_has_alpha},
         {kBitmap, "nativeGeneration", "(J)J", (void*)&bitmap_generation},

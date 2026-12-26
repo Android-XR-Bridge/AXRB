@@ -20,15 +20,25 @@ public class ComposeShader extends Shader {
         this(shaderA, shaderB, blendMode.getXfermode());
     }
 
-    /** Fills the clip. */
-    void drawOn(Canvas canvas) {
-        final Matrix matrix = new Matrix();
-        if (getLocalMatrix(matrix)) canvas.concat(matrix);
+    @Override
+    boolean needsPicture() {
+        return true;
+    }
+
+    @Override
+    Bitmap picture(Matrix matrix, int left, int top, int width, int height) {
+        final Bitmap picture = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        final Canvas canvas = new Canvas(picture);
+        canvas.translate(-left, -top);
+        canvas.concat(matrix);
+        final Matrix local = new Matrix();
+        if (getLocalMatrix(local)) canvas.concat(local);
         final Paint paint = new Paint();
         paint.setShader(mBelow);
         canvas.drawPaint(paint);
         paint.setShader(mAbove);
         paint.setXfermode(mMode);
         canvas.drawPaint(paint);
+        return picture;
     }
 }
