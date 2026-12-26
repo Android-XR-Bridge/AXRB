@@ -191,6 +191,11 @@ def main():
          *([target] if args.target_jdk else []))
     patch = out / "java-base-patch.jar"
     tool("jar", "cf", patch, "-C", base_classes, ".")
+
+    # The converter's dex2jar uses ConstantArrays.java and BoxedNumbers.java, which correct classes of its own.
+    for lib in libs:
+        if lib.name.startswith("dex-translator-"):
+            tool("java", "-cp", f"{converter}{os.pathsep}{classpath}", "com.axrb.converter.ConstantArrays", lib_out / lib.name)
     print(f"{jar} ({jar.stat().st_size} bytes), {out / 'framework-res.apk'}, {patch} ({system}), {converter}")
 
 
