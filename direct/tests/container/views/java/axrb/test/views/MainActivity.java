@@ -38,6 +38,16 @@ public class MainActivity extends Activity {
 
     static native void watchLooper();
 
+    static class Names {
+        static native int pick(int number);
+
+        static native int pick(String text, int[] numbers);
+
+        static native int under_score();
+
+        static native int missing();
+    }
+
     private int mCount;
 
     @Override
@@ -101,6 +111,13 @@ public class MainActivity extends Activity {
         ClipPaths.report(this);
         ViewAlphas.report(this);
         if (System.getenv("AXRB_DIRECT_QUICK_PIXELS") != null) PixelCopies.report();
+        String missing = "bound";
+        try {
+            Names.missing();
+        } catch (UnsatisfiedLinkError e) {
+            missing = "missing";
+        }
+        Report.result("native_names", Names.pick(0) + " " + Names.pick("", null) + " " + Names.under_score() + " " + missing);
         Report.result("native", selfTest(getFilesDir().getAbsolutePath()));
         watchLooper();
         if (System.getenv("AXRB_TEST_REDRAW") != null) {

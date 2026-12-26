@@ -4,7 +4,9 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /** Reflection helpers for the host's JNI bridge (signatures of methods). */
 public final class Reflection {
@@ -28,11 +30,18 @@ public final class Reflection {
         return b.append(')').append(type(result)).toString();
     }
 
-    /** Descriptors of the native methods named `name` declared by `cls`. */
-    public static String[] nativeDescriptors(Class<?> cls, String name) {
-        List<String> found = new ArrayList<>();
+    /** The native methods declared by `cls`, by name. */
+    public static Map<String, List<Method>> nativeMethods(Class<?> cls) {
+        Map<String, List<Method>> found = new HashMap<>();
         for (Method m : cls.getDeclaredMethods())
-            if (Modifier.isNative(m.getModifiers()) && m.getName().equals(name)) found.add(descriptor(m));
+            if (Modifier.isNative(m.getModifiers())) found.computeIfAbsent(m.getName(), n -> new ArrayList<>()).add(m);
+        return found;
+    }
+
+    /** Descriptors of the methods named `name` among those. */
+    public static String[] nativeDescriptors(Map<String, List<Method>> methods, String name) {
+        List<String> found = new ArrayList<>();
+        for (Method m : methods.getOrDefault(name, List.of())) found.add(descriptor(m));
         return found.toArray(new String[0]);
     }
 

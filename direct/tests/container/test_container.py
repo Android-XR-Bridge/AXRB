@@ -246,6 +246,7 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual([r[name] for name in ("bitmap_configs", "bitmap_reuse", "bitmap_parcels", "color_filters")], [["ok"]] * 4)
         if os.name == "nt":  # the other renderers paint a plain colour, and that of Linux leaves out some shapes
             self.assertEqual((r["bitmap_shaders"], r["mixed_shaders"], r["xfermodes"], r["clip_paths"], r["view_alphas"]), (["ok"],) * 5)
+        self.assertEqual(r["native_names"], ["1 2 3 missing"])
         self.assertEqual(r["native"], ["ok"])
         self.assertEqual((r["looper"], r["frames"]), (["ping"], ["ok"]))
         self.assertEqual((r["runs"], r["external"], r["asset"]), (["1"], ["1"], ["asset text"]))

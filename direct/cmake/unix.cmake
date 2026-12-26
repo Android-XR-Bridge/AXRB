@@ -326,8 +326,10 @@ axrb_guest_test(scanf scanf 35 -fvisibility=hidden -Wl,--no-undefined -Wl,--excl
 if(TARGET axrb-scanf-guest)
   add_dependencies(axrb-scanf-guest axrb_bionic_stdio)
 endif()
+axrb_guest_test(library-graph library_graph 29)
 foreach(_pair "syscall-gate;syscall gate test: 0 failure" "generated-code;generated code test: 0 failure" "extra-libc;extra libc test: 0 failure"
-    "shared-memory;shared memory test: 0 failure" "scanf;scanf test: 0 failure")
+    "shared-memory;shared memory test: 0 failure" "scanf;scanf test: 0 failure"
+    "library-graph;library graph test: 0 failure")
   list(GET _pair 0 _name)
   list(GET _pair 1 _pass)
   if(TEST ${_name})
