@@ -1,6 +1,7 @@
 package android.util;
 
 import java.util.Arrays;
+import java.util.StringJoiner;
 
 public class LongSparseArray<E> implements Cloneable {
     private long[] mKeys;
@@ -120,5 +121,12 @@ public class LongSparseArray<E> implements Cloneable {
 
     public void append(long key, E value) {
         put(key, value);
+    }
+
+    @Override
+    public String toString() {
+        final StringJoiner list = new StringJoiner(", ", "{", "}");
+        for (int i = 0; i < mSize; i++) list.add(mKeys[i] + "=" + (mValues[i] == this ? "(this Map)" : mValues[i]));
+        return list.toString();
     }
 }
