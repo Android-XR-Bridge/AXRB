@@ -509,8 +509,9 @@ extern "C" uint64_t axrb_native_dispatch(axrb::hle::jni::NativeStub* stub, const
 #endif
     using namespace axrb;
     using namespace axrb::hle;
-    GuestThread* thread = current_thread();
-    if (!thread) thread = libc::adopt_current_thread();
+    auto* env = reinterpret_cast<JNIEnv*>(from.take('L'));  // HotSpot's own
+    GuestThread* thread = jni::java_guest_thread(env);
+    if (!thread) return 0;
     GuestArgs args;
     auto push_int = [&](uint64_t v) {
         if (args.ints.size() < 8) args.ints.push_back(v);
@@ -522,7 +523,6 @@ extern "C" uint64_t axrb_native_dispatch(axrb::hle::jni::NativeStub* stub, const
     };
     TRACE("jni", "native method -> %s", describe_guest_address(stub->guest_function).c_str());
     push_int(jni::guest_env(*thread));
-    from.take('L');            // HotSpot's own JNIEnv
     push_int(from.take('L'));  // jobject or jclass
     const std::string& params = stub->signature.params;
     for (const char kind : params) {
@@ -593,6 +593,15 @@ void* native_stub(uint64_t guest_function, const char* signature, bool) {
 #endif
     os::write_code(at, code, kStubSize);
     return at;
+}
+
+GuestThread* java_guest_thread(JNIEnv* env) {
+    GuestThread* thread = current_thread();
+    if (!thread) thread = libc::adopt_current_thread(true);
+    if (!thread)
+        if (jclass error = env->FindClass("java/lang/OutOfMemoryError"))
+            env->ThrowNew(error, "pthread_create (1040KB stack) failed: Try again");
+    return thread;
 }
 
 uint64_t guest_env(GuestThread& thread) {

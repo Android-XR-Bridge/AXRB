@@ -81,8 +81,9 @@ ThreadInfo* thread_info(GuestThread& t);
 // Sets up TLS (slots, errno, static TLS) for a new guest thread; returns TP.
 u64 create_thread_area(int tid);
 // Makes the calling host thread (a JVM thread calling a guest native) a
-// guest thread: TLS, a guest stack, a translator.
-GuestThread* adopt_current_thread();
+// guest thread: TLS, a guest stack, a translator. Too many threads end the
+// process; for_java: null (jni::java_guest_thread).
+GuestThread* adopt_current_thread(bool for_java = false);
 // The main thread's guest pthread_t etc.
 void init_main_thread(GuestThread& t, u64 stack_base, u64 stack_size);
 

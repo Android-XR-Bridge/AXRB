@@ -75,7 +75,9 @@ using HostFunction = std::function<void(HostCall&)>;
 // function runs from the thread's run loop, so it may call guest code
 // (call_guest), deliver signals or end the thread. InJit: the function runs
 // inside the translated code's supervisor-call callback, without leaving
-// Jit::Run (much cheaper); it must not call guest code or throw.
+// Jit::Run (much cheaper); it must not call guest code or throw. Either way
+// the handlers of signals that are ready when the function returns run before
+// the guest code behind the call.
 enum class HostCallMode : uint8_t { RunLoop, InJit };
 
 // Thrown by an InJit host function that finds it must block uninterruptibly
@@ -129,6 +131,13 @@ void configure_hle_cpu(bool top_byte_ignore);
 // one, so that install_fault_handler comes in front of it.
 void install_translator_fault_handler();
 
+// The HLE runtime: takes the processor a new thread needs before it runs, so
+// that whoever starts it can be told there is none (attach_cpu ends the
+// process then). False if as many threads run as can, or, for a Java thread
+// that calls native code, a few more. In the ART-based mode it does nothing.
+bool reserve_cpu(GuestThread& thread, bool for_java = false);
+// Gives it back when the thread was not started after all.
+void unreserve_cpu(GuestThread& thread);
 // Creates the Jit for a thread (on the host thread that will run it).
 void attach_cpu(GuestThread& thread);
 void detach_cpu(GuestThread& thread);

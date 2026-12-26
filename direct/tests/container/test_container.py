@@ -367,9 +367,10 @@ class ContainerTest(unittest.TestCase):
             self.near(image, width * x // 4, height * y // 4, colour, f"the player's picture, {x}/{y}")
 
     def test_platform(self):
-        run = Run("platform", "wait 20000", limit=40)
+        run = Run("platform", "wait 20000", limit=40, env={"AXRB_DIRECT_THREAD_LIMIT": "60"})
         self.finished(run)
-        areas = ("json sqlite sqlite_helper sqlite_threads sqlite_errors os_files os_sockets text services broadcasts managers package web plugin").split()
+        areas = ("json sqlite sqlite_helper sqlite_threads sqlite_errors os_files os_sockets text services broadcasts managers package web plugin"
+                 " many_threads").split()
         self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
         self.assertEqual((run.results["recreated"], run.results["retained"]), (["yes"], ["object"]))
 
