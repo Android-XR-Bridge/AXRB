@@ -1,6 +1,6 @@
 // ETC2 and EAC textures in OpenGL ES: every format, and the ways blocks reach a
 // texture. Each result is the colours of a texture's quarters, which
-// test_container.py knows.
+// test_container.py knows; of random blocks, a sum over all pixels.
 #define EGL_EGLEXT_PROTOTYPES 1
 #include <EGL/egl.h>
 #include <GLES3/gl31.h>
@@ -9,6 +9,7 @@
 #include <android_native_app_glue.h>
 #include <string.h>
 
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -126,17 +127,54 @@ static void upload(GLenum f, const void* data, int level = 0, int side = kSide, 
 
 static constexpr GLenum kRgb = GL_COMPRESSED_RGB8_ETC2, kRgba = GL_COMPRESSED_RGBA8_ETC2_EAC;
 
+static const std::pair<const char*, GLenum> kFormats[] = {
+    {"rgb", kRgb}, {"rgba", kRgba}, {"a1", GL_COMPRESSED_RGB8_PUNCHTHROUGH_ALPHA1_ETC2}, {"r11", GL_COMPRESSED_R11_EAC}, {"rg11", GL_COMPRESSED_RG11_EAC},
+    {"srgb", GL_COMPRESSED_SRGB8_ETC2}, {"srgba", GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC}, {"sa1", GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2},
+    {"signed_r11", GL_COMPRESSED_SIGNED_R11_EAC}, {"signed_rg11", GL_COMPRESSED_SIGNED_RG11_EAC}};
+
 static void formats() {
-    const std::pair<const char*, GLenum> all[] = {
-        {"rgb", kRgb}, {"rgba", kRgba}, {"a1", GL_COMPRESSED_RGB8_PUNCHTHROUGH_ALPHA1_ETC2}, {"r11", GL_COMPRESSED_R11_EAC}, {"rg11", GL_COMPRESSED_RG11_EAC},
-        {"srgb", GL_COMPRESSED_SRGB8_ETC2}, {"srgba", GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC}, {"sa1", GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2},
-        {"signed_r11", GL_COMPRESSED_SIGNED_R11_EAC}, {"signed_rg11", GL_COMPRESSED_SIGNED_RG11_EAC}};
-    for (const auto& [name, f] : all) {
+    for (const auto& [name, f] : kFormats) {
         const GLuint t = texture(f, 3);
         for (int level = 0; level < 3; ++level) upload(f, picture(f, kSide >> level, level).data(), level, kSide >> level);
         for (int level = 0; level < 3; ++level) show(name + std::string("_") + std::to_string(level), t, GL_TEXTURE_2D, level);
         glDeleteTextures(1, &t);
     }
+}
+
+// 1024 random blocks of each format, every pixel.
+static void random_blocks() {
+    constexpr int kWide = 128;
+    GLuint target = 0, frame = 0;
+    glGenTextures(1, &target);
+    glBindTexture(GL_TEXTURE_2D, target);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, kWide, kWide);
+    glGenFramebuffers(1, &frame);
+    glBindFramebuffer(GL_FRAMEBUFFER, frame);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+    glViewport(0, 0, kWide, kWide);
+    glUseProgram(program("#version 310 es\nprecision highp float; uniform highp sampler2D t; out vec4 c; void main() { c = texelFetch(t, ivec2(gl_FragCoord.xy), 0); }", GL_FRAGMENT_SHADER));
+    std::mt19937 random(1);
+    for (const auto& [name, f] : kFormats) {
+        std::vector<uint32_t> blocks(kWide * kWide / 16 * block_bytes(f) / 4), pixels(kWide * kWide);
+        for (uint32_t& word : blocks) word = random();
+        GLuint t = 0;
+        glGenTextures(1, &t);
+        glBindTexture(GL_TEXTURE_2D, t);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexStorage2D(GL_TEXTURE_2D, 1, f, kWide, kWide);
+        upload(f, blocks.data(), 0, kWide);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glReadPixels(0, 0, kWide, kWide, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        uint64_t sum = 0;
+        for (uint32_t p : pixels) sum = (sum ^ p) * 1099511628211ull;
+        RESULT("random_%s=%016llx", name, (unsigned long long)sum);
+        glDeleteTextures(1, &t);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &frame);
+    glDeleteTextures(1, &target);
+    glViewport(0, 0, 16, 16);
+    GL_CHECK();
 }
 
 static void shapes() {
@@ -151,8 +189,24 @@ static void shapes() {
         show(turn ? "image_again" : "image", t);
     }
     GLuint copy = texture(kRgba);
-    if (const auto f = reinterpret_cast<PFNGLCOPYIMAGESUBDATAEXTPROC>(eglGetProcAddress("glCopyImageSubDataEXT")))
+    if (const auto f = reinterpret_cast<PFNGLCOPYIMAGESUBDATAEXTPROC>(eglGetProcAddress("glCopyImageSubDataEXT"))) {
         f(t, GL_TEXTURE_2D, 0, 0, 0, 0, copy, GL_TEXTURE_2D, 0, 0, 0, 0, kSide, kSide, 1);
+        // The blocks themselves, to and from a texture of integers.
+        GL_CHECK();
+        GLuint integers = 0;
+        glGenTextures(1, &integers);
+        glBindTexture(GL_TEXTURE_2D, integers);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA32UI, kSide / 4, kSide / 4);
+        glBindTexture(GL_TEXTURE_2D, t);
+        f(t, GL_TEXTURE_2D, 0, 0, 0, 0, integers, GL_TEXTURE_2D, 0, 0, 0, 0, kSide, kSide, 1);
+        const GLenum from = glGetError();
+        f(integers, GL_TEXTURE_2D, 0, 0, 0, 0, copy, GL_TEXTURE_2D, 0, 0, 0, 0, kSide / 4, kSide / 4, 1);
+        const GLenum to = glGetError();
+        GLint bound = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+        RESULT("copy_of_integers=%x %x %s", from, to, GLuint(bound) == t ? "bound" : "other");
+        glDeleteTextures(1, &integers);
+    }
     show("copied", copy);
     // The last quarter becomes red.
     t = texture(kRgb);
@@ -278,6 +332,7 @@ static void run() {
     }
     glViewport(0, 0, 16, 16);
     formats();
+    random_blocks();
     shapes();
     buffers();
     many(display, config, context);

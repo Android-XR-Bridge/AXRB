@@ -91,20 +91,26 @@ VkInstance the_instance() {
 // app's thread and keeps it uncompressed, at four to eight times the size.
 // Instead it is told here that the GPU reads them, and its images and uploads
 // go through ../vk_texture.cpp: the GPU transcodes the blocks to BC ones, as
-// for apps that use Vulkan themselves.
+// for apps that use Vulkan themselves, or it decodes them ("exact").
 //
 // Only the GPU does that as fast as an app may expect, so the formats are
-// offered only if the shader for it is there when the device is made. The first
-// start after an update of the driver or of AXRB has to build it: in that run
-// ANGLE decodes. A GPU that reads the formats itself is left alone, and so is
-// ASTC, which ANGLE decodes faster than a small GPU transcodes it.
+// offered only if the shader for it is there when the device is made, and the
+// GPU passes its test. The first start after an update of the driver or of AXRB
+// has to build the shader: in that run ANGLE decodes. A GPU that reads the
+// formats itself is left alone, and so is ASTC, which ANGLE decodes faster than
+// a small GPU transcodes it.
 //
 // The transcoding runs in front of ANGLE's command buffer. Blocks that commands
 // in there write would come too late, so libgles.cpp reads pixel buffer objects
 // itself.
 
-// AXRB_DIRECT_GLES_ETC2=0 leaves these textures to ANGLE.
+// AXRB_DIRECT_GLES_ETC2: how these textures are stored.
+//   small  as BC, in the size they have in the app, with a little loss
+//   exact  uncompressed as by ANGLE, without loss
+//   0      by ANGLE, which decodes them. So does AXRB_DIRECT_GPU_ETC2=0.
+constexpr char kEtc2Default[] = "small";
 std::atomic<bool> g_etc2{false};     // the formats are offered
+bool g_etc2_exact = false;
 bool g_etc2_device = false;          // the device is known to vk_texture.cpp
 
 bool is_etc2(VkFormat format) { return format >= VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK && format <= VK_FORMAT_EAC_R11G11_SNORM_BLOCK; }
@@ -115,8 +121,11 @@ struct Etc2Features {
 };
 // Whether the device about to be made can have them; asks for what they need.
 bool prepare_etc2(VkInstance instance, VkPhysicalDevice physical, VkDeviceCreateInfo& info, Etc2Features& added) {
-    const char* const setting = std::getenv("AXRB_DIRECT_GLES_ETC2");
-    if (!vktex::enabled() || (setting && setting[0] == '0')) return false;
+    const char *setting = std::getenv("AXRB_DIRECT_GLES_ETC2"), *const gpu = std::getenv("AXRB_DIRECT_GPU_ETC2");
+    if (!setting || !*setting) setting = kEtc2Default;
+    if (!vktex::enabled() || !std::strcmp(setting, "0") || (gpu && !std::strcmp(gpu, "0"))) return false;
+    if (!info.queueCreateInfoCount || info.pQueueCreateInfos[0].flags) return false;  // for the GPU's test
+    g_etc2_exact = !std::strcmp(setting, "exact");
     VkPhysicalDeviceFeatures supported{};
     reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(gipa()(instance, "vkGetPhysicalDeviceFeatures"))(physical, &supported);
     if (supported.textureCompressionETC2 || !supported.textureCompressionBC || !info.pEnabledFeatures) return false;
@@ -164,9 +173,9 @@ VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, const VkDeviceCreat
     }
     if (r == VK_SUCCESS) {
         g_etc2_device = etc2;
-        g_etc2 = etc2 && vktex::add_etc2_device(instance, physical, *out);
-        if (g_etc2) LOGI("gles", "ETC2 and EAC textures are stored as BC");
-        else if (etc2) LOGI("gles", "ETC2 and EAC textures are stored uncompressed until the next start: the shader for them is not built yet");
+        g_etc2 = etc2 && vktex::add_etc2_device(instance, physical, *out, copy.pQueueCreateInfos[0].queueFamilyIndex, g_etc2_exact);
+        if (g_etc2) LOGI("gles", "ETC2 and EAC textures are %s", g_etc2_exact ? "decoded by the GPU" : "stored as BC");
+        else if (etc2) LOGI("gles", "ETC2 and EAC textures are decoded by ANGLE in this run: the GPU's shader for them is not built yet, or its test failed");
         std::lock_guard<std::mutex> held(g_lock);
         g_vulkan.physical = reinterpret_cast<uint64_t>(physical);
         g_vulkan.device = reinterpret_cast<uint64_t>(*out);
@@ -199,12 +208,14 @@ vktex::Override texture_override(const char* name) {
 // one of its formats. What it does not do is refused here: images the CPU
 // writes, by a linear layout or by host image copies.
 enum class Etc2 { kSee, kSkip, kRefuse };
-constexpr VkImageUsageFlags kHostTransfer = VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT;
+constexpr VkImageUsageFlags kEtc2Usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+constexpr VkFormatFeatureFlags kEtc2Features = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+    VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
 template <typename... A>
 Etc2 etc2_call(A...) { return Etc2::kSee; }
 Etc2 etc2_format(VkFormat format, VkImageTiling tiling, VkImageUsageFlags usage) {
     if (!is_etc2(format)) return Etc2::kSkip;
-    return tiling != VK_IMAGE_TILING_OPTIMAL || usage & kHostTransfer ? Etc2::kRefuse : Etc2::kSee;
+    return tiling != VK_IMAGE_TILING_OPTIMAL || usage & ~kEtc2Usage ? Etc2::kRefuse : Etc2::kSee;
 }
 Etc2 etc2_call(VkPhysicalDevice, VkFormat format, VkFormatProperties*) { return is_etc2(format) ? Etc2::kSee : Etc2::kSkip; }
 Etc2 etc2_call(VkPhysicalDevice, VkFormat format, VkFormatProperties2*) { return is_etc2(format) ? Etc2::kSee : Etc2::kSkip; }
@@ -227,15 +238,24 @@ Etc2 etc2_call(VkCommandBuffer, VkImage from, VkImageLayout, VkImage to, VkImage
 // What of the answer is not so.
 template <typename... A>
 void etc2_answer(A...) {}
-void etc2_answer(VkPhysicalDevice, VkFormat, VkFormatProperties* out) { out->linearTilingFeatures = 0; }
-void etc2_answer(VkPhysicalDevice, VkFormat, VkFormatProperties2* out) {
-    out->formatProperties.linearTilingFeatures = 0;
+void etc2_answer(VkPhysicalDevice, VkFormat, VkFormatProperties* out) { *out = {0, out->optimalTilingFeatures & kEtc2Features, 0}; }
+void etc2_answer(VkPhysicalDevice device, VkFormat format, VkFormatProperties2* out) {
+    etc2_answer(device, format, &out->formatProperties);
     for (auto* s = static_cast<VkBaseOutStructure*>(out->pNext); s; s = s->pNext)
         if (s->sType == VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3) {
             auto* more = reinterpret_cast<VkFormatProperties3*>(s);
-            more->linearTilingFeatures = 0;
-            more->optimalTilingFeatures &= ~VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT;
+            more->linearTilingFeatures = more->bufferFeatures = 0;
+            more->optimalTilingFeatures &= kEtc2Features;
         }
+}
+// "exact": a question about a format is asked about the one its pixels are stored in.
+template <typename T>
+T etc2_stored(T v, VkPhysicalDeviceImageFormatInfo2&) { return v; }
+VkFormat etc2_stored(VkFormat format, VkPhysicalDeviceImageFormatInfo2&) { return vktex::pixel_format(format); }
+const VkPhysicalDeviceImageFormatInfo2* etc2_stored(const VkPhysicalDeviceImageFormatInfo2* info, VkPhysicalDeviceImageFormatInfo2& copy) {
+    copy = *info;
+    copy.format = vktex::pixel_format(info->format);
+    return &copy;
 }
 
 template <typename T>
@@ -257,6 +277,14 @@ struct Etc2Command<R(VKAPI_PTR*)(A...), Name> {
         } else {
             if (what == Etc2::kRefuse) return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
+        if constexpr (std::is_same_v<std::tuple_element_t<0, std::tuple<A...>>, VkPhysicalDevice>)
+            if (g_etc2_exact) {
+                VkPhysicalDeviceImageFormatInfo2 copy;
+                if constexpr (std::is_void_v<R>) {
+                    next(etc2_stored(a, copy)...);
+                    return etc2_answer(a...);
+                } else return next(etc2_stored(a, copy)...);
+            }
         std::unique_lock<std::recursive_mutex> held;
         if constexpr (std::is_same_v<std::tuple_element_t<0, std::tuple<A...>>, VkQueue>) held = std::unique_lock(angle_queue_lock());
         const uint64_t slots[] = {slot(a)...};

@@ -1,5 +1,6 @@
 // ETC2/EAC -> BC on the GPU, for gpu_etc2.h: etc2_to_bc.h's decoder and encoder, with the same blocks as result, bit for
 // bit. runtime/vulkan/texture/gen_etc2_bc_shader.py adds the BC1 single-colour tables and compiles it to etc2_bc_spirv.h.
+// With PIXELS defined, which the generator does for a second shader, it stops after the decoder and writes its pixels.
 //
 // One invocation per 4x4 block. Integers are exact everywhere; for the few steps with floats, `precise` keeps the compiler
 // from fusing or reordering additions and multiplications (the generator checks that it holds for all of them), and
@@ -7,17 +8,25 @@
 #version 450
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(std430, binding = 0) readonly buffer Source { uint source[]; };
+#ifdef PIXELS
+// The same memory, for rows of four pixels: as one store each. Over PCIe two or four stores take a hundred times as long.
+layout(std430, binding = 1) writeonly buffer Rows8 { uvec2 rows8[]; };
+layout(std430, binding = 1) writeonly buffer Rows16 { uvec4 rows16[]; };
+#else
 layout(std430, binding = 1) writeonly buffer Destination { uint destination[]; };
+#endif
 layout(push_constant) uniform Region {
     uint sourceOffset, destinationOffset;  // in 32-bit words
     uint sourceRow, sourceSlice;           // source strides in 32-bit words
-    uint blocksX, blocksY;                 // blocks per slice (written tightly packed)
+    uint blocksX, blocksY;                 // blocks per slice (written tightly packed, pixels in rows of 4 * blocksX)
     uint codec;                            // etc2_to_bc.h Codec
 } region;
 
 const uint kRgbA1 = 2u, kRgba = 3u, kR = 4u, kRSigned = 5u, kRg = 6u, kRgSigned = 7u;
 
+#ifndef PIXELS
 // SINGLE_COLOR_TABLES (kFive, kSix: best endpoint pair a | b << 8 per 8-bit value) are inserted here by the generator.
+#endif
 
 const ivec2 kEtc1Modifiers[8] = ivec2[](ivec2(2, 8), ivec2(5, 17), ivec2(9, 29), ivec2(13, 42),
                                         ivec2(18, 60), ivec2(24, 80), ivec2(33, 106), ivec2(47, 183));
@@ -114,20 +123,28 @@ void decodeAlpha() {
     const int base = bits(63, 56), multiplier = bits(55, 52);
     for (int i = 0; i < 16; ++i) values[i] = clamp(base + eacModifier(i & 3, i >> 2) * multiplier, 0, 255);
 }
-// Signed values are offset by 127, as encode_bc4 takes them.
+// Signed values are offset by 127, as encode_bc4 takes them; pixels have 16 bits.
 void decodeR11(bool isSigned) {
     const int first = bits(63, 56), multiplier = bits(55, 52);
     const int base = isSigned ? max(-127, first >= 128 ? first - 256 : first) * 8 : first * 8 + 4;
     for (int i = 0; i < 16; ++i) {
         const int modifier = eacModifier(i & 3, i >> 2);
         const int v = base + (multiplier != 0 ? modifier * multiplier * 8 : modifier);
+#ifdef PIXELS
+        if (isSigned) {
+            const int size = (min(abs(v), 1023) * 32767 + 511) / 1023;
+            values[i] = v < 0 ? -size : size;
+        } else values[i] = (clamp(v, 0, 2047) * 65535 + 1023) / 2047;
+#else
         if (isSigned) {
             const int size = (min(abs(v), 1023) * 127 + 511) / 1023;
             values[i] = 127 + (v < 0 ? -size : size);
         } else values[i] = (clamp(v, 0, 2047) * 255 + 1023) / 2047;
+#endif
     }
 }
 
+#ifndef PIXELS
 // ---- encode (etc2_to_bc.h encode_bc4, encode_bc1) ----
 uvec2 encodeValues(bool isSigned) {
     int lo = 255, hi = 0, innerLo = 255, innerHi = 0;
@@ -321,6 +338,7 @@ uvec2 encodeColor() {
     else if (c0 == c1) indices = 0u;
     return uvec2(c0 | c1 << 16, indices);
 }
+#endif
 
 void main() {
     const uvec3 at = gl_GlobalInvocationID;
@@ -328,13 +346,38 @@ void main() {
     const uint codec = region.codec;
     const uint halves = codec == kRgba || codec >= kRg ? 2u : 1u;
     const uint from = region.sourceOffset + at.z * region.sourceSlice + at.y * region.sourceRow + at.x * halves * 2u;
+#ifdef PIXELS
+    const uint wide = halves == 1u && codec >= kR ? 2u : 4u;  // words of a row of four pixels
+    uint to = region.destinationOffset + ((at.z * region.blocksY + at.y) * 4u * region.blocksX + at.x) * wide;
+#else
     const uint to = region.destinationOffset + ((at.z * region.blocksY + at.y) * region.blocksX + at.x) * halves * 2u;
+#endif
     const bool isSigned = codec == kRSigned || codec == kRgSigned;
     // Both buffers can be the PC's memory, seen through PCIe. All of the block is read, then all of it written with stores in
     // a row, which the GPU sends as one: word by word in the loop, this took 100 times as long for the 16-byte formats.
     uvec2 blocks[2];
     blocks[0] = uvec2(source[from], source[from + 1u]);
     if (halves == 2u) blocks[1] = uvec2(source[from + 2u], source[from + 3u]);
+#ifdef PIXELS
+    uint pixels[16];
+    for (int i = 0; i < 16; ++i) pixels[i] = 0u;
+    for (uint half_ = 0u; half_ < halves; ++half_) {
+        high = swapBytes(blocks[half_].x);
+        low = swapBytes(blocks[half_].y);
+        if (codec < kRgba || codec == kRgba && half_ == 1u) {
+            decodeColor(codec == kRgbA1);
+            for (int i = 0; i < 16; ++i)
+                pixels[i] |= (transparent >> i & 1u) != 0u ? 0u : uint(px[i].r | px[i].g << 8 | px[i].b << 16) | (codec == kRgba ? 0u : 0xFF000000u);
+        } else {
+            if (codec == kRgba) decodeAlpha(); else decodeR11(isSigned);
+            for (int i = 0; i < 16; ++i) pixels[i] |= (uint(values[i]) & 0xFFFFu) << (codec == kRgba ? 24 : 16u * half_);
+        }
+    }
+    for (int i = 0; i < 16; i += 4, to += region.blocksX * wide) {
+        if (wide == 2u) rows8[to / 2u] = uvec2(pixels[i] | pixels[i + 1] << 16, pixels[i + 2] | pixels[i + 3] << 16);
+        else rows16[to / 4u] = uvec4(pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]);
+    }
+#else
     for (uint half_ = 0u; half_ < halves; ++half_) {
         high = swapBytes(blocks[half_].x);
         low = swapBytes(blocks[half_].y);
@@ -352,4 +395,5 @@ void main() {
         destination[to] = blocks[0].x; destination[to + 1u] = blocks[0].y;
         destination[to + 2u] = blocks[1].x; destination[to + 3u] = blocks[1].y;
     }
+#endif
 }
