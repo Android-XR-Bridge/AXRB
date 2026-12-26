@@ -1850,7 +1850,7 @@ index b643de50..dad1bded 100644
  
  }  // namespace Dynarmic::Backend::X64
 diff --git a/src/dynarmic/backend/x64/a64_emit_x64.h b/src/dynarmic/backend/x64/a64_emit_x64.h
-index 97d4b8f9..d02e29bb 100644
+index 97d4b8f9..5d6c6a19 100644
 --- a/src/dynarmic/backend/x64/a64_emit_x64.h
 +++ b/src/dynarmic/backend/x64/a64_emit_x64.h
 @@ -9,6 +9,11 @@
@@ -1932,7 +1932,7 @@ index 97d4b8f9..d02e29bb 100644
      static constexpr size_t fast_dispatch_table_size = 0x100000;
      // 16 MiB a JIT, of which only the pages its code reaches use memory: a
      // process has a JIT for every thread, and most threads run little code.
-@@ -87,11 +130,107 @@ protected:
+@@ -87,11 +130,113 @@ protected:
      std::map<std::tuple<bool, size_t, int, int>, void (*)()> read_fallbacks;
      std::map<std::tuple<bool, size_t, int, int>, void (*)()> write_fallbacks;
      std::map<std::tuple<bool, size_t, int, int>, void (*)()> exclusive_write_fallbacks;
@@ -1942,6 +1942,12 @@ index 97d4b8f9..d02e29bb 100644
 +    std::array<void (*)(), 4> atomic_compare_swap_fallbacks{};
 +    // Fetch-and-operate: the operand in ABI_PARAM3, AtomicOp and size in ABI_PARAM4.
 +    void (*atomic_fetch_op_fallback)() = nullptr;
++    // UserConfig::whole_structure_accesses: A64JitState::element_access through
++    // the callbacks, element by element; all registers kept.
++    void (*read_elements_fallback)() = nullptr;
++    void (*write_elements_fallback)() = nullptr;
++    template<bool write, size_t bitsize>
++    void EmitElementsAccess(A64EmitContext& ctx, IR::Inst* inst, u32 element_bytes);
      void GenFastmemFallbacks();
  
      const void* terminal_handler_pop_rsb_hint;
@@ -2040,7 +2046,7 @@ index 97d4b8f9..d02e29bb 100644
      void GenTerminalHandlers();
  
      // Microinstruction emitters
-@@ -119,6 +258,9 @@ protected:
+@@ -119,6 +264,9 @@ protected:
      std::set<DoNotFastmemMarker> do_not_fastmem;
      std::optional<DoNotFastmemMarker> ShouldFastmem(A64EmitContext& ctx, IR::Inst* inst) const;
      FakeCall FastmemCallback(u64 rip);
@@ -2051,10 +2057,14 @@ index 97d4b8f9..d02e29bb 100644
      // Memory access helpers
      void EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
 diff --git a/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp b/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp
-index 450b16d0..6c652edc 100644
+index 450b16d0..df600a17 100644
 --- a/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp
 +++ b/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp
-@@ -7,6 +7,7 @@
+@@ -4,9 +4,11 @@
+  */
+ 
+ #include <array>
++#include <cstring>
  #include <initializer_list>
  #include <tuple>
  #include <utility>
@@ -2062,10 +2072,59 @@ index 450b16d0..6c652edc 100644
  
  #include <fmt/format.h>
  #include <fmt/ostream.h>
-@@ -111,6 +112,33 @@ void A64EmitX64::GenMemory128Accessors() {
+@@ -110,7 +112,82 @@ void A64EmitX64::GenMemory128Accessors() {
+     PerfMapRegister(memory_exclusive_write_128, code.getCurr(), "a64_memory_exclusive_write_128");
  }
  
++// The elements of an access of 64 or 128 bits, each as an access of its own. (Of
++// one of 64 bits, the upper half of the value is zero.)
++template<bool write>
++static void AccessElements(A64JitState::ElementAccess& access, A64::UserCallbacks* callbacks) {
++    const u64 vaddr = access.base + static_cast<s64>(access.displacement);
++    const auto all = [&]<typename T>(T, [[maybe_unused]] auto read_callback, [[maybe_unused]] auto write_callback) {
++        std::array<T, 16 / sizeof(T)> elements{};
++        if constexpr (write) {
++            std::memcpy(elements.data(), access.value.data(), 16);
++        }
++        for (size_t i = 0; i < access.bytes / sizeof(T); ++i) {
++            if constexpr (write) {
++                (callbacks->*write_callback)(vaddr + i * sizeof(T), elements[i]);
++            } else {
++                elements[i] = (callbacks->*read_callback)(vaddr + i * sizeof(T));
++            }
++        }
++        if constexpr (!write) {
++            std::memcpy(access.value.data(), elements.data(), 16);
++        }
++    };
++    switch (access.element_bytes) {
++    case 1:
++        return all(u8{}, &A64::UserCallbacks::MemoryRead8, &A64::UserCallbacks::MemoryWrite8);
++    case 2:
++        return all(u16{}, &A64::UserCallbacks::MemoryRead16, &A64::UserCallbacks::MemoryWrite16);
++    case 4:
++        return all(u32{}, &A64::UserCallbacks::MemoryRead32, &A64::UserCallbacks::MemoryWrite32);
++    default:
++        return all(u64{}, &A64::UserCallbacks::MemoryRead64, &A64::UserCallbacks::MemoryWrite64);
++    }
++}
++
  void A64EmitX64::GenFastmemFallbacks() {
++    for (const bool write : {false, true}) {
++        if (!conf.whole_structure_accesses) {
++            break;
++        }
++        code.align();
++        (write ? write_elements_fallback : read_elements_fallback) = code.getCurr<void (*)()>();
++        ABI_PushCallerSaveRegistersAndAdjustStack(code);
++        code.lea(code.ABI_PARAM1, code.ptr[r15 + A64JitStateOffset(element_access)]);
++        code.mov(code.ABI_PARAM2, reinterpret_cast<u64>(conf.callbacks));
++        code.CallFunction(write ? &AccessElements<true> : &AccessElements<false>);
++        ABI_PopCallerSaveRegistersAndAdjustStack(code);
++        code.ret();
++        PerfMapRegister(write ? write_elements_fallback : read_elements_fallback, code.getCurr(), write ? "a64_write_elements_fallback" : "a64_read_elements_fallback");
++    }
++
 +    {
 +        const std::array<ArgCallback, 4> compare_swap_callbacks{{
 +            Devirtualize<&A64::UserCallbacks::MemoryAtomicCompareSwap8>(conf.callbacks),
@@ -2096,7 +2155,128 @@ index 450b16d0..6c652edc 100644
      const std::initializer_list<int> idxes{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
      const std::array<std::pair<size_t, ArgCallback>, 4> read_callbacks{{
          {8, Devirtualize<&A64::UserCallbacks::MemoryRead8>(conf.callbacks)},
-@@ -324,7 +352,7 @@ void A64EmitX64::EmitA64WriteMemory128(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -283,6 +360,93 @@ void A64EmitX64::GenFastmemFallbacks() {
+ #include "dynarmic/backend/x64/emit_x64_memory.cpp.inc"
+ #undef Axx
+ 
++static u32 ElementBytes(IR::AccType acctype) {
++    switch (acctype) {
++    case IR::AccType::VEC8:
++        return 1;
++    case IR::AccType::VEC16:
++        return 2;
++    case IR::AccType::VEC32:
++        return 4;
++    case IR::AccType::VEC64:
++        return 8;
++    default:
++        return 0;
++    }
++}
++
++/// An access of 128 bits or a load of 64, of a value in an XMM register, to
++/// elements of `element_bytes`. All of them can be accessed if the host's one
++/// access can, with the same result. If that faults (or there is no fastmem), the
++/// elements go to the callbacks one by one, as separate accesses would.
++template<bool write, size_t bitsize>
++void A64EmitX64::EmitElementsAccess(A64EmitContext& ctx, IR::Inst* inst, u32 element_bytes) {
++    static_assert(bitsize == 128 || (bitsize == 64 && !write));
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    const auto fastmem_marker = ShouldFastmem(ctx, inst);
++    const s32 displacement = FoldedDisplacement(inst);
++    ASSERT(!conf.page_table && !conf.check_halt_on_memory_access);
++
++    const Xbyak::Reg64 base = ctx.reg_alloc.UseGpr(args[1]);
++    const Xbyak::Xmm value = write ? ctx.reg_alloc.UseXmm(args[2]) : ctx.reg_alloc.ScratchXmm();
++
++    // Changes nothing but `value`, not even the host's flags.
++    const auto call_fallback = [=, this] {
++        code.mov(qword[r15 + A64JitStateOffset(element_access.base)], base);
++        code.mov(dword[r15 + A64JitStateOffset(element_access.displacement)], displacement);
++        code.mov(dword[r15 + A64JitStateOffset(element_access.element_bytes)], element_bytes);
++        code.mov(dword[r15 + A64JitStateOffset(element_access.bytes)], u32(bitsize / 8));
++        if (write) {
++            code.movaps(xword[r15 + A64JitStateOffset(element_access.value)], value);
++        }
++        code.call(write ? write_elements_fallback : read_elements_fallback);
++        if (!write) {
++            code.movaps(value, xword[r15 + A64JitStateOffset(element_access.value)]);
++        }
++    };
++
++    if (!fastmem_marker) {
++        call_fallback();
++    } else {
++        SharedLabel abort = GenSharedLabel(), end = GenSharedLabel();
++        bool require_abort_handling;
++        const auto ptr = EmitFastmemVAddr(code, ctx, *abort, base, require_abort_handling) + displacement;
++        const void* location = code.getCurr();
++        if constexpr (write) {
++            location = EmitWriteMemoryMov<128>(code, ptr, value.getIdx(), false);
++        } else if constexpr (bitsize == 64) {
++            code.movsd(value, qword[ptr]);
++        } else {
++            location = EmitReadMemoryMov<128>(code, value.getIdx(), ptr, false);
++        }
++        code.L(*end);
++
++        ctx.deferred_emits.emplace_back([=, this] {
++            // Entered as if called (the fault handler pushes the return address).
++            const u64 routine = mcl::bit_cast<u64>(code.getCurr());
++            code.lea(rsp, code.ptr[rsp - 8]);
++            call_fallback();
++            code.lea(rsp, code.ptr[rsp + 8]);
++            code.ret();
++            code.L(*abort);
++            code.call(reinterpret_cast<const void*>(routine));
++            fastmem_patch_info.emplace(
++                mcl::bit_cast<u64>(location),
++                FastmemPatchInfo{
++                    mcl::bit_cast<u64>(code.getCurr()),
++                    routine,
++                    *fastmem_marker,
++                    conf.recompile_on_fastmem_failure,
++                });
++            code.jmp(*end, code.T_NEAR);
++        });
++    }
++
++    if constexpr (!write) {
++        ctx.reg_alloc.DefineValue(inst, value);
++    }
++}
++
+ void A64EmitX64::EmitA64ReadMemory8(A64EmitContext& ctx, IR::Inst* inst) {
+     EmitMemoryRead<8, &A64::UserCallbacks::MemoryRead8>(ctx, inst);
+ }
+@@ -296,10 +460,18 @@ void A64EmitX64::EmitA64ReadMemory32(A64EmitContext& ctx, IR::Inst* inst) {
+ }
+ 
+ void A64EmitX64::EmitA64ReadMemory64(A64EmitContext& ctx, IR::Inst* inst) {
++    if (const u32 element_bytes = ElementBytes(inst->GetArg(2).GetAccType())) {
++        EmitElementsAccess<false, 64>(ctx, inst, element_bytes);
++        return;
++    }
+     EmitMemoryRead<64, &A64::UserCallbacks::MemoryRead64>(ctx, inst);
+ }
+ 
+ void A64EmitX64::EmitA64ReadMemory128(A64EmitContext& ctx, IR::Inst* inst) {
++    if (const u32 element_bytes = ElementBytes(inst->GetArg(2).GetAccType())) {
++        EmitElementsAccess<false, 128>(ctx, inst, element_bytes);
++        return;
++    }
+     EmitMemoryRead<128, &A64::UserCallbacks::MemoryRead128>(ctx, inst);
+ }
+ 
+@@ -320,11 +492,15 @@ void A64EmitX64::EmitA64WriteMemory64(A64EmitContext& ctx, IR::Inst* inst) {
+ }
+ 
+ void A64EmitX64::EmitA64WriteMemory128(A64EmitContext& ctx, IR::Inst* inst) {
++    if (const u32 element_bytes = ElementBytes(inst->GetArg(3).GetAccType())) {
++        EmitElementsAccess<true, 128>(ctx, inst, element_bytes);
++        return;
++    }
+     EmitMemoryWrite<128, &A64::UserCallbacks::MemoryWrite64>(ctx, inst);
  }
  
  void A64EmitX64::EmitA64ClearExclusive(A64EmitContext&, IR::Inst*) {
@@ -2105,7 +2285,7 @@ index 450b16d0..6c652edc 100644
  }
  
  void A64EmitX64::EmitA64ExclusiveReadMemory8(A64EmitContext& ctx, IR::Inst* inst) {
-@@ -407,6 +435,199 @@ void A64EmitX64::EmitA64ExclusiveWriteMemory128(A64EmitContext& ctx, IR::Inst* i
+@@ -407,6 +583,199 @@ void A64EmitX64::EmitA64ExclusiveWriteMemory128(A64EmitContext& ctx, IR::Inst* i
      }
  }
  
@@ -2305,7 +2485,7 @@ index 450b16d0..6c652edc 100644
  void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext&, IR::Inst* inst, Xbyak::Label* end) {
      if (!conf.check_halt_on_memory_access) {
          return;
-@@ -416,14 +637,14 @@ void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext&, IR::Inst* inst, Xbyak::La
+@@ -416,14 +785,14 @@ void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext&, IR::Inst* inst, Xbyak::La
  
      const A64::LocationDescriptor current_location{IR::LocationDescriptor{inst->GetArg(0).GetU64()}};
  
@@ -2323,7 +2503,7 @@ index 450b16d0..6c652edc 100644
      code.L(skip);
  }
 diff --git a/src/dynarmic/backend/x64/a64_interface.cpp b/src/dynarmic/backend/x64/a64_interface.cpp
-index db6af199..301d3f6b 100644
+index db6af199..001b0d5b 100644
 --- a/src/dynarmic/backend/x64/a64_interface.cpp
 +++ b/src/dynarmic/backend/x64/a64_interface.cpp
 @@ -3,10 +3,12 @@
@@ -2428,7 +2608,7 @@ index db6af199..301d3f6b 100644
      }
  
      // With compile_mutex held.
-@@ -348,8 +373,10 @@ private:
+@@ -348,8 +373,11 @@ private:
  
          // JIT Compile
          const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
@@ -2437,11 +2617,12 @@ index db6af199..301d3f6b 100644
 +        A64::TranslationOptions translation{conf.define_unpredictable_behaviour, conf.wall_clock_cntpct, conf.hook_hint_instructions, conf.top_byte_ignore,
 +                                            conf.block_side_exits, conf.block_instruction_limit};
 +        translation.exclusive_loops_as_atomics = conf.exclusive_loops_as_atomics;
++        translation.whole_structure_accesses = conf.whole_structure_accesses && !conf.page_table && !conf.check_halt_on_memory_access;
 +        IR::Block ir_block = A64::Translate(A64::LocationDescriptor{current_location}, get_code, translation);
          Optimization::PolyfillPass(ir_block, polyfill_options);
          Optimization::A64CallbackConfigPass(ir_block, conf);
          Optimization::NamingPass(ir_block);
-@@ -364,11 +391,22 @@ private:
+@@ -364,11 +392,22 @@ private:
          if (conf.HasOptimization(OptimizationFlag::MiscIROpt)) {
              Optimization::A64MergeInterpretBlocksPass(ir_block, conf.callbacks);
          }
@@ -2465,7 +2646,7 @@ index db6af199..301d3f6b 100644
          if (!precompiling) {
              const A64::LocationDescriptor descriptor{current_location};
              const auto elapsed = std::chrono::steady_clock::now() - started;
-@@ -378,6 +416,24 @@ private:
+@@ -378,6 +417,24 @@ private:
          return entrypoint;
      }
  
@@ -2490,7 +2671,7 @@ index db6af199..301d3f6b 100644
      void PerformRequestedCacheInvalidation(HaltReason hr) {
          if (Has(hr, HaltReason::CacheInvalidation)) {
              const auto compile = LockForOwner();
-@@ -398,6 +454,7 @@ private:
+@@ -398,6 +455,7 @@ private:
          if (invalidate_entire_cache) {
              block_of_code.ClearCache();
              emitter.ClearCache();
@@ -2498,7 +2679,7 @@ index db6af199..301d3f6b 100644
          } else {
              emitter.InvalidateCacheRanges(invalid_cache_ranges);
          }
-@@ -407,6 +464,7 @@ private:
+@@ -407,6 +465,7 @@ private:
  
      bool is_executing = false;
      bool precompiling = false;
@@ -2506,7 +2687,7 @@ index db6af199..301d3f6b 100644
  
      const UserConfig conf;
      A64JitState jit_state;
-@@ -492,6 +550,14 @@ void Jit::SetRegister(size_t index, u64 value) {
+@@ -492,6 +551,14 @@ void Jit::SetRegister(size_t index, u64 value) {
      impl->SetRegister(index, value);
  }
  
@@ -2534,7 +2715,7 @@ index 9f983f39..575ba607 100644
      asimd_MXCSR &= 0x0000003D;
      guest_MXCSR &= 0x0000003D;
 diff --git a/src/dynarmic/backend/x64/a64_jitstate.h b/src/dynarmic/backend/x64/a64_jitstate.h
-index 0929e81e..1743cf8e 100644
+index 0929e81e..ad7c9275 100644
 --- a/src/dynarmic/backend/x64/a64_jitstate.h
 +++ b/src/dynarmic/backend/x64/a64_jitstate.h
 @@ -50,6 +50,11 @@ struct A64JitState {
@@ -2549,17 +2730,28 @@ index 0929e81e..1743cf8e 100644
      static constexpr size_t RSBSize = 8;  // MUST be a power of 2.
      static constexpr size_t RSBPtrMask = RSBSize - 1;
      u32 rsb_ptr = 0;
-@@ -63,6 +68,9 @@ struct A64JitState {
+@@ -63,6 +68,20 @@ struct A64JitState {
      u32 fpsr_exc = 0;
      u32 fpsr_qc = 0;
      u32 fpcr = 0;
 +    /// The FPCR's part of the current location descriptor (GetUniqueHash).
 +    /// SetFpcr, the only place that changes fpcr, keeps it up to date.
 +    u64 location_fpcr = 0;
++
++    /// An access of 64 or 128 bits whose elements go to the memory callbacks one by
++    /// one (A64EmitX64::EmitElementsAccess): what the translated code passes on.
++    struct ElementAccess {
++        alignas(16) std::array<u64, 2> value;
++        u64 base;
++        s32 displacement;
++        u32 element_bytes;
++        u32 bytes;
++    } element_access;
++
      u32 GetFpcr() const;
      u32 GetFpsr() const;
      void SetFpcr(u32 value);
-@@ -79,6 +87,9 @@ struct A64JitState {
+@@ -79,6 +98,9 @@ struct A64JitState {
  #    pragma warning(pop)
  #endif
  
@@ -6112,10 +6304,10 @@ index 05996aeb..98c255b6 100644
      } while (should_continue && !single_step);
  
 diff --git a/src/dynarmic/frontend/A64/translate/a64_translate.h b/src/dynarmic/frontend/A64/translate/a64_translate.h
-index 2f62ac6e..4aa3f7ea 100644
+index 2f62ac6e..5736df3d 100644
 --- a/src/dynarmic/frontend/A64/translate/a64_translate.h
 +++ b/src/dynarmic/frontend/A64/translate/a64_translate.h
-@@ -35,6 +35,31 @@ struct TranslationOptions {
+@@ -35,6 +35,35 @@ struct TranslationOptions {
      /// If this is false, we treat the instruction as a NOP.
      /// If this is true, we emit an ExceptionRaised instruction.
      bool hook_hint_instructions = true;
@@ -6144,6 +6336,10 @@ index 2f62ac6e..4aa3f7ea 100644
 +
 +    /// UserConfig::exclusive_loops_as_atomics.
 +    bool exclusive_loops_as_atomics = false;
++
++    /// UserConfig::whole_structure_accesses. The backend has to know
++    /// IR::AccType::VEC8 to VEC64.
++    bool whole_structure_accesses = false;
  };
  
  /**
@@ -6554,6 +6750,87 @@ index 0e67e11b..b95fa719 100644
 +}
 +
  }  // namespace Dynarmic::A64
+diff --git a/src/dynarmic/frontend/A64/translate/impl/load_store_multiple_structures.cpp b/src/dynarmic/frontend/A64/translate/impl/load_store_multiple_structures.cpp
+index 77c57a96..b796bc2b 100644
+--- a/src/dynarmic/frontend/A64/translate/impl/load_store_multiple_structures.cpp
++++ b/src/dynarmic/frontend/A64/translate/impl/load_store_multiple_structures.cpp
+@@ -9,6 +9,66 @@
+ 
+ namespace Dynarmic::A64 {
+ 
++// LD2, LD3, LD4, ST2 and ST4 with accesses of whole vectors, in ascending order
++// and each byte once (see UserConfig::whole_structure_accesses).
++static void WholeStructures(TranslatorVisitor& v, IR::MemOp memop, bool Q, size_t esize, size_t selem, IR::U64 address, Vec Vt) {
++    const size_t datasize = Q ? 128 : 64;
++    const IR::AccType acctype = esize == 8 ? IR::AccType::VEC8 : esize == 16 ? IR::AccType::VEC16 : esize == 32 ? IR::AccType::VEC32 : IR::AccType::VEC64;
++
++    const auto reg = [&](size_t s) { return static_cast<Vec>((VecNumber(Vt) + s) % 32); };
++    const auto load = [&](size_t offset) -> IR::U128 { return v.Mem(v.ir.Add(address, v.ir.Imm64(offset)), 16, acctype); };
++    const auto store = [&](size_t offset, const IR::U128& value) { v.Mem(v.ir.Add(address, v.ir.Imm64(offset)), 16, acctype, value); };
++    const auto even = [&](const IR::U128& a, const IR::U128& b) { return v.ir.VectorDeinterleaveEven(esize, a, b); };
++    const auto odd = [&](const IR::U128& a, const IR::U128& b) { return v.ir.VectorDeinterleaveOdd(esize, a, b); };
++    const auto lower = [&](const IR::U128& a, const IR::U128& b) { return v.ir.VectorInterleaveLower(esize, a, b); };
++    const auto upper = [&](const IR::U128& a, const IR::U128& b) { return v.ir.VectorInterleaveUpper(esize, a, b); };
++
++    // With registers of 64 bits, only the lower half of each vector below counts.
++    if (memop == IR::MemOp::LOAD && selem == 2) {
++        const IR::U128 a = load(0), b = Q ? load(16) : a;
++        v.V(datasize, reg(0), even(a, b));
++        v.V(datasize, reg(1), odd(a, b));
++    } else if (memop == IR::MemOp::LOAD && selem == 3) {
++        const auto high = [&](const IR::U128& x) { return v.ir.VectorExtract(x, x, datasize / 2); };
++        const auto part = [&](size_t i) -> IR::U128 {
++            return Q ? load(16 * i) : v.ir.ZeroExtendToQuad(IR::U64{v.Mem(v.ir.Add(address, v.ir.Imm64(8 * i)), 8, acctype)});
++        };
++        IR::U128 a = part(0), b = part(1), c = part(2);
++        for (size_t n = datasize / esize; n > 1; n /= 2) {
++            const IR::U128 x = lower(a, high(b)), y = lower(high(a), c), z = lower(b, high(c));
++            a = x;
++            b = y;
++            c = z;
++        }
++        v.V(datasize, reg(0), a);
++        v.V(datasize, reg(1), b);
++        v.V(datasize, reg(2), c);
++    } else if (memop == IR::MemOp::LOAD) {
++        const IR::U128 a = load(0), b = load(16), c = Q ? load(32) : a, d = Q ? load(48) : b;
++        const IR::U128 e0 = even(a, b), e1 = Q ? even(c, d) : e0, o0 = odd(a, b), o1 = Q ? odd(c, d) : o0;
++        v.V(datasize, reg(0), even(e0, e1));
++        v.V(datasize, reg(1), even(o0, o1));
++        v.V(datasize, reg(2), odd(e0, e1));
++        v.V(datasize, reg(3), odd(o0, o1));
++    } else if (selem == 2) {
++        const IR::U128 a = v.V(datasize, reg(0)), b = v.V(datasize, reg(1));
++        store(0, lower(a, b));
++        if (Q) {
++            store(16, upper(a, b));
++        }
++    } else {
++        const IR::U128 a = v.V(datasize, reg(0)), b = v.V(datasize, reg(1)), c = v.V(datasize, reg(2)), d = v.V(datasize, reg(3));
++        const IR::U128 ac0 = lower(a, c), bd0 = lower(b, d);
++        store(0, lower(ac0, bd0));
++        store(16, upper(ac0, bd0));
++        if (Q) {
++            const IR::U128 ac1 = upper(a, c), bd1 = upper(b, d);
++            store(32, lower(ac1, bd1));
++            store(48, upper(ac1, bd1));
++        }
++    }
++}
++
+ static bool SharedDecodeAndOperation(TranslatorVisitor& v, bool wback, IR::MemOp memop, bool Q, std::optional<Reg> Rm, Imm<4> opcode, Imm<2> size, Reg Rn, Vec Vt) {
+     const size_t datasize = Q ? 128 : 64;
+     const size_t esize = 8 << size.ZeroExtend<size_t>();
+@@ -75,6 +135,9 @@ static bool SharedDecodeAndOperation(TranslatorVisitor& v, bool wback, IR::MemOp
+             }
+             offs = v.ir.Add(offs, v.ir.Imm64(ebytes * elements));
+         }
++    } else if (v.options.whole_structure_accesses && (selem != 3 || memop == IR::MemOp::LOAD)) {
++        WholeStructures(v, memop, Q, esize, selem, address, Vt);
++        offs = v.ir.Imm64(ebytes * elements * selem);
+     } else {
+         for (size_t e = 0; e < elements; e++) {
+             for (size_t s = 0; s < selem; s++) {
 diff --git a/src/dynarmic/frontend/A64/translate/impl/simd_three_same.cpp b/src/dynarmic/frontend/A64/translate/impl/simd_three_same.cpp
 index 5c8bf13a..fe44dbb6 100644
 --- a/src/dynarmic/frontend/A64/translate/impl/simd_three_same.cpp
@@ -6616,7 +6893,7 @@ index b455857b..b91b83d5 100644
      std::array<std::uint64_t, 31> GetRegisters() const;
      /// Modify all general-purpose registers.
 diff --git a/src/dynarmic/interface/A64/config.h b/src/dynarmic/interface/A64/config.h
-index f1b813ca..3d69c2db 100644
+index f1b813ca..594cf2a6 100644
 --- a/src/dynarmic/interface/A64/config.h
 +++ b/src/dynarmic/interface/A64/config.h
 @@ -51,6 +51,21 @@ enum class Exception {
@@ -6743,7 +7020,7 @@ index f1b813ca..3d69c2db 100644
      virtual void ExceptionRaised(VAddr pc, Exception exception) = 0;
      virtual void DataCacheOperationRaised(DataCacheOperation /*op*/, VAddr /*value*/) {}
      virtual void InstructionCacheOperationRaised(InstructionCacheOperation /*op*/, VAddr /*value*/) {}
-@@ -185,6 +288,52 @@ struct UserConfig {
+@@ -185,6 +288,61 @@ struct UserConfig {
      /// instruction is executed.
      bool hook_hint_instructions = false;
  
@@ -6778,6 +7055,15 @@ index f1b813ca..3d69c2db 100644
 +    /// with the LSE instructions, the store does not end the reservations of
 +    /// other processors; their exclusive stores compare the value.
 +    bool exclusive_loops_as_atomics = false;
++
++    /// LD2, LD3, LD4, ST2 and ST4 (multiple structures) access memory 128 bits
++    /// at a time (LD3 of 64-bit registers: 64) and shuffle, instead of element by
++    /// element. If such an access faults, its elements go to the memory callbacks
++    /// one by one, in order: the same calls, and so the same faults, registers
++    /// and memory as without this.
++    /// Such a load also faults if nothing reads what it loads.
++    /// The x64 backend's; not with page_table or check_halt_on_memory_access.
++    bool whole_structure_accesses = false;
 +
 +    /// A block normally ends at every branch. With these set, a conditional
 +    /// branch forwards becomes a side exit of the block and translation goes
@@ -6938,11 +7224,37 @@ index 48136758..550cd548 100644
  };
  
  }  // namespace Dynarmic
+diff --git a/src/dynarmic/ir/acc_type.h b/src/dynarmic/ir/acc_type.h
+index f259660b..aa96df65 100644
+--- a/src/dynarmic/ir/acc_type.h
++++ b/src/dynarmic/ir/acc_type.h
+@@ -24,6 +24,13 @@ enum class AccType {
+     DCZVA,
+     AT,
+     SWAP,  // TODO: Remove
++    // VEC, 128 bits (or a load of 64) that are elements of 8 to 64 bits each:
++    // where it faults, the callbacks get the elements one by one, as if each
++    // were an access of its own (x64 backend, see A64EmitX64::EmitElementsAccess).
++    VEC8,
++    VEC16,
++    VEC32,
++    VEC64,
+ };
+ 
+ }  // namespace Dynarmic::IR
 diff --git a/src/dynarmic/ir/microinstruction.cpp b/src/dynarmic/ir/microinstruction.cpp
-index 50af036d..60f6c884 100644
+index 50af036d..ace33cac 100644
 --- a/src/dynarmic/ir/microinstruction.cpp
 +++ b/src/dynarmic/ir/microinstruction.cpp
-@@ -159,6 +159,7 @@ bool Inst::ReadsFromCPSR() const {
+@@ -9,6 +9,7 @@
+ 
+ #include <mcl/assert.hpp>
+ 
++#include "dynarmic/ir/acc_type.h"
+ #include "dynarmic/ir/opcodes.h"
+ #include "dynarmic/ir/type.h"
+ 
+@@ -159,6 +160,7 @@ bool Inst::ReadsFromCPSR() const {
      case Opcode::A32UpdateUpperLocationDescriptor:
      case Opcode::A64GetCFlag:
      case Opcode::A64GetNZCVRaw:
@@ -6950,10 +7262,21 @@ index 50af036d..60f6c884 100644
      case Opcode::ConditionalSelect32:
      case Opcode::ConditionalSelect64:
      case Opcode::ConditionalSelectNZCV:
-@@ -543,6 +544,10 @@ bool Inst::IsSetCheckBitOperation() const {
+@@ -541,8 +543,21 @@ bool Inst::IsSetCheckBitOperation() const {
+         || op == Opcode::A64SetCheckBit;
+ }
  
++bool Inst::IsElementwiseRead() const {
++    if (op != Opcode::A64ReadMemory64 && op != Opcode::A64ReadMemory128) {
++        return false;
++    }
++    const AccType acctype = GetArg(2).GetAccType();
++    return acctype == AccType::VEC8 || acctype == AccType::VEC16 || acctype == AccType::VEC32 || acctype == AccType::VEC64;
++}
++
  bool Inst::MayHaveSideEffects() const {
      return op == Opcode::PushRSB
++        || IsElementwiseRead()
 +        || op == Opcode::A64ExitIf
 +        || op == Opcode::A64ExitIfBit
 +        || op == Opcode::A64AtomicCompareSwap
@@ -6962,10 +7285,21 @@ index 50af036d..60f6c884 100644
          || op == Opcode::A64DataCacheOperationRaised
          || op == Opcode::A64InstructionCacheOperationRaised
 diff --git a/src/dynarmic/ir/microinstruction.h b/src/dynarmic/ir/microinstruction.h
-index 3ff58b00..a8eb61a1 100644
+index 3ff58b00..ee00e7ac 100644
 --- a/src/dynarmic/ir/microinstruction.h
 +++ b/src/dynarmic/ir/microinstruction.h
-@@ -150,6 +150,27 @@ public:
+@@ -107,6 +107,10 @@ public:
+ 
+     /// Determines whether or not this instruction may have side-effects.
+     bool MayHaveSideEffects() const;
++    /// Determines whether this is a load of whole structures (AccType::VEC8 to
++    /// VEC64). It stays, for its fault, if nothing reads what it loads: element
++    /// by element, it was part of whatever is loaded there next.
++    bool IsElementwiseRead() const;
+ 
+     /// Determines whether or not this instruction is a pseduo-instruction.
+     /// Pseudo-instructions depend on their parent instructions for their semantics.
+@@ -150,6 +154,27 @@ public:
      // location index, or 0xFF). Only a hint: the allocator checks it.
      u8 backend_location = 0xFF;
  

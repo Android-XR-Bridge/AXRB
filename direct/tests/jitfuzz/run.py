@@ -12,6 +12,9 @@ The class flags (only when named: FUZZ_ONLY=flags) sets, reads and overwrites
 the condition flags in the ways compilers do; run it with --new-env FUZZ_FLAGS=1.
 The class lanes (also only when named) is scalar and vector code on a few
 registers: copies, lanes, loads and stores of S, D and Q registers.
+The class structures (also only when named) is LD1 to LD4 and ST1 to ST4 of
+multiple structures at any address, some of which fault; run it with
+--new-env FUZZ_STRUCTURES=1.
 The class lse (LSE atomics, RCPC accesses, counter reads) compares AXRB's
 translation with the model in jitfuzz.cpp, which runs them on the upstream side.
 A side that exits with 4 ran a program it could not interrupt (upstream never
