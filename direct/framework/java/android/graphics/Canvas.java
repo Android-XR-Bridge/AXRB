@@ -7,8 +7,8 @@ import java.util.function.Consumer;
 
 /**
  * Draws into a host pixel buffer: a window surface or a Bitmap. The matrix is
- * a full affine transform; clipping is to device-space rectangles (a clipRect()
- * in a rotated space clips to its bounding box) and to paths. A Canvas without a target
+ * a full affine transform; clipping is to device-space rectangles and to paths, of
+ * which a clipRect() in a rotated space is one. A Canvas without a target
  * discards what is drawn, as a Canvas without a Bitmap does on Android.
  * A layer is a Bitmap of its own, which restore() draws.
  */
@@ -57,6 +57,39 @@ public class Canvas {
     /** What state() fills, and then the paths of the clip, which no one changes: a further one makes a new array. */
     private float[] mState = new float[STATE];
     private final ArrayList<float[]> mStates = new ArrayList<float[]>();  // of mSaves
+    /** The last path of mState, if that is a clipRect() in a rotated space. */
+    private Turned mTurned;
+    private final ArrayList<Turned> mTurns = new ArrayList<Turned>();  // of mSaves
+
+    /** Kept for what lies within it, which needs no such path: leaveOut(). */
+    private static final class Turned {
+        final float[] before;  // mState without it
+        final Turned outer;    // the last one there
+        final float left, top, right, bottom;
+        final Matrix inverse = new Matrix();
+        final boolean flat;
+
+        Turned(float[] before, Turned outer, Matrix matrix, float left, float top, float right, float bottom) {
+            this.before = before;
+            this.outer = outer;
+            this.left = left;
+            this.top = top;
+            this.right = right;
+            this.bottom = bottom;
+            flat = !matrix.invert(inverse);
+        }
+
+        /** Whether these bounds in a space of this matrix lie within it, for what can be seen. */
+        boolean holds(Matrix matrix, float l, float t, float r, float b) {
+            if (flat) return false;
+            final Matrix here = new Matrix(matrix);
+            here.postConcat(inverse);
+            final RectF bounds = new RectF(l, t, r, b);
+            here.mapRect(bounds);
+            final float near = 0.02f;
+            return bounds.left >= left - near && bounds.top >= top - near && bounds.right <= right + near && bounds.bottom <= bottom + near;
+        }
+    }
 
     /** Where saveLayer() draws to, and what the canvas had before. */
     private static final class Layer {
@@ -114,6 +147,8 @@ public class Canvas {
         mSaves.clear();
         mStates.clear();
         mState = new float[STATE];
+        mTurns.clear();
+        mTurned = null;
         for (Layer l : mLayers) l.bitmap.recycle();
         mLayers.clear();
         mLeft = mTop = mBlends = 0;
@@ -165,6 +200,7 @@ public class Canvas {
         s[13] = mAlpha;
         mSaves.add(s);
         mStates.add(mState);
+        mTurns.add(mTurned);
         return mSaves.size();
     }
 
@@ -188,7 +224,7 @@ public class Canvas {
         if (!Blends.ON) return saveLayer(null, paint);
         final int count = save();
         // Skia lets a paint that changes empty pixels fill the clip: SkCanvas::internalSaveLayer.
-        if (paint == null || !paint.changesEmpty()) clipRect(left, top, right, bottom);
+        if (paint == null || !paint.changesEmpty()) clipBounds(left, top, right, bottom);
         startLayer(paint);
         return count;
     }
@@ -211,6 +247,7 @@ public class Canvas {
         mBlends = 0;
         mAlpha = 1f;
         mState = new float[STATE];  // the paths clip the layer
+        mTurned = null;
     }
 
     /** With the matrix, clip and alpha from before the layer. */
@@ -252,7 +289,7 @@ public class Canvas {
         if (!Blends.ON || alpha <= 0) return saveFaded(alpha);
         if (!ClipPaths.GROUPS) return saveLayerAlpha(left, top, right, bottom, alpha);
         final int count = save();
-        if (!clipRect(left, top, right, bottom)) return count;
+        if (!clipBounds(left, top, right, bottom)) return count;
         addClip(ClipPaths.GROUP, new float[] {alpha / 255f * mAlpha, ++mGroups}, 2);
         mAlpha = 1f;
         return count;
@@ -287,6 +324,7 @@ public class Canvas {
         mClipB = s[12];
         mAlpha = s[13];
         mState = mStates.remove(saves - 1);
+        mTurned = mTurns.remove(saves - 1);
         if (layers > 0 && mLayers.get(layers - 1).saves == saves) drawLayer(mLayers.remove(layers - 1));
     }
 
@@ -346,7 +384,32 @@ public class Canvas {
 
     // --- clip -----------------------------------------------------------------------
 
+    /** Without smooth edges (SkiaCanvas::clipRect). */
     public boolean clipRect(float left, float top, float right, float bottom) {
+        if (!clipBounds(left, top, right, bottom)) return false;
+        return keepsRects() || !ClipPaths.ON || clipTurned(left, top, right, bottom);
+    }
+
+    private boolean clipTurned(float left, float top, float right, float bottom) {
+        leaveOut(left, top, right, bottom);
+        final Turned turned = new Turned(mState, mTurned, mMatrix, left, top, right, bottom);
+        final Path path = new Path();
+        path.addRect(left, top, right, bottom, Path.Direction.CW);
+        addPath(path, mMatrix, ClipPaths.HARD);
+        mTurned = turned;
+        return true;
+    }
+
+    /**
+     * Leaves out the turned rectangles at the end of the clip that something with these bounds lies within: each would be a layer
+     * that at most cuts its smooth edges.
+     */
+    private void leaveOut(float left, float top, float right, float bottom) {
+        for (; mTurned != null && mTurned.holds(mMatrix, left, top, right, bottom); mTurned = mTurned.outer) mState = mTurned.before;
+    }
+
+    /** To the pixels around a rectangle. */
+    private boolean clipBounds(float left, float top, float right, float bottom) {
         RectF r = new RectF(left, top, right, bottom);
         mMatrix.mapRect(r);
         mClipL = Math.max(mClipL, (float) Math.floor(r.left + 0.001f));
@@ -434,8 +497,10 @@ public class Canvas {
     public void clipOutline(Outline outline) {
         final Rect r = outline.mRect;
         if (r == null) return;
-        clipRect(r);
-        if (!(outline.mRadius > 0) || isClipEmpty()) return;
+        if (!(outline.mRadius > 0)) {
+            clipRect(r);
+            return;
+        }
         final Path path = new Path();
         path.addRoundRect(new RectF(r), outline.mRadius, outline.mRadius, Path.Direction.CW);
         clipPath(path);
@@ -445,7 +510,7 @@ public class Canvas {
     private boolean clipPath(Path path, boolean out) {
         final RectF b = new RectF();
         path.computeBounds(b, true);
-        if (!ClipPaths.ON) return out ? !isClipEmpty() : clipRect(b);
+        if (!ClipPaths.ON) return out ? !isClipEmpty() : clipBounds(b.left, b.top, b.right, b.bottom);
         if (isClipEmpty()) return false;
         if (path.isInverseFillType()) {
             out = !out;
@@ -466,8 +531,9 @@ public class Canvas {
             final RectF r = new RectF(b);
             mMatrix.mapRect(r);
             if (r.right <= mClipL || r.left >= mClipR || r.bottom <= mClipT || r.top >= mClipB) return true;
-        } else if (!clipRect(b)) {
-            return false;
+        } else {
+            if (!clipBounds(b.left, b.top, b.right, b.bottom)) return false;
+            leaveOut(b.left, b.top, b.right, b.bottom);
         }
         final Path.FillType type = path.getFillType();
         final boolean evenOdd = type == Path.FillType.EVEN_ODD || type == Path.FillType.INVERSE_EVEN_ODD;
@@ -523,6 +589,7 @@ public class Canvas {
         state[at++] = count;
         System.arraycopy(numbers, 0, state, at, count);
         mState = state;
+        mTurned = null;
     }
 
     public boolean isClipEmpty() {
@@ -593,6 +660,23 @@ public class Canvas {
 
     private float[] state(Paint paint) {
         return state(paint != null && Blends.ON ? paint.hostMode() : SRC_OVER);
+    }
+
+    /** For a shape with these bounds, beyond which its stroke reaches as far as `around`. */
+    private float[] state(Paint paint, float around, float left, float top, float right, float bottom) {
+        if (mTurned == null) return state(paint);
+        final float[] all = mState;
+        final Turned turned = mTurned;
+        leaveOut(left - around, top - around, right + around, bottom + around);
+        final float[] state = state(paint);
+        mState = all;
+        mTurned = turned;
+        return state;
+    }
+
+    /** How far the stroke of a shape without corners reaches, or 0 if there is none. */
+    private static float around(Paint paint) {
+        return paint.getStyle() == Paint.Style.FILL ? 0 : Math.max(paint.getStrokeWidth(), 1) / 2;
     }
 
     private static boolean composes(Paint paint) {
@@ -717,8 +801,8 @@ public class Canvas {
             composed(paint, left, top, right, bottom, p -> drawRoundRect(left, top, right, bottom, rx, ry, p));
             return;
         }
-        nativeDrawRect(mTarget, state(paint), left, top, right, bottom, Math.max(0, rx), Math.max(0, ry),
-                paint.hostColor(), paint.hostFlags(), paint.getStrokeWidth(), paint.getStrokeMiter(),
+        nativeDrawRect(mTarget, state(paint, around(paint), left, top, right, bottom), left, top, right, bottom,
+                Math.max(0, rx), Math.max(0, ry), paint.hostColor(), paint.hostFlags(), paint.getStrokeWidth(), paint.getStrokeMiter(),
                 paint.hostShader());
     }
 
@@ -732,8 +816,8 @@ public class Canvas {
             composed(paint, left, top, right, bottom, p -> drawOval(left, top, right, bottom, p));
             return;
         }
-        nativeDrawOval(mTarget, state(paint), left, top, right, bottom, paint.hostColor(), paint.hostFlags(),
-                paint.getStrokeWidth(), paint.getStrokeMiter(), paint.hostShader());
+        nativeDrawOval(mTarget, state(paint, around(paint), left, top, right, bottom), left, top, right, bottom,
+                paint.hostColor(), paint.hostFlags(), paint.getStrokeWidth(), paint.getStrokeMiter(), paint.hostShader());
     }
 
     public void drawCircle(float cx, float cy, float radius, Paint paint) {
@@ -752,8 +836,8 @@ public class Canvas {
             composed(paint, left, top, right, bottom, p -> drawArc(left, top, right, bottom, startAngle, sweepAngle, useCenter, p));
             return;
         }
-        nativeDrawArc(mTarget, state(paint), left, top, right, bottom, startAngle, sweepAngle, useCenter,
-                paint.hostColor(), paint.hostFlags(), paint.getStrokeWidth(), paint.getStrokeMiter(),
+        nativeDrawArc(mTarget, state(paint, 1.5f * around(paint), left, top, right, bottom), left, top, right, bottom,
+                startAngle, sweepAngle, useCenter, paint.hostColor(), paint.hostFlags(), paint.getStrokeWidth(), paint.getStrokeMiter(),
                 paint.hostShader());
     }
 
@@ -766,7 +850,9 @@ public class Canvas {
         }
         // Lines are always stroked, whatever the paint style.
         int flags = (paint.hostFlags() & ~(3 << 8)) | (1 << 8);
-        nativeDrawLine(mTarget, state(paint), startX, startY, stopX, stopY, paint.hostColor(), flags,
+        final float[] state = state(paint, Math.max(paint.getStrokeWidth(), 1) / 2, Math.min(startX, stopX), Math.min(startY, stopY),
+                Math.max(startX, stopX), Math.max(startY, stopY));
+        nativeDrawLine(mTarget, state, startX, startY, stopX, stopY, paint.hostColor(), flags,
                 paint.getStrokeWidth(), paint.getStrokeMiter(), paint.hostShader());
     }
 
@@ -818,7 +904,11 @@ public class Canvas {
         }
         if (path.isEmpty()) return;
         boolean evenOdd = ft == Path.FillType.EVEN_ODD || ft == Path.FillType.INVERSE_EVEN_ODD;
-        nativeDrawPath(mTarget, state(paint), path.mOps, path.mCount, evenOdd, paint.hostColor(), paint.hostFlags(),
+        final RectF bounds = new RectF();
+        if (mTurned != null) path.computeBounds(bounds, false);
+        final float[] state = state(paint, around(paint) * Math.max(paint.getStrokeMiter(), 1.5f), bounds.left, bounds.top,
+                bounds.right, bounds.bottom);
+        nativeDrawPath(mTarget, state, path.mOps, path.mCount, evenOdd, paint.hostColor(), paint.hostFlags(),
                 paint.getStrokeWidth(), paint.getStrokeMiter(), paint.hostShader());
     }
 
@@ -893,12 +983,12 @@ public class Canvas {
             }
             synchronized (bitmap) {
                 final long filtered = bitmap.filtered(color, spec, part);
-                nativeDrawBitmap(mTarget, state(paint), filtered, sl - part.left, st - part.top, sr - part.left, sb - part.top, dl, dt, dr, db,
+                nativeDrawBitmap(mTarget, state(paint, 0, dl, dt, dr, db), filtered, sl - part.left, st - part.top, sr - part.left, sb - part.top, dl, dt, dr, db,
                         alpha, filter);
             }
             return;
         }
-        nativeDrawBitmap(mTarget, state(paint), bitmap.mNativePtr, sl, st, sr, sb, dl, dt, dr, db, color >>> 24, filter);
+        nativeDrawBitmap(mTarget, state(paint, 0, dl, dt, dr, db), bitmap.mNativePtr, sl, st, sr, sb, dl, dt, dr, db, color >>> 24, filter);
     }
 
     // --- text ------------------------------------------------------------------------------------
@@ -954,7 +1044,14 @@ public class Canvas {
             restore();
             return;
         }
-        nativeDrawText(mTarget, state(paint), s, x, y, paint.getTextSize(), paint.hostWeight(), paint.hostFamily(),
+        float[] state;
+        if (mTurned != null) {
+            final Paint.FontMetrics line = paint.getFontMetrics();
+            state = state(paint, 0, x, y + line.top, x + paint.measureText(s), y + line.bottom);
+        } else {
+            state = state(paint);
+        }
+        nativeDrawText(mTarget, state, s, x, y, paint.getTextSize(), paint.hostWeight(), paint.hostFamily(),
                 paint.hostItalic(), paint.hostColor(), paint.hostFlags(), paint.hostShader());
     }
 

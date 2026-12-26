@@ -167,8 +167,12 @@ for macOS leaves the paths out, so there `graphics_natives.cpp` puts back what l
 outside after each call. The one for Linux draws no paths and clips to their
 bounds. As on Android only outlines that are rectangles or have one corner radius
 clip a view. A window clips to its background if the theme sets
-`windowClipToOutline`, as `Theme.Material` does. `AXRB_DIRECT_CLIP_PATHS=0` clips to the bounds everywhere and leaves
-outlines alone; `pixels` makes Windows do as macOS does, for tests.
+`windowClipToOutline`, as `Theme.Material` does. `clipRect` in a turned or skewed
+space, such as that of a view with a rotation, clips to such a path too, without
+smooth edges. A call that draws within the rectangle goes without the path: that
+saves the layer, and the edges of a turned view stay smooth.
+`AXRB_DIRECT_CLIP_PATHS=0` clips to the bounds everywhere and leaves outlines
+alone; `pixels` makes Windows do as macOS does, for tests.
 
 The alpha of a view belongs to all of it: what lies below in the view does not
 show through what lies above. As on Android that goes for views whose

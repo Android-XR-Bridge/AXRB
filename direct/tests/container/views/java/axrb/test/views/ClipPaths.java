@@ -27,6 +27,7 @@ import android.view.View;
 import android.view.ViewOutlineProvider;
 import android.view.Window;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 
 /**
  * Canvases that clip to paths, and views that clip to their outline. A pixel that a path covers in part gets as much of what is
@@ -52,6 +53,8 @@ final class ClipPaths extends Checks {
             c.shapes();
             c.draws();
             c.rects();
+            c.turned();
+            c.turnedViews(context);
             c.saves();
             c.layers();
             c.outlines(context);
@@ -134,6 +137,7 @@ final class ClipPaths extends Checks {
 
     private void compare(int[] before, int[] whole, double[] share, int[] got) {
         for (int i = 0; i < got.length; i++) {
+            if (Double.isNaN(share[i])) continue;
             final double[] b = ColorFilters.premultiplied(before[i]), w = ColorFilters.premultiplied(whole[i]), g = ColorFilters.premultiplied(got[i]);
             for (int k = 0; k < 4; k++) {
                 final double expected = b[k] + share[i] * (w[k] - b[k]);
@@ -280,6 +284,253 @@ final class ClipPaths extends Checks {
             same("of a path", new Rect(4, 6, 36, 33), canvas.getClipBounds());
             canvas.clipOutRect(new Rect(0, 0, 40, 10));
             same("without the top", new Rect(4, 10, 36, 33), canvas.getClipBounds());
+        });
+    }
+
+    /**
+     * 1 for the pixels whose middle is in a rectangle of another space, and 0 for the rest: clipRect() has no smooth edges. NaN if the
+     * middle is so near to an edge that both are right.
+     */
+    private static double[] middles(Matrix matrix, float l, float t, float r, float b) {
+        final Matrix back = new Matrix();
+        matrix.invert(back);
+        final double[] out = new double[SIZE * SIZE];
+        for (int i = 0; i < out.length; i++) {
+            final float[] p = {i % SIZE + .5f, i / SIZE + .5f};
+            back.mapPoints(p);
+            final float in = Math.min(Math.min(p[0] - l, r - p[0]), Math.min(p[1] - t, b - p[1]));
+            out[i] = Math.abs(in) < 0.07f ? Double.NaN : in > 0 ? 1 : 0;
+        }
+        return out;
+    }
+
+    private static Draw in(Matrix matrix, Draw draw) {
+        return c -> {
+            final Matrix before = c.getMatrix();
+            c.concat(matrix);
+            draw.on(c);
+            c.setMatrix(before);
+        };
+    }
+
+    /** clipRect() where it is no rectangle of pixels. */
+    private void turned() {
+        final Matrix turned = new Matrix(), skewed = new Matrix(), other = new Matrix(), diamond = new Matrix(), flat = new Matrix();
+        turned.setRotate(20, 20.3f, 19.6f);
+        skewed.setSkew(0.4f, 0, 0, 20);
+        other.setRotate(-35, 22.1f, 21.2f);
+        other.preScale(0.9f, 1.2f);
+        diamond.setRotate(45, 20.2f, 20.1f);
+        flat.setValues(new float[] {1, 0.5f, 0, 1, 0.5f, 0, 0, 0, 1});
+        final double[] rect = middles(turned, 8, 10, 32, 30);
+        clipped("turned rectangle", rect, in(turned, c -> same("result", true, c.clipRect(8, 10, 32, 30))), FILL);
+        clipped("skewed", middles(skewed, 8, 10, 32, 30), in(skewed, c -> c.clipRect(new Rect(8, 10, 32, 30))), FILL);
+        clipped("a diamond", middles(diamond, 6, 6, 34, 34), in(diamond, c -> c.clipRect(new RectF(6, 6, 34, 34), Region.Op.INTERSECT)), FILL);
+        clipped("flat", rect(0, 0, 0, 0), in(flat, c -> c.clipRect(0, 0, 40, 40)), FILL);
+        clipped("flat, for a shape", rect(0, 0, 0, 0), in(flat, c -> c.clipRect(0, 0, 40, 40)), c -> c.drawRect(5, 5, 35, 35, paint(0xffe0a020, null)));
+        clipped("elsewhere", rect(0, 0, 0, 0), in(turned, c -> same("result", false, c.clipRect(100, 0, 120, 20))), FILL);
+        clipped("two spaces", both(rect, middles(other, 3, 8, 30, 25)), c -> {
+            in(turned, d -> d.clipRect(8, 10, 32, 30)).on(c);
+            in(other, d -> d.clipRect(3, 8, 30, 25)).on(c);
+        }, FILL);
+        clipped("one across another", both(rect, middles(turned, 15, 0, 40, 20)), in(turned, c -> {
+            c.clipRect(8, 10, 32, 30);
+            c.clipRect(15, 0, 40, 20);
+        }), FILL);
+        clipped("a small one in a large one", rect, in(turned, c -> {
+            c.clipRect(2, 3, 35, 36);
+            c.clipRect(8, 10, 32, 30);
+        }), FILL);
+        clipped("a large one in a small one", rect, in(turned, c -> {
+            c.clipRect(8, 10, 32, 30);
+            c.clipRect(2, 3, 35, 36);
+        }), FILL);
+        clipped("with one that is not turned", both(rect, rect(0, 5, 22, 40)), c -> {
+            c.clipRect(0, 5, 40, 40);
+            in(turned, d -> d.clipRect(8, 10, 32, 30)).on(c);
+            c.clipRect(0, 0, 22, 40);
+        }, FILL);
+        clipped("with a path around it", both(rect, inside(CIRCLE)), c -> {
+            c.clipPath(CIRCLE);
+            in(turned, d -> d.clipRect(8, 10, 32, 30)).on(c);
+        }, FILL);
+        clipped("with a path across it", both(rect, inside(CIRCLE)), c -> {
+            in(turned, d -> d.clipRect(8, 10, 32, 30)).on(c);
+            c.clipPath(CIRCLE);
+        }, FILL);
+        final Draw shape = in(turned, c -> c.drawRect(9, 11, 31, 29, paint(0xffe0a020, null)));
+        clipped("with a path across it, for a shape", inside(CIRCLE), c -> {
+            in(turned, d -> d.clipRect(8, 10, 32, 30)).on(c);
+            c.clipPath(CIRCLE);
+        }, shape);
+        clipped("in a layer, for a shape", inside(CIRCLE), c -> {
+            c.clipPath(CIRCLE);
+            in(turned, d -> d.clipRect(8, 10, 32, 30)).on(c);
+            c.saveLayer(null, null);
+        }, shape);
+        clipped("with a path in it", inside(CARD, turned), in(turned, c -> {
+            c.clipRect(3, 5, 37, 34);
+            c.clipPath(CARD);
+        }), FILL);
+        clipped("out of a path in it", both(middles(turned, 3, 5, 37, 34), outside(inside(CARD, turned))), in(turned, c -> {
+            c.clipRect(3, 5, 37, 34);
+            c.clipOutPath(CARD);
+        }), FILL);
+        clipped("around a layer in it", rect, in(turned, c -> c.clipRect(8, 10, 32, 30)), in(turned, c -> {
+            c.saveLayer(10, 12, 20, 20, paint(0x90000000, null));  // as many pixels as these bounds need
+            c.drawColor(0xffe0a020);
+            c.restore();
+        }));
+        clipped("around a fading group", rect, in(turned, c -> c.clipRect(8, 10, 32, 30)), in(turned, c -> {
+            c.saveLayerAlpha(8, 10, 32, 30, 128);
+            c.drawColor(0xffe0a020);
+            c.restore();
+        }));
+        part("a turned layer has whole pixels", () -> {
+            if ("0".equals(System.getenv("AXRB_DIRECT_BLEND"))) return;  // no layers
+            final Bitmap b = filled(BACK);
+            final Canvas canvas = new Canvas(b);
+            canvas.rotate(45, 20, 20);
+            canvas.saveLayer(10, 10, 30, 30, null);
+            canvas.drawColor(0xffe0a020);
+            canvas.restore();
+            compare(pixels(filled(BACK)), pixels(filled(0xffe0a020)), rect(5, 5, 35, 35), pixels(b));
+            canvas.saveLayerAlpha(10, 10, 30, 30, 128);
+            canvas.drawColor(0xff000000);
+            canvas.restore();
+            compare(pixels(filled(BACK)), pixels(filled(0xff705010)), rect(5, 5, 35, 35), pixels(b));
+        });
+        part("turned bounds", () -> {
+            final Canvas canvas = new Canvas(filled(0));
+            canvas.rotate(45, 20, 20);
+            canvas.clipRect(10, 10, 30, 30);
+            canvas.setMatrix(null);
+            same("", new Rect(5, 5, 35, 35), canvas.getClipBounds());
+        });
+        part("after restore", () -> {
+            final Bitmap b = filled(BACK);
+            final Canvas canvas = new Canvas(b);
+            canvas.concat(turned);
+            canvas.save();
+            canvas.clipRect(2, 3, 35, 36);
+            canvas.save();
+            canvas.clipRect(8, 10, 32, 30);
+            canvas.drawColor(0xff20a040);
+            canvas.restore();
+            canvas.drawColor(0xffe0a020);
+            compare(pixels(filled(BACK)), pixels(filled(0xffe0a020)), middles(turned, 2, 3, 35, 36), pixels(b));
+            canvas.restore();
+            canvas.drawColor(0xff20a040);
+            compare(pixels(filled(BACK)), pixels(filled(0xff20a040)), ALL, pixels(b));
+            canvas.clipRect(8, 10, 32, 30);
+            canvas.setBitmap(b);
+            canvas.drawColor(0xffe0a020);
+            compare(pixels(filled(BACK)), pixels(filled(0xffe0a020)), ALL, pixels(b));
+        });
+        part("shapes one after another", () -> {
+            final Paint colour = paint(0xffe0a020, null);
+            final double[] first = middles(turned, 2, 3, 25, 36), both = both(first, middles(turned, 12, 5, 38, 30));
+            for (int way = 0; way < 4; way++) {
+                final Rect next = way == 0 ? new Rect(-40, -40, 80, 80) : way == 1 ? new Rect(3, 4, 24, 35) : new Rect(13, 6, 37, 29);
+                final Bitmap b = filled(BACK), whole = filled(BACK);
+                final Canvas canvas = new Canvas(b);
+                canvas.concat(turned);
+                canvas.save();
+                canvas.clipRect(2, 3, 25, 36);
+                canvas.clipRect(12, 5, 38, 30);
+                canvas.drawRect(way == 1 ? 27 : 14, 8, way == 1 ? 36 : 20, 12, colour);  // in the second, or in both, and the next is not
+                if (way == 2) canvas.restore();
+                if (way == 3) canvas.setBitmap(b);
+                canvas.setMatrix(turned);
+                b.eraseColor(BACK);
+                canvas.drawRect(next, colour);
+                in(turned, c -> c.drawRect(next, colour)).on(new Canvas(whole));
+                compare(pixels(filled(BACK)), pixels(whole), way < 2 ? both : ALL, pixels(b));
+            }
+        });
+        inTurned(turned);
+    }
+
+    /** What lies in the turned rectangle keeps its smooth edges, and what does not is cut, whatever the call. */
+    private void inTurned(Matrix turned) {
+        final Bitmap picture = filled(0xffc04080);
+        final Paint fill = paint(0xc0ffffff, null), line = paint(0xff10c0c0, null), small = text(), wide = text(), shaded = paint(0xff000000, null);
+        line.setStyle(Paint.Style.STROKE);
+        line.setStrokeWidth(4);
+        small.setTextSize(12);
+        wide.setTextSize(12);
+        wide.setTextScaleX(2);
+        shaded.setShader(new BitmapShader(picture, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP));
+        // Each with a place where all of it is in 8, 10, 32, 30, and one where it is cut at each side.
+        final Draw[] draws = {
+            c -> c.drawRect(0, 0, 24, 20, fill), c -> c.drawRoundRect(2, 2, 22, 18, 5, 5, line), c -> c.drawOval(0, 0, 24, 20, fill), c -> c.drawOval(2, 2, 22, 18, line),
+            c -> c.drawArc(3, 3, 21, 17, 10, 300, false, line), c -> c.drawLine(2, 10, 22, 10, line), c -> c.drawPath(new Path(at(CIRCLE, 12, 10)), shaded),
+            c -> c.drawPath(at(CIRCLE, 12, 10), line), c -> c.drawBitmap(picture, null, new RectF(0, 0, 24, 20), null),
+            c -> c.drawBitmap(picture, null, new RectF(0, 0, 24, 20), paint(0x80000000, null)), c -> c.drawText("WM", 0, 14, small), c -> c.drawText("i", 6, 14, wide),
+            c -> c.drawRect(0, 0, 24, 20, paint(0xc0ffc040, PorterDuff.Mode.SRC)), c -> c.drawOval(0, 0, 24, 20, paint(0xff000000, PorterDuff.Mode.CLEAR)),
+        };
+        final double[] share = middles(turned, 8, 10, 32, 30);
+        for (int i = 0; i < draws.length; i++) {
+            final Draw draw = draws[i];
+            final int call = i;
+            part("call " + i + " in a turned rectangle", () -> {
+                final Bitmap whole = filled(BACK), got = filled(BACK);
+                in(turned, c -> { c.translate(8, 10); draw.on(c); }).on(new Canvas(whole));
+                in(turned, c -> { c.clipRect(8, 10, 32, 30); c.translate(8, 10); draw.on(c); }).on(new Canvas(got));
+                if (call != 6 && call != 7 && call != 11) same("as without", true, java.util.Arrays.equals(pixels(whole), pixels(got)));
+                same("something", false, java.util.Arrays.equals(pixels(filled(BACK)), pixels(got)));
+            });
+            for (int[] d : new int[][] {{-3, 0}, {3, 0}, {0, -9}, {0, 9}}) {
+                clipped("call " + i + " moved by " + d[0] + "," + d[1], share, in(turned, c -> c.clipRect(8, 10, 32, 30)),
+                        in(turned, c -> { c.translate(8 + d[0], 10 + d[1]); draw.on(c); }));
+            }
+        }
+    }
+
+    private static Path at(Path path, float x, float y) {
+        final Path moved = new Path();
+        path.offset(x - 18.5f, y - 21, moved);  // the middle of CIRCLE
+        return moved;
+    }
+
+    private void turnedViews(Context context) {
+        part("turned views", () -> {
+            final FrameLayout root = new FrameLayout(context), frame = new FrameLayout(context);
+            final Plain large = new Plain(context);
+            root.addView(frame);
+            frame.addView(large);
+            place(root, 0, 0, SIZE, SIZE);
+            place(frame, 8, 10, 32, 30);
+            place(large, -20, -20, 50, 50);
+            frame.setRotation(20);
+            frame.setClipToPadding(false);  // or it cuts them itself
+            final Matrix matrix = new Matrix();
+            matrix.setRotate(20, 20, 20);
+            drawn("what sticks out", root, middles(matrix, 8, 10, 32, 30));
+            root.setClipChildren(false);
+            drawn("where children may stick out", root, middles(matrix, -12, -10, 58, 60));
+            root.setClipChildren(true);
+            frame.removeView(large);
+            final Bitmap[] both = new Bitmap[2];
+            frame.setBackgroundColor(0xffe0a020);
+            for (int i = 0; i < 2; i++) {
+                root.setClipChildren(i == 0);
+                root.draw(new Canvas(both[i] = filled(BACK)));
+            }
+            same("the edges of a view", true, java.util.Arrays.equals(pixels(both[0]), pixels(both[1])));
+        });
+        part("a turned picture", () -> {
+            final FrameLayout root = new FrameLayout(context);
+            final ImageView view = new ImageView(context);
+            view.setImageBitmap(filled(0xffe0a020));
+            view.setScaleType(ImageView.ScaleType.CENTER);
+            root.addView(view);
+            place(root, 0, 0, SIZE, SIZE);
+            place(view, 5, 14, 35, 26);
+            view.setRotation(-35);
+            final Matrix matrix = new Matrix();
+            matrix.setRotate(-35, 20, 20);
+            drawn("cut at its view", root, middles(matrix, 5, 14, 35, 26));
         });
     }
 
@@ -521,6 +772,11 @@ final class ClipPaths extends Checks {
         clipped("nothing out", ALL, c -> {
             c.clipOutPath(CIRCLE);
             c.clipOutRect(new Rect(3, 3, 9, 9));
+        }, FILL);
+        clipped("the bounds of a turned rectangle", rect(5, 5, 35, 35), c -> {
+            c.rotate(45, 20, 20);
+            c.clipRect(10, 10, 30, 30);
+            c.setMatrix(null);
         }, FILL);
         final FrameLayout root = new FrameLayout(context);
         final Plain view = new Plain(context);
