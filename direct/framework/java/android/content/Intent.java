@@ -7,12 +7,16 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Parcel;
 import android.os.Parcelable;
+import android.util.AttributeSet;
+import java.io.IOException;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
+import org.xmlpull.v1.XmlPullParser;
+import org.xmlpull.v1.XmlPullParserException;
 
 /** A description of an operation to perform: an action on data, or an explicit component. */
 public class Intent implements Cloneable, Parcelable {
@@ -332,6 +336,37 @@ public class Intent implements Cloneable, Parcelable {
     public ActivityInfo resolveActivityInfo(PackageManager pm, int flags) {
         ResolveInfo info = pm.resolveActivity(this, flags);
         return info != null ? info.activityInfo : null;
+    }
+
+    // --- from an XML file ------------------------------------------------------------------
+
+    /**
+     * What an {@code <intent android:action="..." ...>} says, with the {@code <categories android:name="..." />} and {@code <extra>}
+     * tags inside of it. The parser stands on that tag, and on its end tag afterwards.
+     */
+    public static Intent parseIntent(android.content.res.Resources resources, XmlPullParser parser, AttributeSet attrs)
+            throws XmlPullParserException, IOException {
+        final Intent intent = new Intent();
+        android.content.res.TypedArray a = resources.obtainAttributes(attrs, new int[] {android.R.attr.targetPackage, android.R.attr.mimeType, android.R.attr.action,
+                android.R.attr.data, android.R.attr.targetClass, android.R.attr.identifier});
+        final String targetPackage = a.getString(0), data = a.getString(3), targetClass = a.getString(4);
+        intent.setAction(a.getString(2));
+        intent.setDataAndType(data != null ? Uri.parse(data) : null, a.getString(1));
+        intent.setIdentifier(a.getString(5));
+        if (targetPackage != null && targetClass != null) intent.setComponent(new ComponentName(targetPackage, targetClass));
+        a.recycle();
+        final int depth = parser.getDepth();
+        while (android.content.res.Resources.nextInside(parser, depth)) {
+            if (parser.getName().equals("categories")) {
+                a = resources.obtainAttributes(attrs, new int[] {android.R.attr.name});
+                if (a.getString(0) != null) intent.addCategory(a.getString(0));
+                a.recycle();
+            } else if (parser.getName().equals("extra")) {
+                if (intent.mExtras == null) intent.mExtras = new Bundle();
+                resources.parseBundleExtra("extra", attrs, intent.mExtras);
+            }
+        }
+        return intent;
     }
 
     // --- flags and categories -------------------------------------------------------------
