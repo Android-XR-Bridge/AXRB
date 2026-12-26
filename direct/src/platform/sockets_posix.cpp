@@ -113,6 +113,14 @@ int64_t socket_accept(Socket listener, Socket& out, sockaddr_storage& from, Addr
 
 void socket_close(Socket socket) { ::close(socket); }
 
+void socket_connect_failed([[maybe_unused]] Socket socket) {
+#ifndef __APPLE__
+    sockaddr nobody{};
+    nobody.sa_family = AF_UNSPEC;
+    ::connect(socket, &nobody, sizeof nobody);
+#endif
+}
+
 int64_t socket_connect(Socket socket, const sockaddr* to, AddressLength length) {
     if (::connect(socket, to, length) == 0) return 0;
     return errno == EINTR ? -EINPROGRESS_ : socket_errno();  // interrupted: it goes on by itself
@@ -290,5 +298,8 @@ SocketWatch::~SocketWatch() {
     std::lock_guard<std::mutex> held(w.lock);
     w.watched.erase(id_);
 }
+
+int64_t SocketWatch::connect(const sockaddr* to, AddressLength length) { return socket_connect(socket_, to, length); }
+bool SocketWatch::stop_connecting() { return false; }
 
 }  // namespace axrb::os

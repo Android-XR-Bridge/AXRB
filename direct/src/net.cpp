@@ -5,6 +5,7 @@
 #include "cpu.h"
 #include "log.h"
 #include "memory.h"
+#include "time_math.h"
 
 #include <algorithm>
 #include <cstring>
@@ -270,10 +271,12 @@ public:
         return OpenFile::ioctl(t, request, arg);
     }
     uint32_t poll_mask() override {
+        const bool connecting = watch_->connecting();  // first: its error is told before it is over
         if (int error = connect_error_.load()) {
             (void)error;
             return POLLERR_ | POLLHUP_ | POLLOUT_ | POLLIN_;
         }
+        if (connecting) return 0;
         if (type_ == SOCK_STREAM_ && state_ == State::Fresh) return POLLOUT_ | POLLHUP_;
         const os::SocketState now = os::socket_state(socket_);
         uint32_t mask = 0;
@@ -293,6 +296,7 @@ public:
         std::vector<os::SocketBuffer> buffers;
         if (int64_t e = host_buffers(iov, count, buffers)) return e;
         return block(t, (flags & MSG_DONTWAIT_) != 0, rcvtimeo_ns_, POLLIN_, [&]() -> int64_t {
+            if (watch_->connecting()) return -EAGAIN_;
             sockaddr_storage address{};
             os::AddressLength address_len = 0;
             bool truncated = false;
@@ -309,7 +313,8 @@ public:
     int64_t send(GuestThread& t, const kiovec* iov, size_t count, int flags, const sockaddr* to, os::AddressLength to_len) {
         std::vector<os::SocketBuffer> buffers;
         if (int64_t e = host_buffers(iov, count, buffers)) return e;
-        const int64_t r = block(t, (flags & MSG_DONTWAIT_) != 0, sndtimeo_ns_, POLLOUT_, [&] {
+        const int64_t r = block(t, (flags & MSG_DONTWAIT_) != 0, sndtimeo_ns_, POLLOUT_, [&]() -> int64_t {
+            if (watch_->connecting()) return -EAGAIN_;
             return os::socket_send(socket_, buffers.data(), buffers.size(), host_msg_flags(flags), to, to_len);
         });
         if (r == -EPIPE_ && type_ == SOCK_STREAM_ && !(flags & MSG_NOSIGNAL_)) raise_sigpipe(t);
@@ -317,29 +322,47 @@ public:
     }
 
     int64_t connect(GuestThread& t, const sockaddr* address, os::AddressLength len) {
-        connect_error_ = 0;
-        const int64_t r = os::socket_connect(socket_, address, len);
+        // A client that waits at a full queue here (SocketWatch::connecting)
+        // waits as on Linux: SO_SNDTIMEO counts, and a second connect() that
+        // may wait joins the first.
+        const bool again = watch_->connecting() && !nonblocking();
+        if (!again) connect_error_ = 0;
+        const int64_t r = again ? -EINPROGRESS_ : watch_->connect(address, len);
         if (r == 0) {
             state_ = State::Connected;
             return 0;
         }
-        if (r != -EINPROGRESS_) return r;
+        if (r != -EINPROGRESS_) {
+            // The second connect() may be the one that is told of the failure.
+            if (os::kSocketKeepsOutcome && state_ == State::Connecting && r != -EALREADY_ && r != -EISCONN_) state_ = State::Fresh;
+            return r;
+        }
         state_ = State::Connecting;
         if (nonblocking() || type_ != SOCK_STREAM_) return type_ == SOCK_STREAM_ ? -EINPROGRESS_ : 0;
+        const int64_t deadline =
+            watch_->connecting() && sndtimeo_ns_ > 0 ? add_time(ticks_now(), scale_time(sndtimeo_ns_, ticks_per_second(), 1000000000)) : 0;
         waiters_.add(&t);
-        int64_t w = block_until(t, [&] { return (poll_mask() & (POLLOUT_ | POLLERR_)) != 0; }, 0, "connect");
+        int64_t w = block_until(t, [&] { return (poll_mask() & (POLLOUT_ | POLLERR_)) != 0; }, deadline, "connect");
         waiters_.remove(&t);
         if (w == -EINTR_) return -EINTR_;
-        return take_error();
+        if (w == -ETIMEDOUT_) return again ? -EALREADY_ : -EINPROGRESS_;
+        const int64_t error = take_error();
+        if (error) os::socket_connect_failed(socket_);
+        return error;
     }
+
+    // shutdown() of a socket that waits at a full queue here: that ends it.
+    bool stop_connecting() { return watch_->stop_connecting(); }
 
     // SO_ERROR: the pending asynchronous error, cleared by reading it.
     int64_t take_error() {
+        const bool connecting = watch_->connecting();  // (first, as in poll_mask)
         int error = connect_error_.exchange(0);
         if (error) {
             state_ = State::Fresh;
             return os::socket_errno(error);
         }
+        if (connecting || (watch_->repeats() && state_ == State::Fresh)) return 0;
         int value = 0;
         os::AddressLength len = sizeof value;
         getsockopt(socket_, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&value), &len);
@@ -347,7 +370,8 @@ public:
             if (state_ == State::Connecting) state_ = State::Fresh;
             return os::socket_errno(value);
         }
-        if (state_ == State::Connecting) state_ = State::Connected;
+        // No error may also mean that it is not over yet.
+        if (state_ == State::Connecting && (!os::kSocketKeepsOutcome || os::socket_state(socket_).writable)) state_ = State::Connected;
         return 0;
     }
 
@@ -1242,6 +1266,7 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
             auto file = fds().get(fd);
             if (!file) return -EBADF_;
             int how = static_cast<int>(a[1]);
+            if (auto* s = dynamic_cast<SocketFile*>(file.get()); s && how >= SHUT_RD_ && how <= SHUT_RDWR_ && s->stop_connecting()) return 0;
             if (auto* s = dynamic_cast<SocketFile*>(file.get())) {
                 return os::socket_shutdown(s->socket(), how != SHUT_WR_, how != SHUT_RD_);
             }

@@ -9,6 +9,8 @@
 #include <mstcpip.h>
 
 #include <algorithm>
+#include <cstring>
+#include <mutex>
 #include <vector>
 
 namespace axrb::os {
@@ -70,14 +72,18 @@ int64_t socket_accept(Socket listener, Socket& out, sockaddr_storage& from, Addr
 
 void socket_close(Socket socket) { closesocket(socket); }
 
+// Fail fast on a closed local port, as Linux does, instead of Windows' two
+// seconds of SYN retries.
+static void refuse_at_once(Socket socket) {
+    TCP_INITIAL_RTO_PARAMETERS rto{TCP_INITIAL_RTO_UNSPECIFIED_RTT, TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS};
+    DWORD unused = 0;
+    WSAIoctl(socket, SIO_TCP_INITIAL_RTO, &rto, sizeof rto, nullptr, 0, &unused, nullptr, nullptr);
+}
+
+void socket_connect_failed(Socket) {}
+
 int64_t socket_connect(Socket socket, const sockaddr* to, AddressLength length) {
-    if (to->sa_family == AF_INET && reinterpret_cast<const sockaddr_in*>(to)->sin_addr.s_addr == htonl(INADDR_LOOPBACK)) {
-        // Fail fast on a closed local port, as Linux does, instead of
-        // Windows' two seconds of SYN retries.
-        TCP_INITIAL_RTO_PARAMETERS rto{TCP_INITIAL_RTO_UNSPECIFIED_RTT, TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS};
-        DWORD unused = 0;
-        WSAIoctl(socket, SIO_TCP_INITIAL_RTO, &rto, sizeof rto, nullptr, 0, &unused, nullptr, nullptr);
-    }
+    if (to->sa_family == AF_INET && reinterpret_cast<const sockaddr_in*>(to)->sin_addr.s_addr == htonl(INADDR_LOOPBACK)) refuse_at_once(socket);
     if (::connect(socket, to, length) == 0) return 0;
     const int error = WSAGetLastError();
     return error == WSAEWOULDBLOCK ? -EINPROGRESS_ : socket_errno(error);
@@ -167,11 +173,170 @@ SocketWatch::SocketWatch(Socket socket, std::function<void(int)> changed) : sock
 
 SocketWatch::~SocketWatch() {
     if (wait_) UnregisterWaitEx(wait_, INVALID_HANDLE_VALUE);
+    if (again_) {
+        SetThreadpoolTimer(again_, nullptr, 0, 0);
+        WaitForThreadpoolTimerCallbacks(again_, TRUE);
+        CloseThreadpoolTimer(again_);
+    }
     if (event_) WSACloseEvent(event_);
+}
+
+// 127.0.0.0/8, also as ::ffff:127.0.0.0/104, and ::1.
+static bool is_loopback(const sockaddr* to) {
+    if (to->sa_family == AF_INET) return reinterpret_cast<const sockaddr_in*>(to)->sin_addr.S_un.S_un_b.s_b1 == 127;
+    if (to->sa_family != AF_INET6) return false;
+    const in6_addr& a = reinterpret_cast<const sockaddr_in6*>(to)->sin6_addr;
+    return IN6_IS_ADDR_LOOPBACK(&a) || (IN6_IS_ADDR_V4MAPPED(&a) && a.u.Byte[12] == 127);
+}
+
+// Why a full queue refuses clients after all, once.
+static void cannot_wait(const char* what, DWORD error) {
+    static std::atomic<bool> told{false};
+    if (!told.exchange(true)) LOGW("net", "%s failed (%lu): a listener whose queue is full refuses its clients", what, error);
+}
+
+// Whether a socket of any process listens at this loopback address.
+static bool has_listener(const sockaddr_storage& to) {
+    const auto& v4 = reinterpret_cast<const sockaddr_in&>(to);
+    const auto& v6 = reinterpret_cast<const sockaddr_in6&>(to);
+    const bool ipv6 = to.ss_family == AF_INET6 && !IN6_IS_ADDR_V4MAPPED(&v6.sin6_addr);
+    std::vector<uint64_t> table(1024);
+    DWORD bytes, error;
+    do {
+        bytes = static_cast<DWORD>(table.size() * sizeof table[0]);
+        error = GetExtendedTcpTable(table.data(), &bytes, FALSE, ipv6 ? AF_INET6 : AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0);
+        if (error == ERROR_INSUFFICIENT_BUFFER) table.resize(bytes / sizeof table[0] + 64);
+    } while (error == ERROR_INSUFFICIENT_BUFFER);
+    if (error != NO_ERROR) {
+        cannot_wait("GetExtendedTcpTable", error);
+        return false;
+    }
+    if (ipv6) {
+        const auto& list = *reinterpret_cast<const MIB_TCP6TABLE_OWNER_PID*>(table.data());
+        return std::any_of(list.table, list.table + list.dwNumEntries, [&](const MIB_TCP6ROW_OWNER_PID& row) {
+            const auto& at = reinterpret_cast<const in6_addr&>(row.ucLocalAddr);
+            return static_cast<u_short>(row.dwLocalPort) == v6.sin6_port && (IN6_IS_ADDR_UNSPECIFIED(&at) || IN6_IS_ADDR_LOOPBACK(&at));
+        });
+    }
+    // (A listener for both families is in this table, too.)
+    DWORD address = v4.sin_addr.s_addr;
+    if (to.ss_family == AF_INET6) std::memcpy(&address, &v6.sin6_addr.u.Byte[12], sizeof address);
+    const auto& list = *reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(table.data());
+    return std::any_of(list.table, list.table + list.dwNumEntries, [&](const MIB_TCPROW_OWNER_PID& row) {
+        return static_cast<u_short>(row.dwLocalPort) == v4.sin_port && (row.dwLocalAddr == INADDR_ANY || row.dwLocalAddr == address);
+    });
+}
+
+// One thread for all repeated connects, however many clients wait.
+static TP_CALLBACK_ENVIRON* one_thread() {
+    static TP_CALLBACK_ENVIRON environment = [] {
+        TP_CALLBACK_ENVIRON e;
+        InitializeThreadpoolEnvironment(&e);
+        if (const PTP_POOL pool = CreateThreadpool(nullptr)) {
+            SetThreadpoolThreadMaximum(pool, 1);
+            SetThreadpoolCallbackPool(&e, pool);
+        }
+        return e;
+    }();
+    return &environment;
+}
+
+int64_t SocketWatch::connect(const sockaddr* to, AddressLength length) {
+    int type = 0, size = sizeof type;
+    if (!g_linux_loopback || !is_loopback(to) || length > static_cast<AddressLength>(sizeof to_) ||
+        getsockopt(socket_, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &size) != 0 || type != SOCK_STREAM) {
+        repeats_ = false;
+        return socket_connect(socket_, to, length);
+    }
+    for (int idle = kIdle; !connecting_.compare_exchange_strong(idle, kConnecting); idle = kIdle) {
+        if (idle == kConnecting) return -EALREADY_;
+        SwitchToThread();  // the last one is just being told
+    }
+    given_up_ = false;
+    repeats_ = true;
+    std::memcpy(&to_, to, length);
+    to_length_ = length;
+    connect_start_ms_ = GetTickCount64();
+    pause_ms_ = 10;
+    refuse_at_once(socket_);
+    const int error = ::connect(socket_, to, length) == 0 ? 0 : WSAGetLastError();
+    if (error == WSAEWOULDBLOCK) return -EINPROGRESS_;
+    connected(0);  // for who saw connecting() meanwhile
+    return error ? socket_errno(error) : 0;
+}
+
+// Windows refuses a client both when nobody listens and when the listener's
+// queue is full, where Linux lets it wait. So with a listener it tries again
+// (0), as long as Linux does; without one the refusal stands. (Windows' own
+// SYN retries do not help: clients get connected and then reset.)
+int SocketWatch::refused() {
+    if (!has_listener(to_)) return WSAECONNREFUSED;
+    const uint64_t waited = GetTickCount64() - connect_start_ms_;
+    if (waited > 127'000) return WSAETIMEDOUT;
+    if (!again_) again_ = CreateThreadpoolTimer(&SocketWatch::on_timer, this, one_thread());
+    if (!again_) {
+        cannot_wait("CreateThreadpoolTimer", GetLastError());
+        return WSAECONNREFUSED;
+    }
+    ULARGE_INTEGER due;
+    due.QuadPart = static_cast<ULONGLONG>(-10'000ll * pause_ms_);  // from now
+    FILETIME when{due.LowPart, due.HighPart};
+    // Always sooner than Linux, whose pauses are 1, 2, 4 ... seconds.
+    pause_ms_ = std::min(pause_ms_ * 2, waited < 5'000 ? 320u : 1'000u);
+    SetThreadpoolTimer(again_, &when, 0, 0);
+    return 0;
+}
+
+void CALLBACK SocketWatch::on_timer(PTP_CALLBACK_INSTANCE, void* param, PTP_TIMER) {
+    auto* self = static_cast<SocketWatch*>(param);
+    int error;
+    {
+        // One at a time: when several reach a small queue at the same moment,
+        // Windows connects some of them that it resets right after.
+        static std::mutex turn;
+        std::lock_guard<std::mutex> held(turn);
+        if (self->connecting_ != kConnecting) return;  // given up meanwhile
+        error = ::connect(self->socket_, reinterpret_cast<const sockaddr*>(&self->to_), self->to_length_) == 0 ? 0 : WSAGetLastError();
+    }
+    if (error != WSAEWOULDBLOCK) self->connected(error);
+}
+
+// on_event for a socket whose connect may be repeated.
+void SocketWatch::on_connect() {
+    WSANETWORKEVENTS events{};
+    const bool outcome = WSAEnumNetworkEvents(socket_, event_, &events) == 0 && (events.lNetworkEvents & FD_CONNECT);
+    int error = outcome ? events.iErrorCode[FD_CONNECT_BIT] : 0;
+    if (connecting_ == kConnecting) {
+        if (!outcome || (error == WSAECONNREFUSED && (error = refused()) == 0) || connected(error)) return;
+    }
+    // An attempt that was under way when the guest gave up: the server sees
+    // the end at once, as when Linux is told in the same moment.
+    if (outcome && !error && given_up_) ::shutdown(socket_, SD_BOTH);
+    changed_(0);
+}
+
+// The outcome: 0 or Winsock's error. False: another one was told already.
+bool SocketWatch::connected(int error) {
+    int connecting = kConnecting;
+    if (!connecting_.compare_exchange_strong(connecting, kTelling)) return false;
+    // Whoever looks meanwhile sees the failure, or the connected socket.
+    if (!error) connecting_ = kIdle;
+    changed_(error);
+    if (error) connecting_ = kIdle;
+    return true;
+}
+
+bool SocketWatch::stop_connecting() {
+    if (connecting_ != kConnecting) return false;
+    given_up_ = true;
+    if (connected(WSAECONNRESET)) return true;
+    given_up_ = false;
+    return false;
 }
 
 void CALLBACK SocketWatch::on_event(void* param, BOOLEAN) {
     auto* self = static_cast<SocketWatch*>(param);
+    if (self->repeats_) return self->on_connect();
     WSANETWORKEVENTS events{};
     int error = 0;
     if (WSAEnumNetworkEvents(self->socket_, self->event_, &events) == 0 && (events.lNetworkEvents & FD_CONNECT))
