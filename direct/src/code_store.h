@@ -11,8 +11,9 @@ struct UserConfig;
 }
 
 // Translated code kept on disk between starts of the same app (HLE runtime,
-// Dynarmic on x64 Windows). A game translates the same several hundred thousand
-// blocks at every start; with the file they are copied instead.
+// Dynarmic on x64 Windows). Experimental, and off unless it is asked for
+// (--code-cache on). A game translates the same several hundred thousand blocks
+// at every start; with the file they are copied instead.
 //
 // What a thread translates for the first time is handed to a writer thread,
 // which checks it and appends it to the app's file. At the next start a reader
@@ -32,14 +33,22 @@ struct UserConfig;
 // the guest must not be able to write it: there is no store when its folder is in
 // one that is mounted for the guest.
 //
-// AXRB_DIRECT_CODE_CACHE=0: off. =check (for tests): every block taken from the
-// file is translated as well and compared; the first difference ends the process.
+// AXRB_DIRECT_CODE_CACHE (for tests) wins over the setting: 0 is off, 1 is on, and
+// check is on with every block taken from the file translated as well and
+// compared; the first difference ends the process.
 
 namespace axrb {
+
+// Whether this run is to have a store; `asked`: by its setting. Without one
+// nothing below is ever called for, and what is called does nothing.
+bool code_store_wanted(bool asked);
 
 // Called before guest threads exist. The file is <directory>/<app>/<version>.axrbcode,
 // `version` being the libraries' fingerprint; those of other versions are deleted.
 void code_store_start(const std::wstring& directory, const std::string& app, const std::string& version);
+
+// Whether there is a store in this run.
+bool code_store_started();
 
 // For the translator of one guest thread; null when there is no store. Sets
 // the configuration's block_store too, which must be complete otherwise.

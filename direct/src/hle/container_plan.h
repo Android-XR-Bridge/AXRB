@@ -16,6 +16,7 @@ struct ContainerRequest {
     DisplayKind display = DisplayKind::kAuto;
     int width = 0, height = 0, density = 0;  // 0: the profile's
     std::string audio = "auto";    // "device" (or its old name "wasapi") or "none"; auto is the device
+    std::string code_cache = "off";  // or "on": translated code is kept between starts (../code_store.h). Experimental
 };
 
 struct ContainerPlan {
@@ -25,6 +26,7 @@ struct ContainerPlan {
     DisplayKind display = DisplayKind::kWindow;
     bool sized = false;     // the display's size or density was asked for: use it as it is
     bool audio = true;
+    bool code_cache = false;
 
     bool has_module(const std::string& name) const;
 };

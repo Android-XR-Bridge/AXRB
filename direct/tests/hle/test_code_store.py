@@ -71,7 +71,8 @@ class App:
         return [str(o.program), "--data", str(self.data), "--hle-companion", str(o.companion), "--env", f"CODE_STORE_TEST_WAIT_MS={wait_ms}",
                 *(() if reachable else ("--env", f"CODE_STORE_TEST_FOLDER={self.cache}")), *extra, "--hle", str(self.library), "--hle-entry", "axrb_code_store_test"]
 
-    def spawn(self, mode=None, wait_ms=0, extra=(), reachable=False, translator=None, features=None, crash=False, options=(), program=None):
+    # `mode`: AXRB_DIRECT_CODE_CACHE, or None for a run without the variable.
+    def spawn(self, mode="1", wait_ms=0, extra=(), reachable=False, translator=None, features=None, crash=False, options=(), program=None):
         env = {k: v for k, v in os.environ.items() if not k.startswith("AXRB_DIRECT_")}
         env.update(item.split("=", 1) for item in (*self.options.env, *options))
         if mode is not None:
@@ -427,7 +428,7 @@ def changed(o):
     library.write_bytes(code)
     os.utime(library, ns=(before.st_atime_ns, before.st_mtime_ns))
     app.file()  # still the same name
-    for mode in (None, "check", None):
+    for mode in ("1", "check", "1"):
         out = app.run(mode, wait_ms=1300)
         expect(out["taken"] > 5000, "the rest of the code was not taken from the file")
         expect(out["version"] == "4322", f"version {out['version']}: code of the old library ran")
@@ -539,35 +540,89 @@ def locked(o):
     return f"{sorted(taken)} blocks taken before the file could not be read"
 
 
+def threads_of(process):
+    """Its threads now: when made, time used, processor, name."""
+    k = windows()
+    snapshot, entry, found = k.CreateToolhelp32Snapshot(4, 0), ThreadEntry(size=ctypes.sizeof(ThreadEntry)), []
+    more = k.Thread32First(snapshot, ctypes.byref(entry))
+    while more:
+        if entry.process == process and (thread := k.OpenThread(0x840, 0, entry.thread)):
+            times, number, name = [ctypes.c_uint64() for _ in range(4)], ProcessorNumber(), ctypes.c_wchar_p()
+            if k.GetThreadTimes(thread, *map(ctypes.byref, times)) and k.GetThreadIdealProcessorEx(thread, ctypes.byref(number)):
+                k.GetThreadDescription(thread, ctypes.byref(name))
+                found.append((times[0].value, times[3].value, number.number, name.value or ""))
+            k.CloseHandle(thread)
+        more = k.Thread32Next(snapshot, ctypes.byref(entry))
+    k.CloseHandle(snapshot)
+    return found
+
+
+def most_threads(process):
+    """Its threads at the last time that all of them were there."""
+    found = []
+    while process.poll() is None:
+        now = threads_of(process.pid)
+        found = now if len(now) >= len(found) else found
+        time.sleep(0.1)
+    return found
+
+
+STORE_THREAD = "AXRB code cache"
+
+
+def off(o):
+    """Nothing of it is there unless it is asked for, by --code-cache or by the
+    variable, which wins. Off, a file from before is neither read nor changed."""
+    ON, OFF = ("--code-cache", "on"), ("--code-cache", "off")
+    app = App(o, "off")
+
+    def nothing(mode, extra):
+        process = app.spawn(mode, wait_ms=1000, extra=extra)
+        names = [t[3] for t in most_threads(process)]
+        out = app.result(process)
+        expect(names and STORE_THREAD not in names, f"its thread is there: {names}")
+        expect("code cache" not in out["text"], "the log speaks of it")
+        return len(names)
+    wanted = [(None, ()), (None, OFF), ("0", ON), ("", ()), ("maybe", ON)]
+    counts = [nothing(*asked) for asked in wanted]
+    expect(not app.cache.exists(), "it made a folder")
+    for value in ("maybe", "ON", ""):
+        process = app.spawn(None, extra=("--code-cache", value))
+        text = output(process)
+        expect(process.returncode and "--code-cache" in text and not app.cache.exists(), f"--code-cache {value!r} was taken")
+    for asked in ((None, ON), ("", ON), ("1", OFF), ("check", OFF)):
+        shutil.rmtree(app.cache, ignore_errors=True)
+        expect(app.run(asked[0], extra=asked[1])["state"] == "new" and app.file(), f"{asked} did not turn it on")
+    app.fill()
+    expect(app.used(None, extra=ON)["taken"] > 5000, "not used with --code-cache on")
+    file = app.file()
+    before, content = file.stat(), file.read_bytes()
+    k = windows()
+    # Nobody else can open the file meanwhile, not even to read it.
+    held = k.CreateFileW(str(file), 0x80000000, 0, None, 3, 0, None)
+    expect(held and held != ctypes.c_void_p(-1).value, "cannot hold the file")
+    try:
+        counts += [nothing(*asked) for asked in wanted[:3]]
+    finally:
+        k.CloseHandle(held)
+    after = file.stat()
+    expect((before.st_mtime_ns, before.st_size, before.st_ctime_ns) == (after.st_mtime_ns, after.st_size, after.st_ctime_ns) and file.read_bytes() == content,
+           "a file from before was changed")
+    expect([p.name for p in app.cache.rglob("*")] == [file.parent.name, file.name], "something is beside the file")
+    return f"no folder, no line, not one of {counts} threads"
+
+
 def threads(o):
     """The store's thread takes no turn when Windows gives processors to threads:
     the first ones of the app, up to its main thread, have those they have
     without the store."""
-    k = windows()
-
-    def threads_of(process):  # when made, time used, processor, name
-        snapshot, entry, found = k.CreateToolhelp32Snapshot(4, 0), ThreadEntry(size=ctypes.sizeof(ThreadEntry)), []
-        more = k.Thread32First(snapshot, ctypes.byref(entry))
-        while more:
-            if entry.process == process and (thread := k.OpenThread(0x840, 0, entry.thread)):
-                times, number, name = [ctypes.c_uint64() for _ in range(4)], ProcessorNumber(), ctypes.c_wchar_p()
-                if k.GetThreadTimes(thread, *map(ctypes.byref, times)) and k.GetThreadIdealProcessorEx(thread, ctypes.byref(number)):
-                    k.GetThreadDescription(thread, ctypes.byref(name))
-                    found.append((times[0].value, times[3].value, number.number, name.value or ""))
-                k.CloseHandle(thread)
-            more = k.Thread32Next(snapshot, ctypes.byref(entry))
-        k.CloseHandle(snapshot)
-        return found
 
     def processors_of(app, mode):
-        process, found = app.spawn(mode, wait_ms=1500), []
-        while process.poll() is None:  # the last time that all of them were there
-            now = threads_of(process.pid)
-            found = now if len(now) >= len(found) else found
-            time.sleep(0.1)
+        process = app.spawn(mode, wait_ms=1500)
+        found = most_threads(process)
         app.result(process)
-        store = [t for t in found if t[3] == "AXRB code cache"]
-        expect(len(store) == (mode is None), "the store's thread is not there, or it is")
+        store = [t for t in found if t[3] == STORE_THREAD]
+        expect(len(store) == (mode == "1"), "the store's thread is not there, or it is")
         others = sorted(t for t in found if t not in store)
         main = max(others, key=lambda t: t[1])
         expect(not store or store[0] < main, "the store's thread is not made before the main thread")
@@ -576,7 +631,7 @@ def threads(o):
     def one_order(orders):  # Windows makes a thread more or less for itself, before the main one
         longest = max(orders, key=len)
         return all(order == longest[:len(order)] for order in orders)
-    without, with_store = ([processors_of(App(o, f"threads{turn}"), mode) for turn in range(3)] for mode in ("0", None))
+    without, with_store = ([processors_of(App(o, f"threads{turn}"), mode) for turn in range(3)] for mode in ("0", "1"))
     if not one_order(without):
         return f"not the same without the store either: {without}"
     expect(one_order(without + with_store), f"without the store {without}, with it {with_store}")
@@ -617,7 +672,7 @@ def refused(o):
     return "not used"
 
 
-TESTS = [starts, together, killed, crashed, wrong, damaged, changed, processors, settings, elsewhere, locked, threads, refused]
+TESTS = [off, starts, together, killed, crashed, wrong, damaged, changed, processors, settings, elsewhere, locked, threads, refused]
 
 
 def main():

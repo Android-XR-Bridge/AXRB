@@ -29,6 +29,7 @@ struct LaunchSettings {
     std::string size;
     std::string density;
     std::string audio;
+    std::string code_cache;
     std::string activity;
 
     // The other's settings where it has any.
@@ -75,6 +76,7 @@ public:
     std::filesystem::path jar(const std::string& name) const { return directory(name) / "app" / "app.jar"; }
     std::filesystem::path obb(const std::string& name) const { return directory(name) / "app" / "obb"; }
     std::filesystem::path data(const std::string& name) const { return directory(name) / "data"; }
+    std::filesystem::path code_cache(const std::string& name) const { return data(name) / "code-cache"; }  // entry.cpp makes it
     std::filesystem::path log(const std::string& name) const { return directory(name) / "log.txt"; }
 
     // By name, or by package when just one container has it.

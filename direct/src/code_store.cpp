@@ -29,6 +29,7 @@
 #include <deque>
 #include <mutex>
 #include <span>
+#include <string_view>
 #include <thread>
 
 namespace axrb {
@@ -397,9 +398,9 @@ void load(Store& s) {
     if (!s.session.load()) return off("its file cannot be written");
     if (!plan.use) return off("the last two runs did not end well");
     if (plan.keep)
-        LOGI("cpu", "code cache: %zu blocks, %.1f MiB, read in %.0f ms", s.index.count(), static_cast<double>(s.end) / 1048576, ms);
+        LOGI("cpu", "experimental code cache: %zu blocks, %.1f MiB, read in %.0f ms", s.index.count(), static_cast<double>(s.end) / 1048576, ms);
     else
-        LOGI("cpu", "code cache: new%s", plan.bad_ends ? ", the last run did not end well" : "");
+        LOGI("cpu", "experimental code cache: new%s", plan.bad_ends ? ", the last run did not end well" : "");
     s.ready.store(true, std::memory_order_release);
 }
 
@@ -762,11 +763,18 @@ bool start_thread(Store& s) {
 
 }  // namespace
 
+bool code_store_wanted(bool asked) {
+    const char* const variable = std::getenv("AXRB_DIRECT_CODE_CACHE");
+    const std::string_view setting = variable ? variable : "";
+    if (setting.empty() ? !asked : setting != "1" && setting != "check") return false;
+    const char* const translator = std::getenv("AXRB_DIRECT_TRANSLATOR");
+    return !translator || !*translator || !std::strcmp(translator, "dynarmic");  // CpuEngine's other one has no stored blocks
+}
+
+bool code_store_started() { return g_store != nullptr; }
+
 void code_store_start(const std::wstring& parent, const std::string& app, const std::string& version) {
-    const char* setting = std::getenv("AXRB_DIRECT_CODE_CACHE");
-    if (setting && setting[0] == '0') return;
-    const char* translator = std::getenv("AXRB_DIRECT_TRANSLATOR");
-    if (translator && *translator && std::strcmp(translator, "dynarmic")) return;  // CpuEngine's other one has no stored blocks
+    const char* const setting = std::getenv("AXRB_DIRECT_CODE_CACHE");
     g_check.store(setting && !std::strcmp(setting, "check"));
     if (!address_space().keep_for_libraries(kLibraries, kLibrariesSize)) {
         LOGW("cpu", "code cache: off in this run, the libraries' addresses are in use");
@@ -840,7 +848,9 @@ void code_store_ended() {
     mark(*g_store, Session::kFine);
 }
 
-void code_store_code_changed() { g_code_generation.fetch_add(1, std::memory_order_acq_rel); }
+void code_store_code_changed() {
+    if (g_store) g_code_generation.fetch_add(1, std::memory_order_acq_rel);
+}
 
 void code_store_count_loaded(uint64_t nanoseconds) {
     g_loaded.fetch_add(1, std::memory_order_relaxed);
@@ -851,9 +861,16 @@ void code_store_count_loaded(uint64_t nanoseconds) {
 
 #else  // no other host's translator stores blocks
 
+#include "log.h"
+
 #include <dynarmic/interface/A64/config.h>
 
 namespace axrb {
+bool code_store_wanted(bool asked) {
+    if (asked) LOGW("cpu", "experimental code cache: only on x64 Windows, off here");
+    return false;
+}
+bool code_store_started() { return false; }
 void code_store_start(const std::wstring&, const std::string&, const std::string&) {}
 std::unique_ptr<Dynarmic::A64::BlockStore> code_store_attach(Dynarmic::A64::UserConfig&) { return nullptr; }
 uint64_t code_store_library_address(const std::string&, uint64_t) { return 0; }

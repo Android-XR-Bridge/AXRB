@@ -31,6 +31,7 @@ constexpr LaunchSetting kSettings[] = {
     {"size", "--size", "WIDTHxHEIGHT", &LaunchSettings::size},
     {"density", "--density", "DPI", &LaunchSettings::density},
     {"audio", "--audio", "auto|device|none", &LaunchSettings::audio},
+    {"code_cache", "--code-cache", "on|off (experimental)", &LaunchSettings::code_cache},
     {"activity", "--launch", "ACTIVITY", &LaunchSettings::activity},
 };
 
@@ -65,6 +66,7 @@ bool LaunchSettings::request(ContainerRequest& request, std::string& error) cons
     if (!profile.empty()) r.profile = profile;
     if (!module.empty()) r.module = module;
     if (!audio.empty()) r.audio = audio;
+    if (!code_cache.empty()) r.code_cache = code_cache;
     if (!display.empty() && !parse_display_kind(display.c_str(), r.display)) {
         error = "unknown display \"" + display + "\" (auto, window, headless, none)";
         return false;

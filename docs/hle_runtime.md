@@ -1084,7 +1084,7 @@ Working on the translator:
 `powershell -NoProfile -ExecutionPolicy Bypass -File tests/integration/test_direct_deps.ps1`
 tests these cases against a throwaway repository in the temp directory.
 
-### Translated code kept between starts
+### Translated code kept between starts (experimental)
 
 A game translates the same few hundred thousand blocks at every start (Pinball
 FX VR 850,000 until its first frame). With `direct/src/code_store.cpp` they are
@@ -1093,16 +1093,27 @@ on x64 Windows only: the arm64 translator, the ART-based direct mode and the
 emulator's ARM service do not have a store, and `UserConfig::block_store` is
 null there.
 
-- `AXRB_DIRECT_CODE_CACHE=0` turns it off. `=check` is for tests: every block
-  taken from the file is translated as well and compared, and the first
-  difference ends the process. `AXRB_DIRECT_HOST_FEATURES=<mask>`, also for
-  tests, has the translator use only these features of the processor
+It is experimental, and off unless it is asked for: `--code-cache on`, stored for
+an app with `axrb-container set com.example.app --code-cache on`
+(`windows_container.md`) or given to `axrb-direct`. Off, there is no file,
+folder or thread of it, a file from before is neither read nor changed,
+libraries lie where the system puts them, and the translator makes the same code
+as without this feature. The rest of this section is about a run that has it on.
+
+- `AXRB_DIRECT_CODE_CACHE` is for tests and wins over the setting: `0` is off,
+  `1` is on, and `check` is on with every block taken from the file translated
+  as well and compared; the first difference ends the process. Empty is as if it
+  were not set, anything else is off. `AXRB_DIRECT_HOST_FEATURES=<mask>`, also
+  for tests, has the translator use only these features of the processor
   (hexadecimal, the bits of Dynarmic's `HostFeature`).
 - The file is `<data>\code-cache\<package>\<fingerprint>.axrbcode`, beside the
   folders that are mounted for the app and not in one of them. The fingerprint
   is made of the names, sizes and CRC-32s of the APK's arm64 libraries. Files
-  of other versions of the app are deleted at the start, and the folder goes
-  with the container or when its data is cleared.
+  of other versions of the app are deleted at the start, and another build of
+  AXRB starts the file anew. The folder goes with the container, when the app's
+  data is cleared, and when `axrb-container set` turns the setting off. After a
+  single run with it (`run --code-cache on`) or with the variable the file stays
+  until then; nothing makes it grow meanwhile.
 - Its size is 380 bytes per block, 340 MiB for Pinball, and at most 512 MiB.
   Nothing is written when less than 1 GiB is free on the drive. Nine of ten
   blocks in it are used again at a later start, so there is little to drop. (As
