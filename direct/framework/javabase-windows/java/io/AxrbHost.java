@@ -1,5 +1,11 @@
 package java.io;
 
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+
 /**
  * What java.io has to know about the host: Windows. Host paths have a drive
  * letter or are UNC paths, so they never look like the guest's.
@@ -12,6 +18,28 @@ final class AxrbHost {
 
     static FileSystem fileSystem() {
         return new WinNTFileSystem();
+    }
+
+    /**
+     * The renames that work on Android and not in the JDK for Windows: over
+     * an existing file, and of a directory over an empty one.
+     */
+    static boolean replace(File from, File to) {
+        try {
+            Path source = Path.of(from.getPath()), target = Path.of(to.getPath());
+            boolean directory = Files.isDirectory(source, LinkOption.NOFOLLOW_LINKS);
+            if (directory != Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS) || Files.isSameFile(source, target)) return false;
+            if (directory) Files.delete(target);  // fails if there is something in it
+            try {
+                Files.move(source, target, StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException e) {
+                if (directory) Files.createDirectory(target);
+                return false;
+            }
+            return true;
+        } catch (IOException | InvalidPathException e) {
+            return false;
+        }
     }
 
     /** A Windows path (drive letter or UNC). */
