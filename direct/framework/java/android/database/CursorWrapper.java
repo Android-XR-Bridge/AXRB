@@ -174,6 +174,16 @@ public class CursorWrapper implements Cursor {
         return mCursor.getNotificationUri();
     }
 
+    @Override
+    public void setNotificationUris(ContentResolver cr, java.util.List<Uri> uris) {
+        mCursor.setNotificationUris(cr, uris);
+    }
+
+    @Override
+    public java.util.List<Uri> getNotificationUris() {
+        return mCursor.getNotificationUris();
+    }
+
     public void unregisterContentObserver(ContentObserver observer) {
         mCursor.unregisterContentObserver(observer);
     }
