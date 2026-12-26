@@ -25,7 +25,7 @@ async function fakeJdk(home, { version = '21.0.13.1', arch = 'x86_64' } = {}) {
   await touch(path.join(home, 'release'), `IMPLEMENTOR="Test"\nJAVA_VERSION="${version}"\nOS_ARCH="${arch}"\n`);
   return home;
 }
-async function fakeAngle(directory) { for (const name of ['libEGL.dll', 'libGLESv2.dll']) await touch(path.join(directory, name)); return directory; }
+async function fakeAngle(directory) { for (const name of ['libEGL.dll', 'libGLESv2.dll', 'vulkan-1.dll']) await touch(path.join(directory, name)); return directory; }
 
 test('a build without the older backends plays through the HLE runtime and refuses them', () => {
   const profile = { ...buildProfile, emulatorEnabled: false, artDirectEnabled: false };
@@ -80,7 +80,8 @@ test('ANGLE: the variable, beside the runtime, setup\u2019s own, then Android SD
   const dir = await temporary(t), bin = path.join(dir, 'bin'), below = ['emulator', 'lib64', 'gles_angle'];
   const env = { LOCALAPPDATA: path.join(dir, 'local') };
   assert.equal(await findAngle({ host, bin, env }), '');
-  await touch(path.join(dir, 'half', 'libEGL.dll'));
+  // Without the Vulkan loader beside it ANGLE falls back to Direct3D 11.
+  for (const name of ['libEGL.dll', 'libGLESv2.dll']) await touch(path.join(dir, 'half', name));
   assert.equal(await findAngle({ host, bin, env: { ...env, AXRB_ANGLE_DIR: path.join(dir, 'half') } }), '');
   const local = await fakeAngle(path.join(dir, 'local', 'Android', 'Sdk', ...below));
   assert.equal(await findAngle({ host, bin, env }), local);

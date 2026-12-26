@@ -100,7 +100,7 @@ function FolderField({ id, label, value, setValue, recommended, description, dis
 // The choice to download ANGLE, for setup and Settings on Windows.
 export function AngleChoice({ accepted, setAccepted, disabled }) {
   return <label className="flex items-start gap-3 text-sm" data-angle-choice><input id="hle-sdk-license" type="checkbox" checked={accepted} disabled={disabled} onChange={e => setAccepted(e.target.checked)} className="mt-1" />
-    <span>Install OpenGL ES support<span className="block text-xs text-muted-foreground">Needed by games and apps that draw with OpenGL ES instead of Vulkan. AXRB downloads Google's Android Emulator package (420 MB) and keeps only its ANGLE libraries (13 MB). By choosing this you accept the <button type="button" className="underline" onClick={e => { e.preventDefault(); call('setupLicense').catch(() => {}); }}>Android SDK license</button>.</span></span></label>;
+    <span>Install OpenGL ES support<span className="block text-xs text-muted-foreground">Needed by games and apps that draw with OpenGL ES instead of Vulkan. AXRB downloads Google's Android Emulator package (420 MB) and keeps only its ANGLE libraries (14 MB). By choosing this you accept the <button type="button" className="underline" onClick={e => { e.preventDefault(); call('setupLicense').catch(() => {}); }}>Android SDK license</button>.</span></span></label>;
 }
 function HleWindowsSetupScreen({ setup }) {
   const [directory, setDirectory] = useState(setup.directory || '');

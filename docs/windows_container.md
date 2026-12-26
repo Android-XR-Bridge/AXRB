@@ -96,6 +96,11 @@ program, and in the Android SDK's emulator (`emulator\lib64\gles_angle`). It
 does not ship them. Without them apps get no EGL display; Vulkan and Android's
 own drawing work.
 
+ANGLE looks for a Vulkan loader only in its own folder, so `vulkan-1.dll` of the
+emulator package belongs beside the two. Without it the runtime takes ANGLE's
+Direct3D 11 backend, which has OpenGL ES 3.0 only and left the test apps `gles`
+and `glview` black. The log says which one is used (`EGL 1.5 on Vulkan`).
+
 ## How it is divided
 
 ```

@@ -15,11 +15,13 @@ import { pipeline } from 'node:stream/promises';
 import { extractZip } from './archive.mjs';
 
 // The two hosts of the HLE runtime differ in file names. Everything that is not
-// Windows uses the macOS names, as the tests on Linux do.
+// Windows uses the macOS names, as the tests on Linux do. On Windows ANGLE needs the
+// Vulkan loader of its package beside it: without that it falls back to Direct3D 11,
+// where the runtime's apps stay black.
 export const hleHost = (platform = process.platform) => platform === 'win32' ? 'windows' : 'macos';
 export const HOST_FILES = {
   macos: { container: 'axrb-container', runtime: 'axrb-hle', jvm: ['lib', 'server', 'libjvm.dylib'], java: ['bin', 'java'], angle: ['libEGL.dylib', 'libGLESv2.dylib'] },
-  windows: { container: 'axrb-container.exe', runtime: 'axrb-direct.exe', jvm: ['bin', 'server', 'jvm.dll'], java: ['bin', 'java.exe'], angle: ['libEGL.dll', 'libGLESv2.dll'] },
+  windows: { container: 'axrb-container.exe', runtime: 'axrb-direct.exe', jvm: ['bin', 'server', 'jvm.dll'], java: ['bin', 'java.exe'], angle: ['libEGL.dll', 'libGLESv2.dll', 'vulkan-1.dll'] },
 };
 
 export const TEMURIN_21 = {
@@ -214,7 +216,7 @@ export async function installTemurin({ runtimeDirectory, host = hleHost(), arch 
   await fs.mkdir(downloads, { recursive: true });
   if (host === 'windows') await requireSpace(deps, 700 * 1024 ** 2, 'Java 21');
   const archive = path.join(downloads, path.basename(new URL(pack.url).pathname));
-  onOutput(`Downloading Eclipse Temurin JDK ${TEMURIN_21.version} (${Math.round(pack.size / 1024 / 1024)} MB)…\n`);
+  onOutput(`Downloading Eclipse Temurin JDK ${TEMURIN_21.version} (${Math.round(pack.size / 1e6)} MB)…\n`);
   if (!await isFile(archive) || (pack.sha256 && await sha256File(archive) !== pack.sha256)) {
     await downloadPinned({ ...pack, destination: archive, signal, onProgress });
   }
@@ -246,12 +248,12 @@ export async function installAngle({ runtimeDirectory, host = hleHost(), arch = 
   await fs.mkdir(downloads, { recursive: true });
   if (host === 'windows') await requireSpace(deps, 500 * 1024 ** 2, 'OpenGL ES support');
   const archive = path.join(downloads, path.basename(pack.url));
-  onOutput(`Downloading Android Emulator libraries for OpenGL ES (${pack.size ? Math.round(pack.size / 1024 / 1024) + ' MB' : 'size unknown'})…\n`);
+  onOutput(`Downloading Android Emulator libraries for OpenGL ES (${pack.size ? Math.round(pack.size / 1e6) + ' MB' : 'size unknown'})…\n`);
   const have = await isFile(archive) && (!pack.sha256 || await sha256File(archive) === pack.sha256);
   if (!have) await downloadPinned({ url: pack.url, destination: archive, sha256: pack.sha256, size: pack.size, signal, onProgress });
   const staging = path.join(deps, 'angle-staging');
   await fs.rm(staging, { recursive: true, force: true });
-  onOutput('Keeping ANGLE (libEGL, libGLESv2) from the emulator package…\n');
+  onOutput('Keeping ANGLE from the emulator package…\n');
   await extractZip(archive, staging, {
     signal,
     entries: names.map(name => `emulator/lib64/gles_angle/${name}`),
