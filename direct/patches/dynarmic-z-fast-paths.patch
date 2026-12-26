@@ -1,5 +1,5 @@
 diff --git a/src/dynarmic/CMakeLists.txt b/src/dynarmic/CMakeLists.txt
-index 6f0813ca..c9556f91 100644
+index 6f0813ca..9e23c929 100644
 --- a/src/dynarmic/CMakeLists.txt
 +++ b/src/dynarmic/CMakeLists.txt
 @@ -190,6 +190,8 @@ if ("A64" IN_LIST DYNARMIC_FRONTENDS)
@@ -11,6 +11,14 @@ index 6f0813ca..c9556f91 100644
          frontend/A64/decoder/a64.h
          frontend/A64/decoder/a64.inc
          frontend/A64/translate/a64_translate.cpp
+@@ -305,6 +307,7 @@ if ("x86_64" IN_LIST ARCHITECTURE)
+         backend/x64/perf_map.h
+         backend/x64/reg_alloc.cpp
+         backend/x64/reg_alloc.h
++        backend/x64/round_half_away.h
+         backend/x64/stack_layout.h
+         backend/x64/verbose_debugging_output.cpp
+         backend/x64/verbose_debugging_output.h
 diff --git a/src/dynarmic/backend/arm64/exclusive_monitor.cpp b/src/dynarmic/backend/arm64/exclusive_monitor.cpp
 index d57a29cd..3faeb263 100644
 --- a/src/dynarmic/backend/arm64/exclusive_monitor.cpp
@@ -214,7 +222,7 @@ index cc13abf8..259b3681 100644
      static constexpr size_t RSBPtrMask = RSBSize - 1;
      u32 rsb_ptr = 0;
 diff --git a/src/dynarmic/backend/x64/a64_emit_x64.cpp b/src/dynarmic/backend/x64/a64_emit_x64.cpp
-index b643de50..dad1bded 100644
+index b643de50..f7ba01c3 100644
 --- a/src/dynarmic/backend/x64/a64_emit_x64.cpp
 +++ b/src/dynarmic/backend/x64/a64_emit_x64.cpp
 @@ -5,6 +5,7 @@
@@ -225,16 +233,17 @@ index b643de50..dad1bded 100644
  #include <cstring>
  
  #ifdef _WIN32
-@@ -45,7 +46,7 @@ using namespace Xbyak::util;
+@@ -45,7 +46,8 @@ using namespace Xbyak::util;
  
  A64EmitContext::A64EmitContext(const A64::UserConfig& conf, RegAlloc& reg_alloc, IR::Block& block)
          : EmitContext(reg_alloc, block), conf(conf) {
 -    r14_holds_untag_mask = !conf.page_table;
 +    r14_holds_untag_mask = !conf.page_table && conf.top_byte_ignore;
++    inline_slow_forms = conf.inline_slow_forms;
  }
  
  A64::LocationDescriptor A64EmitContext::Location() const {
-@@ -66,7 +67,7 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
+@@ -66,7 +68,7 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
      GenMemory128Accessors();
      GenFastmemFallbacks();
      GenTerminalHandlers();
@@ -243,7 +252,7 @@ index b643de50..dad1bded 100644
  
      exception_handler.SetFastmemCallback([this](u64 rip_) {
          return FastmemCallback(rip_);
-@@ -74,13 +75,20 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
+@@ -74,13 +76,20 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
  }
  
  A64EmitX64::~A64EmitX64() {
@@ -269,7 +278,7 @@ index b643de50..dad1bded 100644
  #endif
  }
  
-@@ -88,18 +96,320 @@ void A64EmitX64::AllocateFastDispatchTable() {
+@@ -88,18 +97,320 @@ void A64EmitX64::AllocateFastDispatchTable() {
      if (!conf.HasOptimization(OptimizationFlag::FastDispatch)) {
          return;
      }
@@ -597,7 +606,7 @@ index b643de50..dad1bded 100644
      if (conf.very_verbose_debugging_output) {
          std::puts(IR::DumpBlock(block).c_str());
      }
-@@ -111,11 +421,15 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+@@ -111,11 +422,15 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
  
      const std::vector<HostLoc> gpr_order = [this] {
          std::vector<HostLoc> gprs{any_gpr};
@@ -616,7 +625,7 @@ index b643de50..dad1bded 100644
          return gprs;
      }();
  
-@@ -124,8 +438,9 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+@@ -124,8 +439,9 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
      A64EmitContext ctx{conf, reg_alloc, block};
  
      // Start emitting.
@@ -628,7 +637,7 @@ index b643de50..dad1bded 100644
      Xbyak::Label first_use;
      if (report_first_use) {
          code.jmp(first_use, Xbyak::CodeGenerator::T_NEAR);  // 5 bytes, replaced below
-@@ -133,10 +448,124 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+@@ -133,10 +449,124 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
  
      ASSERT(block.GetCondition() == IR::Cond::AL);
  
@@ -753,7 +762,7 @@ index b643de50..dad1bded 100644
          // Call the relevant Emit* member function.
          switch (inst->GetOpcode()) {
  #define OPCODE(name, type, ...)            \
-@@ -176,17 +605,19 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+@@ -176,17 +606,19 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
  
      // A conditional branch right after the flags were set (cmp; b.cond) tests
      // the host flags instead of storing, loading and restoring them.
@@ -776,7 +785,7 @@ index b643de50..dad1bded 100644
  
      if (report_first_use) {
          // Nothing is in host registers at a block's start. Reports the use, then
-@@ -201,29 +632,185 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+@@ -201,29 +633,185 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
          code.mov(dword[rax], u32(0x00441F0F));  // 0F 1F 44 00 00: nop dword [rax+rax*1+0]
          code.mov(byte[rax + 4], u8(0));
          code.jmp(entrypoint + 5, Xbyak::CodeGenerator::T_NEAR);
@@ -966,7 +975,7 @@ index b643de50..dad1bded 100644
  }
  
  void A64EmitX64::ClearFastDispatchTable() {
-@@ -241,75 +828,227 @@ void A64EmitX64::ClearFastDispatchTable() {
+@@ -241,75 +829,227 @@ void A64EmitX64::ClearFastDispatchTable() {
  }
  
  void A64EmitX64::GenTerminalHandlers() {
@@ -1221,7 +1230,7 @@ index b643de50..dad1bded 100644
  void A64EmitX64::EmitPushRSB(EmitContext& ctx, IR::Inst* inst) {
      if (!conf.HasOptimization(OptimizationFlag::ReturnStackBuffer)) {
          return;
-@@ -318,15 +1057,75 @@ void A64EmitX64::EmitPushRSB(EmitContext& ctx, IR::Inst* inst) {
+@@ -318,15 +1058,75 @@ void A64EmitX64::EmitPushRSB(EmitContext& ctx, IR::Inst* inst) {
      EmitX64::EmitPushRSB(ctx, inst);
  }
  
@@ -1299,7 +1308,7 @@ index b643de50..dad1bded 100644
      code.shr(result, NZCV::x64_c_flag_bit);
      code.and_(result, 1);
      ctx.reg_alloc.DefineValue(inst, result);
-@@ -335,7 +1134,7 @@ void A64EmitX64::EmitA64GetCFlag(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -335,7 +1135,7 @@ void A64EmitX64::EmitA64GetCFlag(A64EmitContext& ctx, IR::Inst* inst) {
  void A64EmitX64::EmitA64GetNZCVRaw(A64EmitContext& ctx, IR::Inst* inst) {
      const Xbyak::Reg32 nzcv_raw = ctx.reg_alloc.ScratchGpr().cvt32();
  
@@ -1308,7 +1317,7 @@ index b643de50..dad1bded 100644
  
      if (code.HasHostFeature(HostFeature::FastBMI2)) {
          const Xbyak::Reg32 tmp = ctx.reg_alloc.ScratchGpr().cvt32();
-@@ -364,7 +1163,7 @@ void A64EmitX64::EmitA64SetNZCVRaw(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -364,7 +1164,7 @@ void A64EmitX64::EmitA64SetNZCVRaw(A64EmitContext& ctx, IR::Inst* inst) {
          code.imul(nzcv_raw, nzcv_raw, NZCV::to_x64_multiplier);
          code.and_(nzcv_raw, NZCV::x64_mask);
      }
@@ -1317,7 +1326,7 @@ index b643de50..dad1bded 100644
  }
  
  void A64EmitX64::EmitA64SetNZCV(A64EmitContext& ctx, IR::Inst* inst) {
-@@ -372,7 +1171,7 @@ void A64EmitX64::EmitA64SetNZCV(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -372,7 +1172,7 @@ void A64EmitX64::EmitA64SetNZCV(A64EmitContext& ctx, IR::Inst* inst) {
      const IR::Value value = inst->GetArg(0);
      const bool from_host_flags = !value.IsImmediate() && ctx.flags_value && value.GetInstRecursive() == ctx.flags_value;
      const Xbyak::Reg32 to_store = ctx.reg_alloc.UseScratchGpr(args[0]).cvt32();
@@ -1326,7 +1335,7 @@ index b643de50..dad1bded 100644
      ctx.nzcv_in_host_flags = from_host_flags;
  }
  
-@@ -407,7 +1206,7 @@ void A64EmitX64::EmitA64GetW(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -407,7 +1207,7 @@ void A64EmitX64::EmitA64GetW(A64EmitContext& ctx, IR::Inst* inst) {
      const A64::Reg reg = inst->GetArg(0).GetA64RegRef();
      const Xbyak::Reg32 result = ctx.reg_alloc.ScratchGpr().cvt32();
  
@@ -1335,7 +1344,7 @@ index b643de50..dad1bded 100644
      ctx.reg_alloc.DefineValue(inst, result);
  }
  
-@@ -415,13 +1214,13 @@ void A64EmitX64::EmitA64GetX(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -415,13 +1215,13 @@ void A64EmitX64::EmitA64GetX(A64EmitContext& ctx, IR::Inst* inst) {
      const A64::Reg reg = inst->GetArg(0).GetA64RegRef();
      const Xbyak::Reg64 result = ctx.reg_alloc.ScratchGpr();
  
@@ -1351,7 +1360,7 @@ index b643de50..dad1bded 100644
  
      const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
      code.movd(result, addr);
-@@ -430,7 +1229,7 @@ void A64EmitX64::EmitA64GetS(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -430,7 +1230,7 @@ void A64EmitX64::EmitA64GetS(A64EmitContext& ctx, IR::Inst* inst) {
  
  void A64EmitX64::EmitA64GetD(A64EmitContext& ctx, IR::Inst* inst) {
      const A64::Vec vec = inst->GetArg(0).GetA64VecRef();
@@ -1360,7 +1369,7 @@ index b643de50..dad1bded 100644
  
      const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
      code.movq(result, addr);
-@@ -439,22 +1238,28 @@ void A64EmitX64::EmitA64GetD(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -439,22 +1239,28 @@ void A64EmitX64::EmitA64GetD(A64EmitContext& ctx, IR::Inst* inst) {
  
  void A64EmitX64::EmitA64GetQ(A64EmitContext& ctx, IR::Inst* inst) {
      const A64::Vec vec = inst->GetArg(0).GetA64VecRef();
@@ -1393,7 +1402,7 @@ index b643de50..dad1bded 100644
      ctx.reg_alloc.DefineValue(inst, result);
  }
  
-@@ -464,29 +1269,36 @@ static u32 GetFPSRImpl(A64JitState* jit_state) {
+@@ -464,29 +1270,36 @@ static u32 GetFPSRImpl(A64JitState* jit_state) {
  
  void A64EmitX64::EmitA64GetFPSR(A64EmitContext& ctx, IR::Inst* inst) {
      ctx.reg_alloc.HostCall(inst);
@@ -1438,7 +1447,7 @@ index b643de50..dad1bded 100644
      if (args[1].FitsInImmediateS32()) {
          code.mov(addr, args[1].GetImmediateS32());
      } else if (args[1].IsInXmm()) {
-@@ -501,11 +1313,14 @@ void A64EmitX64::EmitA64SetX(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -501,11 +1314,14 @@ void A64EmitX64::EmitA64SetX(A64EmitContext& ctx, IR::Inst* inst) {
  void A64EmitX64::EmitA64SetS(A64EmitContext& ctx, IR::Inst* inst) {
      auto args = ctx.reg_alloc.GetArgumentInfo(inst);
      const A64::Vec vec = inst->GetArg(0).GetA64VecRef();
@@ -1455,7 +1464,7 @@ index b643de50..dad1bded 100644
      code.pxor(tmp, tmp);
      code.movss(tmp, to_store);
      code.movaps(addr, tmp);
-@@ -514,17 +1329,21 @@ void A64EmitX64::EmitA64SetS(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -514,17 +1330,21 @@ void A64EmitX64::EmitA64SetS(A64EmitContext& ctx, IR::Inst* inst) {
  void A64EmitX64::EmitA64SetD(A64EmitContext& ctx, IR::Inst* inst) {
      auto args = ctx.reg_alloc.GetArgumentInfo(inst);
      const A64::Vec vec = inst->GetArg(0).GetA64VecRef();
@@ -1481,7 +1490,7 @@ index b643de50..dad1bded 100644
  
      const Xbyak::Xmm to_store = ctx.reg_alloc.UseXmm(args[1]);
      code.movaps(addr, to_store);
-@@ -532,7 +1351,7 @@ void A64EmitX64::EmitA64SetQ(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -532,7 +1352,7 @@ void A64EmitX64::EmitA64SetQ(A64EmitContext& ctx, IR::Inst* inst) {
  
  void A64EmitX64::EmitA64SetSP(A64EmitContext& ctx, IR::Inst* inst) {
      auto args = ctx.reg_alloc.GetArgumentInfo(inst);
@@ -1490,7 +1499,7 @@ index b643de50..dad1bded 100644
      if (args[0].FitsInImmediateS32()) {
          code.mov(addr, args[0].GetImmediateS32());
      } else if (args[0].IsInXmm()) {
-@@ -551,9 +1370,14 @@ static void SetFPCRImpl(A64JitState* jit_state, u32 value) {
+@@ -551,9 +1371,14 @@ static void SetFPCRImpl(A64JitState* jit_state, u32 value) {
  void A64EmitX64::EmitA64SetFPCR(A64EmitContext& ctx, IR::Inst* inst) {
      auto args = ctx.reg_alloc.GetArgumentInfo(inst);
      ctx.reg_alloc.HostCall(nullptr, {}, args[0]);
@@ -1507,7 +1516,7 @@ index b643de50..dad1bded 100644
  }
  
  static void SetFPSRImpl(A64JitState* jit_state, u32 value) {
-@@ -563,14 +1387,14 @@ static void SetFPSRImpl(A64JitState* jit_state, u32 value) {
+@@ -563,14 +1388,14 @@ static void SetFPSRImpl(A64JitState* jit_state, u32 value) {
  void A64EmitX64::EmitA64SetFPSR(A64EmitContext& ctx, IR::Inst* inst) {
      auto args = ctx.reg_alloc.GetArgumentInfo(inst);
      ctx.reg_alloc.HostCall(nullptr, {}, args[0]);
@@ -1525,7 +1534,7 @@ index b643de50..dad1bded 100644
      if (args[0].FitsInImmediateS32()) {
          code.mov(addr, args[0].GetImmediateS32());
      } else if (args[0].IsInXmm()) {
-@@ -587,11 +1411,19 @@ void A64EmitX64::EmitA64CallSupervisor(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -587,11 +1412,19 @@ void A64EmitX64::EmitA64CallSupervisor(A64EmitContext& ctx, IR::Inst* inst) {
      auto args = ctx.reg_alloc.GetArgumentInfo(inst);
      ASSERT(args[0].IsImmediate());
      const u32 imm = args[0].GetImmediateU32();
@@ -1549,7 +1558,7 @@ index b643de50..dad1bded 100644
  }
  
  void A64EmitX64::EmitA64ExceptionRaised(A64EmitContext& ctx, IR::Inst* inst) {
-@@ -624,7 +1456,11 @@ void A64EmitX64::EmitA64DataSynchronizationBarrier(A64EmitContext&, IR::Inst*) {
+@@ -624,7 +1457,11 @@ void A64EmitX64::EmitA64DataSynchronizationBarrier(A64EmitContext&, IR::Inst*) {
  }
  
  void A64EmitX64::EmitA64DataMemoryBarrier(A64EmitContext&, IR::Inst*) {
@@ -1562,7 +1571,7 @@ index b643de50..dad1bded 100644
  }
  
  void A64EmitX64::EmitA64InstructionSynchronizationBarrier(A64EmitContext& ctx, IR::Inst*) {
-@@ -705,7 +1541,7 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::Interpret terminal, IR::LocationDesc
+@@ -705,7 +1542,7 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::Interpret terminal, IR::LocationDesc
      code.SwitchMxcsrOnExit();
      Devirtualize<&A64::UserCallbacks::InterpreterFallback>(conf.callbacks).EmitCall(code, [&](RegList param) {
          code.mov(param[0], A64::LocationDescriptor{terminal.next}.PC());
@@ -1571,7 +1580,7 @@ index b643de50..dad1bded 100644
          code.mov(param[1].cvt32(), terminal.num_instructions);
      });
      code.ReturnFromRunCode(true);  // TODO: Check cycles
-@@ -718,22 +1554,27 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::ReturnToDispatch, IR::LocationDescri
+@@ -718,22 +1555,27 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::ReturnToDispatch, IR::LocationDescri
  void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
      if (!conf.HasOptimization(OptimizationFlag::BlockLinking) || is_single_step) {
          code.mov(rax, A64::LocationDescriptor{terminal.next}.PC());
@@ -1602,7 +1611,7 @@ index b643de50..dad1bded 100644
  
          patch_information[terminal.next].jg.push_back(code.getCurr());
          if (const auto next_bb = GetBasicBlock(terminal.next)) {
-@@ -742,38 +1583,90 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDesc
+@@ -742,38 +1584,90 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDesc
              EmitPatchJg(terminal.next);
          }
      } else {
@@ -1709,7 +1718,7 @@ index b643de50..dad1bded 100644
      if (!conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) || is_single_step) {
          code.ReturnFromRunCode();
          return;
-@@ -782,13 +1675,25 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::PopRSBHint, IR::LocationDescriptor,
+@@ -782,13 +1676,25 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::PopRSBHint, IR::LocationDescriptor,
      code.jmp(terminal_handler_pop_rsb_hint);
  }
  
@@ -1737,7 +1746,7 @@ index b643de50..dad1bded 100644
  }
  
  void A64EmitX64::EmitTerminalImpl(IR::Term::If terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
-@@ -798,28 +1703,46 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::If terminal, IR::LocationDescriptor
+@@ -798,28 +1704,46 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::If terminal, IR::LocationDescriptor
          EmitTerminal(terminal.then_, initial_location, is_single_step);
          break;
      default:
@@ -1797,7 +1806,7 @@ index b643de50..dad1bded 100644
      EmitTerminal(terminal.else_, initial_location, is_single_step);
  }
  
-@@ -829,34 +1752,22 @@ void A64EmitX64::EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr
+@@ -829,34 +1753,22 @@ void A64EmitX64::EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr
          code.jg(target_code_ptr);
      } else {
          code.mov(rax, A64::LocationDescriptor{target_desc}.PC());
@@ -1838,7 +1847,7 @@ index b643de50..dad1bded 100644
  }
  
  void A64EmitX64::EmitPatchMovRcx(CodePtr target_code_ptr) {
-@@ -875,6 +1786,10 @@ void A64EmitX64::Unpatch(const IR::LocationDescriptor& location) {
+@@ -875,6 +1787,10 @@ void A64EmitX64::Unpatch(const IR::LocationDescriptor& location) {
          (*fast_dispatch_table_lookup)(location.Value()) = {};
          code.EnableWriting();
      }
@@ -2323,7 +2332,7 @@ index 450b16d0..6c652edc 100644
      code.L(skip);
  }
 diff --git a/src/dynarmic/backend/x64/a64_interface.cpp b/src/dynarmic/backend/x64/a64_interface.cpp
-index db6af199..301d3f6b 100644
+index db6af199..432b9248 100644
 --- a/src/dynarmic/backend/x64/a64_interface.cpp
 +++ b/src/dynarmic/backend/x64/a64_interface.cpp
 @@ -3,10 +3,12 @@
@@ -2428,7 +2437,7 @@ index db6af199..301d3f6b 100644
      }
  
      // With compile_mutex held.
-@@ -348,8 +373,10 @@ private:
+@@ -348,8 +373,11 @@ private:
  
          // JIT Compile
          const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
@@ -2437,11 +2446,12 @@ index db6af199..301d3f6b 100644
 +        A64::TranslationOptions translation{conf.define_unpredictable_behaviour, conf.wall_clock_cntpct, conf.hook_hint_instructions, conf.top_byte_ignore,
 +                                            conf.block_side_exits, conf.block_instruction_limit};
 +        translation.exclusive_loops_as_atomics = conf.exclusive_loops_as_atomics;
++        translation.inline_slow_forms = conf.inline_slow_forms;
 +        IR::Block ir_block = A64::Translate(A64::LocationDescriptor{current_location}, get_code, translation);
          Optimization::PolyfillPass(ir_block, polyfill_options);
          Optimization::A64CallbackConfigPass(ir_block, conf);
          Optimization::NamingPass(ir_block);
-@@ -364,11 +391,22 @@ private:
+@@ -364,11 +392,22 @@ private:
          if (conf.HasOptimization(OptimizationFlag::MiscIROpt)) {
              Optimization::A64MergeInterpretBlocksPass(ir_block, conf.callbacks);
          }
@@ -2465,7 +2475,7 @@ index db6af199..301d3f6b 100644
          if (!precompiling) {
              const A64::LocationDescriptor descriptor{current_location};
              const auto elapsed = std::chrono::steady_clock::now() - started;
-@@ -378,6 +416,24 @@ private:
+@@ -378,6 +417,24 @@ private:
          return entrypoint;
      }
  
@@ -2490,7 +2500,7 @@ index db6af199..301d3f6b 100644
      void PerformRequestedCacheInvalidation(HaltReason hr) {
          if (Has(hr, HaltReason::CacheInvalidation)) {
              const auto compile = LockForOwner();
-@@ -398,6 +454,7 @@ private:
+@@ -398,6 +455,7 @@ private:
          if (invalidate_entire_cache) {
              block_of_code.ClearCache();
              emitter.ClearCache();
@@ -2498,7 +2508,7 @@ index db6af199..301d3f6b 100644
          } else {
              emitter.InvalidateCacheRanges(invalid_cache_ranges);
          }
-@@ -407,6 +464,7 @@ private:
+@@ -407,6 +465,7 @@ private:
  
      bool is_executing = false;
      bool precompiling = false;
@@ -2506,7 +2516,7 @@ index db6af199..301d3f6b 100644
  
      const UserConfig conf;
      A64JitState jit_state;
-@@ -492,6 +550,14 @@ void Jit::SetRegister(size_t index, u64 value) {
+@@ -492,6 +551,14 @@ void Jit::SetRegister(size_t index, u64 value) {
      impl->SetRegister(index, value);
  }
  
@@ -3258,7 +3268,7 @@ index 978beb61..94f1d7c2 100644
      if (patch_information.count(target_desc)) {
          Patch(target_desc, nullptr);
 diff --git a/src/dynarmic/backend/x64/emit_x64.h b/src/dynarmic/backend/x64/emit_x64.h
-index 2d385704..e8df106d 100644
+index 2d385704..35f941b0 100644
 --- a/src/dynarmic/backend/x64/emit_x64.h
 +++ b/src/dynarmic/backend/x64/emit_x64.h
 @@ -51,6 +51,48 @@ using VectorArray = std::array<T, A64FullVectorWidth::value / mcl::bitsizeof<T>>
@@ -3310,7 +3320,13 @@ index 2d385704..e8df106d 100644
  struct EmitContext {
      EmitContext(RegAlloc& reg_alloc, IR::Block& block);
      virtual ~EmitContext();
-@@ -76,8 +118,20 @@ struct EmitContext {
+@@ -73,11 +115,26 @@ struct EmitContext {
+     // R14 holds 0x00FF'FFFF'FFFF'FFFF (A64 without a page table).
+     bool r14_holds_untag_mask = false;
+ 
++    /// A64::UserConfig::inline_slow_forms.
++    bool inline_slow_forms = false;
++
      IR::Inst* flags_value = nullptr;
      bool flags_value_set = false;
      bool nzcv_in_host_flags = false;
@@ -3331,7 +3347,7 @@ index 2d385704..e8df106d 100644
          flags_value_set = true;
      }
  };
-@@ -93,14 +147,25 @@ public:
+@@ -93,14 +150,25 @@ public:
      struct BlockDescriptor {
          CodePtr entrypoint;  // Entrypoint of emitted code
          size_t size;         // Length in bytes of emitted code
@@ -3360,7 +3376,7 @@ index 2d385704..e8df106d 100644
          }
          return std::nullopt;
      }
-@@ -133,9 +198,7 @@ public:
+@@ -133,9 +201,7 @@ public:
      /// The block whose code contains `host` (linear search; profilers).
      std::optional<std::pair<IR::LocationDescriptor, BlockDescriptor>> BlockForHostCode(CodePtr host) const {
          for (const auto& [location, block] : block_descriptors) {
@@ -3371,7 +3387,7 @@ index 2d385704..e8df106d 100644
          }
          return std::nullopt;
      }
-@@ -153,8 +216,8 @@ protected:
+@@ -153,8 +219,8 @@ protected:
      // Helpers
      virtual std::string LocationDescriptorToFriendlyName(const IR::LocationDescriptor&) const = 0;
      void EmitAddCycles(size_t cycles);
@@ -3382,7 +3398,7 @@ index 2d385704..e8df106d 100644
      void PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target);
  
      void EmitVerboseDebuggingOutput(RegAlloc& reg_alloc);
-@@ -177,7 +240,19 @@ protected:
+@@ -177,7 +243,19 @@ protected:
          std::vector<CodePtr> jz;
          std::vector<CodePtr> jmp;
          std::vector<CodePtr> mov_rcx;
@@ -3823,10 +3839,18 @@ index 1c1b12a9..efa08a86 100644
          code.pand(result, code.Const(xword, 0xFFFFFFFF, 0));
      }
 diff --git a/src/dynarmic/backend/x64/emit_x64_floating_point.cpp b/src/dynarmic/backend/x64/emit_x64_floating_point.cpp
-index 144c3edd..62d386b8 100644
+index 144c3edd..ec6db21a 100644
 --- a/src/dynarmic/backend/x64/emit_x64_floating_point.cpp
 +++ b/src/dynarmic/backend/x64/emit_x64_floating_point.cpp
-@@ -299,20 +299,28 @@ void FPTwoOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn) {
+@@ -22,6 +22,7 @@
+ #include "dynarmic/backend/x64/block_of_code.h"
+ #include "dynarmic/backend/x64/constants.h"
+ #include "dynarmic/backend/x64/emit_x64.h"
++#include "dynarmic/backend/x64/round_half_away.h"
+ #include "dynarmic/common/cast_util.h"
+ #include "dynarmic/common/fp/fpcr.h"
+ #include "dynarmic/common/fp/fpsr.h"
+@@ -299,20 +300,28 @@ void FPTwoOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn) {
      ctx.reg_alloc.DefineValue(inst, result);
  }
  
@@ -3863,7 +3887,7 @@ index 144c3edd..62d386b8 100644
          }
  
          if (!ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
-@@ -331,11 +339,7 @@ void FPThreeOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn)
+@@ -331,11 +340,7 @@ void FPThreeOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn)
      SharedLabel end = GenSharedLabel(), nan = GenSharedLabel();
  
      code.movaps(result, op1);
@@ -3876,7 +3900,7 @@ index 144c3edd..62d386b8 100644
      FCODE(ucomis)(result, result);
      code.jp(*nan, code.T_NEAR);
      code.L(*end);
-@@ -364,10 +368,17 @@ void FPAbs(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+@@ -364,10 +369,17 @@ void FPAbs(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
      constexpr FPT non_sign_mask = FP::FPInfo<FPT>::sign_mask - FPT(1u);
  
      auto args = ctx.reg_alloc.GetArgumentInfo(inst);
@@ -3896,7 +3920,7 @@ index 144c3edd..62d386b8 100644
  
      ctx.reg_alloc.DefineValue(inst, result);
  }
-@@ -390,10 +401,17 @@ void FPNeg(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+@@ -390,10 +402,17 @@ void FPNeg(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
      constexpr FPT sign_mask = FP::FPInfo<FPT>::sign_mask;
  
      auto args = ctx.reg_alloc.GetArgumentInfo(inst);
@@ -3916,7 +3940,7 @@ index 144c3edd..62d386b8 100644
  
      ctx.reg_alloc.DefineValue(inst, result);
  }
-@@ -411,19 +429,19 @@ void EmitX64::EmitFPNeg64(EmitContext& ctx, IR::Inst* inst) {
+@@ -411,19 +430,19 @@ void EmitX64::EmitFPNeg64(EmitContext& ctx, IR::Inst* inst) {
  }
  
  void EmitX64::EmitFPAdd32(EmitContext& ctx, IR::Inst* inst) {
@@ -3940,7 +3964,7 @@ index 144c3edd..62d386b8 100644
  }
  
  template<size_t fsize, bool is_max>
-@@ -619,11 +637,11 @@ void EmitX64::EmitFPMinNumeric64(EmitContext& ctx, IR::Inst* inst) {
+@@ -619,11 +638,11 @@ void EmitX64::EmitFPMinNumeric64(EmitContext& ctx, IR::Inst* inst) {
  }
  
  void EmitX64::EmitFPMul32(EmitContext& ctx, IR::Inst* inst) {
@@ -3954,7 +3978,7 @@ index 144c3edd..62d386b8 100644
  }
  
  template<size_t fsize, bool negate_product>
-@@ -635,7 +653,7 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+@@ -635,7 +654,7 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
  
      if constexpr (fsize != 16) {
          const bool needs_rounding_correction = ctx.FPCR().FZ();
@@ -3963,7 +3987,7 @@ index 144c3edd..62d386b8 100644
  
          if (code.HasHostFeature(HostFeature::FMA) && !needs_rounding_correction && !needs_nan_correction) {
              const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(args[0]);
-@@ -714,7 +732,7 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+@@ -714,7 +733,7 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
                      code.sub(rsp, 16 + ABI_SHADOW_SPACE);
                      code.lea(rax, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
                      code.mov(qword[rsp + ABI_SHADOW_SPACE], rax);
@@ -3972,7 +3996,7 @@ index 144c3edd..62d386b8 100644
                      code.add(rsp, 16 + ABI_SHADOW_SPACE);
  #else
                      code.lea(code.ABI_PARAM5, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
-@@ -823,7 +841,7 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+@@ -823,7 +842,7 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
      ctx.reg_alloc.AllocStackSpace(16 + ABI_SHADOW_SPACE);
      code.lea(rax, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
      code.mov(qword[rsp + ABI_SHADOW_SPACE], rax);
@@ -3981,7 +4005,7 @@ index 144c3edd..62d386b8 100644
      ctx.reg_alloc.ReleaseStackSpace(16 + ABI_SHADOW_SPACE);
  #else
      code.lea(code.ABI_PARAM5, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
-@@ -942,6 +960,46 @@ static void EmitFPRecipEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
+@@ -942,6 +961,46 @@ static void EmitFPRecipEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
          }
      }
  
@@ -4028,7 +4052,48 @@ index 144c3edd..62d386b8 100644
      auto args = ctx.reg_alloc.GetArgumentInfo(inst);
      ctx.reg_alloc.HostCall(inst, args[0]);
      code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
-@@ -1427,11 +1485,11 @@ void EmitX64::EmitFPSqrt64(EmitContext& ctx, IR::Inst* inst) {
+@@ -1071,6 +1130,24 @@ void EmitX64::EmitFPRecipStepFused64(EmitContext& ctx, IR::Inst* inst) {
+     EmitFPRecipStepFused<64>(code, ctx, inst);
+ }
+ 
++// FRINTA. The result is the software implementation's in every bit, and so are
++// the status bits: only a signalling NaN is invalid, nothing is inexact.
++template<size_t fsize>
++static void EmitFPRoundHalfAway(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    const Xbyak::Xmm value = ctx.reg_alloc.UseXmm(args[0]);
++    const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
++
++    RecordInputDenormals<fsize>(code, ctx, value, result, true);
++    AddHalfAwayFromZero<fsize>(code, result, value);
++    FCODE(vrounds)(result, result, result, u8(0b1011));
++    if (ctx.FPCR().DN()) {
++        ForceToDefaultNaN<fsize>(code, result);
++    }
++
++    ctx.reg_alloc.DefineValue(inst, result);
++}
++
+ static void EmitFPRound(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, size_t fsize) {
+     const auto rounding_mode = static_cast<FP::RoundingMode>(inst->GetArg(1).GetU8());
+     const bool exact = inst->GetArg(2).GetU1();
+@@ -1094,6 +1171,15 @@ static void EmitFPRound(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, siz
+         return;
+     }
+ 
++    if (fsize != 16 && !exact && CanRoundHalfAwayInline(code, ctx, rounding_mode)) {
++        if (fsize == 64) {
++            EmitFPRoundHalfAway<64>(code, ctx, inst);
++        } else {
++            EmitFPRoundHalfAway<32>(code, ctx, inst);
++        }
++        return;
++    }
++
+     using fsize_list = mp::list<mp::lift_value<size_t(16)>,
+                                 mp::lift_value<size_t(32)>,
+                                 mp::lift_value<size_t(64)>>;
+@@ -1427,11 +1513,11 @@ void EmitX64::EmitFPSqrt64(EmitContext& ctx, IR::Inst* inst) {
  }
  
  void EmitX64::EmitFPSub32(EmitContext& ctx, IR::Inst* inst) {
@@ -4042,7 +4107,7 @@ index 144c3edd..62d386b8 100644
  }
  
  static Xbyak::Reg64 SetFpscrNzcvFromFlags(BlockOfCode& code, EmitContext& ctx) {
-@@ -1467,6 +1525,19 @@ void EmitX64::EmitFPCompare32(EmitContext& ctx, IR::Inst* inst) {
+@@ -1467,6 +1553,19 @@ void EmitX64::EmitFPCompare32(EmitContext& ctx, IR::Inst* inst) {
      const Xbyak::Xmm reg_b = ctx.reg_alloc.UseXmm(args[1]);
      const bool exc_on_qnan = args[2].GetImmediateU1();
  
@@ -4062,7 +4127,7 @@ index 144c3edd..62d386b8 100644
      if (exc_on_qnan) {
          code.comiss(reg_a, reg_b);
      } else {
-@@ -1483,6 +1554,19 @@ void EmitX64::EmitFPCompare64(EmitContext& ctx, IR::Inst* inst) {
+@@ -1483,6 +1582,19 @@ void EmitX64::EmitFPCompare64(EmitContext& ctx, IR::Inst* inst) {
      const Xbyak::Xmm reg_b = ctx.reg_alloc.UseXmm(args[1]);
      const bool exc_on_qnan = args[2].GetImmediateU1();
  
@@ -4082,6 +4147,98 @@ index 144c3edd..62d386b8 100644
      if (exc_on_qnan) {
          code.comisd(reg_a, reg_b);
      } else {
+@@ -1625,8 +1737,91 @@ void EmitX64::EmitFPDoubleToSingle(EmitContext& ctx, IR::Inst* inst) {
+     }
+ }
+ 
++// FCVTAS and FCVTAU to a general-purpose register. Numbers that fit are
++// converted here; everything else (too large, for FCVTAU negative, NaN) takes
++// the software implementation, out of line.
++template<size_t fsize, bool unsigned_, size_t isize>
++static void EmitFPToFixedHalfAway(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
++    using FPT = mcl::unsigned_integer_of_size<fsize>;
++    static_assert((fsize == 32 || fsize == 64) && (isize == 32 || isize == 64));
++
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    const Xbyak::Xmm value = ctx.reg_alloc.UseXmm(args[0]);
++    const Xbyak::Xmm rounded = ctx.reg_alloc.ScratchXmm();
++    const Xbyak::Reg64 result = ctx.reg_alloc.ScratchGpr();
++
++    SharedLabel other_values = GenSharedLabel(), end = GenSharedLabel();
++
++    // The upper 32 bits of the smallest number that is not surely in range. (Of
++    // doubles, those just below 2^31 and 2^32 may round up to it.)
++    constexpr u32 limit = [] {
++        constexpr int exponent = isize == 64 ? 63 : unsigned_ ? 32 : 31;
++        if constexpr (fsize == 32) {
++            return static_cast<u32>(exponent + 127) << 23;
++        } else {
++            return (static_cast<u32>(exponent + 1023) << 20) - (isize == 32 ? 1 : 0);
++        }
++    }();
++    if constexpr (fsize == 32) {
++        code.vmovd(result.cvt32(), value);
++    } else {
++        code.vmovq(result, value);
++        code.shr(result, 32);
++    }
++    if constexpr (unsigned_) {
++        code.cmp(result.cvt32(), limit);
++    } else {
++        code.add(result.cvt32(), result.cvt32());  // without the sign
++        code.cmp(result.cvt32(), limit * 2);
++    }
++    code.jae(*other_values, code.T_NEAR);
++    JumpIfInputDenormal<fsize>(code, ctx, value, rounded, true, *other_values);
++
++    AddHalfAwayFromZero<fsize>(code, rounded, value);
++    FCODE(vrounds)(rounded, rounded, rounded, u8(0b1011));
++    FCODE(vrounds)(xmm0, value, value, u8(0b0011));  // for its exception: inexact, if there was a fraction
++    const auto convert = [&](const auto& destination) {
++        if constexpr (fsize == 32) {
++            code.vcvttss2si(destination, rounded);
++        } else {
++            code.vcvttsd2si(destination, rounded);
++        }
++    };
++    if constexpr (isize == 32 && !unsigned_) {
++        convert(result.cvt32());
++    } else {
++        convert(result);  // an unsigned number of 32 bits is a signed one of 64
++    }
++    code.L(*end);
++
++    ctx.deferred_emits.emplace_back([=, &code, &ctx] {
++        code.L(*other_values);
++        code.sub(rsp, 8);
++        ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(result.getIdx()));
++        code.vmovq(code.ABI_PARAM1, value);
++        code.lea(code.ABI_PARAM2, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
++        code.mov(code.ABI_PARAM3.cvt32(), ctx.FPCR().Value());
++        code.CallFunction(static_cast<u64 (*)(u64, FP::FPSR&, FP::FPCR)>([](u64 input, FP::FPSR& fpsr, FP::FPCR fpcr) {
++            return FP::FPToFixed<FPT>(isize, static_cast<FPT>(input), 0, unsigned_, fpcr, FP::RoundingMode::ToNearest_TieAwayFromZero, fpsr);
++        }));
++        code.mov(result, code.ABI_RETURN);
++        ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(result.getIdx()));
++        code.add(rsp, 8);
++        code.jmp(*end, code.T_NEAR);
++    });
++
++    ctx.reg_alloc.DefineValue(inst, result);
++}
++
+ template<size_t fsize, bool unsigned_, size_t isize>
+ static void EmitFPToFixed(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
++    if constexpr (fsize != 16 && isize != 16) {
++        if (inst->GetArg(1).GetU8() == 0 && CanRoundHalfAwayInline(code, ctx, static_cast<FP::RoundingMode>(inst->GetArg(2).GetU8()))) {
++            EmitFPToFixedHalfAway<fsize, unsigned_, isize>(code, ctx, inst);
++            return;
++        }
++    }
++
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+ 
+     const size_t fbits = args[1].GetImmediateU8();
 diff --git a/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc b/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
 index 485b2a2c..a8bcf26f 100644
 --- a/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
@@ -4650,7 +4807,7 @@ index c99980d6..4e998fe7 100644
      return acctype == IR::AccType::ORDERED || acctype == IR::AccType::ORDEREDRW || acctype == IR::AccType::LIMITEDORDERED;
  }
 diff --git a/src/dynarmic/backend/x64/emit_x64_vector.cpp b/src/dynarmic/backend/x64/emit_x64_vector.cpp
-index 24a10065..2a72023e 100644
+index 24a10065..78901598 100644
 --- a/src/dynarmic/backend/x64/emit_x64_vector.cpp
 +++ b/src/dynarmic/backend/x64/emit_x64_vector.cpp
 @@ -39,10 +39,29 @@ using namespace Xbyak::util;
@@ -5208,7 +5365,61 @@ index 24a10065..2a72023e 100644
  }
  
  void EmitX64::EmitVectorTable(EmitContext&, IR::Inst* inst) {
-@@ -6025,11 +6047,13 @@ void EmitX64::EmitVectorZeroExtend64(EmitContext& ctx, IR::Inst* inst) {
+@@ -5884,7 +5906,41 @@ void EmitX64::EmitVectorUnsignedSaturatedAccumulateSigned64(EmitContext& ctx, IR
+     });
+ }
+ 
++// To the lower half, zeroes above.
++template<size_t esize>
++static void EmitVectorUnsignedSaturatedNarrowInline(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    const Xbyak::Xmm source = ctx.reg_alloc.UseXmm(args[0]);
++    const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
++    const Xbyak::Reg32 saturated = ctx.reg_alloc.ScratchGpr().cvt32();
++
++    if constexpr (esize == 16) {
++        code.vpminuw(result, source, code.BConst<16>(xword, 0x00FF));
++    } else {
++        code.vpminud(result, source, code.BConst<32>(xword, 0x0000'FFFF));
++    }
++    code.vpxor(xmm0, result, source);  // not zero where that made a difference
++    if constexpr (esize == 16) {
++        code.vpackuswb(result, result, result);
++    } else {
++        code.vpackusdw(result, result, result);
++    }
++    code.vmovq(result, result);
++
++    code.xor_(saturated, saturated);
++    code.vptest(xmm0, xmm0);
++    code.setnz(saturated.cvt8());
++    code.or_(code.byte[code.r15 + code.GetJitStateInfo().offsetof_fpsr_qc], saturated.cvt8());
++
++    ctx.reg_alloc.DefineValue(inst, result);
++}
++
+ void EmitX64::EmitVectorUnsignedSaturatedNarrow16(EmitContext& ctx, IR::Inst* inst) {
++    if (ctx.inline_slow_forms && code.HasHostFeature(HostFeature::AVX)) {
++        EmitVectorUnsignedSaturatedNarrowInline<16>(code, ctx, inst);
++        return;
++    }
++
+     EmitOneArgumentFallbackWithSaturation(code, ctx, inst, [](VectorArray<u8>& result, const VectorArray<u16>& a) {
+         result = {};
+         bool qc_flag = false;
+@@ -5898,6 +5954,11 @@ void EmitX64::EmitVectorUnsignedSaturatedNarrow16(EmitContext& ctx, IR::Inst* in
+ }
+ 
+ void EmitX64::EmitVectorUnsignedSaturatedNarrow32(EmitContext& ctx, IR::Inst* inst) {
++    if (ctx.inline_slow_forms && code.HasHostFeature(HostFeature::AVX)) {
++        EmitVectorUnsignedSaturatedNarrowInline<32>(code, ctx, inst);
++        return;
++    }
++
+     EmitOneArgumentFallbackWithSaturation(code, ctx, inst, [](VectorArray<u16>& result, const VectorArray<u32>& a) {
+         result = {};
+         bool qc_flag = false;
+@@ -6025,11 +6086,13 @@ void EmitX64::EmitVectorZeroExtend64(EmitContext& ctx, IR::Inst* inst) {
  
  void EmitX64::EmitVectorZeroUpper(EmitContext& ctx, IR::Inst* inst) {
      auto args = ctx.reg_alloc.GetArgumentInfo(inst);
@@ -5228,10 +5439,18 @@ index 24a10065..2a72023e 100644
  
  void EmitX64::EmitZeroVector(EmitContext& ctx, IR::Inst* inst) {
 diff --git a/src/dynarmic/backend/x64/emit_x64_vector_floating_point.cpp b/src/dynarmic/backend/x64/emit_x64_vector_floating_point.cpp
-index aca525a1..fd5d0998 100644
+index aca525a1..4a51fb2d 100644
 --- a/src/dynarmic/backend/x64/emit_x64_vector_floating_point.cpp
 +++ b/src/dynarmic/backend/x64/emit_x64_vector_floating_point.cpp
-@@ -371,6 +371,28 @@ enum class CheckInputNaN {
+@@ -24,6 +24,7 @@
+ #include "dynarmic/backend/x64/block_of_code.h"
+ #include "dynarmic/backend/x64/constants.h"
+ #include "dynarmic/backend/x64/emit_x64.h"
++#include "dynarmic/backend/x64/round_half_away.h"
+ #include "dynarmic/common/fp/fpcr.h"
+ #include "dynarmic/common/fp/info.h"
+ #include "dynarmic/common/fp/op.h"
+@@ -371,6 +372,28 @@ enum class CheckInputNaN {
      No,
  };
  
@@ -5260,7 +5479,7 @@ index aca525a1..fd5d0998 100644
  template<size_t fsize, template<typename> class Indexer, typename Function>
  void EmitThreeOpVectorOperation(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn, CheckInputNaN check_input_nan = CheckInputNaN::No, typename NaNHandler<fsize, Indexer, 3>::function_type nan_handler = NaNHandler<fsize, Indexer, 3>::GetDefault()) {
      static_assert(fsize == 32 || fsize == 64, "fsize must be either 32 or 64");
-@@ -378,6 +400,21 @@ void EmitThreeOpVectorOperation(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
+@@ -378,6 +401,21 @@ void EmitThreeOpVectorOperation(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
      auto args = ctx.reg_alloc.GetArgumentInfo(inst);
      const bool fpcr_controlled = args[2].GetImmediateU1();
  
@@ -5282,7 +5501,7 @@ index aca525a1..fd5d0998 100644
      if (ctx.FPCR(fpcr_controlled).DN() || ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
          const Xbyak::Xmm xmm_a = ctx.reg_alloc.UseScratchXmm(args[0]);
          const Xbyak::Xmm xmm_b = ctx.reg_alloc.UseXmm(args[1]);
-@@ -498,7 +535,7 @@ void EmitThreeOpFallbackWithoutRegAlloc(BlockOfCode& code, EmitContext& ctx, Xby
+@@ -498,7 +536,7 @@ void EmitThreeOpFallbackWithoutRegAlloc(BlockOfCode& code, EmitContext& ctx, Xby
  
      code.movaps(xword[code.ABI_PARAM2], arg1);
      code.movaps(xword[code.ABI_PARAM3], arg2);
@@ -5291,7 +5510,7 @@ index aca525a1..fd5d0998 100644
  
  #ifdef _WIN32
      code.movaps(result, xword[rsp + ABI_SHADOW_SPACE + 1 * 16]);
-@@ -561,7 +598,7 @@ void EmitFourOpFallbackWithoutRegAlloc(BlockOfCode& code, EmitContext& ctx, Xbya
+@@ -561,7 +599,7 @@ void EmitFourOpFallbackWithoutRegAlloc(BlockOfCode& code, EmitContext& ctx, Xbya
      code.movaps(xword[code.ABI_PARAM2], arg1);
      code.movaps(xword[code.ABI_PARAM3], arg2);
      code.movaps(xword[code.ABI_PARAM4], arg3);
@@ -5300,7 +5519,7 @@ index aca525a1..fd5d0998 100644
  
  #ifdef _WIN32
      code.movaps(result, xword[rsp + ABI_SHADOW_SPACE + 1 * 16]);
-@@ -611,19 +648,19 @@ void EmitX64::EmitFPVectorAbs64(EmitContext& ctx, IR::Inst* inst) {
+@@ -611,19 +649,19 @@ void EmitX64::EmitFPVectorAbs64(EmitContext& ctx, IR::Inst* inst) {
  }
  
  void EmitX64::EmitFPVectorAdd32(EmitContext& ctx, IR::Inst* inst) {
@@ -5324,7 +5543,7 @@ index aca525a1..fd5d0998 100644
  }
  
  void EmitX64::EmitFPVectorEqual16(EmitContext& ctx, IR::Inst* inst) {
-@@ -1276,11 +1313,11 @@ void EmitX64::EmitFPVectorMinNumeric64(EmitContext& ctx, IR::Inst* inst) {
+@@ -1276,11 +1314,11 @@ void EmitX64::EmitFPVectorMinNumeric64(EmitContext& ctx, IR::Inst* inst) {
  }
  
  void EmitX64::EmitFPVectorMul32(EmitContext& ctx, IR::Inst* inst) {
@@ -5338,7 +5557,7 @@ index aca525a1..fd5d0998 100644
  }
  
  template<typename FPT, bool needs_rounding_correction, bool needs_nan_correction>
-@@ -1326,12 +1363,25 @@ void EmitFPVectorMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+@@ -1326,12 +1364,25 @@ void EmitFPVectorMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
          if (code.HasHostFeature(HostFeature::FMA) && !needs_rounding_correction && !needs_nan_correction) {
              auto args = ctx.reg_alloc.GetArgumentInfo(inst);
  
@@ -5368,7 +5587,7 @@ index aca525a1..fd5d0998 100644
                  ForceToDefaultNaN<fsize>(code, ctx.FPCR(fpcr_controlled), result);
              });
  
-@@ -1513,11 +1563,11 @@ void EmitX64::EmitFPVectorNeg64(EmitContext& ctx, IR::Inst* inst) {
+@@ -1513,11 +1564,11 @@ void EmitX64::EmitFPVectorNeg64(EmitContext& ctx, IR::Inst* inst) {
  }
  
  void EmitX64::EmitFPVectorPairedAdd32(EmitContext& ctx, IR::Inst* inst) {
@@ -5382,7 +5601,7 @@ index aca525a1..fd5d0998 100644
  }
  
  void EmitX64::EmitFPVectorPairedAddLower32(EmitContext& ctx, IR::Inst* inst) {
-@@ -1565,11 +1615,62 @@ static void EmitRecipEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* ins
+@@ -1565,11 +1616,86 @@ static void EmitRecipEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* ins
          }
      }
  
@@ -5430,6 +5649,30 @@ index aca525a1..fd5d0998 100644
 +
 +            ctx.deferred_emits.emplace_back([=, &code, &ctx] {
 +                code.L(*other_values);
++                if (ctx.inline_slow_forms) {
++                    // Zeroes and infinities among them, as in every vector
++                    // (x, y, z, 0): the division gives what the estimate is.
++                    // tmp has the lanes in range.
++                    Xbyak::Label call;
++                    code.vpaddd(result, operand, operand);
++                    code.vpxor(xmm0, xmm0, xmm0);
++                    code.vpcmpeqd(xmm0, xmm0, result);
++                    code.vpcmpeqd(result, result, GetVectorOf<fsize, 0xFF00'0000>(code));
++                    code.vpor(xmm0, xmm0, result);
++                    code.vpor(tmp, tmp, xmm0);
++                    code.vmovmskps(in_range, tmp);
++                    code.cmp(in_range, 0b1111);
++                    code.jne(call, code.T_NEAR);
++                    code.vandnps(xmm0, xmm0, GetVectorOf<fsize, 0x0000'4000>(code));
++                    code.vandps(tmp, operand, GetVectorOf<fsize, 0xFFFF'8000>(code));
++                    code.vorps(tmp, tmp, xmm0);
++                    code.vmovaps(result, GetVectorOf<fsize, FP::FPValue<FPT, false, 0, 1>()>(code));
++                    code.vdivps(result, result, tmp);
++                    code.vpaddd(result, result, GetVectorOf<fsize, 0x0000'4000>(code));
++                    code.vandps(result, result, GetVectorOf<fsize, 0xFFFF'8000>(code));
++                    code.jmp(*end, code.T_NEAR);
++                    code.L(call);
++                }
 +                code.sub(rsp, 8);
 +                ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
 +                EmitTwoOpFallbackWithoutRegAlloc(code, ctx, result, operand, fallback_fn, fpcr_controlled);
@@ -5447,7 +5690,41 @@ index aca525a1..fd5d0998 100644
  }
  
  void EmitX64::EmitFPVectorRecipEstimate16(EmitContext& ctx, IR::Inst* inst) {
-@@ -1800,6 +1901,9 @@ static void EmitRSqrtEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* ins
+@@ -1678,12 +1804,33 @@ void EmitX64::EmitFPVectorRecipStepFused64(EmitContext& ctx, IR::Inst* inst) {
+     EmitRecipStepFused<64>(code, ctx, inst);
+ }
+ 
++// FRINTA. The result is the software implementation's in every bit, and so are
++// the status bits: only a signalling NaN is invalid, nothing is inexact.
++template<size_t fsize>
++static void EmitFPVectorRoundHalfAway(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    const Xbyak::Xmm value = ctx.reg_alloc.UseXmm(args[0]);
++    const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
++
++    RecordInputDenormals<fsize>(code, ctx, value, result, false);
++    AddHalfAwayFromZero<fsize>(code, result, value);
++    FCODE(vroundp)(result, result, u8(0b1011));
++    ForceToDefaultNaN<fsize>(code, ctx.FPCR(), result);
++
++    ctx.reg_alloc.DefineValue(inst, result);
++}
++
+ template<size_t fsize>
+ void EmitFPVectorRoundInt(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+     const auto rounding = static_cast<FP::RoundingMode>(inst->GetArg(1).GetU8());
+     const bool exact = inst->GetArg(2).GetU1();
+ 
+     if constexpr (fsize != 16) {
++        if (!exact && inst->GetArg(3).GetU1() && CanRoundHalfAwayInline(code, ctx, rounding)) {
++            EmitFPVectorRoundHalfAway<fsize>(code, ctx, inst);
++            return;
++        }
++
+         if (code.HasHostFeature(HostFeature::SSE41) && rounding != FP::RoundingMode::ToNearest_TieAwayFromZero) {
+             // AXRB: also FRINTX (exact), which reports the inexact exception:
+             // the host instruction does unless bit 3 suppresses it.
+@@ -1800,6 +1947,9 @@ static void EmitRSqrtEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* ins
  
              // Detect NaNs, negatives, zeros, denormals and infinities
              FCODE(vcmpnge_uqp)(result, value, GetVectorOf<fsize, (FPT(1) << FP::FPInfo<FPT>::explicit_mantissa_width)>(code));
@@ -5457,7 +5734,41 @@ index aca525a1..fd5d0998 100644
              code.vptest(result, result);
              code.jnz(*bad_values, code.T_NEAR);
  
-@@ -1957,11 +2061,11 @@ void EmitX64::EmitFPVectorSqrt64(EmitContext& ctx, IR::Inst* inst) {
+@@ -1814,6 +1964,33 @@ static void EmitRSqrtEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* ins
+ 
+             ctx.deferred_emits.emplace_back([=, &code, &ctx] {
+                 code.L(*bad_values);
++                if (ctx.inline_slow_forms) {
++                    // Zeroes, infinities and negative numbers among them: the
++                    // square root and the division give what the estimate is.
++                    // Only for NaNs and denormal numbers they do not.
++                    Xbyak::Label call;
++                    code.vandps(value, operand, GetNonSignMaskVector<fsize>(code));
++                    FCODE(vcmpp)(result, value, GetSmallestNormalVector<fsize>(code), Cmp::GreaterEqual_OQ);
++                    code.vxorps(xmm0, xmm0, xmm0);
++                    ICODE(vpcmpeq)(xmm0, xmm0, value);
++                    code.vorps(result, result, xmm0);
++                    code.vptest(result, GetVectorOf<fsize, FPT(~FPT(0))>(code));
++                    code.jnc(call, code.T_NEAR);
++                    ICODE(vpcmpeq)(result, value, GetVectorOf<fsize, FP::FPInfo<FPT>::Infinity(false)>(code));
++                    code.vorps(xmm0, xmm0, result);
++                    code.vandnps(xmm0, xmm0, GetVectorOf<fsize, (fsize == 32 ? 0x00008000 : 0x0000'1000'0000'0000)>(code));
++                    code.vandps(value, operand, GetVectorOf<fsize, (fsize == 32 ? 0xFFFF8000 : 0xFFFF'F000'0000'0000)>(code));
++                    code.vorps(value, value, xmm0);
++                    FCODE(vsqrtp)(value, value);
++                    FCODE(vcmpunordp)(xmm0, value, value);
++                    code.vmovaps(result, GetVectorOf<fsize, FP::FPValue<FPT, false, 0, 1>()>(code));
++                    FCODE(vdivp)(result, result, value);
++                    ICODE(vpadd)(result, result, GetVectorOf<fsize, (fsize == 32 ? 0x00004000 : 0x0000'0800'0000'0000)>(code));
++                    code.vandps(result, result, GetVectorOf<fsize, (fsize == 32 ? 0xFFFF8000 : 0xFFFF'F000'0000'0000)>(code));
++                    FCODE(vblendvp)(result, result, GetNaNVector<fsize>(code), xmm0);
++                    code.jmp(*end, code.T_NEAR);
++                    code.L(call);
++                }
+                 code.sub(rsp, 8);
+                 ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
+                 EmitTwoOpFallbackWithoutRegAlloc(code, ctx, result, operand, fallback_fn, fpcr_controlled);
+@@ -1957,11 +2134,11 @@ void EmitX64::EmitFPVectorSqrt64(EmitContext& ctx, IR::Inst* inst) {
  }
  
  void EmitX64::EmitFPVectorSub32(EmitContext& ctx, IR::Inst* inst) {
@@ -5471,6 +5782,89 @@ index aca525a1..fd5d0998 100644
  }
  
  void EmitX64::EmitFPVectorToHalf32(EmitContext& ctx, IR::Inst* inst) {
+@@ -2010,6 +2187,70 @@ void EmitX64::EmitFPVectorToHalf32(EmitContext& ctx, IR::Inst* inst) {
+     EmitTwoOpFallback<2>(code, ctx, inst, lut.at(std::make_tuple(rounding_mode)));
+ }
+ 
++// FCVTAS and FCVTAU. Results and status bits are the software implementation's:
++// invalid for NaNs, numbers that do not fit and, for FCVTAU, negative ones;
++// otherwise inexact where there was a fraction.
++template<size_t fsize, bool unsigned_>
++static void EmitFPVectorToFixedHalfAway(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
++    constexpr u64 two_to_31_or_63 = fsize == 32 ? 0x4f000000 : 0x43e0000000000000;
++    constexpr u64 two_to_32_or_64 = fsize == 32 ? 0x4f800000 : 0x43f0000000000000;
++
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    const Xbyak::Xmm value = unsigned_ ? ctx.reg_alloc.UseScratchXmm(args[0]) : ctx.reg_alloc.UseXmm(args[0]);
++    const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
++    const Xbyak::Xmm ordered = ctx.reg_alloc.ScratchXmm();
++
++    // Of integral numbers and NaNs: invalid and 0x80... if not in range.
++    const auto convert = [&] {
++        if constexpr (fsize == 32) {
++            code.vcvttps2dq(result, result);
++        } else {
++            const Xbyak::Reg64 low = ctx.reg_alloc.ScratchGpr();
++            const Xbyak::Reg64 high = ctx.reg_alloc.ScratchGpr();
++            code.vcvttsd2si(low, result);
++            code.vpunpckhqdq(result, result, result);
++            code.vcvttsd2si(high, result);
++            code.vmovq(result, low);
++            code.vpinsrq(result, result, high, 1);
++        }
++    };
++
++    RecordInputDenormals<fsize>(code, ctx, value, result, false);
++    if constexpr (unsigned_) {
++        // Negative numbers are like NaNs: invalid, and the result is zero.
++        code.vxorps(xmm0, xmm0, xmm0);
++        FCODE(vcmpp)(xmm0, value, xmm0, Cmp::LessThan_OQ);
++        code.vorps(value, value, xmm0);
++    }
++    AddHalfAwayFromZero<fsize>(code, result, value);
++    FCODE(vroundp)(result, result, u8(0b1011));
++    FCODE(vroundp)(xmm0, value, u8(0b0011));  // for its exception: inexact, if there was a fraction
++    FCODE(vcmpp)(ordered, result, result, Cmp::Ordered_Q);
++
++    if constexpr (unsigned_) {
++        const Xbyak::Xmm too_large = ctx.reg_alloc.ScratchXmm();
++        code.vmovaps(xmm0, GetVectorOf<fsize, two_to_32_or_64>(code));
++        FCODE(vminp)(result, xmm0, result);  // NaNs stay
++        FCODE(vcmpp)(too_large, result, xmm0, Cmp::GreaterEqual_OQ);
++        // The upper half of the range is converted less 2^31 (2^63).
++        code.vmovaps(value, GetVectorOf<fsize, two_to_31_or_63>(code));
++        FCODE(vcmpp)(xmm0, result, value, Cmp::GreaterEqual_OQ);
++        code.vandps(value, value, xmm0);
++        FCODE(vsubp)(result, result, value);
++        convert();
++        ICODE(vpsll)(xmm0, xmm0, u8(fsize - 1));
++        code.vorps(result, result, xmm0);
++        code.vorps(result, result, too_large);
++    } else {
++        FCODE(vcmpp)(xmm0, result, GetVectorOf<fsize, two_to_31_or_63>(code), Cmp::GreaterEqual_OQ);
++        convert();
++        code.vxorps(result, result, xmm0);  // too large: 0x7F...
++    }
++    code.vandps(result, result, ordered);
++
++    ctx.reg_alloc.DefineValue(inst, result);
++}
++
+ template<size_t fsize, bool unsigned_>
+ void EmitFPVectorToFixed(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+     const size_t fbits = inst->GetArg(1).GetU8();
+@@ -2017,6 +2258,11 @@ void EmitFPVectorToFixed(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+     [[maybe_unused]] const bool fpcr_controlled = inst->GetArg(3).GetU1();
+ 
+     if constexpr (fsize != 16) {
++        if (fbits == 0 && fpcr_controlled && CanRoundHalfAwayInline(code, ctx, rounding)) {
++            EmitFPVectorToFixedHalfAway<fsize, unsigned_>(code, ctx, inst);
++            return;
++        }
++
+         if (code.HasHostFeature(HostFeature::SSE41) && rounding != FP::RoundingMode::ToNearest_TieAwayFromZero) {
+             auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+ 
 diff --git a/src/dynarmic/backend/x64/exclusive_monitor.cpp b/src/dynarmic/backend/x64/exclusive_monitor.cpp
 index 984b67bb..d6ba2312 100644
 --- a/src/dynarmic/backend/x64/exclusive_monitor.cpp
@@ -5725,6 +6119,106 @@ index ae1851af..235ff97d 100644
      void UseScratch(Argument& arg, HostLoc host_loc);
  
      void DefineValue(IR::Inst* inst, const Xbyak::Reg& reg);
+diff --git a/src/dynarmic/backend/x64/round_half_away.h b/src/dynarmic/backend/x64/round_half_away.h
+new file mode 100644
+index 00000000..50113363
+--- /dev/null
++++ b/src/dynarmic/backend/x64/round_half_away.h
+@@ -0,0 +1,94 @@
++/* This file is part of the dynarmic project.
++ * Copyright (c) 2026 MerryMage
++ * SPDX-License-Identifier: 0BSD
++ */
++
++#pragma once
++
++#include <mcl/stdint.hpp>
++#include <xbyak/xbyak.h>
++
++#include "dynarmic/backend/x64/block_of_code.h"
++#include "dynarmic/backend/x64/constants.h"
++#include "dynarmic/backend/x64/emit_x64.h"
++#include "dynarmic/common/fp/fpcr.h"
++#include "dynarmic/common/fp/rounding_mode.h"
++
++// Rounding to the nearest integer with ties away from zero (FRINTA, FCVTAS,
++// FCVTAU), which no host instruction does, for UserConfig::inline_slow_forms.
++namespace Dynarmic::Backend::X64 {
++
++inline bool CanRoundHalfAwayInline(const BlockOfCode& code, const EmitContext& ctx, FP::RoundingMode rounding) {
++    return ctx.inline_slow_forms && rounding == FP::RoundingMode::ToNearest_TieAwayFromZero && code.HasHostFeature(HostFeature::AVX | HostFeature::AVX2);
++}
++
++/// Truncated, `result` is `value` rounded. The half is added to the numbers'
++/// bits as integers, as the bit behind the point (or, for 0.5 to 1, as one more
++/// in the exponent): that is exact, sets no status bits and does not depend on
++/// the rounding mode. Nothing is added below 0.5, nor where there are no bits
++/// behind the point: large numbers, infinities and NaNs stay as they are.
++/// `result` and xmm0 are overwritten, all lanes of them; they are not `value`.
++template<size_t fsize>
++void AddHalfAwayFromZero(BlockOfCode& code, const Xbyak::Xmm& result, const Xbyak::Xmm& value) {
++    using namespace Xbyak::util;
++    static_assert(fsize == 32 || fsize == 64);
++
++    if constexpr (fsize == 32) {
++        code.vpaddd(xmm0, value, value);  // without the sign
++        code.vpsrld(xmm0, xmm0, 24);
++        code.vpsubd(xmm0, xmm0, code.BConst<32>(xword, 126));  // 0 for 0.5 to 1
++        code.vmovaps(result, code.BConst<32>(xword, 0x0080'0000));
++        code.vpsrlvd(xmm0, result, xmm0);  // by 32 or more, as below 0.5: nothing is left
++        code.vpaddd(result, value, xmm0);
++    } else {
++        code.vpaddq(xmm0, value, value);
++        code.vpsrlq(xmm0, xmm0, 53);
++        code.vpsubq(xmm0, xmm0, code.BConst<64>(xword, 1022));
++        code.vmovaps(result, code.BConst<64>(xword, 0x0010'0000'0000'0000));
++        code.vpsrlvq(xmm0, result, xmm0);
++        code.vpaddq(result, value, xmm0);
++    }
++}
++
++/// With FPCR.FZ, denormal operands set FPSR.IDC, which the host does not
++/// report: goes to `denormal` (out of line) if there is one, in the low lane or
++/// in any. `scratch` and xmm0 are overwritten.
++template<size_t fsize>
++void JumpIfInputDenormal(BlockOfCode& code, EmitContext& ctx, const Xbyak::Xmm& value, const Xbyak::Xmm& scratch, bool only_low_lane, const Xbyak::Label& denormal) {
++    using namespace Xbyak::util;
++    static_assert(fsize == 32 || fsize == 64);
++
++    if (!ctx.FPCR().FZ()) {
++        return;
++    }
++    constexpr u64 non_sign_mask = fsize == 32 ? 0x7FFF'FFFF : 0x7FFF'FFFF'FFFF'FFFF;
++    code.vandps(scratch, value, only_low_lane ? code.Const(xword, non_sign_mask) : code.BConst<fsize>(xword, non_sign_mask));
++    if constexpr (fsize == 32) {
++        code.vmovaps(xmm0, code.BConst<32>(xword, 0x0080'0000));
++        code.vpcmpgtd(xmm0, xmm0, scratch);
++    } else {
++        code.vmovaps(xmm0, code.BConst<64>(xword, 0x0010'0000'0000'0000));
++        code.vpcmpgtq(xmm0, xmm0, scratch);
++    }
++    code.vptest(xmm0, scratch);
++    code.jnz(denormal, code.T_NEAR);
++}
++
++/// The same, and sets FPSR.IDC.
++template<size_t fsize>
++void RecordInputDenormals(BlockOfCode& code, EmitContext& ctx, const Xbyak::Xmm& value, const Xbyak::Xmm& scratch, bool only_low_lane) {
++    if (!ctx.FPCR().FZ()) {
++        return;
++    }
++    SharedLabel denormal = GenSharedLabel(), end = GenSharedLabel();
++    JumpIfInputDenormal<fsize>(code, ctx, value, scratch, only_low_lane, *denormal);
++    code.L(*end);
++
++    ctx.deferred_emits.emplace_back([=, &code] {
++        code.L(*denormal);
++        code.or_(code.dword[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc], 1 << 7);
++        code.jmp(*end, code.T_NEAR);
++    });
++}
++
++}  // namespace Dynarmic::Backend::X64
 diff --git a/src/dynarmic/backend/x64/stack_layout.h b/src/dynarmic/backend/x64/stack_layout.h
 index 7e6799f1..f8e0e64e 100644
 --- a/src/dynarmic/backend/x64/stack_layout.h
@@ -6112,10 +6606,10 @@ index 05996aeb..98c255b6 100644
      } while (should_continue && !single_step);
  
 diff --git a/src/dynarmic/frontend/A64/translate/a64_translate.h b/src/dynarmic/frontend/A64/translate/a64_translate.h
-index 2f62ac6e..4aa3f7ea 100644
+index 2f62ac6e..4f94b48e 100644
 --- a/src/dynarmic/frontend/A64/translate/a64_translate.h
 +++ b/src/dynarmic/frontend/A64/translate/a64_translate.h
-@@ -35,6 +35,31 @@ struct TranslationOptions {
+@@ -35,6 +35,36 @@ struct TranslationOptions {
      /// If this is false, we treat the instruction as a NOP.
      /// If this is true, we emit an ExceptionRaised instruction.
      bool hook_hint_instructions = true;
@@ -6144,6 +6638,11 @@ index 2f62ac6e..4aa3f7ea 100644
 +
 +    /// UserConfig::exclusive_loops_as_atomics.
 +    bool exclusive_loops_as_atomics = false;
++
++    /// UserConfig::inline_slow_forms of the x64 backend. UMAXV, UMINV, SMAXV and
++    /// SMINV as operations on vectors that halve them, not one on each lane, and
++    /// FRECPE and FRSQRTE of two lanes with these in the unused half as well.
++    bool inline_slow_forms = false;
  };
  
  /**
@@ -6554,6 +7053,38 @@ index 0e67e11b..b95fa719 100644
 +}
 +
  }  // namespace Dynarmic::A64
+diff --git a/src/dynarmic/frontend/A64/translate/impl/simd_across_lanes.cpp b/src/dynarmic/frontend/A64/translate/impl/simd_across_lanes.cpp
+index 6147a54a..6d906ae4 100644
+--- a/src/dynarmic/frontend/A64/translate/impl/simd_across_lanes.cpp
++++ b/src/dynarmic/frontend/A64/translate/impl/simd_across_lanes.cpp
+@@ -147,9 +147,24 @@ bool ScalarMinMax(TranslatorVisitor& v, bool Q, Imm<2> size, Vec Vn, Vec Vd, Sca
+ 
+     const IR::U128 operand = v.V(datasize, Vn);
+ 
+-    IR::U32 value = get_element(operand, 0);
+-    for (size_t i = 1; i < elements; i++) {
+-        value = op_func(value, get_element(operand, i));
++    IR::U32 value;
++    if (v.options.inline_slow_forms) {
++        // Of the lower half and the upper half, down to one lane.
++        IR::U128 vector = operand;
++        for (size_t bits = datasize / 2; bits >= esize; bits /= 2) {
++            const IR::U128 upper = v.ir.VectorExtract(vector, vector, bits);
++            if (operation == ScalarMinMaxOperation::Max) {
++                vector = sign == Signedness::Signed ? v.ir.VectorMaxSigned(esize, vector, upper) : v.ir.VectorMaxUnsigned(esize, vector, upper);
++            } else {
++                vector = sign == Signedness::Signed ? v.ir.VectorMinSigned(esize, vector, upper) : v.ir.VectorMinUnsigned(esize, vector, upper);
++            }
++        }
++        value = v.ir.ZeroExtendToWord(v.ir.VectorGetElement(esize, vector, 0));
++    } else {
++        value = get_element(operand, 0);
++        for (size_t i = 1; i < elements; i++) {
++            value = op_func(value, get_element(operand, i));
++        }
+     }
+ 
+     if (size == 0b00) {
 diff --git a/src/dynarmic/frontend/A64/translate/impl/simd_three_same.cpp b/src/dynarmic/frontend/A64/translate/impl/simd_three_same.cpp
 index 5c8bf13a..fe44dbb6 100644
 --- a/src/dynarmic/frontend/A64/translate/impl/simd_three_same.cpp
@@ -6570,6 +7101,44 @@ index 5c8bf13a..fe44dbb6 100644
      const auto operand1 = V(datasize, Vn);
      const auto operand2 = V(datasize, Vm);
      const auto result = ir.VectorOr(operand1, operand2);
+diff --git a/src/dynarmic/frontend/A64/translate/impl/simd_two_register_misc.cpp b/src/dynarmic/frontend/A64/translate/impl/simd_two_register_misc.cpp
+index ca3e3b95..c51ce94a 100644
+--- a/src/dynarmic/frontend/A64/translate/impl/simd_two_register_misc.cpp
++++ b/src/dynarmic/frontend/A64/translate/impl/simd_two_register_misc.cpp
+@@ -197,6 +197,15 @@ bool PairedAddLong(TranslatorVisitor& v, bool Q, Imm<2> size, Vec Vn, Vec Vd, Si
+     return true;
+ }
+ 
++// The operand of FRECPE and FRSQRTE. The zeroes above two lanes are the operands
++// that take longest: the lanes themselves instead, where the backend wants that.
++IR::U128 EstimateOperand(TranslatorVisitor& v, bool Q, Vec Vn) {
++    const IR::U128 operand = v.V(Q ? 128 : 64, Vn);
++    if (Q || !v.options.inline_slow_forms) {
++        return operand;
++    }
++    return v.ir.VectorInterleaveLower(64, operand, operand);
++}
+ }  // Anonymous namespace
+ 
+ bool TranslatorVisitor::CLS_asimd(bool Q, Imm<2> size, Vec Vn, Vec Vd) {
+@@ -545,7 +554,7 @@ bool TranslatorVisitor::FRECPE_4(bool Q, bool sz, Vec Vn, Vec Vd) {
+     const size_t datasize = Q ? 128 : 64;
+     const size_t esize = sz ? 64 : 32;
+ 
+-    const IR::U128 operand = V(datasize, Vn);
++    const IR::U128 operand = EstimateOperand(*this, Q, Vn);
+     const IR::U128 result = ir.FPVectorRecipEstimate(esize, operand);
+ 
+     V(datasize, Vd, result);
+@@ -586,7 +595,7 @@ bool TranslatorVisitor::FRSQRTE_4(bool Q, bool sz, Vec Vn, Vec Vd) {
+     const size_t datasize = Q ? 128 : 64;
+     const size_t esize = sz ? 64 : 32;
+ 
+-    const IR::U128 operand = V(datasize, Vn);
++    const IR::U128 operand = EstimateOperand(*this, Q, Vn);
+     const IR::U128 result = ir.FPVectorRSqrtEstimate(esize, operand);
+ 
+     V(datasize, Vd, result);
 diff --git a/src/dynarmic/frontend/A64/translate/impl/system.cpp b/src/dynarmic/frontend/A64/translate/impl/system.cpp
 index 9c35a8f3..8521fe34 100644
 --- a/src/dynarmic/frontend/A64/translate/impl/system.cpp
@@ -6616,7 +7185,7 @@ index b455857b..b91b83d5 100644
      std::array<std::uint64_t, 31> GetRegisters() const;
      /// Modify all general-purpose registers.
 diff --git a/src/dynarmic/interface/A64/config.h b/src/dynarmic/interface/A64/config.h
-index f1b813ca..3d69c2db 100644
+index f1b813ca..f4226078 100644
 --- a/src/dynarmic/interface/A64/config.h
 +++ b/src/dynarmic/interface/A64/config.h
 @@ -51,6 +51,21 @@ enum class Exception {
@@ -6743,7 +7312,7 @@ index f1b813ca..3d69c2db 100644
      virtual void ExceptionRaised(VAddr pc, Exception exception) = 0;
      virtual void DataCacheOperationRaised(DataCacheOperation /*op*/, VAddr /*value*/) {}
      virtual void InstructionCacheOperationRaised(InstructionCacheOperation /*op*/, VAddr /*value*/) {}
-@@ -185,6 +288,52 @@ struct UserConfig {
+@@ -185,6 +288,61 @@ struct UserConfig {
      /// instruction is executed.
      bool hook_hint_instructions = false;
  
@@ -6778,6 +7347,15 @@ index f1b813ca..3d69c2db 100644
 +    /// with the LSE instructions, the store does not end the reservations of
 +    /// other processors; their exclusive stores compare the value.
 +    bool exclusive_loops_as_atomics = false;
++
++    /// The x64 backend computes some instructions in the translated code that it
++    /// otherwise calls a C++ function for, per value or vector: FRINTA, FCVTAS
++    /// and FCVTAU (with AVX2), FRECPE and FRSQRTE of vectors with a lane that is
++    /// zero, infinite or negative, and UQXTN, UQSHRN and UQRSHRN to 8 and 16
++    /// bits (with AVX). UMAXV, UMINV, SMAXV and SMINV become vector operations
++    /// instead of one per lane. Results are the same. FPSR too, except that an
++    /// estimate with such a lane may set IXC, as all others do.
++    bool inline_slow_forms = false;
 +
 +    /// A block normally ends at every branch. With these set, a conditional
 +    /// branch forwards becomes a side exit of the block and translation goes

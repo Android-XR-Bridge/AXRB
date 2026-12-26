@@ -10,8 +10,9 @@
 //   FUZZ_LENGTH=n                 instructions per program (default 40)
 //   FUZZ_ONLY=int,mem,branch,fp,simd,atomic,lse   instruction classes to use
 //                                 (lse: also RCPC accesses and counter reads;
-//                                 only when named: flags, lanes)
+//                                 only when named: flags, lanes, forms)
 //   FUZZ_LOOPS=1                  UserConfig::exclusive_loops_as_atomics
+//   FUZZ_FORMS=1                  UserConfig::inline_slow_forms
 //   FUZZ_STATS=1                  on stderr: instructions the model executed
 //                                 and atomic memory callbacks taken
 //
@@ -146,6 +147,35 @@ uint64_t interesting_double(Rng& rng) {
     return bits;
 }
 
+// Floating-point numbers around those that rounding, conversions and estimates
+// treat differently.
+Dynarmic::A64::Vector interesting_numbers(Rng& rng) {
+    static const uint32_t exponents[] = {0, 0, 1, 2, 104, 125, 126, 127, 128, 130, 149, 150, 151, 157, 158, 159, 190, 191, 252, 253, 254, 255, 255};
+    static const uint32_t fractions[] = {0, 0, 0, 1, 0x3fffff, 0x400000, 0x400001, 0x7fffff, 0x7ffffe, 0x200000, 0x100000, 0x1fffff};
+    Dynarmic::A64::Vector v{};
+    const bool single = rng.chance(60);
+    const uint32_t ordinary = rng.below(3);  // of the lanes: none, some or most
+    for (auto& word : v) {
+        word = 0;
+        for (uint32_t lane = 0; lane < (single ? 2u : 1u); ++lane) {
+            const bool plain = rng.below(3) < ordinary;
+            const uint32_t exponent = plain ? 120 + rng.below(32) : rng.pick(exponents);
+            const uint64_t random = rng.next();
+            const uint32_t fraction = plain ? static_cast<uint32_t>(random) & 0x7fffff : rng.pick(fractions);
+            const uint64_t sign = random >> 63;
+            if (single) {
+                word |= ((sign << 31) | (static_cast<uint64_t>(exponent) << 23) | fraction) << (32 * lane);
+            } else {
+                static const uint32_t wide[] = {0, 1, 2, 1000, 1021, 1022, 1023, 1024, 1053, 1054, 1055, 1074, 1075, 1085, 1086, 1087, 2044, 2045, 2046, 2047};
+                const uint64_t e = plain ? 1000 + exponent - 100 : rng.pick(wide);
+                const uint64_t low = plain ? random & 0x1fffffff : fraction & 1 ? (fraction & 2 ? 0x1fffffff : 0) : 0;
+                word = (sign << 63) | (e << 52) | (static_cast<uint64_t>(fraction) << 29) | low;
+            }
+        }
+    }
+    return v;
+}
+
 // --- program generation ---------------------------------------------------------
 
 constexpr uint32_t kIndexReg = 24, kDriftReg = 25, kBaseReg = 28, kLoopReg = 23, kDeviceReg = 27;
@@ -156,6 +186,7 @@ struct Generator {
     uint32_t classes;    // bit per class
     std::vector<uint32_t> code;
     std::vector<bool> targeted;  // instructions some branch lands on
+    bool estimates = false;      // class forms: FRECPE and FRSQRTE, too
 
     uint32_t dst() { return rng.below(23); }                       // x0..x22
     uint32_t src() { return rng.chance(8) ? 31 : rng.below(31); }  // any register, sometimes zr/sp
@@ -743,8 +774,48 @@ struct Generator {
         }
     }
 
+    // The instructions of UserConfig::inline_slow_forms on a few registers, and
+    // some that make floating-point numbers of their results again.
+    uint32_t forms() {
+        const uint32_t d = rng.below(6), n = rng.below(6), m = rng.below(6);
+        const uint32_t dn = (n << 5) | d;
+        const uint32_t size = rng.below(2) << 22;                          // S or D
+        const uint32_t vector = size ? 1u << 30 : rng.below(2) << 30;      // .2d, .2s or .4s
+        const uint32_t scalar = 0x50000000u;
+        switch (rng.below(12)) {
+            case 0:
+            case 1:  // FRINTA
+                return (rng.chance(75) ? 0x2e218800u | vector : 0x1e264000u) | size | dn;
+            case 2:
+            case 3:
+            case 4: {  // FCVTAS, FCVTAU
+                const uint32_t u = rng.below(2);
+                if (rng.chance(40)) return 0x1e240000u | (u << 16) | (rng.below(2) << 31) | size | (n << 5) | dst();
+                return 0x0e21c800u | (u << 29) | (rng.chance(75) ? vector : scalar) | size | dn;
+            }
+            case 5:
+            case 6:  // FRECPE, FRSQRTE
+                if (estimates) return 0x0ea1d800u | (rng.below(2) << 29) | (rng.chance(85) ? vector : scalar) | size | dn;
+                [[fallthrough]];
+            case 7: {  // UQXTN, UQSHRN, UQRSHRN (and their "2")
+                const uint32_t to = 8u << rng.below(3);
+                const uint32_t form = rng.chance(75) ? rng.below(2) << 30 : scalar;
+                if (rng.chance(40)) return 0x2e214800u | form | ((to / 16) << 22) | dn;
+                return 0x2f009400u | (rng.below(2) << 11) | form | ((2 * to - 1 - rng.below(to)) << 16) | dn;
+            }
+            case 8: {  // UMAXV, UMINV, SMAXV, SMINV
+                const uint32_t bits = rng.below(3);
+                return 0x0e30a800u | (rng.below(2) << 29) | (rng.below(2) << 16) | (bits << 22) | (bits == 2 ? 1u << 30 : rng.below(2) << 30) | dn;
+            }
+            case 9: return 0x0e21d800u | (rng.below(2) << 29) | vector | size | dn;                // SCVTF, UCVTF
+            case 10: return 0x6e000000u | (m << 16) | ((4 * rng.below(4)) << 11) | dn;             // EXT
+            default: return (rng.chance(50) ? 0x4e803800u : 0x4ec03800u) | (rng.below(2) << 14) | (m << 16) | dn;  // ZIP1, ZIP2
+        }
+    }
+
     void generate() {
         code.clear();
+        estimates = (classes & 0x200) && rng.chance(50);
         targeted.assign(count + 16, false);
         const bool loop = rng.chance(35) && count > 12;
         const uint32_t loop_start = loop ? 1 + rng.below(count / 3) : 0;
@@ -784,6 +855,10 @@ struct Generator {
                     continue;
                 }
                 code.push_back(lanes());
+                continue;
+            }
+            if ((classes & 0x200) && rng.chance(75)) {
+                code.push_back(forms());
                 continue;
             }
             uint32_t kind;
@@ -1080,6 +1155,7 @@ struct State {
     uint32_t pstate, fpcr;
     std::array<Dynarmic::A64::Vector, 32> v;
     uint32_t flags;  // exception / fault
+    uint32_t fpsr;   // class forms
 };
 
 uint64_t fnv(uint64_t h, const void* data, size_t size) {
@@ -1149,6 +1225,9 @@ Dynarmic::A64::UserConfig make_config(Env& env, Dynarmic::ExclusiveMonitor& moni
 #endif
 #ifdef JITFUZZ_HAS_ATOMIC_LOOPS
     if (const char* loops = std::getenv("FUZZ_LOOPS"); loops && loops[0] == '1') config.exclusive_loops_as_atomics = true;
+#endif
+#ifdef JITFUZZ_HAS_INLINE_FORMS
+    if (const char* forms = std::getenv("FUZZ_FORMS"); forms && forms[0] == '1') config.inline_slow_forms = true;
 #endif
 #ifdef JITFUZZ_HAS_CALL_STACK
     if (const char* calls = std::getenv("FUZZ_CALLS"); calls && calls[0] == '1') config.guest_call_stack = true;
@@ -2546,11 +2625,11 @@ int main(int argc, char** argv) {
     const uint32_t length = length_text ? static_cast<uint32_t>(std::atoi(length_text)) : 40;
     uint32_t classes = 0;
     if (const char* only = std::getenv("FUZZ_ONLY")) {
-        static const char* const names[] = {"int", "mem", "branch", "fp", "simd", "atomic", "lse", "flags", "lanes"};
+        static const char* const names[] = {"int", "mem", "branch", "fp", "simd", "atomic", "lse", "flags", "lanes", "forms"};
         for (uint32_t i = 0; i < std::size(names); ++i)
             if (std::strstr(only, names[i])) classes |= 1u << i;
     }
-    if (!(classes & 0x7f)) classes |= 0x7f;  // (flags, lanes: among all the others)
+    if (!(classes & 0x7f)) classes |= 0x7f;  // (flags, lanes, forms: among all the others)
 
     if (!VirtualAlloc(reinterpret_cast<void*>(kArena), kArenaSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) ||
         !VirtualAlloc(reinterpret_cast<void*>(kCode), kCodeSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) {
@@ -2619,6 +2698,8 @@ int main(int argc, char** argv) {
         x[kDeviceReg] = kDevice + 0x8000;
         std::array<Dynarmic::A64::Vector, 32> v;
         for (auto& r : v) r = {program_rng.chance(50) ? interesting_double(program_rng) : interesting(program_rng), interesting(program_rng)};
+        if (classes & 0x200)
+            for (int i = 0; i < 6; ++i) v[i] = interesting_numbers(program_rng);
         jit.SetRegisters(x);
         jit.SetVectors(v);
         jit.SetSP(kArena + 0x18000);
@@ -2629,6 +2710,7 @@ int main(int argc, char** argv) {
         if (program_rng.chance(20)) fpcr |= program_rng.below(4) << 22;
         if (program_rng.chance(10)) fpcr |= 1u << 24;
         if (program_rng.chance(10)) fpcr |= 1u << 25;
+        if (classes & 0x200) fpcr = program_rng.below(16) << 22;  // every mode
         jit.SetFpcr(fpcr);
         jit.SetFpsr(0);
         jit.ClearExclusiveState();
@@ -2673,6 +2755,12 @@ int main(int argc, char** argv) {
         h = fnv(h, state.v.data(), sizeof state.v);
         h = fnv(h, &state.flags, 4);
         h = fnv(h, &env.device, 8);
+        // An estimate is a division on the host, which may be inexact, or, of
+        // the unused lanes, overflow or divide by zero.
+        if (classes & 0x200) {
+            state.fpsr = jit.GetFpsr() & (generator.estimates ? ~0x16u : ~0u);
+            h = fnv(h, &state.fpsr, 4);
+        }
         const uint64_t memory = fnv(0xcbf29ce484222325ull, arena, kArenaSize);
         h = fnv(h, &memory, 8);
         // An access outside the arena only asks the translator to stop, which
@@ -2685,6 +2773,7 @@ int main(int argc, char** argv) {
         } else if (static_cast<uint32_t>(dump) == index) {
             std::printf("code");
             for (uint32_t word : generator.code) std::printf(" %08x", word);
+            std::printf("\nfpsr %08x", state.fpsr);
             std::printf("\nfpcr %08x flags %08x pc +%llx sp +%llx nzcv %x memory %016llx device %016llx\n", fpcr, state.flags,
                         static_cast<unsigned long long>(state.pc - kCode), static_cast<unsigned long long>(state.sp - kArena),
                         state.pstate >> 28, static_cast<unsigned long long>(memory), static_cast<unsigned long long>(env.device));
