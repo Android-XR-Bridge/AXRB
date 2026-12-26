@@ -14,6 +14,7 @@ import android.graphics.RadialGradient;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
+import android.graphics.SweepGradient;
 import android.util.AttributeSet;
 import android.util.TypedValue;
 import java.io.IOException;
@@ -393,6 +394,7 @@ public class GradientDrawable extends Drawable {
             float radius = mGradientRadiusFraction ? mGradientRadius * Math.min(b.width(), b.height()) : mGradientRadius;
             return new RadialGradient(x0, y0, Math.max(radius, 0.001f), colors, mPositions, Shader.TileMode.CLAMP);
         }
+        if (mGradient == SWEEP_GRADIENT && Canvas.canSweep()) return makeSweep();
         float x0, y0, x1, y1;
         RectF r = new RectF(b);
         switch (mOrientation) {
@@ -406,6 +408,21 @@ public class GradientDrawable extends Drawable {
             default: x0 = r.left; y0 = r.top; x1 = r.right; y1 = r.bottom; break;
         }
         return new LinearGradient(x0, y0, x1, y1, colors, mPositions, Shader.TileMode.CLAMP);
+    }
+
+    /** As ensureValidRect() of Android's GradientDrawable: evenly spaced, and with useLevel in that part of the circle. */
+    private Shader makeSweep() {
+        int[] colors = mGradientColors;
+        float[] positions = null;
+        if (mUseLevel) {
+            final int n = colors.length;
+            colors = java.util.Arrays.copyOf(colors, n + 1);
+            colors[n] = colors[n - 1];
+            positions = new float[n + 1];
+            for (int i = 0; i < n; i++) positions[i] = i / (n - 1f) * getLevel() / 10000;
+            positions[n] = 1;
+        }
+        return new SweepGradient(mRect.left + mRect.width() * mCenterX, mRect.top + mRect.height() * mCenterY, colors, positions);
     }
 
     // --- XML ---------------------------------------------------------------------------------

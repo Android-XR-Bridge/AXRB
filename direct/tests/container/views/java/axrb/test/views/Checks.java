@@ -29,13 +29,14 @@ abstract class Checks {
     }
 
     /** A drawn colour, which may be off by two in each channel. */
-    final void near(String what, int expected, int actual) {
+    final boolean near(String what, int expected, int actual) {
         for (int shift = 0; shift < 32; shift += 8) {
             if (Math.abs((expected >> shift & 255) - (actual >> shift & 255)) > 2) {
                 colour(what, expected, actual);
-                return;
+                return false;
             }
         }
+        return true;
     }
 
     /** The part has to end with an exception of this class; `message`, unless it is null, is its text. */

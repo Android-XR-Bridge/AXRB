@@ -86,6 +86,7 @@ public class MainActivity extends Activity {
         BitmapShaders.report(this);
         Xfermodes.report(this);
         MixedShaders.report();
+        SweepGradients.report(this);
         ClipPaths.report(this);
         ViewAlphas.report(this);
         if (System.getenv("AXRB_DIRECT_QUICK_PIXELS") != null) PixelCopies.report();

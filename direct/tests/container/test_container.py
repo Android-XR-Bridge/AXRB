@@ -207,7 +207,7 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual(r["jnigraphics"], ["4:ff112233"])
         self.assertEqual([r[name] for name in ("bitmap_configs", "bitmap_reuse", "bitmap_parcels", "color_filters")], [["ok"]] * 4)
         if os.name == "nt":  # the other renderers paint a plain colour, and that of Linux leaves out some shapes
-            self.assertEqual((r["bitmap_shaders"], r["mixed_shaders"], r["xfermodes"], r["clip_paths"], r["view_alphas"]), (["ok"],) * 5)
+            self.assertEqual([r[name] for name in ("bitmap_shaders", "mixed_shaders", "sweep_gradients", "xfermodes", "clip_paths", "view_alphas")], [["ok"]] * 6)
         self.assertEqual(r["native"], ["ok"])
         self.assertEqual((r["looper"], r["frames"]), (["ping"], ["ok"]))
         self.assertEqual((r["runs"], r["external"], r["asset"]), (["1"], ["1"], ["asset text"]))
@@ -237,7 +237,7 @@ class ContainerTest(unittest.TestCase):
     def test_drawing_without_modes(self):
         run = Run("views", "wait 300\ntap 100 406\nwait 400\nscreenshot surface.png\nclose", label="views-no-modes", env={"AXRB_DIRECT_BLEND": "0"})
         self.finished(run)
-        self.assertEqual((run.results["xfermodes"], run.results["view_alphas"], run.results["mixed_shaders"]), (["ok"],) * 3)
+        self.assertEqual([run.results[name] for name in ("xfermodes", "view_alphas", "mixed_shaders", "sweep_gradients")], [["ok"]] * 4)
         self.near(run.image("surface.png"), 400, 350, (255, 0, 0), "the surface through its hole")
 
     @unittest.skipUnless(os.name == "nt", "only the canvas of Windows is checked this closely")
