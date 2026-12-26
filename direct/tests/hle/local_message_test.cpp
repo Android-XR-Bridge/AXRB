@@ -281,6 +281,10 @@ int run_test(int argc, char** argv) {
     struct sigaction action = {};
     action.sa_handler = [](int) { ++sigpipes; };
     sigaction(SIGPIPE, &action, nullptr);
+    sigset_t unblocked;  // an app starts with it blocked
+    sigemptyset(&unblocked);
+    sigaddset(&unblocked, SIGPIPE);
+    pthread_sigmask(SIG_UNBLOCK, &unblocked, nullptr);
     const double start = now_ms();
     for (const int type : {SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET}) {
         for (uint32_t i = 0; i < 300; ++i) test_calls(type, type != SOCK_DGRAM && i % 2, seed + i);

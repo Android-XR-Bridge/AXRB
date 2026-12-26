@@ -123,7 +123,6 @@ void expect(uint32_t* at, uint32_t value, const char* what) {
 // Every way code can change while nobody has the translator that knows it.
 void changes_between_threads() {
     uint32_t* code = map_code();
-    uint32_t* const data = map_code(nullptr, 0, kPage, PROT_READ | PROT_WRITE);
     uint32_t value = 0;
     for (int round = 0; round < 20; ++round) {
         put(code, ++value);
@@ -153,12 +152,6 @@ void changes_between_threads() {
         put(other, ++value);
         CHECK(mremap(other, kPage, kPage, MREMAP_MAYMOVE | MREMAP_FIXED, code) == code, "mremap: %d", errno);
         expect(code, value, "mremap over it");
-
-        // Flushed where nothing can run, as with a second, writable view of
-        // the code (below, if two views share their contents here).
-        put(code, ++value);
-        flush(data);
-        expect(code, value, "another address flushed");
     }
     // Two views of the same memory: written and flushed in one, run in the other.
     const int fd = static_cast<int>(syscall(SYS_memfd_create, "code", 0));
@@ -194,7 +187,6 @@ void changes_between_threads() {
         });
     }
     munmap(many, 16 * kPage);
-    munmap(data, kPage);
     munmap(code, kPage);
 }
 

@@ -514,6 +514,10 @@ int run(int argc, char** argv) {
     struct sigaction action {};
     action.sa_handler = [](int) { ++sigpipes; };
     sigaction(SIGPIPE, &action, nullptr);
+    sigset_t unblocked;  // an app starts with it blocked
+    sigemptyset(&unblocked);
+    sigaddset(&unblocked, SIGPIPE);
+    pthread_sigmask(SIG_UNBLOCK, &unblocked, nullptr);
     const auto test = [&](const char* name, auto&& body, bool on_its_own = true) {
         bool wanted = argc < 2 && on_its_own;
         for (int i = 1; i < argc; ++i) wanted |= strcmp(argv[i], name) == 0;
