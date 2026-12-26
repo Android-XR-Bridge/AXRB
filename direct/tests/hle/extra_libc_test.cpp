@@ -468,6 +468,37 @@ void test_signal_timers() {
     CHECK(sigaction(SIGUSR2, &before, nullptr) == 0);
 }
 
+// alarm() and setitimer() are one timer of the process.
+void test_alarm() {
+    struct sigaction action = {}, before = {};
+    action.sa_handler = [](int) { ++alarms; };
+    CHECK(sigaction(SIGALRM, &action, &before) == 0);
+    alarms = 0;
+    itimerval spec = {}, left = {};
+    CHECK(getitimer(ITIMER_REAL, &left) == 0 && !left.it_value.tv_sec && !left.it_value.tv_usec);
+    CHECK(alarm(100) == 0);
+    CHECK(getitimer(ITIMER_REAL, &left) == 0 && left.it_value.tv_sec >= 90 && left.it_value.tv_sec <= 100 && !left.it_interval.tv_sec);
+    spec.it_value.tv_usec = 20000;
+    spec.it_interval.tv_usec = 10000;
+    CHECK(setitimer(ITIMER_REAL, &spec, &left) == 0 && left.it_value.tv_sec >= 90 && left.it_value.tv_sec <= 100);
+    for (int i = 0; i < 2000 && alarms < 5; ++i) usleep(5000);
+    CHECK(alarms >= 5);
+    CHECK(getitimer(ITIMER_REAL, &left) == 0 && left.it_interval.tv_usec == 10000 && !left.it_value.tv_sec && left.it_value.tv_usec <= 10000);
+    const unsigned rest = alarm(1);  // ends the interval too
+    CHECK(rest <= 1);
+    alarms = 0;
+    const time_t start = time(nullptr);
+    for (int i = 0; i < 2000 && !alarms; ++i) usleep(5000);
+    CHECK(alarms == 1 && time(nullptr) - start <= 5);
+    usleep(50000);
+    CHECK(alarms == 1 && alarm(50) == 0);
+    CHECK(alarm(0) >= 45 && alarm(0) == 0);
+    spec.it_value.tv_usec = 1000000;
+    CHECK(setitimer(ITIMER_REAL, &spec, nullptr) == -1 && errno == EINVAL);
+    CHECK(setitimer(7, &left, nullptr) == -1 && errno == EINVAL);
+    CHECK(sigaction(SIGALRM, &before, nullptr) == 0);
+}
+
 // More threads than can run: pthread_create says so, and works again once some
 // have ended. The test runs with AXRB_DIRECT_THREAD_LIMIT=40.
 void test_thread_limit() {
@@ -521,6 +552,7 @@ extern "C" __attribute__((visibility("default"))) int axrb_extra_libc_test() {
     test_epoll_grows();
     test_timer_wakes();
     test_signal_timers();
+    test_alarm();
     test_thread_limit();
     warnx("own");
     CHECK(own_warnings == 1);

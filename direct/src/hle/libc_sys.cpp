@@ -334,12 +334,6 @@ int pause_() {
     const uint64_t none = 0;  // bionic's pause waits with every signal unblocked
     return static_cast<int>(sys(133, reinterpret_cast<u64>(&none), 8));
 }
-int alarm_(unsigned seconds) {
-    // struct itimerval { interval, value } of timevals.
-    int64_t next[4] = {0, 0, static_cast<int64_t>(seconds), 0}, old[4] = {};
-    sys(103, 0, reinterpret_cast<u64>(next), reinterpret_cast<u64>(old));
-    return static_cast<int>(old[2] + (old[3] ? 1 : 0));
-}
 int getlogin_r_(char* name, size_t size) {
     if (size < 7) return ERANGE_;
     std::memcpy(name, "u0_a123", 8);
@@ -651,9 +645,6 @@ void register_libc_sys(HostLibrary& lib) {
     lib.fn<&fork_>("openpty");
     lib.fn<&fork_>("login_tty");
     lib.fn<&pause_>("pause");
-    lib.fn<&alarm_>("alarm");
-    syscall_export<102, int, int, u64>(lib, "getitimer");
-    syscall_export<103, int, int, u64, u64>(lib, "setitimer");
 }
 
 }  // namespace axrb::hle::libc

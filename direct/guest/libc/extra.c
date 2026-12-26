@@ -28,6 +28,7 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 #include <wchar.h>
@@ -768,6 +769,52 @@ int pthread_sigqueue(pthread_t thread, int signal, const union sigval value) { (
 char* ctermid(char* out) {
     static char name[L_ctermid];
     return strcpy(out ? out : name, "/dev/tty");
+}
+
+// The process's timer for real time, which sends SIGALRM. Those for processor
+// time (ITIMER_VIRTUAL, ITIMER_PROF) are missing.
+static timer_t real_timer;
+static int real_timer_error;
+static void make_real_timer(void) {
+    struct sigevent event = {.sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGALRM};
+    real_timer_error = timer_create(CLOCK_MONOTONIC, &event, &real_timer) ? errno : 0;
+}
+static struct timeval to_timeval(struct timespec t) {  // what is left is never told as nothing
+    struct timespec r = add(t, (struct timespec){0, 999});
+    return (struct timeval){r.tv_sec, r.tv_nsec / 1000};
+}
+static int real_timer_call(const struct itimerval* to, struct itimerval* old) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    struct itimerspec next = {}, before = {};
+    pthread_once(&once, make_real_timer);
+    if (real_timer_error) return errno = real_timer_error, -1;
+    if (to) {
+        TIMEVAL_TO_TIMESPEC(&to->it_interval, &next.it_interval);
+        TIMEVAL_TO_TIMESPEC(&to->it_value, &next.it_value);
+        timer_settime(real_timer, 0, &next, &before);
+    } else {
+        timer_gettime(real_timer, &before);
+    }
+    if (old) *old = (struct itimerval){to_timeval(before.it_interval), to_timeval(before.it_value)};
+    return 0;
+}
+static int valid_timeval(struct timeval t) { return t.tv_sec >= 0 && t.tv_usec >= 0 && t.tv_usec < 1000000; }
+int getitimer(int which, struct itimerval* now) {
+    if (which != ITIMER_REAL) return errno = which == ITIMER_VIRTUAL || which == ITIMER_PROF ? ENOSYS : EINVAL, -1;
+    return real_timer_call(0, now);
+}
+int setitimer(int which, const struct itimerval* to, struct itimerval* old) {
+    const struct itimerval none = {};
+    if (which != ITIMER_REAL) return errno = which == ITIMER_VIRTUAL || which == ITIMER_PROF ? ENOSYS : EINVAL, -1;
+    if (!to) to = &none;
+    if (!valid_timeval(to->it_interval) || !valid_timeval(to->it_value)) return errno = EINVAL, -1;
+    return real_timer_call(to, old);
+}
+unsigned alarm(unsigned seconds) {
+    const struct itimerval next = {.it_value = {.tv_sec = seconds}};
+    struct itimerval old = {};
+    setitimer(ITIMER_REAL, &next, &old);
+    return (unsigned)old.it_value.tv_sec + (old.it_value.tv_usec ? 1 : 0);
 }
 
 // --- data ----------------------------------------------------------------------------
