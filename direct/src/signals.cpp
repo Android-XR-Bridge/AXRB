@@ -65,6 +65,25 @@ uint64_t sigreturn_trampoline() {
     os::exit_process(128 + signal);
 }
 
+// The handler set_crash_handler gave the process, 0 without one.
+uint64_t g_crash_handler = 0;
+
+// Whether a signal without a handler of the app's own ends the process: the
+// crash handler does nothing else, and is not run for it, so that the report
+// shows the thread as the signal found it.
+bool ends_process(uint64_t handler) { return handler == SIG_DFL_ || handler == g_crash_handler; }
+
+// Whether to log one more fault at `pc`. An app may handle thousands of them (a
+// garbage collector's write barrier, null checks), so with a crash handler set
+// each place is logged ten times and then at every power of two. Places that
+// share a slot share its count, which bounds the whole.
+bool log_fault(uint64_t pc, uint32_t& count) {
+    if (!g_crash_handler) return true;
+    static std::atomic<uint32_t> counts[256];
+    count = counts[(pc * 0x9e3779b97f4a7c15ull) >> 56].fetch_add(1, std::memory_order_relaxed) + 1;
+    return count <= 10 || std::has_single_bit(count);
+}
+
 // Pushes a frame for `signal` onto the thread's stack and points it at the
 // handler. The cpu context is the state to resume when the handler returns.
 void push_frame(GuestThread& thread, int signal, const ksiginfo& info, const ksigaction& action) {
@@ -194,7 +213,7 @@ bool deliver_signals(GuestThread& thread) {
         }
         ksigaction action = action_for(signal);
         if (!signal_delivers(action.handler, signal)) continue;
-        if (action.handler == SIG_DFL_) die_of(thread, signal, info);
+        if (ends_process(action.handler)) die_of(thread, signal, info);
         push_frame(thread, signal, info, action);
         return true;
     }
@@ -224,18 +243,48 @@ void raise_fault(GuestThread& thread, int signal, int code, uint64_t address) {
     info.fields.fault.addr = address;
     ksigaction action = action_for(signal);
     bool blocked = (thread.sigmask & bit(signal)) != 0;
-    if (action.handler <= SIG_IGN_ || blocked) {
+    if (action.handler == SIG_IGN_ || ends_process(action.handler) || blocked) {
         LOGE("signal", "unhandled synchronous signal %d at %s", signal, describe_address(get_pc(thread)).c_str());
         die_of(thread, signal, info);
     }
-    LOGW("signal", "thread %d: signal %d (code %d, addr %llx) at %s (lr %s) -> guest handler", thread.tid, signal, code,
-         (unsigned long long)address, describe_address(get_pc(thread)).c_str(), describe_address(get_reg(thread, 30)).c_str());
+    uint32_t count = 0;
+    if (log_fault(get_pc(thread), count))
+        LOGW("signal", "thread %d: signal %d (code %d, addr %llx) at %s (lr %s) -> guest handler%s", thread.tid, signal, code,
+             (unsigned long long)address, describe_address(get_pc(thread)).c_str(), describe_address(get_reg(thread, 30)).c_str(),
+             count > 10 ? (" (" + std::to_string(count) + " so far)").c_str() : "");
 #ifdef AXRB_ARM_SERVICE_EMBEDDED
     LOGW("signal", "ARM bridge fault caller %s",describe_address(get_reg(thread,30)).c_str());
     MEMORY_BASIC_INFORMATION mbi{};VirtualQuery(reinterpret_cast<void*>(address),&mbi,sizeof mbi);
     LOGW("signal", "ARM bridge fault memory base=%p size=%llx state=%lx protection=%lx sp=%llx",mbi.BaseAddress,(unsigned long long)mbi.RegionSize,mbi.State,mbi.Protect,(unsigned long long)get_sp(thread));
 #endif
     push_frame(thread, signal, info, action);
+}
+
+void set_crash_handler(uint64_t handler) {
+    std::lock_guard<std::mutex> held(process().sigaction_lock);
+    g_crash_handler = handler;
+    for (int signal : {SIGABRT_, SIGBUS_, SIGFPE_, SIGILL_, SIGSEGV_, SIGSTKFLT_, SIGSYS_, SIGTRAP_}) {
+        ksigaction& action = process().actions[signal];
+        action.handler = handler;
+        action.flags = SA_SIGINFO_ | SA_ONSTACK_ | SA_RESTART_;
+        action.mask = ~0ull;
+    }
+}
+
+void crash_handler(GuestThread& thread, int signal, uint64_t siginfo, uint64_t ucontext) {
+    ksiginfo info{};
+    uint8_t mc[kScReserved];
+    CpuContext c;
+    save_context(thread, c);
+    // The report shows the thread where the signal found it, not in here. An
+    // app's handler that got no siginfo has none to pass on.
+    if (guest_read(siginfo, &info, sizeof info) && info.si_signo == signal && guest_read(ucontext + kUcMcontext, mc, sizeof mc)) {
+        std::memcpy(c.x, mc + kScRegs, sizeof c.x);
+        std::memcpy(&c.sp, mc + kScSp, 8);
+        std::memcpy(&c.pc, mc + kScPc, 8);
+        load_context(thread, c);
+    }
+    die_of(thread, signal, info);
 }
 
 // Drops the thread's ready (pending, not blocked) signals that are ignored,

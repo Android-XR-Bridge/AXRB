@@ -307,6 +307,14 @@ foreach(_translator dynarmic digitalis)
     --hle "${_syscall_gate_so}" --hle-entry axrb_syscall_gate_test)
   set_tests_properties(${_name} PROPERTIES TIMEOUT 300 ENVIRONMENT "AXRB_DIRECT_TRANSLATOR=${_translator}"
     PASS_REGULAR_EXPRESSION "syscall gate test: 0 failure")
+  # An app that crashes, with a crash handler of its own: it ends with a report
+  # (exit code 139), and the 5,000 faults it repaired before are not all in the log.
+  string(REPLACE syscall-gate crash-handler _name ${_name})
+  add_test(NAME ${_name} COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/${_name}-data"
+    --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+    --hle "${_syscall_gate_so}" --hle-entry axrb_crash_handler_test)
+  set_tests_properties(${_name} PROPERTIES TIMEOUT 60 ENVIRONMENT "AXRB_DIRECT_TRANSLATOR=${_translator}"
+    PASS_REGULAR_EXPRESSION "fatal signal 11" FAIL_REGULAR_EXPRESSION "FAIL;addr 12ee0,")
 endforeach()
 
 # The rarely used functions of libc, libm, libz and libandroid, called from
