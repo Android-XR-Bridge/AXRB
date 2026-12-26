@@ -322,7 +322,20 @@ int poll_(u64 fds, u64 count, int timeout) {
     return static_cast<int>(sys(73, fds, count, tsp, 0, 8));
 }
 int poll_chk_(u64 fds, u64 count, int timeout, u64) { return poll_(fds, count, timeout); }
-int ppoll_(u64 fds, u64 count, u64 ts, u64 mask) { return static_cast<int>(sys(73, fds, count, ts, mask, 8)); }
+// The timeout of ppoll and pselect. With no time to wait and nothing ready,
+// Linux still runs the handler of a pending signal that `mask` unblocks, and
+// reports EINTR. The system-call layer looks for signals only where it waits,
+// so such a call waits, for a nanosecond.
+u64 timeout_for_signals(u64 ts, u64 mask) {
+    static const int64_t shortest[2] = {0, 1};
+    const auto* time = reinterpret_cast<const int64_t*>(ts);
+    if (!time || !mask || time[0] || time[1]) return ts;
+    const bool ready = self().pending.load() & ~*reinterpret_cast<const uint64_t*>(mask);
+    return ready ? reinterpret_cast<u64>(shortest) : ts;
+}
+int ppoll_(u64 fds, u64 count, u64 ts, u64 mask) {
+    return static_cast<int>(sys(73, fds, count, timeout_for_signals(ts, mask), mask, 8));
+}
 int select_(int n, u64 r, u64 w, u64 e, const int64_t* tv) {
     int64_t ts[2];
     u64 tsp = 0;
@@ -335,7 +348,7 @@ int select_(int n, u64 r, u64 w, u64 e, const int64_t* tv) {
 }
 int pselect_(int n, u64 r, u64 w, u64 e, u64 ts, u64 mask) {
     uint64_t data[2] = {mask, 8};
-    return static_cast<int>(sys(72, static_cast<u64>(n), r, w, e, ts, mask ? reinterpret_cast<u64>(data) : 0));
+    return static_cast<int>(sys(72, static_cast<u64>(n), r, w, e, timeout_for_signals(ts, mask), mask ? reinterpret_cast<u64>(data) : 0));
 }
 int epoll_create_(int size) {
     if (size <= 0) {

@@ -254,11 +254,18 @@ int sigismember_(const uint64_t* set, int sig) {
 }
 int sigpending_(u64 set) { return static_cast<int>(sys(136, set, 8)); }
 int sigsuspend_(u64 set) { return static_cast<int>(sys(133, set, 8)); }
+// Not interrupted by the handlers of other signals: they run and the wait goes
+// on, as in bionic (signal.cpp, sigwait64).
 int sigwait_(const uint64_t* set, int* sig) {
-    const i64 r = sys_raw(137, reinterpret_cast<u64>(set), 0, 0, 8);
-    if (r < 0) return static_cast<int>(-r);
-    *sig = static_cast<int>(r);
-    return 0;
+    for (;;) {
+        const i64 r = sys_raw(137, reinterpret_cast<u64>(set), 0, 0, 8);
+        if (r >= 0) {
+            *sig = static_cast<int>(r);
+            return 0;
+        }
+        if (r != -EINTR_) return static_cast<int>(-r);
+        deliver_signals_now(self());
+    }
 }
 int sigwaitinfo_(u64 set, u64 info) { return static_cast<int>(sys(137, set, info, 0, 8)); }
 int sigtimedwait_(u64 set, u64 info, u64 timeout) { return static_cast<int>(sys(137, set, info, timeout, 8)); }
@@ -575,7 +582,7 @@ void register_libc_misc(HostLibrary& lib) {
     lib.fn<&sigismember_>("sigismember64");
     lib.fn<&sigpending_>("sigpending");
     lib.fn<&sigsuspend_>("sigsuspend");
-    lib.fn<&sigwait_>("sigwait");
+    lib.fn<&sigwait_>("sigwait", R);
     lib.fn<&sigwaitinfo_>("sigwaitinfo");
     lib.fn<&sigtimedwait_>("sigtimedwait");
     lib.fn<&raise_>("raise");

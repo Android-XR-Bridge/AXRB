@@ -574,6 +574,14 @@ public:
             return;
         }
         thread_.in_jit_call = false;
+        // The function may have unblocked a signal that was pending before it
+        // (sigprocmask, sigsuspend, siglongjmp). The sender's kick ended a run
+        // that found it blocked, and none follows: without a halt here, guest
+        // code goes on before the handler has run. As the kernel does at the
+        // end of a system call, look once more. (Only the thread itself
+        // changes its mask; whoever sends a signal from now on kicks.)
+        if (const uint64_t pending = thread_.pending.load(std::memory_order_relaxed); pending & ~thread_.sigmask)
+            jit_->HaltExecution(kHaltKick);
     }
 
     void CallSVC(uint32_t swi) override {
