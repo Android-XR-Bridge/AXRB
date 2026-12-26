@@ -86,15 +86,23 @@ public final class ActivityThread {
         Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
             Log.e("AndroidRuntime", "FATAL EXCEPTION: " + t.getName() + "\nProcess: " + args[0] + ", PID: "
                     + android.os.Process.myPid(), e);
-            Runtime.getRuntime().halt(10);
+            try {
+                QueuedWork.waitToFinish();
+            } finally {
+                Runtime.getRuntime().halt(10);
+            }
         });
         Looper.prepareMainLooper();
         ActivityThread thread = new ActivityThread();
         sCurrentActivityThread = thread;
-        thread.bindApplication(args);
-        thread.launchActivity(args[2]);
-        thread.watchForStopRequest();
-        Looper.loop();
+        try {
+            thread.bindApplication(args);
+            thread.launchActivity(args[2]);
+            thread.watchForStopRequest();
+            Looper.loop();
+        } finally {
+            QueuedWork.waitToFinish();  // The host ends the process next, also after an exception.
+        }
         Log.i(TAG, "main looper ended; session over");
     }
 

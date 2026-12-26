@@ -43,7 +43,10 @@ public class Process {
     }
 
     public static void killProcess(int pid) {
-        if (pid == myPid()) Runtime.getRuntime().halt(9);
+        if (pid != myPid()) return;
+        // Android would lose these writes. Apps end themselves this way (Unity does), so keep them.
+        android.app.QueuedWork.waitToFinish();
+        Runtime.getRuntime().halt(9);
     }
 
     private static native int nativeMyPid();

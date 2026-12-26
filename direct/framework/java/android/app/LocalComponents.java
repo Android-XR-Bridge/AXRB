@@ -238,6 +238,7 @@ final class LocalComponents {
                     && how != Service.START_STICKY_COMPATIBILITY) {
                 throw new IllegalArgumentException("Unknown service start result: " + how);
             }
+            QueuedWork.waitToFinish();
         });
         return name;
     }
@@ -293,6 +294,7 @@ final class LocalComponents {
         for (Binding b : r.bindings) b.executor.execute(() -> b.connection.onServiceDisconnected(r.name));
         r.bindings.clear();
         if (r.service != null) r.service.onDestroy();
+        QueuedWork.waitToFinish();
     }
 
     boolean bind(Intent intent, ServiceConnection connection, int flags, Executor executor) {

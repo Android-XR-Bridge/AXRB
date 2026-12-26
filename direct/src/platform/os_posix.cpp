@@ -295,7 +295,10 @@ int processor_count() {
 
 // --- process ------------------------------------------------------------------
 
-void exit_process(int code) { _exit(code & 0xff); }
+void exit_process(int code) {
+    before_exit();
+    _exit(code & 0xff);
+}
 
 uint32_t process_id() { return static_cast<uint32_t>(getpid()); }
 

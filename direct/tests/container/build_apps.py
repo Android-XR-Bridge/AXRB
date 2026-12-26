@@ -9,6 +9,7 @@
   media    android.media and the NDK's media library on a small clip
   platform  the Java API beside windows and media: databases, JSON, system calls,
            services, broadcasts
+  prefs    preferences that apply() leaves to be written later, and ways to end before that
   buffers  native only: AHardwareBuffers, of video as well, in Vulkan
   glbuffers  native only: AHardwareBuffers and an ImageReader with OpenGL ES
   x86      a copy of views with x86_64 code only, which must be refused
@@ -41,6 +42,7 @@ APPS = {
     "glview": {"dir": "glview", "native": {}, "flags": []},
     "media": {"dir": "media", "native": {"arm64-v8a": ["media/native.cpp", "media/microphone.cpp"]}, "lib": "mediatest", "flags": ["-lmediandk", "-landroid", "-llog", "-laaudio", "-lOpenSLES"]},
     "platform": {"dir": "platform", "native": {}, "flags": [], "plugin": "platform/plugin"},
+    "prefs": {"dir": "prefs", "native": {"arm64-v8a": ["prefs/native.cpp"]}, "lib": "prefstest", "flags": []},
     "buffers": {"dir": "buffers", "native": {"arm64-v8a": ["buffers/main.cpp"]}, "define": "BUFFERS", "assets": "media/assets",
                 "shaders": ["buffers/sample.comp"], "flags": ["-lvulkan", "-lmediandk", "-lnativewindow"]},
     "glbuffers": {"dir": "buffers", "native": {"arm64-v8a": ["buffers/gles.cpp"]}, "define": "GLBUFFERS",
