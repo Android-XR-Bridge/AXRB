@@ -572,7 +572,7 @@ uint64_t QueueSubmit(const uint64_t* a) {
         const VkCommandBuffer* buffers = submits[i].pCommandBuffers;
         for (uint32_t j = 0; j < submits[i].commandBufferCount; ++j) {
             extra.clear();
-            images().gpu_commands(buffers[j], extra);
+            images().gpu_commands(buffers[j], extra, queue);
             if (!list) {
                 if (extra.empty()) continue;
                 if (lists.empty()) lists.resize(count);
@@ -624,7 +624,7 @@ uint64_t queue_submit2(const uint64_t* a, const char* name) {
         for (uint32_t j = 0; j < submits[i].commandBufferInfoCount; ++j) {
             const auto& original = infos[j];
             extra.clear();
-            images().gpu_commands(original.commandBuffer, extra);
+            images().gpu_commands(original.commandBuffer, extra, queue);
             if (!list) {
                 if (extra.empty()) continue;
                 if (lists.empty()) lists.resize(count);
