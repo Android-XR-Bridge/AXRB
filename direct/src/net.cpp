@@ -403,12 +403,18 @@ public:
         if (!again) connect_error_ = 0;
         sockaddr_storage mapped;
         address = in_own_family(address, len, mapped);
+        // The host may tell of the connection before its connect() returns: who
+        // looks then must not find a socket that never tried, which reports
+        // POLLHUP.
+        const bool begins = !again && type_ == SOCK_STREAM_ && state_ == State::Fresh;
+        if (begins) state_ = State::Connecting;
         const int64_t r = again ? -EINPROGRESS_ : watch_->connect(address, len);
         if (r == 0) {
             state_ = State::Connected;
             return 0;
         }
         if (r != -EINPROGRESS_) {
+            if (begins) state_ = State::Fresh;
             // The second connect() may be the one that is told of the failure.
             if (os::kSocketKeepsOutcome && state_ == State::Connecting && r != -EALREADY_ && r != -EISCONN_) state_ = State::Fresh;
             return r;
