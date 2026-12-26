@@ -1,5 +1,8 @@
 package android.os;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.HashMap;
 import java.util.Set;
 
@@ -185,6 +188,20 @@ public final class PersistableBundle extends BaseBundle implements Cloneable, Pa
     public PersistableBundle getPersistableBundle(String key) {
         Object o = map.get(key);
         return o instanceof PersistableBundle ? (PersistableBundle) o : null;
+    }
+
+    /** For PersistableBundleXml, which has read the value. */
+    void putValue(String key, Object value) {
+        map.put(key, value);
+    }
+
+    /** Writes this as text (XML), for readFromStream. The stream stays open. */
+    public void writeToStream(OutputStream outputStream) throws IOException {
+        PersistableBundleXml.write(this, outputStream);
+    }
+
+    public static PersistableBundle readFromStream(InputStream inputStream) throws IOException {
+        return PersistableBundleXml.read(inputStream);
     }
 
     @Override
