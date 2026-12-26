@@ -26,6 +26,7 @@ struct LaunchSettings {
     std::string profile;
     std::string module;
     std::string display;
+    std::string textures;
     std::string size;
     std::string density;
     std::string audio;
