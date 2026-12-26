@@ -24,6 +24,7 @@
   httpbody  Java only: the bodies HttpURLConnection gives, with servers of its own
   gletc2   native only: ETC2 and EAC textures with OpenGL ES
   x86      a copy of views with x86_64 code only, which must be refused
+  onload   libraries whose JNI_OnLoad fails
 
 usage: build_apps.py --out DIR [--only NAME]...
 Needs the Android SDK (platform, build-tools), an NDK and a JDK, as the
@@ -51,6 +52,7 @@ APPS = {
     "assets": {"dir": "assets", "native": {"arm64-v8a": ["assets/native.cpp"]}, "lib": "assetstest", "flags": ["-landroid"], "numbers": True},
     "software": {"dir": "native", "define": "SOFTWARE", "flags": []},
     "looper": {"dir": "looper", "native": {}, "flags": []},
+    "onload": {"dir": "onload", "native": {"arm64-v8a": ["onload/native.cpp"]}, "lib": "onloadtest0", "flags": []},
     "gles": {"dir": "native", "define": "GLES", "flags": ["-lEGL", "-lGLESv3"]},
     "descriptors": {"dir": "descriptors", "native": {}, "flags": []},
     "vulkan": {"dir": "native", "define": "VULKAN", "flags": ["-lvulkan"]},
