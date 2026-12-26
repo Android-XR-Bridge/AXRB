@@ -99,6 +99,11 @@ public class SurfaceView extends View {
         super.onWindowVisibilityChanged(visibility);
         if (visibility == VISIBLE) {
             updateSurface();
+            updateGeometry();
+        } else if (getViewRootImpl().isStopped()) {
+            // Android takes the surface as well. Here it stays, out of sight:
+            // a game that comes back need not set up its graphics again.
+            updateGeometry();
         } else {
             destroySurface();
         }
@@ -118,8 +123,8 @@ public class SurfaceView extends View {
     private void updateGeometry() {
         if (!mSurfaceCreated || mSurface.mNativeObject == 0) return;
         getLocationOnScreen(mLocation);
-        Surface.nativeSetGeometry(mSurface.mNativeObject, mLocation[0], mLocation[1], getWidth(), getHeight(), isShown(),
-                mOnTop);
+        Surface.nativeSetGeometry(mSurface.mNativeObject, mLocation[0], mLocation[1], getWidth(), getHeight(),
+                isShown() && getWindowVisibility() == VISIBLE, mOnTop);
     }
 
     @Override

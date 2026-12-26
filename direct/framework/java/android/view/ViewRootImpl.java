@@ -8,6 +8,7 @@ import android.os.Binder;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.inputmethod.InputMethodManager;
@@ -120,13 +121,38 @@ public final class ViewRootImpl implements ViewParent {
         return isVisibleWindow() && (mWindowAttributes.flags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0;
     }
 
-    /** Hidden while its activity is stopped (AOSP: the app token's visibility). */
-    public void setWindowStopped(boolean stopped) {
-        if (mStopped != stopped) {
-            mStopped = stopped;
-            WindowManagerGlobal.getInstance().onWindowVisibilityChanged(this);
-            scheduleTraversals();
+    /** The activity's token, also for a window of one of its windows. */
+    Object getAppToken() {
+        ViewRootImpl root = this;
+        while (root.mParentWindow != null) root = root.mParentWindow;
+        return root.mWindowAttributes.token;
+    }
+
+    /** Hidden while its activity is stopped (AOSP: the app token's visibility): at once, but shown again with the next frame. */
+    void setWindowStopped(boolean stopped) {
+        if (mStopped == stopped || mRemoved) return;
+        mStopped = stopped;
+        if (stopped && !mFirst) {
+            if (mPointerDown) deliverPointerEvent(MotionEvent.ACTION_CANCEL, 0, 0, SystemClock.uptimeMillis());
+            updateVisibility();
         }
+        WindowManagerGlobal.getInstance().scheduleFrame();
+    }
+
+    boolean isStopped() {
+        return mStopped;
+    }
+
+    private void updateVisibility() {
+        final int visibility = mStopped ? View.GONE : mView.getVisibility();
+        if (visibility == mViewVisibility) return;
+        if (!mFirst) {
+            mAttachInfo.mWindowVisibility = visibility;
+            mView.dispatchWindowVisibilityChanged(visibility);
+            if (visibility != View.VISIBLE) mView.cancelPendingInputEventsRecursive();
+        }
+        mViewVisibility = visibility;
+        WindowManagerGlobal.getInstance().onWindowVisibilityChanged(this);
     }
 
     Rect getFrame() {
@@ -432,7 +458,8 @@ public final class ViewRootImpl implements ViewParent {
 
     /** Frames are composed for all windows at once (WindowManagerGlobal.performFrame). */
     void scheduleTraversals() {
-        if (!mRemoved) WindowManagerGlobal.getInstance().scheduleFrame();
+        if (mRemoved || (mStopped && !mFirst)) return;  // what is new shows when the window does
+        WindowManagerGlobal.getInstance().scheduleFrame();
     }
 
     /**
@@ -451,15 +478,8 @@ public final class ViewRootImpl implements ViewParent {
             host.dispatchApplyWindowInsets(WindowInsets.none());
             mLayoutRequested = true;
         }
-        final int viewVisibility = mStopped ? View.GONE : host.getVisibility();
-        if (!mFirst && viewVisibility != mViewVisibility) {
-            mAttachInfo.mWindowVisibility = viewVisibility;
-            host.dispatchWindowVisibilityChanged(viewVisibility);
-            if (viewVisibility != View.VISIBLE) host.cancelPendingInputEventsRecursive();
-        }
-        final boolean visibilityChanged = viewVisibility != mViewVisibility;
-        mViewVisibility = viewVisibility;
-        if (visibilityChanged) WindowManagerGlobal.getInstance().onWindowVisibilityChanged(this);
+        updateVisibility();
+        final int viewVisibility = mViewVisibility;
 
         final boolean displayChanged = displayWidth != mLastDisplayWidth || displayHeight != mLastDisplayHeight;
         mLastDisplayWidth = displayWidth;

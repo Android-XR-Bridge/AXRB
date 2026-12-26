@@ -220,7 +220,68 @@ public final class ActivityThread {
         activity.performStart();
         activity.performResume();
         if (!activity.mFinished) makeVisible(r);
-        if (caller != null && !caller.activity.mStopped && !caller.activity.mDestroyed) caller.activity.performStop();
+        if (hidesStopped()) {
+            android.view.WindowManagerGlobal.getInstance().runAfterPicture(() -> updateStopped(true));
+        } else if (caller != null && !caller.activity.mStopped && !caller.activity.mDestroyed) {
+            caller.activity.performStop();
+        }
+    }
+
+    private static boolean hidesStopped() {
+        return android.view.WindowManagerGlobal.getInstance().hidesStopped();
+    }
+
+    private boolean isCovered(Record r) {
+        for (int i = mStack.size() - 1; mStack.get(i) != r; i--) {
+            if (covers(mStack.get(i))) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Whether an activity hides what is below: it is shown, and neither its
+     * window nor the manifest's theme (AOSP ActivityInfo.isTranslucentOrFloating)
+     * is translucent or a dialog's.
+     */
+    private boolean covers(Record r) {
+        if (r.decor == null || r.decor.getVisibility() != android.view.View.VISIBLE || r.activity.mFinished
+                || ((PhoneWindow) r.activity.getWindow()).showsWhatIsBelow()) {
+            return false;
+        }
+        int style = 0;
+        try {
+            style = mApplication.getPackageManager().getActivityInfo(r.activity.getComponentName(), 0).getThemeResource();
+        } catch (android.content.pm.PackageManager.NameNotFoundException e) {
+            // as createActivity
+        }
+        final Resources.Theme theme = mApplication.getResources().newTheme();
+        theme.applyStyle(Resources.selectDefaultTheme(style, mInfo.targetSdkVersion), true);
+        final android.content.res.TypedArray a = theme.obtainStyledAttributes(android.R.styleable.Window);
+        try {
+            return !a.getBoolean(android.R.styleable.Window_windowIsTranslucent, false)
+                    && !a.getBoolean(android.R.styleable.Window_windowIsFloating, false);
+        } finally {
+            a.recycle();
+        }
+    }
+
+    /**
+     * Android's rule: what is below an activity that covers the display is
+     * stopped, and its windows are hidden, but not before the display shows the
+     * one above. An activity of which something can be seen is paused at most.
+     */
+    private void updateStopped(boolean stop) {
+        for (int i = mStack.size() - 1; i >= 0; i--) {
+            final Activity activity = mStack.get(i).activity;
+            if (isCovered(mStack.get(i))) {
+                if (stop && !activity.mStopped) activity.performStop();
+            } else if (activity != top().activity && activity.mStopped && !activity.mFinished) {
+                activity.performRestart();
+                activity.performStart();
+                activity.performResume();
+                activity.performPause();
+            }
+        }
     }
 
     private Activity createActivity(Intent intent, ComponentName component) throws ReflectiveOperationException {
@@ -318,6 +379,8 @@ public final class ActivityThread {
                 if (!activity.mStopped) activity.performStop();
                 activity.performSaveInstanceState(state);
                 final Object kept = activity.onRetainNonConfigurationInstance();
+                final int place = old.decor == null || front || !hidesStopped() ? -1
+                        : android.view.WindowManagerGlobal.getInstance().getPlace(old.decor);
                 if (old.decor != null) {
                     activity.getWindowManager().removeViewImmediate(old.decor);
                     old.decor = null;
@@ -334,7 +397,13 @@ public final class ActivityThread {
                     made.performRestoreInstanceState(state);
                     if (front) made.performResume();
                     if (!made.mFinished) makeVisible(r);
-                    if (!front) made.performStop();
+                    if (place >= 0 && r.decor != null) android.view.WindowManagerGlobal.getInstance().setPlace(r.decor, place);
+                    if (!front && (isCovered(r) || !hidesStopped())) {
+                        made.performStop();
+                    } else if (!front) {
+                        made.performResume();
+                        made.performPause();
+                    }
                 } catch (ReflectiveOperationException e) {
                     throw new RuntimeException("Unable to recreate activity " + activity.getComponentName(), e);
                 }
@@ -379,6 +448,7 @@ public final class ActivityThread {
             r.decor = null;
         }
         activity.performDestroy();
+        if (hidesStopped()) updateStopped(false);
         if (mStack.isEmpty()) {
             // The task is empty: Android would leave a cached process behind;
             // for a desktop session this is the end.

@@ -233,6 +233,59 @@ class ContainerTest(unittest.TestCase):
         self.finished(run)
         self.assertEqual(run.results["runs"], ["2"])
 
+    def test_activities_below_others(self):
+        run = Run("activities", "\n".join([
+            "key W",                                   # page A scrolls
+            "key O", "key S", "key M", "key S",        # B covers A, which moves for a while
+            "key H", "screenshot covered.png",         # a dialog of A
+            "key X", "screenshot dialog.png", "back", "key S", "screenshot back.png",
+            "key O", "key U", "screenshot made.png", "key X",  # A made again below C
+            "key T", "key S", "key M", "key S", "screenshot clear.png",  # A shows through D
+            "key O", "resize 640 480", "key X", "screenshot both.png", "key X",  # E covers D and A
+            "key D", "key X",                          # F has a dialog's theme
+            "key B", "screenshot end.png",             # G ends before it was seen
+            "key X",
+        ]))
+        self.finished(run)
+        counts = [{p[0]: {"drawn": int(p[1]), "ticks": int(p[2]), "posted": int(p[3]), "scroll": int(p[4]), "focus": p[5]} for p in
+                   re.findall(r"(\w) measured \d+ drawn (\d+) ticks (\d+) posted (\d+) scroll (\d+) focus (\w+)", line)} for line in run.results["counts"]]
+        covered = counts[1]
+        self.assertEqual((covered["A"]["drawn"], covered["B"]["drawn"]), (0, 0), "drawn although nothing that shows has changed")
+        self.assertGreater(covered["A"]["ticks"], counts[0]["A"]["ticks"])    # animations go on
+        self.assertGreater(covered["A"]["posted"], counts[0]["A"]["posted"])  # the surface is still the app's
+        self.assertEqual((covered["A"]["focus"], covered["B"]["focus"]), ("truefalse", "truetrue"))
+        self.assertGreater(counts[2]["A"]["drawn"], 0)
+        self.assertEqual((counts[2]["A"]["scroll"], counts[2]["A"]["focus"]), (200, "truetrue"))
+        self.assertGreater(counts[4]["A"]["drawn"], 5, "seen through D, but it does not move")
+
+        calls = " ".join(call.replace("window ", "") for call in run.results["calls"])
+        for expected in [
+                "A.onPause B.onCreate B.onStart B.onResume B.visible A.gone A.onStop "
+                "B.onPause A.onRestart A.onStart A.onActivityResult A.onResume B.gone B.onStop B.onDestroy A.visible A.onPause",
+                "C.visible A.gone A.onStop A.surfaceDestroyed A.onDestroy A.onCreate A.onStart A.onStop C.onPause A.onRestart A.onStart",
+                "A.onPause D.onCreate D.onStart D.onResume D.visible D.onPause E.onCreate E.onStart E.onResume E.visible D.gone D.onStop A.gone A.onStop",
+                "E.onPause D.onRestart D.onStart D.onActivityResult D.onResume E.gone E.onStop E.onDestroy "
+                "A.onRestart A.onStart A.onResume A.onPause A.visible D.visible D.onPause A.onActivityResult A.onResume D.gone D.onStop D.onDestroy A.onPause",
+                "F.onResume F.visible F.onPause A.onActivityResult A.onResume F.gone F.onStop F.onDestroy A.onPause",
+                "G.onResume G.onPause A.onActivityResult A.onResume G.onStop G.onDestroy A.onPause"]:
+            self.assertIn(expected, calls)
+        red, green, blue, surface = (192, 32, 32), (32, 160, 32), (32, 64, 192), (255, 128, 0)
+        self.near(run.image("covered.png"), 780, 60, green, "B, not dimmed by the dialog below")
+        self.assertLess(run.image("dialog.png")[2](780, 60)[0], 100, "the dialog of A dims it")
+        self.near(run.image("made.png"), 780, 60, blue, "C, with A made again")
+        for name, width, height in [("back.png", 800, 600), ("clear.png", 800, 600), ("both.png", 640, 480), ("end.png", 640, 480)]:
+            image = run.image(name)
+            self.assertEqual(image[:2], (width, height))
+            self.near(image, width - 20, 60, red, f"{name}, page A")
+            self.near(image, width - 100, height - 75, surface, f"{name}, its surface")
+
+    def test_activities_below_others_as_before(self):
+        run = Run("activities", "\n".join(["key O", "key O", "key S", "key M", "key S", "close"]),
+                  label="activities-before", env={"AXRB_DIRECT_STOPPED_WINDOWS": "0"})
+        self.finished(run)
+        drawn = [int(n) for n in re.findall(r"drawn (\d+)", run.results["counts"][1])]
+        self.assertTrue(len(drawn) == 3 and min(drawn) > 5, drawn)
+
     def test_phone_profile(self):
         run = Run("views", "screenshot phone.png\nclose", label="views-phone", options=["--profile", "phone"], size=None)
         self.finished(run)

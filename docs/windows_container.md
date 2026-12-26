@@ -135,6 +135,17 @@ Input goes from the display's thread through a queue to the app's main thread,
 then to the views (`ViewRootImpl`) or to native code (`AInputQueue`). Keys
 native code leaves unhandled go back to the views.
 
+Activities lie on top of each other as on Android. What is below one that covers
+the display (its theme is neither translucent nor a dialog's) is stopped once
+the display shows the one above, and its windows are hidden until it comes back:
+they are not laid out or drawn, ask for no frames, take no input, and their views
+hear `onWindowVisibilityChanged(GONE)`. Below a translucent activity or a dialog
+it is only paused, and goes on showing. Unlike on Android, a stopped activity
+keeps the surfaces of its `SurfaceView`s and of a `NativeActivity`, out of sight:
+a game that comes back need not set up its graphics again.
+`AXRB_DIRECT_STOPPED_WINDOWS=0` brings the old way back, which stopped the
+activity below at once in every case and went on drawing all windows.
+
 Audio is WASAPI, or silent with the same timing.
 
 ### Scripts
@@ -189,8 +200,9 @@ python direct/tests/container/test_container.py --display window
 
 `test_container.py` builds small apps (`build_apps.py`; it needs the Android
 SDK, an NDK and a JDK), runs them with scripts and checks what they report and
-the pixels of their screenshots: views, dialogs and a second activity; a
-`SurfaceView`; native code with files, sockets and threads; `NativeActivity`
+the pixels of their screenshots: views, dialogs and a second activity;
+activities on top of each other; a `SurfaceView`; native code with files, sockets
+and threads; `NativeActivity`
 with software, Vulkan and OpenGL ES; Java-only OpenGL ES; video and audio;
 hardware buffers; databases, services, broadcasts, system calls and DEX loaded
 at run time; both profiles; saved data; an app for another processor; and `axrb-container` from install to

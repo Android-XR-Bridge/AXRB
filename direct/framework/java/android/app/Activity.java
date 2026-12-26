@@ -246,12 +246,14 @@ public class Activity extends ContextThemeWrapper
     }
 
     final void performRestart() {
+        android.view.WindowManagerGlobal.getInstance().setStoppedState(mToken, false);
         mCalled = false;
         onRestart();
         checkCalled("onRestart");
     }
 
     final void performStop() {
+        android.view.WindowManagerGlobal.getInstance().setStoppedState(mToken, true);
         mCalled = false;
         onStop();
         checkCalled("onStop");
