@@ -228,6 +228,18 @@ Groups can be withheld to see what a game does without them:
   otherwise the answer is "no recommendation", which leaves the game's
   resolution as it is.
 
+## Sockets as on Linux
+
+Where Windows' sockets, or the local ones the runtime makes itself, did something
+else than Linux, the correction depends on `linux_sockets` (`src/linux_sockets.h`).
+The HLE runtime sets it, the ART-based mode keeps what it has always done, and
+`AXRB_DIRECT_LINUX_SOCKETS=0` gives the same in the HLE runtime, to compare. The
+tests also run on Linux itself, where they have to pass, too.
+
+Writing to a socket or pipe that the other side has closed gives `EPIPE`. The
+`SIGPIPE` that comes with it does not end an app: the main thread and Java's start
+with it blocked, as ART does it, and other threads take that over.
+
 ## Meta's libraries without OVRPort
 
 What OVRPort is used for, and what does it here:
