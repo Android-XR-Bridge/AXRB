@@ -62,6 +62,13 @@ enable_testing()
 add_executable(axrb-time-math-test tests/time_math.cpp)
 target_include_directories(axrb-time-math-test PRIVATE src)
 add_test(NAME time-math COMMAND axrb-time-math-test)
+# A guest jump on its own that is changed after a block was put in its place.
+add_executable(axrb-jit-lone-jump-test tests/jit_lone_jump.cpp)
+target_compile_definitions(axrb-jit-lone-jump-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_options(axrb-jit-lone-jump-test PRIVATE /W3 /utf-8 /EHa)
+target_link_libraries(axrb-jit-lone-jump-test PRIVATE dynarmic)
+add_test(NAME jit-lone-jump COMMAND axrb-jit-lone-jump-test)
+set_tests_properties(jit-lone-jump PROPERTIES TIMEOUT 600 PASS_REGULAR_EXPRESSION "JIT_LONE_JUMP_PASS")
 # The signal mask and the deadline of ppoll, pselect6 and epoll_pwait, and the
 # rule on which signals are ignored (src/sigmask_wait.h).
 add_executable(axrb-sigmask-wait-test tests/sigmask_wait.cpp)

@@ -474,7 +474,13 @@ sections below.
   slow paths, exits that are not linked yet) goes to a cold region, the second
   half of the code cache. Links between blocks are one plain jump, and a block
   that is translated right after the one that jumps to it follows it without
-  any. The guest state register points 0x80 into the state, so X0 to X30 are
+  any. A block that is only a jump gets a nop in front of it: in the place of the
+  jump of the block before it, both would be at one address, and when what it
+  jumps to went away, the block before it was sent there again, although the
+  guest had changed the second jump since (`dynarmic-zz-lone-jump.patch`; it
+  holds for the ART-based mode too; test: `jit-lone-jump` in the build,
+  `direct/tests/jit_lone_jump.cpp`).
+  The guest state register points 0x80 into the state, so X0 to X30 are
   within a signed byte of it and their loads and stores are 4 bytes long.
 - Condition flags that every path behind a block sets again before reading them
   are not stored (`omit_dead_flags`, `frontend/A64/nzcv_liveness.cpp`): a
@@ -1044,8 +1050,9 @@ Working on the translator:
    tree and the pinned sources with the earlier patches, then checks that the
    pinned sources plus all patches reproduce the tree (exit code 1 if not). It
    looks at files under `src/` only: a change elsewhere in the tree does not get
-   into the patch. Changes to the arm64 backend belong in the other patch:
-   `make_dynarmic_patch.py arm64-host`. `direct/tests/jit_arm64/run.sh` tests that
+   into the patch. The patches that apply after that one stay as they are; to
+   change what they hold, name them: `make_dynarmic_patch.py zz-lone-jump`, and
+   `arm64-host` for the arm64 backend. `direct/tests/jit_arm64/run.sh` tests that
    backend in QEMU.
 4. `scripts/build/direct_deps.ps1 -Strict` passes only if the tree is exactly the
    pinned sources plus `direct/patches`, and records the patch set and its tree

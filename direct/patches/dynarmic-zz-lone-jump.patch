@@ -1,0 +1,19 @@
+diff --git a/src/dynarmic/backend/x64/a64_emit_x64.cpp b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+index dad1bded..f6543e95 100644
+--- a/src/dynarmic/backend/x64/a64_emit_x64.cpp
++++ b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+@@ -609,6 +609,14 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, bool flags_dead_a
+     if (conf.enable_cycle_counting) {
+         EmitAddCycles(block.CycleCount());
+     }
++    // A block may begin in the place of the jump of the block before it
++    // (BeginBlock), and that jump is written there again when this block goes. A
++    // link of this block's own in those five bytes would still be rewritten with
++    // its target, and take the block before along: to code this one led to
++    // before its guest code was changed.
++    if (const size_t length = static_cast<size_t>(code.getCurr() - entrypoint); length < 5) {
++        code.nop(5 - length);
++    }
+     EmitX64::EmitTerminal(block.GetTerminal(), ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
+ 
+     const size_t size = static_cast<size_t>(code.getCurr() - entrypoint);
