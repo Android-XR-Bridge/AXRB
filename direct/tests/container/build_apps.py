@@ -12,6 +12,7 @@
   buffers  native only: AHardwareBuffers, of video as well, in Vulkan
   glbuffers  native only: AHardwareBuffers and an ImageReader with OpenGL ES
   x86      a copy of views with x86_64 code only, which must be refused
+  results  activities that wait for results, are made again and end meanwhile
 
 usage: build_apps.py --out DIR [--only NAME]...
 Needs the Android SDK (platform, build-tools), an NDK and a JDK, as the
@@ -43,6 +44,7 @@ APPS = {
     "platform": {"dir": "platform", "native": {}, "flags": [], "plugin": "platform/plugin"},
     "buffers": {"dir": "buffers", "native": {"arm64-v8a": ["buffers/main.cpp"]}, "define": "BUFFERS", "assets": "media/assets",
                 "shaders": ["buffers/sample.comp"], "flags": ["-lvulkan", "-lmediandk", "-lnativewindow"]},
+    "results": {"dir": "results", "native": {}, "flags": []},
     "glbuffers": {"dir": "buffers", "native": {"arm64-v8a": ["buffers/gles.cpp"]}, "define": "GLBUFFERS",
                   "flags": ["-lEGL", "-lGLESv3", "-lmediandk", "-lnativewindow"]},
     "x86": {"dir": "views", "native": {"x86_64": ["views/native.cpp"]}, "lib": "viewstest", "flags": ["-ljnigraphics", "-landroid", "-llog"]},

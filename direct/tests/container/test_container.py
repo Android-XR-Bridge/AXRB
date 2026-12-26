@@ -391,6 +391,40 @@ class ContainerTest(unittest.TestCase):
             self.assertEqual(pictures, "60")
             self.assertLessEqual(int(images), 6, "the buffers come back")
 
+    def test_results_between_activities(self):
+        run = Run("results", "wait 15000")
+        self.finished(run)
+        opened, again = "{1}.onCreate for .MainActivity{0} {1}.onResume", "{0}.onDestroy {0}.onCreate{1} {0}.onRestoreInstanceState"
+        ab, bc, ac = opened.format("", "B"), opened.format("$Second", "C"), opened.format("", "C")
+        a, b = again.format("A", ""), again.format("B", " for .MainActivity")
+        from_b, from_c = "A.onActivityResult 1/11", "A.onActivityResult 2/12"
+        to_a, to_b = f"{from_b} A.onResume B.onDestroy", "B.onActivityResult 2/12 B.onResume C.onDestroy"
+        for name, calls in {
+                "below": (ab, a, to_a),
+                "middle": (ab, bc, b, to_b, to_a),
+                "both": (ab, bc, a, b, to_b, to_a),
+                "both_twice": (ab, bc, b, a, b, a, to_b, to_a),
+                "front": (ab, b, "B.onResume", to_a),
+                "before_it_starts": (a, "A.onResume", ab, to_a),
+                "while_it_starts": (ab, a, to_a),
+                "while_it_ends": (ab, bc, b, to_b, to_a),
+                "after_it_ends": (ab, bc, to_b, b, "B.onResume", to_a),
+                "goes_on": (ab, "C.onCreate C.onResume B.onDestroy", from_b, "A.onResume C.onDestroy"),
+                "ends_later": (ab, "C.onCreate C.onResume B.onDestroy", from_b, "A.onResume C.onDestroy"),
+                "made_again_meanwhile": (ab, "C.onCreate C.onResume B.onDestroy", a, from_b, "A.onResume C.onDestroy"),
+                "two": (ab, ac, "B.onDestroy", from_b, from_c, "A.onResume C.onDestroy"),
+                "two_from_the_top": (ab, ac, "B.onResume C.onDestroy", from_c, from_b, "A.onResume B.onDestroy"),
+                "asker_ends": (ab, bc, "B.onDestroy", from_b, "A.onResume C.onDestroy"),
+                "forwards": (ab, ac, "B.onDestroy A.onActivityResult 1/12 A.onResume C.onDestroy"),
+                "forwards_and_stays": (ab, ac, "B.onResume C.onDestroy A.onActivityResult 1/12 A.onResume B.onDestroy"),
+                "ends_and_forwards": (ab, to_a, "C.onCreate C.onResume A.onResume C.onDestroy"),
+                "forwards_and_asks": (ab, "B.refused", to_a)}.items():
+            with self.subTest(name):
+                # What shows below a closing one may be resumed and paused before its result comes.
+                got = [re.sub(r"(\w)\.onResume (?=\1\.onActivityResult)", "", line) for line in run.results[name]]
+                self.assertEqual(got, [" ".join(calls)])
+        self.assertNotIn("B.onActivityResult", run.results["asker_ends_at_once"][0])
+
     def test_buffers_in_opengl_es(self):
         run = Run("glbuffers", "wait 15000", limit=20)
         self.finished(run)
