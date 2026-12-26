@@ -2027,7 +2027,7 @@ index b643de50..6ba475b2 100644
  
  }  // namespace Dynarmic::Backend::X64
 diff --git a/src/dynarmic/backend/x64/a64_emit_x64.h b/src/dynarmic/backend/x64/a64_emit_x64.h
-index 97d4b8f9..c0da30b1 100644
+index 97d4b8f9..4871509d 100644
 --- a/src/dynarmic/backend/x64/a64_emit_x64.h
 +++ b/src/dynarmic/backend/x64/a64_emit_x64.h
 @@ -6,9 +6,17 @@
@@ -2139,7 +2139,7 @@ index 97d4b8f9..c0da30b1 100644
      static constexpr size_t fast_dispatch_table_size = 0x100000;
      // 16 MiB a JIT, of which only the pages its code reaches use memory: a
      // process has a JIT for every thread, and most threads run little code.
-@@ -84,14 +148,124 @@ protected:
+@@ -84,14 +148,125 @@ protected:
      void (*memory_exclusive_write_128)();
      void GenMemory128Accessors();
  
@@ -2157,7 +2157,8 @@ index 97d4b8f9..c0da30b1 100644
 +    FallbackMap read_fallbacks;
 +    FallbackMap write_fallbacks;
 +    FallbackMap exclusive_write_fallbacks;
-+    void (*Fallback(FallbackMap& made, const FallbackKey& key, const char* name, const std::function<void()>& generate))();
++    using FallbackNames = std::array<const char*, 5>;  // for the perf map: of 8, 16, 32, 64 and 128 bits
++    void (*Fallback(FallbackMap& made, const FallbackKey& key, const FallbackNames& names, const std::function<void()>& generate))();
 +    void (*ReadFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))();
 +    void (*WriteFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))();
 +    void (*ExclusiveWriteFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))();
@@ -2267,7 +2268,7 @@ index 97d4b8f9..c0da30b1 100644
      void GenTerminalHandlers();
  
      // Microinstruction emitters
-@@ -115,10 +289,41 @@ protected:
+@@ -115,10 +290,41 @@ protected:
          DoNotFastmemMarker marker;
          bool recompile;
      };
@@ -2311,7 +2312,7 @@ index 97d4b8f9..c0da30b1 100644
      // Memory access helpers
      void EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
 diff --git a/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp b/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp
-index 450b16d0..5ef129ff 100644
+index 450b16d0..80e6d46c 100644
 --- a/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp
 +++ b/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp
 @@ -4,9 +4,10 @@
@@ -2326,7 +2327,7 @@ index 450b16d0..5ef129ff 100644
  
  #include <fmt/format.h>
  #include <fmt/ostream.h>
-@@ -110,173 +111,232 @@ void A64EmitX64::GenMemory128Accessors() {
+@@ -110,173 +111,239 @@ void A64EmitX64::GenMemory128Accessors() {
      PerfMapRegister(memory_exclusive_write_128, code.getCurr(), "a64_memory_exclusive_write_128");
  }
  
@@ -2460,7 +2461,7 @@ index 450b16d0..5ef129ff 100644
 -                if (value_idx == 4 || value_idx == 15) {
 -                    continue;
 -                }
-+void (*A64EmitX64::Fallback(FallbackMap& made, const FallbackKey& key, const char* name, const std::function<void()>& generate))() {
++void (*A64EmitX64::Fallback(FallbackMap& made, const FallbackKey& key, const FallbackNames& names, const std::function<void()>& generate))() {
 +    const auto place = made.lower_bound(key);
 +    if (place != made.end() && place->first == key) {
 +        return place->second;
@@ -2468,12 +2469,16 @@ index 450b16d0..5ef129ff 100644
 +    // Not in the middle of other cold code: a block asks while it emits hot code.
 +    ASSERT(!code.InColdRegion());
 +    const BlockOfCode::WithoutNotes other_code{code};
++    if (conf.memory_fallbacks_on_demand) {
++        // What was committed when the block began is for the block's own code.
++        code.EnsureMemoryCommitted(1024 * 1024);
++    }
 +    code.SwitchToCold();  // in the prelude there is none yet
 +    code.align();
 +    const auto routine = code.getCurr<void (*)()>();
 +    generate();
 +    code.ret();
-+    PerfMapRegister(routine, code.getCurr(), fmt::format("{}_{}", name, std::get<size_t>(key)));
++    PerfMapRegister(routine, code.getCurr(), names[std::countr_zero(std::get<size_t>(key)) - 3]);
 +    code.SwitchToHot();
 +    made.emplace_hint(place, key, routine);
 +    if (conf.block_store) {
@@ -2506,7 +2511,8 @@ index 450b16d0..5ef129ff 100644
 -                    PerfMapRegister(read_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a64_read_fallback_{}", bitsize));
 -                }
 +void (*A64EmitX64::ReadFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))() {
-+    return Fallback(read_fallbacks, {ordered, bitsize, vaddr_idx, value_idx}, "a64_read_fallback", [&] {
++    static constexpr FallbackNames names{"a64_read_fallback_8", "a64_read_fallback_16", "a64_read_fallback_32", "a64_read_fallback_64", "a64_read_fallback_128"};
++    return Fallback(read_fallbacks, {ordered, bitsize, vaddr_idx, value_idx}, names, [&] {
 +        const HostLoc result = bitsize == 128 ? HostLocXmmIdx(value_idx) : HostLocRegIdx(value_idx);
 +        ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, result);
 +        if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
@@ -2624,7 +2630,8 @@ index 450b16d0..5ef129ff 100644
 -                    PerfMapRegister(exclusive_write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a64_exclusive_write_fallback_{}", bitsize));
 -                }
 +void (*A64EmitX64::WriteFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))() {
-+    return Fallback(write_fallbacks, {ordered, bitsize, vaddr_idx, value_idx}, "a64_write_fallback", [&] {
++    static constexpr FallbackNames names{"a64_write_fallback_8", "a64_write_fallback_16", "a64_write_fallback_32", "a64_write_fallback_64", "a64_write_fallback_128"};
++    return Fallback(write_fallbacks, {ordered, bitsize, vaddr_idx, value_idx}, names, [&] {
 +        ABI_PushCallerSaveRegistersAndAdjustStack(code);
 +        if (bitsize != 128) {
 +            EmitFallbackArguments(bitsize, vaddr_idx, value_idx);
@@ -2664,7 +2671,8 @@ index 450b16d0..5ef129ff 100644
 +}
 +
 +void (*A64EmitX64::ExclusiveWriteFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))() {
-+    return Fallback(exclusive_write_fallbacks, {ordered, bitsize, vaddr_idx, value_idx}, "a64_exclusive_write_fallback", [&] {
++    static constexpr FallbackNames names{"a64_exclusive_write_fallback_8", "a64_exclusive_write_fallback_16", "a64_exclusive_write_fallback_32", "a64_exclusive_write_fallback_64", "a64_exclusive_write_fallback_128"};
++    return Fallback(exclusive_write_fallbacks, {ordered, bitsize, vaddr_idx, value_idx}, names, [&] {
 +        ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
 +        if (bitsize != 128) {
 +            EmitFallbackArguments(bitsize, vaddr_idx, value_idx);
@@ -2710,7 +2718,7 @@ index 450b16d0..5ef129ff 100644
  }
  
  #define Axx A64
-@@ -324,7 +384,7 @@ void A64EmitX64::EmitA64WriteMemory128(A64EmitContext& ctx, IR::Inst* inst) {
+@@ -324,7 +391,7 @@ void A64EmitX64::EmitA64WriteMemory128(A64EmitContext& ctx, IR::Inst* inst) {
  }
  
  void A64EmitX64::EmitA64ClearExclusive(A64EmitContext&, IR::Inst*) {
@@ -2719,7 +2727,7 @@ index 450b16d0..5ef129ff 100644
  }
  
  void A64EmitX64::EmitA64ExclusiveReadMemory8(A64EmitContext& ctx, IR::Inst* inst) {
-@@ -407,6 +467,199 @@ void A64EmitX64::EmitA64ExclusiveWriteMemory128(A64EmitContext& ctx, IR::Inst* i
+@@ -407,6 +474,199 @@ void A64EmitX64::EmitA64ExclusiveWriteMemory128(A64EmitContext& ctx, IR::Inst* i
      }
  }
  
@@ -2919,7 +2927,7 @@ index 450b16d0..5ef129ff 100644
  void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext&, IR::Inst* inst, Xbyak::Label* end) {
      if (!conf.check_halt_on_memory_access) {
          return;
-@@ -416,14 +669,14 @@ void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext&, IR::Inst* inst, Xbyak::La
+@@ -416,14 +676,14 @@ void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext&, IR::Inst* inst, Xbyak::La
  
      const A64::LocationDescriptor current_location{IR::LocationDescriptor{inst->GetArg(0).GetU64()}};
  
@@ -3581,7 +3589,7 @@ index 00000000..5c1dc842
 +
 +}  // namespace Dynarmic::Backend::X64
 diff --git a/src/dynarmic/backend/x64/a64_interface.cpp b/src/dynarmic/backend/x64/a64_interface.cpp
-index db6af199..0e4fb0c9 100644
+index db6af199..c4e9dc5d 100644
 --- a/src/dynarmic/backend/x64/a64_interface.cpp
 +++ b/src/dynarmic/backend/x64/a64_interface.cpp
 @@ -3,10 +3,13 @@
@@ -3662,6 +3670,15 @@ index db6af199..0e4fb0c9 100644
      }
  
      ~Impl() = default;
+@@ -84,7 +111,7 @@ public:
+             return PrecompileResult::Busy;
+         if (emitter.GetBasicBlock(location) || emitter.IsDeferred(location))
+             return PrecompileResult::Present;
+-        if (block_of_code.SpaceRemaining() < std::max(min_free, 2 * MINIMUM_REMAINING_CODESIZE))
++        if (SpaceForBlocks() < std::max(min_free, 2 * MINIMUM_REMAINING_CODESIZE))
+             return PrecompileResult::Full;
+         precompiling = true;
+         emitter.report_first_use = true;
 @@ -106,8 +133,9 @@ public:
          return lock;
      }
@@ -3705,7 +3722,7 @@ index db6af199..0e4fb0c9 100644
  
 +    // For a StoredBlockCheck: whether this is what the block is translated to.
 +    bool TranslatesTo(CheckStore& store, IR::LocationDescriptor location, std::span<const u8> stored, bool store_all_flags) {
-+        if (block_of_code.SpaceRemaining() < 2 * MINIMUM_REMAINING_CODESIZE) {
++        if (SpaceForBlocks() < 2 * MINIMUM_REMAINING_CODESIZE) {
 +            block_of_code.ClearCache();
 +            emitter.ClearCache();
 +        }
@@ -3719,7 +3736,28 @@ index db6af199..0e4fb0c9 100644
  private:
      static CodePtr GetCurrentBlockThunk(void* thisptr) {
          Jit::Impl* this_ = static_cast<Jit::Impl*>(thisptr);
-@@ -338,18 +387,95 @@ private:
+@@ -316,6 +365,13 @@ private:
+ 
+     static constexpr size_t MINIMUM_REMAINING_CODESIZE = 1 * 1024 * 1024;
+ 
++    // What is left of the code cache, less the room for the routines a block may
++    // be the first to need: all of them are less than 2 MiB of its cold half.
++    size_t SpaceForBlocks() const {
++        const size_t routines = conf.memory_fallbacks_on_demand ? 2 * 2 * 1024 * 1024 : 0;
++        return block_of_code.SpaceRemaining() - std::min(block_of_code.SpaceRemaining(), routines);
++    }
++
+     // On the thread running this JIT.
+     CodePtr GetBlock(IR::LocationDescriptor current_location) {
+         // Links blocks compiled by other threads when the compiler is free. A
+@@ -332,24 +388,101 @@ private:
+         if (auto block = emitter.GetBasicBlock(current_location))
+             return block->entrypoint;
+ 
+-        if (block_of_code.SpaceRemaining() < MINIMUM_REMAINING_CODESIZE) {
++        if (SpaceForBlocks() < MINIMUM_REMAINING_CODESIZE) {
+             // Immediately evacuate cache
+             invalidate_entire_cache = true;
              PerformRequestedCacheInvalidationLocked();
              conf.callbacks->CodeCacheCleared();
          }
@@ -3727,7 +3765,7 @@ index db6af199..0e4fb0c9 100644
 +        // Where a call returns to runs as well, unless the callee does not
 +        // return: compiled now, it is where the return goes, not a jump away
 +        // behind the callee's code.
-+        for (int calls = 0; calls < 64 && block_of_code.SpaceRemaining() >= MINIMUM_REMAINING_CODESIZE / 2; ++calls) {
++        for (int calls = 0; calls < 64 && SpaceForBlocks() >= MINIMUM_REMAINING_CODESIZE / 2; ++calls) {
 +            const auto continuation = emitter.CallContinuation();
 +            if (!continuation) {
 +                break;
@@ -3818,7 +3856,7 @@ index db6af199..0e4fb0c9 100644
          Optimization::PolyfillPass(ir_block, polyfill_options);
          Optimization::A64CallbackConfigPass(ir_block, conf);
          Optimization::NamingPass(ir_block);
-@@ -364,18 +490,39 @@ private:
+@@ -364,18 +497,39 @@ private:
          if (conf.HasOptimization(OptimizationFlag::MiscIROpt)) {
              Optimization::A64MergeInterpretBlocksPass(ir_block, conf.callbacks);
          }
@@ -3865,7 +3903,7 @@ index db6af199..0e4fb0c9 100644
      }
  
      void PerformRequestedCacheInvalidation(HaltReason hr) {
-@@ -398,6 +545,7 @@ private:
+@@ -398,6 +552,7 @@ private:
          if (invalidate_entire_cache) {
              block_of_code.ClearCache();
              emitter.ClearCache();
@@ -3873,7 +3911,7 @@ index db6af199..0e4fb0c9 100644
          } else {
              emitter.InvalidateCacheRanges(invalid_cache_ranges);
          }
-@@ -405,8 +553,12 @@ private:
+@@ -405,8 +560,12 @@ private:
          invalidate_entire_cache = false;
      }
  
@@ -3886,7 +3924,7 @@ index db6af199..0e4fb0c9 100644
  
      const UserConfig conf;
      A64JitState jit_state;
-@@ -424,6 +576,70 @@ Jit::Jit(UserConfig conf)
+@@ -424,6 +583,70 @@ Jit::Jit(UserConfig conf)
  
  Jit::~Jit() = default;
  
@@ -3957,7 +3995,7 @@ index db6af199..0e4fb0c9 100644
  Jit::PrecompileResult Jit::Precompile(u64 pc, u32 fpcr, size_t min_free) {
      return impl->Precompile(pc, fpcr, min_free);
  }
-@@ -492,6 +708,14 @@ void Jit::SetRegister(size_t index, u64 value) {
+@@ -492,6 +715,14 @@ void Jit::SetRegister(size_t index, u64 value) {
      impl->SetRegister(index, value);
  }
  
@@ -8697,18 +8735,65 @@ index da701fcd..075043c3 100644
      IR::U32 GetW(Reg source_reg);
      IR::U64 GetX(Reg source_reg);
 diff --git a/src/dynarmic/frontend/A64/decoder/a64.h b/src/dynarmic/frontend/A64/decoder/a64.h
-index d6f447e5..a2cd58af 100644
+index d6f447e5..812f8733 100644
 --- a/src/dynarmic/frontend/A64/decoder/a64.h
 +++ b/src/dynarmic/frontend/A64/decoder/a64.h
-@@ -58,7 +58,7 @@ DecodeTable<V> GetDecodeTable() {
+@@ -32,8 +32,10 @@ inline size_t ToFastLookupIndex(u32 instruction) {
+ }
+ }  // namespace detail
+ 
++// `by_reference`: without a copy of every matcher for every entry, about ten
++// times as fast (see PrepareDecoder). The table is the same.
+ template<typename V>
+-DecodeTable<V> GetDecodeTable() {
++DecodeTable<V> GetDecodeTable(bool by_reference = false) {
+     std::vector<Matcher<V>> list = {
+ #define INST(fn, name, bitstring) DYNARMIC_DECODER_GET_MATCHER(Matcher, fn, name, Decoder::detail::StringToArray<32>(bitstring)),
+ #include "./a64.inc"
+@@ -57,21 +59,37 @@ DecodeTable<V> GetDecodeTable() {
+     });
  
      DecodeTable<V> table{};
++    const auto add = [&table](size_t i, const Matcher<V>& matcher) {
++        const auto expect = detail::ToFastLookupIndex(matcher.GetExpected());
++        const auto mask = detail::ToFastLookupIndex(matcher.GetMask());
++        if ((i & mask) == expect) {
++            table[i].push_back(matcher);
++        }
++    };
      for (size_t i = 0; i < table.size(); ++i) {
 -        for (auto matcher : list) {
-+        for (const auto& matcher : list) {
-             const auto expect = detail::ToFastLookupIndex(matcher.GetExpected());
-             const auto mask = detail::ToFastLookupIndex(matcher.GetMask());
-             if ((i & mask) == expect) {
+-            const auto expect = detail::ToFastLookupIndex(matcher.GetExpected());
+-            const auto mask = detail::ToFastLookupIndex(matcher.GetMask());
+-            if ((i & mask) == expect) {
+-                table[i].push_back(matcher);
++        if (by_reference) {
++            for (const auto& matcher : list) {
++                add(i, matcher);
++            }
++        } else {
++            for (auto matcher : list) {
++                add(i, matcher);
+             }
+         }
+     }
+     return table;
+ }
+ 
++// Built by the first call, whose `by_reference` counts.
++template<typename V>
++const DecodeTable<V>& SharedDecodeTable(bool by_reference = false) {
++    static const auto table = GetDecodeTable<V>(by_reference);
++    return table;
++}
++
+ template<typename V>
+ std::optional<std::reference_wrapper<const Matcher<V>>> Decode(u32 instruction) {
+-    static const auto table = GetDecodeTable<V>();
++    const auto& table = SharedDecodeTable<V>();
+ 
+     const auto matches_instruction = [instruction](const auto& matcher) { return matcher.Matches(instruction); };
+ 
 diff --git a/src/dynarmic/frontend/A64/decoder/a64.inc b/src/dynarmic/frontend/A64/decoder/a64.inc
 index 23f8b719..d471c85a 100644
 --- a/src/dynarmic/frontend/A64/decoder/a64.inc
@@ -8903,10 +8988,10 @@ index 00000000..da83cdae
 +
 +}  // namespace Dynarmic::A64
 diff --git a/src/dynarmic/frontend/A64/translate/a64_translate.cpp b/src/dynarmic/frontend/A64/translate/a64_translate.cpp
-index 05996aeb..e9abff77 100644
+index 05996aeb..4c4da57e 100644
 --- a/src/dynarmic/frontend/A64/translate/a64_translate.cpp
 +++ b/src/dynarmic/frontend/A64/translate/a64_translate.cpp
-@@ -5,6 +5,9 @@
+@@ -5,17 +5,44 @@
  
  #include "dynarmic/frontend/A64/translate/a64_translate.h"
  
@@ -8916,7 +9001,9 @@ index 05996aeb..e9abff77 100644
  #include "dynarmic/frontend/A64/a64_location_descriptor.h"
  #include "dynarmic/frontend/A64/decoder/a64.h"
  #include "dynarmic/frontend/A64/translate/impl/impl.h"
-@@ -13,9 +16,28 @@
++#include "dynarmic/interface/A64/a64.h"
+ #include "dynarmic/ir/basic_block.h"
+ #include "dynarmic/ir/terminal.h"
  
  namespace Dynarmic::A64 {
  
@@ -8935,6 +9022,10 @@ index 05996aeb..e9abff77 100644
 +    return FollowJumpsFromEnvironment() != 0;
 +}
 +
++void PrepareDecoder() {
++    SharedDecodeTable<TranslatorVisitor>(true);
++}
++
  IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory_read_code, TranslationOptions options) {
      const bool single_step = descriptor.SingleStepping();
  
@@ -8945,7 +9036,7 @@ index 05996aeb..e9abff77 100644
      IR::Block block{descriptor};
      TranslatorVisitor visitor{block, descriptor, std::move(options)};
  
-@@ -23,7 +45,19 @@ IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory
+@@ -23,7 +50,19 @@ IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory
      do {
          const u64 pc = visitor.ir.current_location->PC();
  
@@ -8966,7 +9057,7 @@ index 05996aeb..e9abff77 100644
              if (auto decoder = Decode<TranslatorVisitor>(*instruction)) {
                  should_continue = decoder->get().call(visitor, *instruction);
              } else {
-@@ -33,7 +67,13 @@ IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory
+@@ -33,7 +72,13 @@ IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory
              should_continue = visitor.RaiseException(Exception::NoExecuteFault);
          }
  
@@ -9478,7 +9569,7 @@ index 9c35a8f3..8521fe34 100644
          // HACK: Ensure that this is the first instruction in the block it's emitted in, so the cycle count is most up-to-date.
          if (!ir.block.empty() && !options.wall_clock_cntpct) {
 diff --git a/src/dynarmic/interface/A64/a64.h b/src/dynarmic/interface/A64/a64.h
-index b455857b..6960808f 100644
+index b455857b..bc2850d6 100644
 --- a/src/dynarmic/interface/A64/a64.h
 +++ b/src/dynarmic/interface/A64/a64.h
 @@ -8,7 +8,9 @@
@@ -9526,16 +9617,15 @@ index b455857b..6960808f 100644
      /// Read all general-purpose registers.
      std::array<std::uint64_t, 31> GetRegisters() const;
      /// Modify all general-purpose registers.
-@@ -153,6 +176,26 @@ public:
-      */
+@@ -154,9 +177,34 @@ public:
      std::vector<std::string> Disassemble() const;
  
-+private:
+ private:
 +    friend class StoredBlockCheck;
-+    struct Impl;
-+    std::unique_ptr<Impl> impl;
-+};
-+
+     struct Impl;
+     std::unique_ptr<Impl> impl;
+ };
+ 
 +/// Translates stored blocks again to find a wrong one, on a thread of its own: it
 +/// shares nothing with a JIT, and what it translates never runs. (Not on two
 +/// threads at once.) Only for the backend that has a Jit::BlockStoreKey.
@@ -9550,11 +9640,20 @@ index b455857b..6960808f 100644
 +    /// the code is not there (any more). Else what is wrong with it.
 +    const char* Differs(std::uint64_t location, std::span<const std::uint8_t> stored);
 +
- private:
-     struct Impl;
-     std::unique_ptr<Impl> impl;
++private:
++    struct Impl;
++    std::unique_ptr<Impl> impl;
++};
++
++/// Builds the decoder's lookup table, once per process, in the fast way. Without
++/// this call the first block that is translated builds the same table, about ten
++/// times as slowly. On any thread.
++void PrepareDecoder();
++
+ }  // namespace A64
+ }  // namespace Dynarmic
 diff --git a/src/dynarmic/interface/A64/config.h b/src/dynarmic/interface/A64/config.h
-index f1b813ca..7c0d151c 100644
+index f1b813ca..f3f50f80 100644
 --- a/src/dynarmic/interface/A64/config.h
 +++ b/src/dynarmic/interface/A64/config.h
 @@ -10,6 +10,7 @@
@@ -9744,7 +9843,7 @@ index f1b813ca..7c0d151c 100644
  struct UserConfig {
      UserCallbacks* callbacks;
  
-@@ -185,6 +330,81 @@ struct UserConfig {
+@@ -185,6 +330,82 @@ struct UserConfig {
      /// instruction is executed.
      bool hook_hint_instructions = false;
  
@@ -9791,7 +9890,8 @@ index f1b813ca..7c0d151c 100644
 +    /// each ordering, size and pair of host registers: about 6000. When false,
 +    /// all are made with the JIT, which takes about 7 ms and 1.4 MB. When true,
 +    /// each is made when a block first needs it, and again after the code cache
-+    /// was emptied. The arm64 backend has no such routines.
++    /// was emptied, which then happens 4 MiB earlier: a block that needs many
++    /// has room for them. The arm64 backend has no such routines.
 +    bool memory_fallbacks_on_demand = false;
 +
 +    /// The x64 backend asks this for each block before it translates it, and
