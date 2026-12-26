@@ -124,6 +124,7 @@ public class MainActivity extends Activity {
             test("os_sockets", this::sockets);
             test("text", this::text);
             test("locations", Places::run);
+            test("distances", Places::distances);
             test("services", this::services);
             test("broadcasts", this::broadcasts);
             test("managers", this::managers);
