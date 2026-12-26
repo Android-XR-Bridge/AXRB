@@ -138,6 +138,7 @@ public class MainActivity extends Activity {
             test("content_observers", () -> Observers.run(this));
             test("managers", this::managers);
             test("edit_keys", () -> EditKeys.run(this));
+            test("parcel_values", () -> ParcelValues.run(this));
             test("package", this::packages);
             test("web", this::web);
             test("bundles", () -> Bundles.run(this));

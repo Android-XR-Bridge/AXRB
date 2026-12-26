@@ -1,10 +1,12 @@
 package android.content.res;
 
 import android.os.LocaleList;
+import android.os.Parcel;
+import android.os.Parcelable;
 import java.util.Locale;
 
 /** The device configuration resources are selected for. */
-public final class Configuration implements Comparable<Configuration> {
+public final class Configuration implements Comparable<Configuration>, Parcelable {
     public static final int ORIENTATION_UNDEFINED = 0;
     public static final int ORIENTATION_PORTRAIT = 1;
     public static final int ORIENTATION_LANDSCAPE = 2;
@@ -203,5 +205,68 @@ public final class Configuration implements Comparable<Configuration> {
         return "{" + fontScale + " " + locale + " sw" + smallestScreenWidthDp + "dp w" + screenWidthDp + "dp h"
                 + screenHeightDp + "dp " + densityDpi + "dpi " + (orientation == ORIENTATION_LANDSCAPE ? "land" : "port")
                 + ((uiMode & UI_MODE_NIGHT_MASK) == UI_MODE_NIGHT_YES ? " night" : "") + "}";
+    }
+
+    public static final Parcelable.Creator<Configuration> CREATOR = new Parcelable.Creator<Configuration>() {
+        @Override
+        public Configuration createFromParcel(Parcel in) {
+            final Configuration c = new Configuration();
+            c.readFromParcel(in);
+            return c;
+        }
+
+        @Override
+        public Configuration[] newArray(int size) {
+            return new Configuration[size];
+        }
+    };
+
+    @Override
+    public int describeContents() {
+        return 0;
+    }
+
+    @Override
+    public void writeToParcel(Parcel out, int flags) {
+        out.writeFloat(fontScale);
+        out.writeInt(mcc);
+        out.writeInt(mnc);
+        out.writeInt(orientation);
+        out.writeInt(uiMode);
+        out.writeInt(screenLayout);
+        out.writeInt(screenWidthDp);
+        out.writeInt(screenHeightDp);
+        out.writeInt(smallestScreenWidthDp);
+        out.writeInt(densityDpi);
+        out.writeInt(touchscreen);
+        out.writeInt(keyboard);
+        out.writeInt(keyboardHidden);
+        out.writeInt(hardKeyboardHidden);
+        out.writeInt(navigation);
+        out.writeInt(navigationHidden);
+        out.writeInt(colorMode);
+        out.writeString(locale == null ? null : locale.toLanguageTag());
+    }
+
+    public void readFromParcel(Parcel in) {
+        fontScale = in.readFloat();
+        mcc = in.readInt();
+        mnc = in.readInt();
+        orientation = in.readInt();
+        uiMode = in.readInt();
+        screenLayout = in.readInt();
+        screenWidthDp = in.readInt();
+        screenHeightDp = in.readInt();
+        smallestScreenWidthDp = in.readInt();
+        densityDpi = in.readInt();
+        touchscreen = in.readInt();
+        keyboard = in.readInt();
+        keyboardHidden = in.readInt();
+        hardKeyboardHidden = in.readInt();
+        navigation = in.readInt();
+        navigationHidden = in.readInt();
+        colorMode = in.readInt();
+        final String tag = in.readString();
+        locale = tag == null ? null : Locale.forLanguageTag(tag);
     }
 }

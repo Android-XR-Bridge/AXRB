@@ -1,7 +1,10 @@
 package android.content;
 
+import android.os.Parcel;
+import android.os.Parcelable;
+
 /** The label and MIME types of a ClipData. */
-public class ClipDescription {
+public class ClipDescription implements Parcelable {
     public static final String MIMETYPE_TEXT_PLAIN = "text/plain";
     public static final String MIMETYPE_TEXT_HTML = "text/html";
     public static final String MIMETYPE_TEXT_URILIST = "text/uri-list";
@@ -82,5 +85,32 @@ public class ClipDescription {
         }
         if (mLabel != null) b.append(" \"").append(mLabel).append('"');
         return b.append(" }").toString();
+    }
+
+    public static final Parcelable.Creator<ClipDescription> CREATOR = new Parcelable.Creator<ClipDescription>() {
+        @Override
+        public ClipDescription createFromParcel(Parcel in) {
+            final CharSequence label = in.readCharSequence();
+            final ClipDescription d = new ClipDescription(label, in.createStringArray());
+            d.mTimeStamp = in.readLong();
+            return d;
+        }
+
+        @Override
+        public ClipDescription[] newArray(int size) {
+            return new ClipDescription[size];
+        }
+    };
+
+    @Override
+    public int describeContents() {
+        return 0;
+    }
+
+    @Override
+    public void writeToParcel(Parcel out, int flags) {
+        out.writeCharSequence(mLabel);
+        out.writeStringArray(mMimeTypes);
+        out.writeLong(mTimeStamp);
     }
 }
