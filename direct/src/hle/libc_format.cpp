@@ -5,6 +5,7 @@
 #include "libc.h"
 #include "quad.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -242,6 +243,8 @@ public:
     explicit TextInput(const char* text) : start_(text), at_(text) {}
     int peek() const { return *at_ ? static_cast<unsigned char>(*at_) : -1; }
     void take() { ++at_; }
+    void give_back(std::string_view text) { at_ -= text.size(); }
+    void fail() {}
     size_t taken() const { return static_cast<size_t>(at_ - start_); }
 
     // Reads a number with `parse` (a strto* function), which finds its end
@@ -317,6 +320,11 @@ public:
         stream_.take();
         ++taken_;
     }
+    void give_back(std::string_view text) {
+        stream_.give_back(text);
+        taken_ -= text.size();
+    }
+    void fail() { stream_.fail(); }
     size_t taken() const { return taken_; }
 
     template <class Parse>
@@ -324,14 +332,13 @@ public:
         constexpr size_t kMost = 512;  // as on Android
         NumberShape shape(base);
         std::string text;
-        for (int c; text.size() < (width && width < kMost ? width : kMost) && (c = peek()) >= 0 && shape.accepts(text, c); take())
+        for (int c; (c = peek()) >= 0 && text.size() < (width && width < kMost ? width : kMost) && shape.accepts(text, c); take())
             text += static_cast<char>(c);
         // An unfinished rest, such as the "e+" of "1e+", belongs to what follows.
         char* end = nullptr;
         parse(text.c_str(), &end);
         const auto used = static_cast<size_t>(end - text.c_str());
-        if (used < text.size()) stream_.give_back(std::string_view(text).substr(used));
-        taken_ -= text.size() - used;
+        if (used < text.size()) give_back(std::string_view(text).substr(used));
         return used != 0;
     }
 
@@ -340,9 +347,97 @@ private:
     size_t taken_ = 0;
 };
 
+// Where %lc, %ls and %l[ and those with 'm' put their characters: at the argument's
+// address, nowhere with '*' (address 0), or with 'm' in new memory that the argument
+// points to at the end.
+template <class Unit>
+class ScanTarget {
+public:
+    ScanTarget(uint64_t address, bool allocate, size_t room)
+        : argument_(allocate ? address : 0), room_(room), at_(reinterpret_cast<Unit*>(allocate ? reinterpret_cast<uint64_t>(gcalloc(room, sizeof(Unit))) : address)) {}
+    ~ScanTarget() {
+        if (argument_) gfree(at_);
+    }
+    ScanTarget(const ScanTarget&) = delete;
+
+    size_t size() const { return size_; }
+    bool out_of_memory() const { return argument_ && !at_; }
+    // Both false without memory.
+    bool add(uint32_t c) {
+        if (!put(c)) return false;
+        ++size_;
+        return true;
+    }
+    bool finish(bool terminate) {
+        if (terminate && !put(0)) return false;
+        if (argument_) *reinterpret_cast<Unit**>(argument_) = at_;
+        argument_ = 0;
+        return true;
+    }
+
+private:
+    bool put(uint32_t c) {
+        if (argument_ && size_ == room_) {
+            void* const larger = grealloc(at_, 2 * room_ * sizeof(Unit));
+            if (!larger) return false;
+            at_ = static_cast<Unit*>(larger);
+            room_ *= 2;
+        }
+        if (at_) at_[size_] = static_cast<Unit>(c);
+        return true;
+    }
+
+    uint64_t argument_;  // of 'm', until it has the memory
+    size_t room_, size_ = 0;
+    Unit* at_;
+};
+
+// Reads up to `most` characters that belong. False where Android has an input failure.
+template <class Input, class Belongs>
+bool scan_text(Input& in, size_t most, ScanTarget<char>& out, Belongs belongs, size_t*) {
+    for (int c; out.size() < most && (c = in.peek()) >= 0 && belongs(c); in.take())
+        if (!out.add(static_cast<uint32_t>(c))) return false;
+    return true;
+}
+// The same with 'l': characters in UTF-8, stored as wchar_t. `dropped` is for %ls:
+// it gets the bytes of a character that a space cuts off, which %n does not count.
+template <class Input, class Belongs>
+bool scan_text(Input& in, size_t most, ScanTarget<uint32_t>& out, Belongs belongs, size_t* dropped) {
+    while (in.peek() >= 0 && out.size() < most) {
+        uint8_t bytes[4];
+        size_t n = 0;
+        uint32_t c = 0;
+        int64_t length;
+        do {
+            const int next = in.peek();
+            if (n && dropped && is_space(next)) {  // no error, as on Android
+                *dropped += n;
+                return true;
+            }
+            if (next >= 0) {
+                in.take();
+                bytes[n++] = static_cast<uint8_t>(next);
+            }
+            length = next < 0 ? -1 : decode_utf8(bytes, n, c);
+            if (length == -1) {
+                if (next >= 0) set_errno(linux_abi::EILSEQ_);
+                in.fail();
+                return false;
+            }
+        } while (length == -2);
+        if (!belongs(c)) {
+            in.give_back({reinterpret_cast<const char*>(bytes), n});
+            break;
+        }
+        if (!out.add(c)) return false;
+    }
+    return true;
+}
+
 template <class Input>
 int scan_from(Input& in, const char* fmt, ArgSource& args) {
     int count = 0;
+    size_t dropped = 0;
     const auto skip_spaces = [&] {
         while (is_space(in.peek())) in.take();
     };
@@ -366,6 +461,8 @@ int scan_from(Input& in, const char* fmt, ArgSource& args) {
         }
         size_t width = 0;
         while (std::isdigit(static_cast<unsigned char>(*p))) width = width * 10 + static_cast<size_t>(*p++ - '0');
+        const bool allocate = *p == 'm';
+        if (allocate) ++p;
         int length = 0;
         if (*p == 'h') {
             length = p[1] == 'h' ? 1 : 2;
@@ -430,21 +527,39 @@ int scan_from(Input& in, const char* fmt, ArgSource& args) {
                     if (!*p) --p;  // no ']': the format ends here
                 }
                 const auto belongs = [&](int c) { return conv == 'c' || (conv == 's' ? !is_space(c) : set[c] != negate); };
-                if (!belongs(in.peek())) return count;
                 const size_t most = width ? width : conv == 'c' ? 1 : SIZE_MAX;
-                char* const out = suppress ? nullptr : reinterpret_cast<char*>(untag(args.next_int()));
-                size_t n = 0;
-                for (int c; n < most && (c = in.peek()) >= 0 && belongs(c); ++n) {
-                    in.take();
-                    if (out) out[n] = static_cast<char>(c);
+                if (length != 3 && !allocate) {
+                    if (!belongs(in.peek())) return count;
+                    char* const out = suppress ? nullptr : reinterpret_cast<char*>(untag(args.next_int()));
+                    size_t n = 0;
+                    for (int c; n < most && (c = in.peek()) >= 0 && belongs(c); ++n) {
+                        in.take();
+                        if (out) out[n] = static_cast<char>(c);
+                    }
+                    if (out) {
+                        if (conv != 'c') out[n] = 0;
+                        ++count;
+                    }
+                    break;
                 }
-                if (out) {
-                    if (conv != 'c') out[n] = 0;
-                    ++count;
-                }
+                const uint64_t address = suppress ? 0 : untag(args.next_int());
+                const auto scan_as = [&](auto unit, auto take) {
+                    // What 'm' gets to begin with, as on Android.
+                    ScanTarget<decltype(unit)> out(address, allocate && !suppress, conv == 'c' ? most : std::min<size_t>(most, 32));
+                    if (out.out_of_memory() || !scan_text(in, most, out, take, conv == 's' ? &dropped : nullptr)) return at_end();
+                    if (conv == '[' && !out.size()) return count;
+                    if (!out.finish(conv != 'c')) return at_end();
+                    if (!suppress) ++count;
+                    return -2;
+                };
+                const int ended = length == 3 ? scan_as(uint32_t{}, [&](uint32_t c) {
+                    // Only what is one byte can be outside a set.
+                    return conv == 'c' || (conv == 's' ? !is_wide_space(c) : c >= 0x80 || set[c] != negate);
+                }) : scan_as(char{}, belongs);
+                if (ended != -2) return ended;
                 break;
             }
-            case 'n': scan_store_int(args, length, suppress, in.taken()); break;
+            case 'n': scan_store_int(args, length, suppress, in.taken() - dropped); break;
             default: return count;
         }
     }

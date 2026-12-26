@@ -33,7 +33,31 @@ GuestThread* current_thread() {
     return t;
 }
 }  // namespace axrb
-std::string axrb::hle::libc::error_string(int) { return {}; }
+namespace axrb::hle::libc {
+std::string error_string(int) { return {}; }
+int blocks = 0;  // of memory in use
+void* gcalloc(size_t count, size_t size) {
+    ++blocks;
+    return std::calloc(count, size);
+}
+void* grealloc(void* p, size_t size) { return std::realloc(p, size); }
+void gfree(void* p) {
+    --blocks;
+    std::free(p);
+}
+int64_t decode_utf8(const uint8_t* s, size_t n, uint32_t& out) {
+    const size_t length = *s < 0x80 ? 1 : *s >= 0xf0 ? 4 : *s >= 0xe0 ? 3 : 2;
+    if (*s >= 0xf8 || (*s >= 0x80 && *s < 0xc0)) return -1;
+    out = length == 1 ? *s : *s & (0x7fu >> length);
+    for (size_t i = 1; i < length; ++i) {
+        if (i == n) return -2;
+        if ((s[i] & 0xc0) != 0x80) return -1;
+        out = out << 6 | (s[i] & 0x3f);
+    }
+    return *s ? static_cast<int64_t>(length) : 0;
+}
+bool is_wide_space(uint32_t c) { return c == ' ' || (c >= 9 && c <= 13) || c == 0x2028 || c == 0x3000; }
+}  // namespace axrb::hle::libc
 
 namespace {
 
@@ -42,7 +66,7 @@ using namespace axrb::hle;
 
 constexpr size_t kPage = 65536;
 constexpr int kSlots = 9;
-constexpr size_t kSlotSize = 1200;  // more than the longest text
+constexpr size_t kSlotSize = 1600;  // more than the longest text
 
 // A copy of `text` whose last byte is the last one before an unreadable page.
 const char* at_page_end(const std::string& text, bool terminated = true) {
@@ -111,6 +135,8 @@ public:
         CHECK(!std::memcmp(at_, text.data(), text.size()));
         end_ = at_;  // peek() has to ask for it again
     }
+    void fail() override { failed_ = true; }
+    bool failed() const { return failed_; }
     size_t taken() const {
         CHECK(at_ <= end_);
         return static_cast<size_t>(at_ - start_);
@@ -124,6 +150,7 @@ private:
     }
 
     const uint8_t* start_;
+    bool failed_ = false;
 };
 int scan_text(const char* text, const char* format, ArgSource& args, size_t* consumed) { return libc::scan(text, format, args, consumed); }
 int scan_stream(const char* text, const char* format, ArgSource& args, size_t* consumed) {
@@ -133,11 +160,13 @@ int scan_stream(const char* text, const char* format, ArgSource& args, size_t* c
     return count;
 }
 
-bool same(const std::string& format, const std::string& text) {
+bool same(const std::string& format, const std::string& text, const std::string& stored) {
     static Result a, b;
     const char* at = at_page_end(text);
     run(scan_text, a, at, format.c_str());
     run(scan_stream, b, at, format.c_str());
+    for (Result* r : {&a, &b}) scan_cases::fetch_all(stored, r->count, r->stored, kSlotSize, libc::gfree);
+    CHECK(!libc::blocks);
     const int slot = first_difference(a, b);
     if (slot < 0) return true;
     if (++failures <= 20) {
@@ -185,6 +214,10 @@ void test_known() {
         CHECK(r.count == 0 && r.consumed == 0);
         run(scan, r, "1e+ 2", "%lf%c");
         CHECK(r.count == 2 && number(0) == 1 && r.stored[kSlotSize] == 'e');
+        // Characters in UTF-8 become wchar_t; the set ends at a byte, not within a character.
+        run(scan, r, "a\xc3\xa9\xe2\x82\xac,", "%l[^,]%lc%lc");
+        const uint32_t wide[] = {'a', 0xe9, 0x20ac, 0};
+        CHECK(r.count == 2 && !std::memcmp(r.stored, wide, sizeof wide) && r.stored[kSlotSize] == ',' && r.stored[2 * kSlotSize] == 0xee);
         // The end before anything was stored is -1, something else than asked for 0.
         CHECK(run(scan, r, "", "a%d").count == -1 && run(scan, r, "7", "%*d%d").count == -1 && run(scan, r, "b", "a%d").count == 0);
     }
@@ -223,9 +256,10 @@ int main(int argc, char** argv) {
     for (uint64_t seed = first; seed < first + cases; ++seed) {
         scan_cases::Random random(seed);
         const scan_cases::Case c = scan_cases::make(random);
-        same(c.format, c.text);
+        same(c.format, c.text, c.stored);
         static Result r;
         if (run(scan_text, r, c.text.c_str(), c.format.c_str()).count > 0) ++stored;
+        scan_cases::fetch_all(c.stored, r.count, r.stored, kSlotSize, libc::gfree);
     }
     // Most of the made-up texts must fit their formats, or little is tested.
     if (cases >= 1000) CHECK(stored > cases / 2);

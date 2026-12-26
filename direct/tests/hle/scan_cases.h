@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 namespace scan_cases {
@@ -41,11 +42,17 @@ inline const char* const kReals[] = {
 inline const char* const kWords[] = {"abc", "v", "x", "hello,world", "a=b", "\xc3\xa9t\xc3\xa9", "\x01", "\xff\xfe", "#", "]", "a-c", "^", "name:", "%", "%%", "0", "zzz9"};
 inline const char* const kLiterals[] = {",", ":", "x", "v ", "/", "%%", "abc", "0", "-", "=", "e"};
 inline const char* const kSets[] = {"[a-z]", "[^,]", "[0-9.]", "[^\n]", "[]x]", "[^]]", "[a-]", "[-a]", "[abc]", "[^ \t\n]", "[0-9a-fA-Fx]", "[z-a]", "[%]", "[^a-z]", "[a-c-e]", "[+--]", "[]-a]", "[^]a]"};
+// Characters of one to four bytes, two spaces among them, and what is no UTF-8.
+inline const char* const kWideWords[] = {"h\xc3\xa9llo", "\xc3\xa9", "\xe2\x82\xac" "5", "\xf0\x9f\x98\x80!", "a\xe3\x80\x80z", "\xe2\x80\xa8", "z\xc3\xa9,\xe2\x82\xac]",
+                                         "ab\xc3", "\xe2\x82", "\xff", "x\x80y", "\xc3(", "\xf0\x9f\x98 "};
 inline const char* const kLengths[] = {"hh", "h", "l", "ll", "j", "z", "t"};
 
 struct Case {
     std::string format, text;
-    std::string stored;  // a letter for each argument: q long double, d double, f float, - anything else
+    // A letter for each argument: q long double, d double, f float, s and w the
+    // address of new memory with a string or a wide one, n a position (not counted),
+    // - anything else.
+    std::string stored;
 };
 
 // One format of up to five parts and a text for it. `conversions` keeps what is
@@ -82,16 +89,16 @@ inline Case make(Random& r) {
                 type = length ? length == 1 ? 'q' : 'f' : 'd';
                 c.format += "ffFeEgGaA"[r.next(9)];
                 text += r.next(5) ? r.of(kReals) : r.of(kIntegers);
-            } else if (kind < 17) {
-                c.format += 's';
-                text += r.of(kWords);
-            } else if (kind < 18) {
-                c.format += 'c';
-                text += r.of(kWords);
             } else if (kind < 19) {
-                c.format += r.of(kSets);
-                text += r.of(kWords);
+                // Without a width the memory of a wide text would have to be large.
+                const bool wide = !r.next(3), allocate = kind != 17 && !suppress && !r.next(3);
+                if (wide && !allocate && kind != 17 && c.format.back() == (suppress ? '*' : '%')) c.format += std::to_string(1 + r.next(12));
+                if (allocate) c.format += 'm', type = wide ? 'w' : 's';
+                if (wide) c.format += 'l';
+                c.format += kind == 16 ? "s" : kind == 17 ? "c" : r.of(kSets);
+                text += r.next(wide ? 2 : 10) ? r.of(kWords) : r.of(kWideWords);
             } else {
+                type = 'n';
                 if (!r.next(3)) c.format += r.of(kLengths);
                 c.format += 'n';
             }
@@ -105,6 +112,29 @@ inline Case make(Random& r) {
     if (r.next(3)) c.text += r.of(kSpaces);
     if (!r.next(4)) c.text += r.of(kIntegers);
     return c;
+}
+
+// Puts the text itself, as far as there is room, where `slot` has its address, and
+// gives the memory back.
+template <class Unit, class Free>
+void fetch(unsigned char* slot, size_t room, Free release) {
+    Unit* text;
+    std::memcpy(&text, slot, sizeof text);
+    size_t n = 0;
+    while (text[n]) ++n;
+    const uint64_t length = n;
+    std::memcpy(slot, &length, sizeof length);
+    std::memcpy(slot + sizeof length, text, n * sizeof(Unit) < room - sizeof length ? n * sizeof(Unit) : room - sizeof length);
+    release(text);
+}
+// For everything `count` conversions stored of a case.
+template <class Free>
+void fetch_all(const std::string& stored, int count, unsigned char* slots, size_t slot_size, Free release) {
+    for (size_t i = 0; i < stored.size() && count > 0; ++i) {
+        if (stored[i] == 's') fetch<char>(slots + i * slot_size, slot_size, release);
+        if (stored[i] == 'w') fetch<uint32_t>(slots + i * slot_size, slot_size, release);
+        if (stored[i] != 'n') --count;
+    }
 }
 
 // For messages: anything unprintable as \xx.

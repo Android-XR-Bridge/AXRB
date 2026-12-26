@@ -162,6 +162,11 @@ characters. Streams used to be read a line at a time, so numbers on the next
 line were not found. `AXRB_DIRECT_SCANF=0` brings that back, together with
 copying the rest of the text for each number.
 
+`%lc`, `%ls` and `%l[` read UTF-8 and store `wchar_t`; `%mc`, `%ms` and `%m[` give
+the app new memory with the text, to be freed by the app. Where a set matches
+nothing, bionic's `%m[` stores the address of memory without a text in it, here
+the app's pointer stays as it was.
+
 ## Loader: `dlopen(NULL)`
 
 `dlopen(NULL)` returns the handle of the main program (`hle/dl_api.h`): not

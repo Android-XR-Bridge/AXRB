@@ -488,6 +488,9 @@ size_t wcsftime_(wc* out, size_t max, const wc* fmt, u64 tm) {
 
 }  // namespace
 
+int64_t decode_utf8(const uint8_t* s, size_t n, uint32_t& out) { return decode(s, n, out); }
+bool is_wide_space(uint32_t c) { return iswspace_(c) != 0; }
+
 void register_libc_wchar(HostLibrary& lib) {
     lib.fn<&wcslen_>("wcslen");
     lib.fn<&wcsnlen_>("wcsnlen");

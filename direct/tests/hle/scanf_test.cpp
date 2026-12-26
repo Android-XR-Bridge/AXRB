@@ -9,6 +9,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <malloc.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -21,6 +22,7 @@
 #include <algorithm>
 #include <atomic>
 #include <string>
+#include <utility>
 
 #include "scan_cases.h"
 
@@ -130,6 +132,12 @@ struct Result {
 Result a, b;
 
 bool same(const char* what, uint64_t seed, const Case& c, const std::string& text) {
+    for (Result* r : {&a, &b}) fetch_all(c.stored, r->count, r->stored[0], kSlotSize, free);
+    // Where a set matches nothing Android's %m[ leaves an address that is no result.
+    for (size_t i = 0, counted = 0; i < c.stored.size(); ++i) {
+        if (c.stored[i] != 'n') ++counted;
+        if ((c.stored[i] == 's' || c.stored[i] == 'w') && static_cast<int>(counted) > b.count) memset(b.stored[i], 0xee, sizeof(void*));
+    }
     a.settle(c.stored);
     b.settle(c.stored);
     if (!memcmp(&a, &b, sizeof a)) return true;
@@ -252,6 +260,36 @@ void test_streams(uint64_t cases) {
     unlink(kPath);
 }
 
+// %mc and %mlc: as many characters as there are, and no null character after them.
+void test_allocated_characters() {
+    const std::string text = "a\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80z\xc3\xa9";
+    const size_t starts[] = {0, 1, 3, 6, 10, 11, 13};
+    for (size_t width = 1; width <= 60; ++width) {
+        const std::string narrow = "%" + std::to_string(width) + "mc", wide = "%" + std::to_string(width) + "mlc";
+        for (size_t characters = 0; characters <= 6; ++characters) {
+            const std::string part = text.substr(0, starts[characters]);
+            char *x = nullptr, *y = nullptr;
+            const int read = runtime.scan_text(part.c_str(), narrow.c_str(), &x), expected = bionic.scan_text(part.c_str(), narrow.c_str(), &y);
+            CHECK(read == expected && !x == !y);
+            if (x && y) CHECK(malloc_usable_size(x) >= width && !memcmp(x, y, std::min(width, part.size())));
+            free(x), free(y);
+            wchar_t *v = nullptr, *w = nullptr;
+            CHECK(runtime.scan_text(part.c_str(), wide.c_str(), &v) == bionic.scan_text(part.c_str(), wide.c_str(), &w) && !v == !w);
+            if (v && w) CHECK(malloc_usable_size(v) >= width * sizeof(wchar_t) && !memcmp(v, w, std::min(width, characters) * sizeof(wchar_t)));
+            free(v), free(w);
+        }
+    }
+    // Memory that is not there ends the input, on both sides.
+    char* none = nullptr;
+    for (const Stdio* s : {&std::as_const(runtime), &bionic}) CHECK(s->scan_text("abc", "%4000000000000000mc", &none) == -1 && !none);
+    int number = 0;
+    for (const Stdio* s : {&std::as_const(runtime), &bionic}) CHECK(s->scan_text("5abc", "%d%4000000000000000mc", &number, &none) == 1 && number == 5 && !none);
+    // A long text makes the memory grow.
+    const std::string long_text(100000, 'x');
+    CHECK(runtime.scan_text((long_text + " y").c_str(), "%ms", &none) == 1 && none == long_text);
+    free(none);
+}
+
 // Numbers over many lines and many on one line.
 void test_numbers() {
     for (const int per_line : {1, 8, 1000, 16000}) {
@@ -325,6 +363,10 @@ void test_family() {
     CHECK(scan_wide(f, L"%d %d", &x, &y) == 2 && x == 3 && y == 4);
     runtime.close(f);
     CHECK(scan_wide_text(L"6\n7", L"%d%d", &x, &y) == 2 && x == 6 && y == 7);
+    wchar_t word[8] = {}, *allocated = nullptr;
+    CHECK(scan_wide_text(L"h\u00e9 \u20ac,7", L"%ls %ml[^,],%d", word, &allocated, &x) == 3 && !wcscmp(word, L"h\u00e9") && x == 7);
+    CHECK(allocated && !wcscmp(allocated, L"\u20ac"));
+    free(allocated);
     const int file = open(kPath, O_RDONLY);
     dup2(file, 0);
     close(file);
@@ -344,6 +386,7 @@ extern "C" __attribute__((visibility("default"))) int axrb_scanf_test(int argc, 
     const uint64_t cases = argc > 1 ? strtoull(argv[argc - 1], nullptr, 10) : 0;
     test_texts(cases ? cases : 100000);
     test_streams(cases ? cases / 4 : 4000);
+    test_allocated_characters();
     test_numbers();
     test_pipe();
     test_threads();

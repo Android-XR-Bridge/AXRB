@@ -122,6 +122,8 @@ public:
     void take() { ++at_; }                                   // after peek() saw one
     // Makes `text`, the characters taken last, the next ones again.
     virtual void give_back(std::string_view text) = 0;
+    // Sets the stream's error: what it holds is not text in UTF-8.
+    virtual void fail() = 0;
 
 protected:
     ~ScanInput() = default;
@@ -130,6 +132,10 @@ protected:
     const uint8_t *at_ = nullptr, *end_ = nullptr;
 };
 int scan(ScanInput& input, const char* fmt, ArgSource& args);
+// The character that begins at `s`: its bytes, 0 for the null character, -1 if it is
+// no UTF-8, -2 if it goes on after `n` bytes.
+int64_t decode_utf8(const uint8_t* s, size_t n, uint32_t& out);
+bool is_wide_space(uint32_t c);
 // AXRB_DIRECT_SCANF=0: numbers and streams are read the old way.
 bool old_scanf();
 
