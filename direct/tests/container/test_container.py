@@ -402,6 +402,62 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual(r["reader"], [" ".join((red, green, blue, yellow)) + " 1234000"])
         self.assertGreater(int(r["edge"][0]), 20, "multisampled edges have colours between the two sides'")
 
+    def hosts(self):
+        """A file with another name of this computer for the JDK: servers here are not asked for gzip by its own."""
+        file = OPTIONS.work / "hosts"
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("127.0.0.1 server.test localhost\n", encoding="ascii")
+        return f"-Djdk.net.hosts.file={file}"
+
+    def test_http_bodies(self):
+        java = {"JAVA_TOOL_OPTIONS": f'"{self.hosts()}"'}
+        run = Run("httpbody", "wait 40000", limit=60, env=java)
+        self.finished(run)
+        areas = "unseen app_asks no_body errors redirects ways_to_read ways_to_ask broken local reuse disconnect slow".split()
+        areas += [name + "_https" for name in areas] + ["https"]
+        self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
+        run = Run("httpbody", "wait 40000", label="httpbody-off", limit=60, env={**java, "AXRB_DIRECT_HTTP_GZIP": "0"})
+        self.finished(run)
+        self.assertRegex(run.results["unseen"][0], "got <1000")  # the length of the plain text
+        self.assertEqual(run.results["errors"], ["ok"])
+
+    def test_http_bodies_fuzz(self):
+        """Made-up requests and answers (HttpBodyFuzz.java): what an app gets is the same with gzip and without."""
+        jdk, here, work = build_apps.find_jdk(OPTIONS.jdk), HERE / "httpbody", OPTIONS.work / "httpbody-fuzz"
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True)
+        subprocess.run([str(jdk / "bin" / f"javac{build_apps.EXE}"), "-nowarn", "-XDsuppressNotes", "-d", str(work), str(here / "host" / "HttpBodyFuzz.java")], check=True)
+        count = 2500
+        command = [jdk / "bin" / f"java{build_apps.EXE}", "-XX:TieredStopAtLevel=1", self.hosts(), "--patch-module", f"java.base={OPTIONS.build / 'framework' / 'java-base-patch.jar'}",
+                   "-cp", work, "HttpBodyFuzz", here / "assets" / "server.p12", 60500, count]
+        sides = [subprocess.Popen([str(c) for c in command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
+                                  env={**os.environ, "AXRB_DIRECT_HTTP_GZIP": side}) for side in "10"]
+        found = []
+        for side in sides:
+            lines = [line.split(";") for line in side.communicate(timeout=300)[0].splitlines()]
+            found.append({f[0]: dict(zip("number how answer whole hidden read plain code fails got last headers wrong".split(), f)) for f in lines if len(f) == 13})
+            self.assertEqual(len(found[-1]), count + count // 10, [f for f in lines if len(f) != 13])
+
+        def shown(answer, hidden):
+            """The headers. Two are missing if the app is not to know that the answer came packed."""
+            return re.sub(r"(Content-Encoding|Content-Length)=\[[^]]*\](, )?", "", answer["headers"]).replace(", }", "}") if hidden else answer["headers"]
+
+        def different(new, old):
+            hidden = new["hidden"]
+            if new["wrong"] or old["wrong"] or new["code"] != old["code"] or new["headers"] != shown(old, hidden):
+                return True
+            if new["whole"] == "broken":
+                # Packed and plain break at different places. But the app must not take a part for the whole if it did not before.
+                return hidden and new["last"] == "end" and new["got"] != new["plain"] and old["last"] != "end"
+            if hidden and new["got"] == "0:1" and old["last"] == "no stream":
+                return False  # getErrorStream(): the JDK has none for a length of 0, Android has
+            return new["fails"] != old["fails"] or new["last"] != old["last"] or new["got"] != (new["plain"] if hidden and new["got"] else old["got"])
+
+        new, old = found
+        self.assertEqual([(f, old[n]) for n, f in new.items() if different(f, old[n])][:5], [])
+        self.assertGreater(sum(f["hidden"] != "" for f in new.values()), count // 3)
+        self.assertGreater(sum(f["whole"] == "broken" for f in new.values()), count // 10)
+
     def test_wrong_abi_is_refused(self):
         run = Run("x86", "close")
         self.assertEqual(run.code, 8)
