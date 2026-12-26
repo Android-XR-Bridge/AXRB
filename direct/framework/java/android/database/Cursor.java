@@ -88,6 +88,15 @@ public interface Cursor extends Closeable {
 
     Uri getNotificationUri();
 
+    default void setNotificationUris(ContentResolver cr, java.util.List<Uri> uris) {
+        setNotificationUri(cr, uris.get(0));
+    }
+
+    default java.util.List<Uri> getNotificationUris() {
+        final Uri uri = getNotificationUri();
+        return uri == null ? null : java.util.Collections.singletonList(uri);
+    }
+
     boolean getWantsAllOnMoveCalls();
 
     void setExtras(Bundle extras);

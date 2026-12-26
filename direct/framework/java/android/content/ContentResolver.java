@@ -22,6 +22,11 @@ public abstract class ContentResolver {
     public static final String CURSOR_ITEM_BASE_TYPE = "vnd.android.cursor.item";
     public static final String CURSOR_DIR_BASE_TYPE = "vnd.android.cursor.dir";
     public static final String ANY_CURSOR_ITEM_TYPE = "vnd.android.cursor.item/*";
+    public static final int NOTIFY_SYNC_TO_NETWORK = 1;
+    public static final int NOTIFY_SKIP_NOTIFY_FOR_DESCENDANTS = 2;
+    public static final int NOTIFY_INSERT = 4;
+    public static final int NOTIFY_UPDATE = 8;
+    public static final int NOTIFY_DELETE = 16;
     public static final String QUERY_ARG_SQL_SELECTION = "android:query-arg-sql-selection";
     public static final String QUERY_ARG_SQL_SELECTION_ARGS = "android:query-arg-sql-selection-args";
     public static final String QUERY_ARG_SQL_SORT_ORDER = "android:query-arg-sql-sort-order";
@@ -199,11 +204,32 @@ public abstract class ContentResolver {
     }
 
     public final void registerContentObserver(Uri uri, boolean notifyForDescendants,
-            android.database.ContentObserver observer) {}
+            android.database.ContentObserver observer) {
+        // Android refuses null. Here it is the constant of a class that the framework does not have (ApiStubs).
+        if (uri == null) android.util.Log.w("ContentResolver", "nothing to observe: the URI is null");
+        else com.axrb.runtime.ContentObservers.register(uri, notifyForDescendants, observer);
+    }
 
-    public final void unregisterContentObserver(android.database.ContentObserver observer) {}
+    public final void unregisterContentObserver(android.database.ContentObserver observer) {
+        com.axrb.runtime.ContentObservers.unregister(observer);
+    }
 
-    public void notifyChange(Uri uri, android.database.ContentObserver observer) {}
+    public void notifyChange(Uri uri, android.database.ContentObserver observer) {
+        notifyChange(uri, observer, NOTIFY_SYNC_TO_NETWORK);
+    }
+
+    @Deprecated
+    public void notifyChange(Uri uri, android.database.ContentObserver observer, boolean syncToNetwork) {
+        notifyChange(uri, observer, syncToNetwork ? NOTIFY_SYNC_TO_NETWORK : 0);
+    }
+
+    public void notifyChange(Uri uri, android.database.ContentObserver observer, int flags) {
+        notifyChange(java.util.Collections.singletonList(uri), observer, flags);
+    }
+
+    public void notifyChange(java.util.Collection<Uri> uris, android.database.ContentObserver observer, int flags) {
+        com.axrb.runtime.ContentObservers.changed(uris, observer, flags);
+    }
 
     public final android.os.Bundle call(Uri uri, String method, String arg, android.os.Bundle extras) {
         ContentProvider provider = localProvider(uri);

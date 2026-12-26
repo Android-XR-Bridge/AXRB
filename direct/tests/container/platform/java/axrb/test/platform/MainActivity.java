@@ -127,6 +127,7 @@ public class MainActivity extends Activity {
             test("containers", Containers::run);
             test("services", this::services);
             test("broadcasts", this::broadcasts);
+            test("content_observers", () -> Observers.run(this));
             test("managers", this::managers);
             test("package", this::packages);
             test("web", this::web);
