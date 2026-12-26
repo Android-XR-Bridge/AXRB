@@ -60,19 +60,32 @@ void set_address_family(sockaddr_storage& address, int host_family);
 // The first IPv4 address of a network interface that is up, not the loopback's. Network byte order.
 bool primary_interface(uint32_t& address, uint32_t& mask);
 
+// WSAEventSelect also tells of data that a receive left behind, and it need
+// not tell of more data before the next receive.
+#ifdef _WIN32
+constexpr bool kWatchFollowsReceive = true;
+#else
+constexpr bool kWatchFollowsReceive = false;
+#endif
+
 // Calls `changed` from a thread of its own after the socket's readiness may
 // have changed. When a connect failed, with the host's error number on Windows;
-// elsewhere always with 0, and SO_ERROR has the number.
+// elsewhere always with 0, and SO_ERROR has the number. `events` is Linux's
+// POLLIN for data, POLLOUT for space, and all bits for any other change.
 class SocketWatch {
 public:
-    SocketWatch(Socket socket, std::function<void(int connect_error)> changed);
+    SocketWatch(Socket socket, std::function<void(int connect_error, uint32_t events)> changed);
     ~SocketWatch();  // no call after this; before the socket is closed
     SocketWatch(const SocketWatch&) = delete;
     SocketWatch& operator=(const SocketWatch&) = delete;
 
 private:
     Socket socket_;
-    std::function<void(int)> changed_;
+    struct {
+        std::function<void(int, uint32_t)> call;
+        // With the outcome of a connect alone, too: that is any change.
+        void operator()(int connect_error, uint32_t events = ~0u) const { call(connect_error, events); }
+    } changed_;
 #ifdef _WIN32
     static void CALLBACK on_event(void* self, BOOLEAN);
     HANDLE event_ = nullptr;

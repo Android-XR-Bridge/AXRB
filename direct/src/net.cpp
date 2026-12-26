@@ -7,6 +7,7 @@
 #include "memory.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <optional>
@@ -220,9 +221,11 @@ class SocketFile : public OpenFile {
 public:
     SocketFile(os::Socket socket, int family, int type, int protocol)
         : socket_(socket), family_(family), type_(type), protocol_(protocol) {
-        watch_.emplace(socket_, [this](int connect_error) {
+        watch_.emplace(socket_, [this](int connect_error, uint32_t events) {
             if (connect_error) connect_error_ = connect_error;
-            waiters_.wake_all();
+            static const bool lose = std::getenv("AXRB_TEST_LOSE_SOCKET_SIGNALS") != nullptr;  // see epoll_random_test.cpp
+            if (edge_watched_ && lose) return;
+            waiters_.wake_all(edge_watched_ ? told(events) : events);
         });
         assign_inode("socket:" + std::to_string(static_cast<uint64_t>(socket_)));
     }
@@ -287,6 +290,40 @@ public:
         return mask;
     }
     WaitQueue* wait_queue() override { return &waiters_; }
+    bool tells() const override { return true; }
+    uint64_t edges(uint32_t events) override {
+        if (!edge_watched_) {
+            std::lock_guard<std::mutex> held(receive_lock_);
+            edge_watched_ = true;
+            untold_ = ~poll_mask();
+            if (counts_data()) new_data(false);
+        }
+        return waiters_.edges(events);
+    }
+    void look(bool thorough) override {
+        if (!edge_watched_ || (type_ == SOCK_STREAM_ && state_ == State::Fresh)) return;
+        uint32_t found = 0;
+        {
+            std::lock_guard<std::mutex> held(receive_lock_);
+            uint32_t ask = untold_ & (thorough ? ~0u : kReadEvents | kWriteEvents);
+            if (counts_data()) {
+                if (new_data(false)) found = POLLIN_;
+                if (!thorough || arrived_ > received_) ask &= ~kReadEvents;  // otherwise it is the end of the data
+            }
+            if (ask) found |= poll_mask() & ask;
+            untold_ &= ~found;
+            // Once can be chance: the signal may just be on its way, and Windows
+            // takes it back when the data is read before.
+            if (found && thorough && ++found_alone_ == 3) {
+                static std::atomic<bool> logged{false};
+                if (!logged.exchange(true)) LOGW("net", "a socket's signals are missing; epoll found event %x by looking", found);
+            }
+        }
+        if (found) waiters_.wake_all(found);
+    }
+
+    // Before connect(): the watch owes a signal for everything.
+    void expect_signals() { untold_ = ~0u; }
 
     int64_t receive(GuestThread& t, const kiovec* iov, size_t count, int flags, uint64_t from, uint64_t from_len,
                     int* out_flags = nullptr) {
@@ -296,8 +333,15 @@ public:
             sockaddr_storage address{};
             os::AddressLength address_len = 0;
             bool truncated = false;
+            std::unique_lock<std::mutex> held(receive_lock_, std::defer_lock);
+            if (linux_epoll()) held.lock();
             const int64_t got = os::socket_receive(socket_, buffers.data(), buffers.size(), host_msg_flags(flags), from ? &address : nullptr,
                                                    &address_len, &truncated);
+            if (held) {
+                if (got > 0 && !(flags & MSG_PEEK_)) received_ += static_cast<uint64_t>(got);
+                if (got == -EAGAIN_) untold_ |= POLLIN_;
+                held.unlock();
+            }
             if (got < 0) return got;
             if (truncated && out_flags) *out_flags |= MSG_TRUNC_;
             if (from && !truncated)
@@ -307,11 +351,13 @@ public:
     }
 
     int64_t send(GuestThread& t, const kiovec* iov, size_t count, int flags, const sockaddr* to, os::AddressLength to_len) {
+        const bool told = edge_watched_ && !(untold_.fetch_or(POLLOUT_) & POLLOUT_);  // before the signal can come
         std::vector<os::SocketBuffer> buffers;
         if (int64_t e = host_buffers(iov, count, buffers)) return e;
         const int64_t r = block(t, (flags & MSG_DONTWAIT_) != 0, sndtimeo_ns_, POLLOUT_, [&] {
             return os::socket_send(socket_, buffers.data(), buffers.size(), host_msg_flags(flags), to, to_len);
         });
+        if (told && r != -EAGAIN_) untold_ &= ~POLLOUT_;
         if (r == -EPIPE_ && type_ == SOCK_STREAM_ && !(flags & MSG_NOSIGNAL_)) raise_sigpipe(t);
         return r;
     }
@@ -357,6 +403,13 @@ public:
     void mark_bound() {
         if (state_ == State::Fresh && type_ != SOCK_STREAM_) state_ = State::Connected;
     }
+    int64_t accept(os::Socket& out, sockaddr_storage& from, os::AddressLength& from_length) {
+        std::unique_lock<std::mutex> held(receive_lock_, std::defer_lock);
+        if (linux_epoll()) held.lock();
+        const int64_t r = os::socket_accept(socket_, out, from, from_length);
+        if (r == -EAGAIN_) untold_ |= POLLIN_;
+        return r;
+    }
 
     int64_t rcvtimeo_ns_ = 0;
     int64_t sndtimeo_ns_ = 0;
@@ -379,6 +432,28 @@ private:
         }
     }
 
+    // For a socket that is in an epoll with EPOLLET, under receive_lock_:
+
+    // The watch alone does not say whether data is new (kWatchFollowsReceive).
+    bool counts_data() const { return os::kWatchFollowsReceive && type_ == SOCK_STREAM_; }
+    // Whether there is unread data that was not there at the last call;
+    // `unknown` if the host does not say.
+    bool new_data(bool unknown) {
+        const int64_t available = os::socket_available(socket_);
+        const uint64_t before = arrived_;
+        arrived_ = received_ + static_cast<uint64_t>(std::max<int64_t>(0, available));
+        return available < 0 ? unknown : available > 0 && arrived_ > before;
+    }
+    // The watch told of `events`; returns those that are new.
+    uint32_t told(uint32_t events) {
+        std::lock_guard<std::mutex> held(receive_lock_);
+        found_alone_ = 0;
+        if (events == ~0u) untold_ = ~poll_mask();
+        else untold_ &= ~events;
+        const bool data = !counts_data() || !(events & POLLIN_) || new_data(true);
+        return data || events == ~0u ? events : events & ~POLLIN_;
+    }
+
     static int64_t host_buffers(const kiovec* iov, size_t count, std::vector<os::SocketBuffer>& out) {
         for (size_t i = 0; i < count; ++i) {
             if (!iov[i].len) continue;
@@ -392,6 +467,14 @@ private:
     int family_, type_, protocol_;
     std::optional<os::SocketWatch> watch_;
     WaitQueue waiters_;
+    std::mutex receive_lock_;  // around a receive and its count
+    uint64_t received_ = 0;    // bytes, by the guest
+    uint64_t arrived_ = 0;     // received_ and what was unread, at the last new_data()
+    std::atomic<bool> edge_watched_{false};
+    // What was not ready when the guest or told() saw it last: the watch owes a
+    // signal for it, see look().
+    std::atomic<uint32_t> untold_{~0u};
+    int found_alone_ = 0;  // how often look() found something since the watch told of anything
     std::atomic<int> connect_error_{0};
     std::atomic<State> state_{State::Fresh};
 };
@@ -507,6 +590,11 @@ public:
         peer_ = std::move(peer);
         peer_path_ = std::move(peer_path);
     }
+    // The connection's data and space wake who waited for this socket before.
+    void share_queues(PipeBuffer& in, PipeBuffer& out) {
+        in.waiters = waiters_;
+        out.waiters = space_waiters_;
+    }
     const std::string& bound() const { return bound_; }
     std::string peer_path() {
         std::lock_guard<std::mutex> held(lock_);
@@ -537,6 +625,15 @@ public:
         st.st_ino = inode();
         st.st_blksize = 4096;
         return 0;
+    }
+    void wait_queues(uint32_t events, std::vector<WaitQueue>& out) override {
+        if (auto p = peer()) return p->wait_queues(events, out);
+        out.push_back(waiters_);
+        if (events & kWriteEvents) out.push_back(space_waiters_);
+    }
+    uint64_t edges(uint32_t events) override {
+        if (auto p = peer()) return p->edges(events);
+        return waiters_.edges(events);
     }
     int64_t ioctl(GuestThread& t, uint64_t request, uint64_t arg) override {
         if (auto p = peer()) return p->ioctl(t, request, arg);
@@ -603,7 +700,7 @@ private:
     std::string bound_;
     bool listening_ = false;
     std::deque<std::shared_ptr<UnixSocketFile>> backlog_;
-    WaitQueue waiters_;
+    WaitQueue waiters_, space_waiters_;
 };
 
 void register_unix_service(const std::string& path, std::function<ServiceSocket::Handler()> make) {
@@ -671,6 +768,7 @@ int64_t unix_connect(GuestThread&, const std::shared_ptr<UnixSocketFile>& self, 
     auto client_end = std::make_shared<PipeFile>(b, a, true);
     auto server_end = std::make_shared<PipeFile>(a, b, true);
     auto accepted = std::make_shared<UnixSocketFile>(self->type());
+    if (linux_epoll()) self->share_queues(*b, *a);
     accepted->set_peer(server_end, self->bound());
     self->set_peer(client_end, path);
     listener->enqueue(accepted);
@@ -1068,6 +1166,7 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
                     s->mark_bound();
                     return 0;
                 }
+                s->expect_signals();
                 int64_t r = s->connect(t, reinterpret_cast<sockaddr*>(&address), address_len);
                 TRACE("net", "connect(%d) = %lld", fd, (long long)r);
                 return r;
@@ -1104,7 +1203,7 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
                     sockaddr_storage address{};
                     os::AddressLength len = 0;
                     os::Socket c;
-                    const int64_t error = os::socket_accept(s->socket(), c, address, len);
+                    const int64_t error = s->accept(c, address, len);
                     if (error == 0) {
                         auto connection = std::make_shared<SocketFile>(c, s->family(), s->type(), s->protocol());
                         connection->mark_connected();

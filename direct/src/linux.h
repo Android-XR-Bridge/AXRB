@@ -109,6 +109,9 @@ enum : int16_t { POLLIN_ = 0x001, POLLPRI_ = 0x002, POLLOUT_ = 0x004, POLLERR_ =
 enum : uint32_t { EPOLLIN_ = 0x001, EPOLLPRI_ = 0x002, EPOLLOUT_ = 0x004, EPOLLERR_ = 0x008, EPOLLHUP_ = 0x010,
                   EPOLLRDNORM_ = 0x040, EPOLLWRNORM_ = 0x100, EPOLLRDHUP_ = 0x2000, EPOLLEXCLUSIVE_ = 1u << 28,
                   EPOLLWAKEUP_ = 1u << 29, EPOLLONESHOT_ = 1u << 30, EPOLLET_ = 1u << 31 };
+// The events of reading and of writing, for poll and epoll alike.
+constexpr uint32_t kReadEvents = POLLIN_ | POLLPRI_ | POLLRDNORM_ | POLLRDBAND_;
+constexpr uint32_t kWriteEvents = POLLOUT_ | POLLWRNORM_ | POLLWRBAND_;
 enum : int { EPOLL_CTL_ADD_ = 1, EPOLL_CTL_DEL_ = 2, EPOLL_CTL_MOD_ = 3 };
 
 // sockets (Linux numbering)
