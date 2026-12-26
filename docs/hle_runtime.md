@@ -174,6 +174,19 @@ Arguments follow AAPCS64: `hle/abi.h` turns a C++ signature into reads of
 x0-x7, v0-v7 and stack slots, including variadic calls (`printf`) and `va_list`.
 `long double` is IEEE binary128 on AArch64 and is converted at the boundary.
 
+## shutdown(2)
+
+Winsock's `shutdown` wakes nobody, so the socket files remember which direction
+was shut (`SocketFile::shutdown`, `net.cpp`; `PipeFile` for local sockets) and
+wake the threads that wait on them. `poll`, `recv`, `send` and `accept` then give
+what Linux gives. The host's receiving side is shut only when nothing is left to
+read, because Winsock would throw the unread data away and reset the connection.
+One difference remains: after the shutdown of a listener Linux refuses new
+clients, here they enter its queue until it is closed. The ART-based mode keeps
+the host's behaviour; `AXRB_DIRECT_LINUX_SHUTDOWN=0` gives the same in the HLE
+runtime. Test: `socket-shutdown` (`direct/tests/hle/socket_shutdown_test.cpp`,
+which passes on Linux, too).
+
 ## Threads and TLS
 
 A guest thread is a host thread with its own Dynarmic Jit (unchanged).
@@ -227,6 +240,14 @@ Groups can be withheld to see what a game does without them:
   extension is missing. A PC runtime that has the extension answers itself;
   otherwise the answer is "no recommendation", which leaves the game's
   resolution as it is.
+
+## Sockets as on Linux
+
+Where Windows' sockets, or the local ones the runtime makes itself, did something
+else than Linux, the correction depends on `linux_sockets` (`src/linux_sockets.h`).
+The HLE runtime sets it, the ART-based mode keeps what it has always done, and
+`AXRB_DIRECT_LINUX_SOCKETS=0` gives the same in the HLE runtime, to compare. The
+tests also run on Linux itself, where they have to pass, too.
 
 ## Meta's libraries without OVRPort
 
