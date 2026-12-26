@@ -29,6 +29,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -551,6 +552,21 @@ jlong JNICALL fd_host_handle(JNIEnv*, jclass, jint fd) {
 #endif
 }
 
+// Whether writing to a guest descriptor appends now (O_APPEND). If the handle
+// that Java's streams use does not know yet (`known`), it is told here; on
+// Windows the JDK says so with each write.
+jboolean JNICALL fd_appends(JNIEnv*, jclass, jint fd, [[maybe_unused]] jlong host, [[maybe_unused]] jboolean known) {
+    const auto file = fds().get(fd);
+    const bool appends = file && (file->status_flags & O_APPEND_);
+#ifndef _WIN32
+    if (appends != (known == JNI_TRUE)) {
+        const int flags = fcntl(static_cast<int>(host), F_GETFL);
+        if (flags != -1) fcntl(static_cast<int>(host), F_SETFL, appends ? flags | O_APPEND : flags & ~O_APPEND);
+    }
+#endif
+    return appends ? JNI_TRUE : JNI_FALSE;
+}
+
 jint JNICALL pfd_open(JNIEnv* env, jclass, jstring path_text, jint mode) {
     const std::string path = utf8(env, path_text);
     uint32_t flags = O_CLOEXEC_;
@@ -646,6 +662,7 @@ bool register_framework_natives(JNIEnv* env) {
         {"android/content/res/ResourcesHost", "nativeDisplayInfo", "([I)V", (void*)&rh_displayInfo},
         {"android/os/ParcelFileDescriptor", "nativeOpen", "(Ljava/lang/String;I)I", (void*)&pfd_open},
         {"com/axrb/runtime/FileDescriptors", "nativeHostHandle", "(I)J", (void*)&fd_host_handle},
+        {"com/axrb/runtime/FileDescriptors", "nativeAppends", "(IJZ)Z", (void*)&fd_appends},
         {"android/os/ParcelFileDescriptor", "nativeStatSize", "(I)J", (void*)&pfd_stat_size},
         {"android/os/ParcelFileDescriptor", "nativeClose", "(I)V", (void*)&pfd_close},
         {"android/os/StatFs", "nativeStatFs", "(Ljava/lang/String;)[J", (void*)&stat_fs},

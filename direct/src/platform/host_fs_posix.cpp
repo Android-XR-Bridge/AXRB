@@ -11,6 +11,7 @@
 #include <limits.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <stdio.h>  // renamex_np
@@ -80,6 +81,18 @@ FileInfo info_of(const struct stat& st) {
 // A chunk of a transfer: macOS refuses more than INT_MAX bytes in one call.
 constexpr uint64_t kChunk = 64ull << 20;
 
+ssize_t write_at(int fd, const void* data, size_t bytes, uint64_t offset) {
+    if (offset != kFileEnd) return pwrite(fd, data, bytes, static_cast<off_t>(offset));
+#ifdef RWF_APPEND
+    const iovec part{const_cast<void*>(data), bytes};
+    const ssize_t n = pwritev2(fd, &part, 1, 0, RWF_APPEND);
+    if (n >= 0 || (errno != EOPNOTSUPP && errno != ENOSYS)) return n;
+#endif
+    // Without such a call another writer can still come in between.
+    struct stat st{};
+    return fstat(fd, &st) == 0 ? pwrite(fd, data, bytes, st.st_size) : -1;
+}
+
 }  // namespace
 
 std::string native_path(const std::wstring& path) {
@@ -119,8 +132,8 @@ int64_t file_read(File file, void* buffer, uint64_t bytes, uint64_t offset) {
 int64_t file_write(File file, const void* buffer, uint64_t bytes, uint64_t offset) {
     uint64_t done = 0;
     while (done < bytes) {
-        const ssize_t n = pwrite(descriptor(file), static_cast<const uint8_t*>(buffer) + done, std::min(bytes - done, kChunk),
-                                 static_cast<off_t>(offset + done));
+        const ssize_t n = write_at(descriptor(file), static_cast<const uint8_t*>(buffer) + done, std::min(bytes - done, kChunk),
+                                   offset == kFileEnd ? offset : offset + done);
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) return done ? static_cast<int64_t>(done) : last_errno();
         if (n == 0) break;
