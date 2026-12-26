@@ -122,7 +122,9 @@ class Run:
         if fresh and data.exists():
             shutil.rmtree(data)
         (self.dir / "script.txt").write_text(script, encoding="utf-8")
-        command = [program("axrb-direct"), "--data", data, "--hle-apk", apk, "--app-jar", jar, "--jdk", jdk,
+        # The same languages on every PC. The platform app has texts for the second, no app has any for the first.
+        languages = "ro.axrb.host_locales=ca-ES,de-DE,en-US"
+        command = [program("axrb-direct"), "--prop", languages, "--data", data, "--hle-apk", apk, "--app-jar", jar, "--jdk", jdk,
                    "--framework", OPTIONS.build / "framework", "--hle-companion", OPTIONS.build / "guest" / "lib64" / "libaxrb_libc.so",
                    "--display", OPTIONS.display, "--audio", "none", "--input-script", self.dir / "script.txt", "--time-limit", limit]
         if size:

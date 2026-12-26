@@ -15,7 +15,10 @@ import android.util.DisplayMetrics;
 import android.view.ContextThemeWrapper;
 import android.view.LayoutInflater;
 import android.widget.TextView;
+import java.util.Arrays;
 import java.util.Locale;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /** What an app does with configurations and lists of languages, most of all to choose a language of its own. */
@@ -68,7 +71,7 @@ final class Configurations {
         same(TextUtils.getLayoutDirectionFromLocale(null), 0);
     }
 
-    static void locales() {
+    static void locales() throws Exception {
         final LocaleList list = LocaleList.forLanguageTags("fr-FR,zh-Hant-HK,de");
         same(list.getFirstMatch(new String[] {"de", "en"}), Locale.GERMAN);
         same(list.getFirstMatch(new String[] {"de", "zh-TW"}), Locale.forLanguageTag("zh-Hant-HK"));
@@ -80,7 +83,8 @@ final class Configurations {
         same(LocaleList.matchesLanguageAndScript(new Locale("sr"), Locale.forLanguageTag("sr-Latn-RS")), false);
 
         final LocaleList before = LocaleList.getDefault();
-        same(before.get(0), Locale.getDefault());
+        final Locale chosen = Locale.getDefault();
+        same(LocaleList.getAdjustedDefault().get(0), chosen);
         try {
             LocaleList.setDefault(list);
             same(Locale.getDefault(), Locale.FRANCE);
@@ -89,9 +93,44 @@ final class Configurations {
             same(LocaleList.getDefault().toLanguageTags(), "de,fr-FR,zh-Hant-HK");
             same(LocaleList.getAdjustedDefault(), LocaleList.getDefault());
         } finally {
-            LocaleList.setDefault(before);
+            LocaleList.class.getMethod("setDefault", LocaleList.class, int.class).invoke(null, before, before.indexOf(chosen));  // hidden
         }
         MainActivity.fails(IllegalArgumentException.class, () -> LocaleList.setDefault(LocaleList.getEmptyLocaleList()));
+    }
+
+    /** Which texts someone gets who wants the languages before the "=": the answers are those of Android 16. */
+    private static final String[] TEXTS = {
+        "de-DE=de", "de-AT=de", "fr-FR=none", "en-US=none", "en-CA=none", "en-GB=en-GB", "en-IN=en-GB",
+        "es-MX=es-MX", "es-AR=es-419", "es-ES=es-419", "es=es-419", "pt-BR=pt", "pt=pt", "pt-AO=pt-PT",
+        "sr-RS=sr", "sr-Latn-RS=sr-Latn", "sr-ME=sr-Latn", "zh-CN=zh-CN", "zh-SG=zh-CN", "zh-Hans-HK=zh-CN", "zh-HK=zh-TW", "zh-Hant=zh-TW",
+        // The first that the app has texts for. Those without a language are English ones.
+        "ca-ES,es-ES,en-US=es-419", "ca-ES,en-US,es-ES=none", "zh-Hant-MO,de-DE=zh-TW", "fr-FR,sr-Latn-RS,de-DE=sr-Latn", "fr-FR,ko-KR=none",
+    };
+
+    static void texts(Context context) {
+        for (String line : TEXTS) {
+            final int end = line.indexOf('=');
+            final Configuration change = new Configuration();
+            change.setLocales(LocaleList.forLanguageTags(line.substring(0, end)));
+            final Resources res = context.createConfigurationContext(change).getResources();
+            same(line.substring(0, end + 1) + res.getString(R.string.language), line);
+            same(line.substring(0, end + 1) + res.getStringArray(R.array.languages)[0], line);
+        }
+        final Configuration change = new Configuration();
+        change.setLocales(LocaleList.forLanguageTags("ca-ES,es-ES,en-US"));
+        same(context.createConfigurationContext(change).getResources().getConfiguration().getLocales().toLanguageTags(), "es-ES,ca-ES,en-US");
+    }
+
+    /** The user's languages, which test_container.py chooses; the app has nothing in the first. */
+    static void user(Context context) {
+        same(LocaleList.getDefault().toLanguageTags(), "ca-ES,de-DE,en-US");
+        same(Locale.getDefault(), Locale.GERMANY);
+        same(LocaleList.getAdjustedDefault().toLanguageTags(), "de-DE,ca-ES,en-US");
+        same(context.getString(R.string.greeting) + " " + context.getApplicationContext().getString(R.string.language), "Guten Tag de");
+        same(context.getResources().getConfiguration().getLocales().toLanguageTags(), "de-DE,ca-ES,en-US");
+        same(Resources.getSystem().getConfiguration().getLocales().toLanguageTags(), "ca-ES,de-DE,en-US");
+        final Set<String> all = new TreeSet<>(Arrays.asList(context.getAssets().getLocales()));
+        same(all.containsAll(Arrays.asList("de", "en-GB", "es-419", "es-MX", "sr-Latn", "zh-TW")) + " " + all.contains(""), "true false");
     }
 
     /** The old way to an app's own language: only what the configuration defines may change. */
@@ -107,7 +146,7 @@ final class Configurations {
             change.fontScale = 1.5f;
             res.updateConfiguration(change, null);
             same(res.getConfiguration().diff(before), ActivityInfo.CONFIG_FONT_SCALE
-                    | (before.locale.equals(Locale.GERMANY) ? 0 : ActivityInfo.CONFIG_LOCALE | ActivityInfo.CONFIG_LAYOUT_DIRECTION));
+                    | (before.getLocales().equals(new LocaleList(Locale.GERMANY)) ? 0 : ActivityInfo.CONFIG_LOCALE | ActivityInfo.CONFIG_LAYOUT_DIRECTION));
             same(res.getDisplayMetrics().widthPixels, metrics.widthPixels);
             same(res.getDisplayMetrics().density, metrics.density);
             same(res.getDisplayMetrics().scaledDensity, metrics.density * 1.5f);

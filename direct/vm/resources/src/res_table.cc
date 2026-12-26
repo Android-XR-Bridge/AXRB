@@ -89,6 +89,11 @@ std::string FixedString(const std::uint8_t* p, std::size_t n) {
   return s;
 }
 
+// The rank `device` gives to the locale of `config`; 0 for one that it does not know.
+std::int32_t LocaleRank(const Config& config, const Config& device) {
+  return config.locale_index < device.locale_ranks->size() ? (*device.locale_ranks)[config.locale_index] : 0;
+}
+
 }  // namespace
 
 // --- Config ------------------------------------------------------------------------
@@ -126,7 +131,9 @@ Config ParseConfig(std::span<const std::uint8_t> bytes) {
 bool Config::Match(const Config& d) const {
   if (mcc != 0 && mcc != d.mcc) return false;
   if (mnc != 0 && mnc != d.mnc) return false;
-  if (!language.empty()) {
+  if (d.locale_ranks != nullptr) {
+    if (LocaleRank(*this, d) == 0) return false;
+  } else if (!language.empty()) {
     if (language != d.language) return false;
     if (!country.empty() && country != d.country) return false;
     if (!locale_variant.empty() && locale_variant != d.locale_variant) return false;
@@ -181,7 +188,9 @@ bool Config::IsBetterThan(const Config& o, const Config& r) const {
 
   // Locale: a configuration naming the requested language (then country, then
   // variant) beats one that does not. Both matched, so any value set equals r's.
-  if (!r.language.empty()) {
+  if (r.locale_ranks != nullptr) {
+    if (const std::int32_t rank = LocaleRank(*this, r), other = LocaleRank(o, r); rank != other) return rank > other;
+  } else if (!r.language.empty()) {
     if (language != o.language) return !language.empty();
     if (country != o.country && !r.country.empty()) return !country.empty();
     if (locale_variant != o.locale_variant && !r.locale_variant.empty()) return !locale_variant.empty();
@@ -587,6 +596,22 @@ std::uint32_t ResourceTable::Identifier(std::string_view package, std::string_vi
   key.append(package).append(":").append(type).append("/").append(entry);
   auto it = names_.find(key);
   return it == names_.end() ? 0 : it->second;
+}
+
+void ResourceTable::NumberLocales(std::vector<std::string>* names) {
+  for (Package& pkg : packages_) {
+    for (Type& t : pkg.types) {
+      for (Variant& v : t.variants) {
+        std::string name = v.config.language;
+        for (const std::string* part : {&v.config.locale_script, &v.config.country, &v.config.locale_variant}) {
+          if (!name.empty() && !part->empty()) name.append("-").append(*part);
+        }
+        const auto at = std::find(names->begin(), names->end(), name);
+        v.config.locale_index = static_cast<std::uint16_t>(at - names->begin());
+        if (at == names->end()) names->push_back(std::move(name));
+      }
+    }
+  }
 }
 
 std::vector<std::string> ResourceTable::Configurations() const {

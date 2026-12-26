@@ -31,6 +31,7 @@ public class Languages extends Activity {
     static void choose(Context context) throws Exception {
         final LocaleManager manager = context.getSystemService(LocaleManager.class);
         final LocaleList system = LocaleList.getDefault();
+        final Locale chosen = Locale.getDefault();
         same(manager.getApplicationLocales(), LocaleList.getEmptyLocaleList());
         same(manager.getApplicationLocales(context.getPackageName()).size(), 0);
         same(manager.getSystemLocales(), system);
@@ -64,7 +65,7 @@ public class Languages extends Activity {
 
         context.unregisterComponentCallbacks(callbacks);
         manager.setApplicationLocales(LocaleList.getEmptyLocaleList());
-        same(next(), "activity " + system.get(0));
+        same(next(), "activity " + chosen);
         same(next(), "made " + greeting + "true");
         same(LocaleList.getDefault(), system);
         same(context.getString(R.string.greeting), greeting);

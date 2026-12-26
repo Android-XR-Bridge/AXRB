@@ -8,6 +8,7 @@ import android.util.AttributeSet;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.util.TypedValue;
+import com.axrb.runtime.ResourceLocales;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.HashMap;
@@ -172,12 +173,15 @@ public class Resources {
         mMetrics.densityDpi = mConfiguration.densityDpi;
         mMetrics.density = mConfiguration.densityDpi / (float) DisplayMetrics.DENSITY_DEFAULT;
         mMetrics.scaledDensity = mMetrics.density * (mConfiguration.fontScale != 0 ? mConfiguration.fontScale : 1);
-        final String locale = resourceLocale(locale());
+        final LocaleList wanted = mConfiguration.getLocales();
+        final Locale chosen = wanted.size() > 1 ? ResourceLocales.choose(wanted, mAssets.getNonSystemLocales()) : locale();
+        // The language that the app has texts for goes first. The system's resources still tell what the user wants most.
+        if (mAssets != AssetManager.getSystem() && !chosen.equals(locale())) mConfiguration.setLocales(new LocaleList(chosen, wanted));
         // Views are laid out from left to right in every language, so pictures and values are the ones for that.
         final int layout = mConfiguration.screenLayout & ~Configuration.SCREENLAYOUT_LAYOUTDIR_MASK
                 | Configuration.SCREENLAYOUT_LAYOUTDIR_LTR;
         int keysHidden = 1;  // KEYBOARDHIDDEN_NO: a hardware keyboard is present
-        mAssets.setConfiguration(locale, mConfiguration.mcc, mConfiguration.mnc, mConfiguration.orientation, mConfiguration.touchscreen,
+        mAssets.setConfiguration(chosen, mConfiguration.mcc, mConfiguration.mnc, mConfiguration.orientation, mConfiguration.touchscreen,
                 mMetrics.densityDpi, mConfiguration.keyboard, keysHidden, mConfiguration.navigation,
                 Math.max(mMetrics.widthPixels, mMetrics.heightPixels),
                 Math.min(mMetrics.widthPixels, mMetrics.heightPixels), mConfiguration.smallestScreenWidthDp,
@@ -187,17 +191,6 @@ public class Resources {
             mDrawableCache.clear();
             mColorStateListCache.clear();
         }
-    }
-
-    /** As the folders of an APK are named: language and country, where three languages keep the code they once had. */
-    private static String resourceLocale(Locale locale) {
-        String language = locale.getLanguage();
-        switch (language) {
-            case "he": language = "iw"; break;
-            case "id": language = "in"; break;
-            case "yi": language = "ji"; break;
-        }
-        return locale.getCountry().isEmpty() ? language : language + "-" + locale.getCountry();
     }
 
     public final Theme newTheme() {

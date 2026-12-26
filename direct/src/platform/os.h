@@ -174,6 +174,8 @@ struct ZoneOffsets {
 ZoneOffsets zone_offsets();
 // The user's display languages in preference order ("de-DE,en-US").
 std::string locales();
+// The languages the user can read, in preference order: also those that the PC itself is not shown in.
+std::string user_languages();
 // The order of two UTF-16 texts for the user's language: negative, 0, positive.
 int compare_text(const char16_t* a, size_t a_length, const char16_t* b, size_t b_length);
 std::wstring environment(const wchar_t* name);  // empty when it is not set

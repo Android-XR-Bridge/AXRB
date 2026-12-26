@@ -175,14 +175,19 @@ public final class ActivityThread {
 
     /** The languages chosen in an earlier session. Before anything asks for the default one. */
     private void loadAppLocales() {
-        mSystemLocales = LocaleList.getDefault();
+        mSystemLocales = com.axrb.runtime.ResourceLocales.ofUser();
         try {
             mAppLocales = LocaleList.forLanguageTags(new String(java.nio.file.Files.readAllBytes(localesFile().toPath()),
                     java.nio.charset.StandardCharsets.UTF_8).trim());
         } catch (java.io.IOException e) {
-            return;  // none chosen
+            // none chosen
         }
         LocaleList.setDefault(effectiveLocales());
+    }
+
+    /** Java's default language becomes the one of all that the app's resources are in. */
+    private void setDefaultLocales(LocaleList all) {
+        LocaleList.setDefault(all, all.indexOf(mAppResources.getConfiguration().getLocales().get(0)));
     }
 
     /** The app's first, then the system's. */
@@ -216,7 +221,9 @@ public final class ActivityThread {
         mH.post(new Runnable() {
             public void run() {
                 LocaleList.setDefault(all);
-                configurationChanged(Resources.onLocalesChanged(all));
+                final int changed = Resources.onLocalesChanged(all);
+                setDefaultLocales(all);
+                configurationChanged(changed);
             }
         });
     }
@@ -245,7 +252,10 @@ public final class ActivityThread {
 
     /** For the application and its services. */
     ContextImpl createContext() {
-        if (mAppResources == null) mAppResources = Resources.forDisplay(null);
+        if (mAppResources == null) {
+            mAppResources = Resources.forDisplay(null);
+            setDefaultLocales(LocaleList.getDefault());
+        }
         return createContext(mAppResources);
     }
 

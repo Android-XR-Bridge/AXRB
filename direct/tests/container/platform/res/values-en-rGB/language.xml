@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="language">en-GB</string>
+    <string-array name="languages">
+        <item>en-GB</item>
+    </string-array>
+</resources>

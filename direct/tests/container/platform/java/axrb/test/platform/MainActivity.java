@@ -135,6 +135,8 @@ public class MainActivity extends Activity {
             test("managers", this::managers);
             test("parcel_values", () -> ParcelValues.run(this));
             test("configurations", Configurations::values);
+            test("user_languages", () -> Configurations.user(this));
+            test("language_choice", () -> Configurations.texts(this));
             test("locale_lists", Configurations::locales);
             test("configuration_update", () -> Configurations.update(this));
             test("configuration_contexts", () -> Configurations.contexts(this));
