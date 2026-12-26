@@ -188,6 +188,7 @@ bool keep_timer_resolution_when_hidden() {
 }
 
 void exit_process(int code) {
+    before_exit();
     TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
     std::abort();  // not reached
 }

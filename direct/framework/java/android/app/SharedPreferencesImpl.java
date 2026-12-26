@@ -233,6 +233,10 @@ final class SharedPreferencesImpl implements SharedPreferences {
     }
 
     private void persistLater() {
+        if (QueuedWork.isOff()) {
+            persistQueued();
+            return;
+        }
         synchronized (mLock) {
             if (mQueued) return;  // It will take the state it finds then.
             mQueued = true;

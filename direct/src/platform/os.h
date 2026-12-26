@@ -5,6 +5,7 @@
 // Linux (os_linux.cpp), where the port is tested. Files are in host_fs.h, the
 // pages of the guest's memory in pages.h, faults in faults.h.
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -164,6 +165,13 @@ uint32_t process_id();
 bool keep_timer_resolution_when_hidden();
 // Ends the process at once: no destructors, no atexit.
 [[noreturn]] void exit_process(int code);
+// What exit_process does first: set by a runtime that can have something left to
+// save. It runs on any thread in any state, a signal handler included, so it may
+// only look, sleep and log, for a limited time.
+inline std::atomic<void (*)()> g_before_exit{nullptr};
+inline void before_exit() {
+    if (void (*const save)() = g_before_exit.load()) save();
+}
 void random_bytes(void* out, size_t size);
 struct MemoryStatus {
     uint64_t total = 0, available = 0;
