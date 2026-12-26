@@ -398,10 +398,53 @@ bool linux_shutdown() { return g_linux_shutdown; }
 PipeFile::PipeFile(std::shared_ptr<PipeBuffer> in, std::shared_ptr<PipeBuffer> out, bool socket)
     : in_(std::move(in)), out_(std::move(out)), socket_(socket) {}
 
+void PipeBuffer::pass(size_t n, OpenFiles& files) {
+    if (files.empty() || reader_gone) return;
+    const uint64_t begin = taken + (type == SOCK_STREAM_ ? bytes.size() : messages.size());
+    on_way += files.size();
+    passed.push_back({begin, begin + n, std::move(files)});
+    files.clear();
+}
+
+OpenFiles PipeBuffer::take(size_t n, bool peek) {
+    // (In a stream MSG_PEEK shows them on Linux before the reader has come to them.)
+    if (peek) return !passed.empty() && (passed.front().begin == taken || type == SOCK_STREAM_) ? passed.front().files : OpenFiles();
+    taken += n;
+    if (passed.empty() || passed.front().begin >= taken) return {};
+    OpenFiles files = std::move(passed.front().files);
+    passed.pop_front();
+    on_way -= files.size();
+    return files;
+}
+
+// Closes files that nobody received. One of them may be a socket with files on
+// their way to it, and so on: they are closed one after another, not nested.
+static void close_unread(std::deque<PipeBuffer::Passed> passed) {
+    static thread_local OpenFiles* closing = nullptr;
+    OpenFiles files;
+    OpenFiles& all = closing ? *closing : files;
+    for (PipeBuffer::Passed& p : passed) {
+        PipeBuffer::on_way -= p.files.size();
+        all.insert(all.end(), std::make_move_iterator(p.files.begin()), std::make_move_iterator(p.files.end()));
+    }
+    if (closing) return;
+    closing = &files;
+    while (!files.empty()) {
+        const std::shared_ptr<OpenFile> last = std::move(files.back());
+        files.pop_back();
+    }
+    closing = nullptr;
+}
+
 PipeFile::~PipeFile() {
     if (in_) {
-        std::lock_guard<std::mutex> held(in_->lock);
-        in_->reader_gone = true;
+        std::deque<PipeBuffer::Passed> unread;
+        {
+            std::lock_guard<std::mutex> held(in_->lock);
+            in_->reader_gone = true;
+            unread.swap(in_->passed);
+        }
+        if (!unread.empty()) close_unread(std::move(unread));
     }
     if (socket_ && linux_shutdown()) {
         shutdown(SHUT_RDWR_);
@@ -464,7 +507,7 @@ static int64_t deadline_in(int64_t ns) { return ns ? add_time(ticks_now(), scale
 int64_t PipeFile::read(GuestThread& t, uint64_t buf, uint64_t len) {
     if (!in_) return -EBADF_;
     if (!len) return 0;
-    if (in_->type != SOCK_STREAM_) return readv(t, {{buf, len}});
+    if (in_->type != SOCK_STREAM_ || (socket_ && linux_sockets)) return readv(t, {{buf, len}});
     const int64_t deadline = deadline_in(rcvtimeo_ns_);
     for (;;) {
         {
@@ -497,7 +540,7 @@ int64_t PipeFile::readv(GuestThread& t, const std::vector<kiovec>& vecs) {
     return receive(t, vecs, 0, unused);
 }
 
-int64_t PipeFile::receive(GuestThread& t, const std::vector<kiovec>& vecs, int flags, int& out_flags) {
+int64_t PipeFile::receive(GuestThread& t, const std::vector<kiovec>& vecs, int flags, int& out_flags, OpenFiles* files) {
     if (!in_) return -EBADF_;
     const bool messages = in_->type != SOCK_STREAM_;
     uint64_t room = 0;
@@ -505,11 +548,12 @@ int64_t PipeFile::receive(GuestThread& t, const std::vector<kiovec>& vecs, int f
     if (!room && !messages) return 0;
     const int64_t deadline = deadline_in(rcvtimeo_ns_);
     const bool may_wait = !nonblocking() && !(flags & MSG_DONTWAIT_);
+    OpenFiles lost;  // descriptors that come along with what read() reads
     for (;;) {
         {
             std::lock_guard<std::mutex> held(in_->lock);
             if (!in_->empty()) {
-                const size_t available = messages ? in_->messages.front() : in_->bytes.size();
+                const size_t available = messages ? in_->messages.front() : in_->reach(in_->bytes.size());
                 const auto n = static_cast<size_t>(std::min<uint64_t>(room, available));
                 const std::vector<uint8_t> chunk(in_->bytes.begin(), in_->bytes.begin() + static_cast<ptrdiff_t>(n));
                 size_t done = 0;
@@ -518,6 +562,7 @@ int64_t PipeFile::receive(GuestThread& t, const std::vector<kiovec>& vecs, int f
                     if (part && !guest_write(v.base, chunk.data() + done, part)) return -EFAULT_;
                     done += part;
                 }
+                (files ? *files : lost) = in_->take(messages ? 1 : n, (flags & MSG_PEEK_) != 0);
                 if (messages && available > n) out_flags |= MSG_TRUNC_;
                 if (!(flags & MSG_PEEK_)) {
                     // What does not fit of a message is lost.
@@ -542,17 +587,17 @@ int64_t PipeFile::receive(GuestThread& t, const std::vector<kiovec>& vecs, int f
 }
 
 int64_t PipeFile::write(GuestThread& t, uint64_t buf, uint64_t len) {
-    if (out_ && out_->type != SOCK_STREAM_) return send_message(t, {{buf, len}}, 0);
+    if (out_ && out_->type != SOCK_STREAM_) return send(t, {{buf, len}}, 0);
     return put(t, buf, len, 0);
 }
 
 int64_t PipeFile::writev(GuestThread& t, const std::vector<kiovec>& vecs) {
-    if (out_ && out_->type != SOCK_STREAM_) return send_message(t, vecs, 0);
+    if (out_ && out_->type != SOCK_STREAM_) return send(t, vecs, 0);
     return OpenFile::writev(t, vecs);
 }
 
 // One message, whole or not at all.
-int64_t PipeFile::send_message(GuestThread& t, const std::vector<kiovec>& vecs, int flags) {
+int64_t PipeFile::send_message(GuestThread& t, const std::vector<kiovec>& vecs, int flags, OpenFiles& files) {
     std::vector<uint8_t> data;
     for (const kiovec& v : vecs) {
         if (v.len > out_->capacity) return -EMSGSIZE_;
@@ -569,6 +614,7 @@ int64_t PipeFile::send_message(GuestThread& t, const std::vector<kiovec>& vecs, 
             if (out_->type == SOCK_DGRAM_ && out_->reader_gone && !out_->writer_shut) return -ECONNREFUSED_;
             if (out_->reader_closed || out_->writer_shut) return -EPIPE_;
             if (out_->fits(data.size())) {
+                out_->pass(1, files);
                 out_->bytes.insert(out_->bytes.end(), data.begin(), data.end());
                 out_->messages.push_back(data.size());
                 out_->waiters.wake_all();
@@ -586,8 +632,17 @@ int64_t PipeFile::send_message(GuestThread& t, const std::vector<kiovec>& vecs, 
     }
 }
 
-int64_t PipeFile::send(GuestThread& t, const std::vector<kiovec>& vecs, int flags) {
-    if (out_ && out_->type != SOCK_STREAM_) return send_message(t, vecs, flags);
+int64_t PipeFile::send(GuestThread& t, const std::vector<kiovec>& vecs, int flags, OpenFiles files) {
+    if (out_ && out_->type != SOCK_STREAM_) return send_message(t, vecs, flags, files);
+    if (!files.empty()) {  // they go with the whole of it
+        std::vector<uint8_t> data;
+        for (const kiovec& v : vecs) {
+            const size_t at = data.size();
+            data.resize(at + static_cast<size_t>(v.len));
+            if (v.len && !guest_read(v.base, data.data() + at, static_cast<size_t>(v.len))) return -EFAULT_;
+        }
+        return put(t, data, flags, files);
+    }
     int64_t done = 0;
     for (const kiovec& v : vecs) {
         const int64_t r = put(t, v.base, v.len, done ? flags | MSG_NOSIGNAL_ : flags);
@@ -600,9 +655,15 @@ int64_t PipeFile::send(GuestThread& t, const std::vector<kiovec>& vecs, int flag
 
 int64_t PipeFile::put(GuestThread& t, uint64_t buf, uint64_t len, int flags) {
     if (!out_) return -EBADF_;
-    const int64_t deadline = deadline_in(sndtimeo_ns_);
     std::vector<uint8_t> data(static_cast<size_t>(len));
     if (len && !guest_read(buf, data.data(), data.size())) return -EFAULT_;
+    OpenFiles none;
+    return put(t, data, flags, none);
+}
+
+int64_t PipeFile::put(GuestThread& t, const std::vector<uint8_t>& data, int flags, OpenFiles& files) {
+    const int64_t deadline = deadline_in(sndtimeo_ns_);
+    const uint64_t len = data.size();
     uint64_t done = 0;
     while (done < len) {
         {
@@ -619,6 +680,12 @@ int64_t PipeFile::put(GuestThread& t, uint64_t buf, uint64_t len, int flags) {
             size_t space = out_->capacity > out_->bytes.size() ? out_->capacity - out_->bytes.size() : 0;
             if (space) {
                 size_t n = static_cast<size_t>(std::min<uint64_t>(space, len - done));
+                if (!files.empty()) {
+                    // Whoever gets the descriptors gets the message with them: like
+                    // Linux, this splits only a long one, whatever room is left.
+                    n = static_cast<size_t>(std::min<uint64_t>(len - done, 32768));
+                    out_->pass(n, files);
+                }
                 out_->bytes.insert(out_->bytes.end(), data.begin() + static_cast<ptrdiff_t>(done),
                                    data.begin() + static_cast<ptrdiff_t>(done + n));
                 done += n;

@@ -174,7 +174,13 @@ Arguments follow AAPCS64: `hle/abi.h` turns a C++ signature into reads of
 x0-x7, v0-v7 and stack slots, including variadic calls (`printf`) and `va_list`.
 `long double` is IEEE binary128 on AArch64 and is converted at the boundary.
 
-## shutdown(2)
+## Local sockets and shutdown(2)
+
+Local sockets are the runtime's own (`PipeFile`). They carry descriptors
+(`SCM_RIGHTS`), too: `PipeBuffer` keeps the open files with their message until it
+is received or the receiving socket is closed. Linux also finds a receiving socket
+that was sent to itself and closed; here it stays open. Test:
+`descriptor-passing`.
 
 Winsock's `shutdown` wakes nobody, so the socket files remember which direction
 was shut (`SocketFile::shutdown`, `net.cpp`; `PipeFile` for local sockets) and

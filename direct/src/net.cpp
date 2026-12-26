@@ -1018,6 +1018,53 @@ int64_t read_iovecs(uint64_t addr, uint64_t count, std::vector<kiovec>& out) {
     return 0;
 }
 
+// The open files behind the descriptors in a message's SCM_RIGHTS (Linux's
+// __scm_send). They stay open until somebody has received them.
+int64_t files_to_pass(const kmsghdr& msg, OpenFiles& files) {
+    if (msg.msg_controllen > 131072) return -ENOBUFS_;  // net.core.optmem_max
+    std::vector<uint8_t> control(static_cast<size_t>(msg.msg_controllen));
+    if (!guest_read(msg.msg_control, control.data(), control.size())) return -EFAULT_;
+    for (size_t at = 0; at + sizeof(kcmsghdr) <= control.size();) {
+        kcmsghdr head;
+        std::memcpy(&head, control.data() + at, sizeof head);
+        if (head.cmsg_len < sizeof head || head.cmsg_len > control.size() - at) return -EINVAL_;
+        if (head.cmsg_level == SOL_SOCKET_ && head.cmsg_type == SCM_RIGHTS_) {
+            std::vector<int32_t> list(static_cast<size_t>(head.cmsg_len - sizeof head) / sizeof(int32_t));
+            if (files.size() + list.size() > 253) return -EINVAL_;  // SCM_MAX_FD
+            std::memcpy(list.data(), control.data() + at + sizeof head, list.size() * sizeof(int32_t));
+            for (const int32_t fd : list) {
+                auto file = fds().get(fd);
+                if (!file) return -EBADF_;
+                files.push_back(std::move(file));
+            }
+        }
+        at += static_cast<size_t>(head.cmsg_len + 7) & ~size_t{7};
+    }
+    // As many as may be open (RLIMIT_NOFILE, kernel.cpp).
+    return !files.empty() && PipeBuffer::on_way > 32768 ? -ETOOMANYREFS_ : 0;
+}
+
+// Opens the files that came with a message as descriptors, as many as
+// msg_control has room for (Linux's scm_detach_fds). Returns the new msg_controllen.
+uint64_t receive_files(const OpenFiles& files, const kmsghdr& msg, int flags, int& out_flags) {
+    const uint64_t room = msg.msg_control && msg.msg_controllen > sizeof(kcmsghdr) ? (msg.msg_controllen - sizeof(kcmsghdr)) / sizeof(int32_t) : 0;
+    kcmsghdr head{sizeof(kcmsghdr), SOL_SOCKET_, SCM_RIGHTS_};
+    size_t n = 0;
+    for (; n < files.size() && n < room; ++n) {
+        const int32_t fd = fds().install(files[n], (flags & MSG_CMSG_CLOEXEC_) != 0);
+        if (fd < 0) break;
+        if (!guest_write(msg.msg_control + head.cmsg_len, &fd, sizeof fd)) {
+            fds().close(fd);
+            break;
+        }
+        head.cmsg_len += sizeof fd;
+    }
+    if (n < files.size()) out_flags |= MSG_CTRUNC_;
+    if (!n) return 0;
+    guest_write(msg.msg_control, &head, sizeof head);
+    return std::min<uint64_t>(msg.msg_controllen, (head.cmsg_len + 7) & ~uint64_t{7});
+}
+
 int64_t send_message(GuestThread& t, int fd, const kmsghdr& msg, const std::vector<kiovec>& iov, int flags) {
     auto file = fds().get(fd);
     if (!file) return -EBADF_;
@@ -1031,6 +1078,9 @@ int64_t send_message(GuestThread& t, int fd, const kmsghdr& msg, const std::vect
         }
         return s->send(t, iov.data(), iov.size(), flags, to_len ? reinterpret_cast<sockaddr*>(&to) : nullptr, to_len);
     }
+    OpenFiles files;
+    if (linux_sockets && msg.msg_controllen)
+        if (int64_t e = files_to_pass(msg, files)) return e;
     std::shared_ptr<OpenFile> target = file;
     if (auto* u = dynamic_cast<UnixSocketFile*>(file.get())) {
         target = u->peer();
@@ -1045,7 +1095,8 @@ int64_t send_message(GuestThread& t, int fd, const kmsghdr& msg, const std::vect
         if (!target) return -ENOTCONN_;
     }
     if (linux_sockets && file->nonblocking()) flags |= MSG_DONTWAIT_;
-    if (auto* p = linux_shutdown() ? dynamic_cast<PipeFile*>(target.get()) : nullptr; p && p->is_socket()) return p->send(t, iov, flags);
+    if (auto* p = linux_shutdown() || !files.empty() ? dynamic_cast<PipeFile*>(target.get()) : nullptr; p && p->is_socket())
+        return p->send(t, iov, flags, std::move(files));
     return target->writev(t, iov);
 }
 
@@ -1063,7 +1114,7 @@ int64_t local_timeout(OpenFile& file, bool receiving) {
 // Receives into `iov`; the source address goes to (name, name_len_addr) when
 // both are given (zero length for AF_UNIX peers).
 int64_t receive_message(GuestThread& t, int fd, std::vector<kiovec>& iov, int flags, uint64_t name,
-                        uint64_t name_len_addr, int& out_flags) {
+                        uint64_t name_len_addr, int& out_flags, OpenFiles* files = nullptr) {
     auto file = fds().get(fd);
     if (!file) return -EBADF_;
     int64_t r;
@@ -1076,7 +1127,7 @@ int64_t receive_message(GuestThread& t, int fd, std::vector<kiovec>& iov, int fl
             if (!source) return -ENOTCONN_;
         }
         if (auto* p = linux_sockets ? dynamic_cast<PipeFile*>(source.get()) : nullptr; p && p->is_socket()) {
-            r = p->receive(t, iov, flags | (file->nonblocking() ? MSG_DONTWAIT_ : 0), out_flags);
+            r = p->receive(t, iov, flags | (file->nonblocking() ? MSG_DONTWAIT_ : 0), out_flags, files);
             uint32_t none = 0;
             if (r >= 0 && name && name_len_addr) guest_write(name_len_addr, &none, 4);
             return r;
@@ -1116,10 +1167,12 @@ int64_t do_recvmsg(GuestThread& t, int fd, uint64_t msg_addr, int flags) {
     std::vector<kiovec> iov;
     if (int64_t e = read_iovecs(msg.msg_iov, msg.msg_iovlen, iov)) return e;
     int out_flags = 0;
-    int64_t r = receive_message(t, fd, iov, flags, msg.msg_name, msg_addr + offsetof(kmsghdr, msg_namelen), out_flags);
+    OpenFiles files;
+    int64_t r = receive_message(t, fd, iov, flags, msg.msg_name, msg_addr + offsetof(kmsghdr, msg_namelen), out_flags, &files);
     if (r < 0) return r;
-    uint64_t no_control = 0;
-    guest_write(msg_addr + offsetof(kmsghdr, msg_controllen), &no_control, 8);
+    const uint64_t control = files.empty() ? 0 : receive_files(files, msg, flags, out_flags);
+    if (linux_sockets) out_flags |= flags & MSG_CMSG_CLOEXEC_;
+    guest_write(msg_addr + offsetof(kmsghdr, msg_controllen), &control, 8);
     guest_write(msg_addr + offsetof(kmsghdr, msg_flags), &out_flags, 4);
     return r;
 }

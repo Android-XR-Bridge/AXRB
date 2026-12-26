@@ -322,6 +322,19 @@ add_test(NAME local-message COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/test
   --hle "${_local_message_so}" --hle-entry axrb_local_message_test)
 set_tests_properties(local-message PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "local message test: 0 failure")
 
+# Descriptors sent through them (tests/hle/descriptor_passing_test.cpp).
+set(_descriptor_passing_so "${CMAKE_BINARY_DIR}/tests/libaxrb_descriptor_passing_test.so")
+add_custom_command(OUTPUT "${_descriptor_passing_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -std=c++20 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_descriptor_passing_test.so "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/descriptor_passing_test.cpp" -o "${_descriptor_passing_so}"
+  DEPENDS tests/hle/descriptor_passing_test.cpp VERBATIM)
+add_custom_target(axrb-descriptor-passing-test ALL DEPENDS "${_descriptor_passing_so}")
+add_dependencies(axrb-descriptor-passing-test axrb-direct)
+add_test(NAME descriptor-passing COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/descriptor-passing-data"
+  --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --hle "${_descriptor_passing_so}" --hle-entry axrb_descriptor_passing_test)
+set_tests_properties(descriptor-passing PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "descriptor passing test: 0 failure")
+
 # shutdown(2) and the threads that wait on the socket (tests/hle/socket_shutdown_test.cpp),
 # and the shutdown of the ART-based mode, which wakes nobody.
 set(_socket_shutdown_so "${CMAKE_BINARY_DIR}/tests/libaxrb_socket_shutdown_test.so")
