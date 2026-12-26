@@ -56,6 +56,7 @@ void desktop_fit(DisplayOptions& options);
 // Makes the window, hidden. `size`: what is asked for, then what there is.
 bool desktop_open(const std::string& title, int size[2], std::string& error);
 bool desktop_is_open();
+bool desktop_is_minimized();  // cheap: asked for every frame
 void desktop_show(bool activate);
 void desktop_resize(int width, int height);
 void desktop_set_title(const std::string& title);

@@ -131,6 +131,16 @@ ahead (`display_frame_turn`), as Android's queue of buffers does.
 Java's message loop also serves the descriptors native code gives its thread's
 `ALooper`, and `AChoreographer` (`looper_watch`).
 
+While the window is minimised, views, canvases, OpenGL ES and Vulkan come round
+ten times a second instead (`display_draws_slowly`), so an app nobody sees costs
+about a sixth. The activity is not paused: timers, sound, network and videos on a
+`SurfaceView` go on as ever, and an animation ends at most a tenth of a second
+late. Not slowed down are apps with a module (headset apps), a thread that writes
+to an `AudioTrack`, everything while pictures go through a `SurfaceTexture`, an
+`ImageReader` or an encoder's surface, and OpenGL ES with a swap interval of 0. A
+native app that mixes its sound in its drawing loop would leave gaps in it.
+`AXRB_DIRECT_SLOW_WHEN_MINIMIZED=0` turns this off. Windows only.
+
 Input goes from the display's thread through a queue to the app's main thread,
 then to the views (`ViewRootImpl`) or to native code (`AInputQueue`). Keys
 native code leaves unhandled go back to the views.

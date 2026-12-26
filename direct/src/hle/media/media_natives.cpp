@@ -11,6 +11,7 @@
 #include "pcm_track.h"
 #include "surface_queue.h"
 
+#include "../display.h"
 #include "../jni_bridge.h"
 #include "../jni_util.h"
 
@@ -398,6 +399,7 @@ void JNICALL track_release(JNIEnv*, jclass, jlong id) {
 jint JNICALL track_write(JNIEnv* env, jclass, jlong id, jobject buffer, jobject array, jint offset, jint size, jboolean blocking) {
     const auto track = handles<PcmTrack>().get(id);
     if (!track || offset < 0 || size < 0) return -3;
+    display_keep_thread_pace();
     if (!array) {
         const auto* data = static_cast<const uint8_t*>(env->GetDirectBufferAddress(buffer));
         return data ? static_cast<jint>(track->write(data + offset, static_cast<size_t>(size), blocking != 0)) : -2;

@@ -215,6 +215,8 @@ int hle_main(const HleOptions& input) {
         display.density = plan.profile.density;
         display.refresh_rate = plan.profile.refresh_rate;
         display.sized = plan.sized;
+        // Headset apps draw for the headset, whatever becomes of a window here.
+        display.slow_when_minimized = plan.modules.empty() && os::environment(L"AXRB_DIRECT_SLOW_WHEN_MINIMIZED") != L"0";
         display.script = o.input_script;
         display.screenshot_dir = o.screenshot_dir;
         display_init(display);

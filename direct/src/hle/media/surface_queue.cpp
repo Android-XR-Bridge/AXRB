@@ -17,6 +17,7 @@ std::map<uint64_t, std::shared_ptr<PictureQueue>>& queues() {
 }  // namespace
 
 void PictureQueue::push(media::PicturePtr picture) {
+    display_keep_pace();
     {
         std::unique_lock<std::mutex> held(lock_);
         room_.wait_for(held, std::chrono::milliseconds(100), [&] { return closed_ || pictures_.size() < capacity_; });

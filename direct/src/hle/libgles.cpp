@@ -446,6 +446,7 @@ unsigned eglSwapBuffers_(Handle display, Handle surface) {
     if (s.queue) {
         if (auto picture = gles_read_surface(s.width, s.height, s.time_ns ? s.time_ns : monotonic_ns())) surface_present(s.queue, std::move(picture));
     } else if (g_swap_interval > 0 && s.producer) {
+        display_minimized_turn(s.producer);
         display_frame_turn(s.producer);
     }
     return eglSwapBuffers(display, surface);
