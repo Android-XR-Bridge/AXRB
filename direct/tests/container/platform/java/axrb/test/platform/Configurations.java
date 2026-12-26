@@ -193,6 +193,8 @@ final class Configurations {
         final Context german = new ContextThemeWrapper(context.createConfigurationContext(change), R.style.Configured);
         final String[] want = {"\u05e9\u05dc\u05d5\u05dd [\u05d0] \u05e9\u05e2\u05ea\u05d9\u05d9\u05dd " + Color.WHITE,
                 "Guten Tag [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24] 2 Stunden " + 0xFF102030};
+        ground(hebrew);  // makes its theme: as on Android, not for two threads at once
+        ground(german);
         final long end = System.nanoTime() + 700_000_000L;
         final AtomicInteger right = new AtomicInteger();
         final AtomicReference<Object> wrong = new AtomicReference<>();

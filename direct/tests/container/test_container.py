@@ -214,6 +214,7 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual(r["surface_destroyed"], ["true"])
         self.assertEqual(r["activity_result"], ["5/0"])
         self.assertEqual(r["destroyed"], ["true"])
+        self.assertEqual(r["configuration"], ["640x480/640"])
         first = run.image("first.png")
         self.assertEqual(first[:2], (800, 600))
         self.near(first, 50, 166, (0x20, 0x60, 0xA0), "the panel")
@@ -232,6 +233,7 @@ class ContainerTest(unittest.TestCase):
         run = Run("views", "wait 100\nclose", label="views-twice", fresh=False)
         self.finished(run)
         self.assertEqual(run.results["runs"], ["2"])
+        self.assertEqual(run.results["languages"], ["fr fr"])
 
     def test_phone_profile(self):
         run = Run("views", "screenshot phone.png\nclose", label="views-phone", options=["--profile", "phone"], size=None)

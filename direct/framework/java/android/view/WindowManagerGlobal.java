@@ -1,5 +1,6 @@
 package android.view;
 
+import android.content.res.Configuration;
 import android.graphics.Canvas;
 import android.graphics.Rect;
 import android.os.IBinder;
@@ -500,9 +501,18 @@ public final class WindowManagerGlobal {
         }
         mDisplayWidth = width;
         mDisplayHeight = height;
-        android.content.res.Resources.onDisplaySizeChanged(width, height);
+        final int changed = android.content.res.Resources.onDisplaySizeChanged();
+        android.app.ActivityThread.currentActivityThread().configurationChanged(changed);
         for (ViewRootImpl root : mRoots) root.requestLayout();
         scheduleFrame();
+    }
+
+    /** The views of all windows learn of a new configuration; hidden. */
+    public void dispatchConfigurationChanged() {
+        for (ViewRootImpl root : new ArrayList<ViewRootImpl>(mRoots)) {
+            final View view = root.mView;
+            if (view != null) view.dispatchConfigurationChanged(new Configuration(view.getResources().getConfiguration()));
+        }
     }
 
     void dispatchCloseRequest() {

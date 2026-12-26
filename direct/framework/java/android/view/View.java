@@ -1270,6 +1270,13 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         onWindowFocusChanged(hasFocus);
     }
 
+    /** The window has another size, or the app another language. */
+    protected void onConfigurationChanged(android.content.res.Configuration newConfig) {}
+
+    public void dispatchConfigurationChanged(android.content.res.Configuration newConfig) {
+        onConfigurationChanged(newConfig);
+    }
+
     protected void onWindowVisibilityChanged(int visibility) {}
 
     public void dispatchWindowVisibilityChanged(int visibility) {

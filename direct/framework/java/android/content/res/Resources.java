@@ -88,8 +88,29 @@ public class Resources {
         }
     }
 
-    /** The host window's size changed: new metrics and screen configuration (no activity restarts). */
-    public static void onDisplaySizeChanged(int width, int height) {
+    /**
+     * Hidden: the host window's size changed: new metrics and screen configuration (no activity restarts). Returns what
+     * became another one, as ActivityInfo.CONFIG_ flags.
+     */
+    public static int onDisplaySizeChanged() {
+        final Configuration config = ResourcesHost.configuration();
+        return follow(ResourcesHost.displayMetrics(), c -> {
+            c.screenWidthDp = config.screenWidthDp;
+            c.screenHeightDp = config.screenHeightDp;
+            c.smallestScreenWidthDp = config.smallestScreenWidthDp;
+            c.orientation = config.orientation;
+            c.screenLayout = config.screenLayout & ~Configuration.SCREENLAYOUT_LAYOUTDIR_MASK
+                    | c.screenLayout & Configuration.SCREENLAYOUT_LAYOUTDIR_MASK;
+        });
+    }
+
+    /** Hidden: the languages of the app became other ones. Returns as onDisplaySizeChanged does. */
+    public static int onLocalesChanged(LocaleList locales) {
+        return follow(null, c -> c.setLocales(locales));
+    }
+
+    private static int follow(DisplayMetrics metrics, java.util.function.Consumer<Configuration> change) {
+        final Configuration before = new Configuration(getSystem().mConfiguration);
         final java.util.ArrayList<Resources> all = new java.util.ArrayList<Resources>();
         synchronized (sDisplayResources) {
             for (java.lang.ref.WeakReference<Resources> known : sDisplayResources) {
@@ -97,19 +118,13 @@ public class Resources {
                 if (r != null) all.add(r);
             }
         }
-        DisplayMetrics metrics = ResourcesHost.displayMetrics();
-        Configuration config = ResourcesHost.configuration();
         for (Resources r : all) {
-            Configuration c = new Configuration(r.mConfiguration);
-            c.screenWidthDp = config.screenWidthDp;
-            c.screenHeightDp = config.screenHeightDp;
-            c.smallestScreenWidthDp = config.smallestScreenWidthDp;
-            c.orientation = config.orientation;
-            c.screenLayout = config.screenLayout & ~Configuration.SCREENLAYOUT_LAYOUTDIR_MASK
-                    | c.screenLayout & Configuration.SCREENLAYOUT_LAYOUTDIR_MASK;
+            final Configuration c = new Configuration(r.mConfiguration);
+            change.accept(c);
             if (r.mOverride != null) c.updateFrom(r.mOverride);
             r.updateConfiguration(c, metrics);
         }
+        return before.diff(getSystem().mConfiguration);
     }
 
     public static Resources getSystem() {
