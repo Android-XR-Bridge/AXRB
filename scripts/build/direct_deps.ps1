@@ -1,7 +1,8 @@
 # Fetches the pinned third-party sources AXRB Direct builds against into
 # third_party/ (gitignored): Digitalis and Dynarmic with AXRB's patches
-# (direct/patches) and the Boost headers Dynarmic needs. Safe to rerun; existing
-# checkouts must be at the pinned commits, and patches already applied are kept.
+# (direct/patches), mimalloc, zlib, the OpenXR headers and the Boost headers
+# Dynarmic needs. Safe to rerun; existing checkouts must be at the pinned commits,
+# and patches already applied are kept. The commits are those of direct_deps.sh.
 # Changes made in third_party/dynarmic are never discarded unless -ResetDynarmic
 # is given (and then they are saved to out/deps first).
 param(
@@ -12,8 +13,8 @@ param(
     # pinned sources plus direct/patches.
     [switch]$Strict,
     # For tests/integration/test_direct_deps.ps1: another checkout root (its
-    # third_party, direct/patches and out/deps), another Dynarmic, and no
-    # Digitalis or Boost.
+    # third_party, direct/patches and out/deps), another Dynarmic, and nothing
+    # but Dynarmic.
     [string]$Root,
     [string]$DynarmicUrl = 'https://github.com/lioncash/dynarmic.git',
     [string]$DynarmicCommit = 'a41c380246d3d9f9874f0f792d234dc0cc17c180',
@@ -36,6 +37,31 @@ $thirdParty = Join-Path $AxrbRoot 'third_party'
 New-Item -ItemType Directory -Force $thirdParty | Out-Null
 
 if (!$DynarmicOnly) {
+foreach ($source in @(
+        @{ Name = 'mimalloc'; Url = 'https://github.com/microsoft/mimalloc.git'; Commit = '8c532c32c3c96e5ba1f2283e032f69ead8add00f' }, # v2.1.7
+        @{ Name = 'zlib'; Url = 'https://github.com/madler/zlib.git'; Commit = '51b7f2abdade71cd9bb0e7a373ef2610ec6f9daf' })) { # v1.3.1
+    $checkout = Join-Path $thirdParty $source.Name
+    if (!(Test-Path -LiteralPath (Join-Path $checkout '.git'))) {
+        Run git @('-c', 'core.autocrlf=false', 'clone', '--filter=blob:none', '--no-checkout', $source.Url, $checkout)
+        Run git @('-C', $checkout, '-c', 'core.autocrlf=false', 'checkout', '--detach', $source.Commit)
+    }
+    $at = ([string](& git -C $checkout rev-parse HEAD)).Trim()
+    if ($at -ne $source.Commit) { throw "third_party/$($source.Name) is at $at; AXRB Direct needs $($source.Commit)." }
+}
+
+# The OpenXR headers, release 1.1.60: the version of the loader the launcher ships.
+$openxr = Join-Path $thirdParty 'openxr-headers'
+if (!(Test-Path -LiteralPath (Join-Path $openxr 'include/openxr/openxr.h'))) {
+    $sdk = Join-Path $AxrbRoot "out/deps/openxr-sdk-$PID"
+    try {
+        Run git @('init', '--quiet', $sdk)
+        Run git @('-C', $sdk, 'fetch', '--quiet', '--depth', '1', 'https://github.com/KhronosGroup/OpenXR-SDK.git', '64f2b37c8c6da3d83c9b4d11865ba1fb752cb8ec')
+        Run git @('-C', $sdk, '-c', 'core.autocrlf=false', 'checkout', '--quiet', 'FETCH_HEAD', '--', 'include', 'LICENSE')
+        New-Item -ItemType Directory -Force $openxr | Out-Null
+        foreach ($name in 'LICENSE', 'include') { Copy-Item -LiteralPath (Join-Path $sdk $name) -Destination $openxr -Recurse -Force }
+    } finally { Remove-Item -LiteralPath $sdk -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
 # Digitalis's public ARM64 interpreter and lightweight JIT. The Windows adapter
 # is built in direct/digitalis; the Android NativeBridge deployment is not used.
 $digitalis = Join-Path $thirdParty 'digitalis'

@@ -3,8 +3,10 @@
 #   guest/ (arm64 launcher and system-library proxies, AXRB's OpenXR runtime).
 # The Android system root is not staged: the launcher builds it on the
 # player's machine from the SDK system image (direct/tools/make_sysroot.py).
-# Needs the NDK, build-tools 35.0.0, platforms;android-36 and a JDK; run after
+# Needs the NDK, build-tools 35.0.0, platforms;android-36 and a JDK 21; run after
 # runtime/apk/build_apk.ps1 -Abi arm64-v8a, which builds libopenxr_runtime.so.
+# Releases carry the HLE runtime instead (build_hle.ps1); the launcher takes this
+# one only with artDirectEnabled in launcher/core/build-profile.mjs.
 param(
     [string]$BuildDirectory,
     [string]$RuntimeLibrary,
@@ -13,6 +15,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/../paths.ps1"
+. "$PSScriptRoot/native_tools.ps1"
 function Run([string]$Exe, [string[]]$Arguments) {
     & $Exe @Arguments
     if ($LASTEXITCODE -ne 0) { throw "$Exe failed ($LASTEXITCODE)" }
@@ -42,9 +45,8 @@ if (!$ArtSysroot) {
         Set-Content -LiteralPath (Join-Path $ArtSysroot '.complete') -Value $digest
     }
 }
-$ndk = if ($env:ANDROID_NDK_HOME) { $env:ANDROID_NDK_HOME } else {
-    (Get-ChildItem -LiteralPath (Join-Path $Sdk 'ndk') -Directory | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1).FullName
-}
+$ndk = Find-DirectNdk $Sdk
+$jdk = Find-Jdk21
 Run python @((Join-Path $AxrbRoot 'direct/tools/build_art_native.py'), '--ndk', $ndk,
     '--sysroot', $ArtSysroot, '--output', (Join-Path $BuildDirectory 'art/lib64'))
 Run python @((Join-Path $AxrbRoot 'direct/tools/build_art_bootstrap.py'),
@@ -52,7 +54,7 @@ Run python @((Join-Path $AxrbRoot 'direct/tools/build_art_bootstrap.py'),
     '--d8', (Join-Path $Sdk 'build-tools/35.0.0/lib/d8.jar'), '--output', (Join-Path $BuildDirectory 'art/bootstrap'))
 
 Run cmake @('-S', (Join-Path $AxrbRoot 'direct'), '-B', $BuildDirectory, '-G', 'Visual Studio 17 2022', '-A', 'x64',
-    "-DAXRB_OPENXR_RUNTIME_SO=$RuntimeLibrary", "-DAXRB_NDK=$ndk", '-DAXRB_GPU_LAYER_DLL=', '-DAXRB_BUILD_LEGACY_BOOT=OFF')
+    "-DAXRB_OPENXR_RUNTIME_SO=$RuntimeLibrary", "-DAXRB_NDK=$ndk", "-DAXRB_JDK=$jdk", '-DAXRB_GPU_LAYER_DLL=', '-DAXRB_BUILD_LEGACY_BOOT=OFF')
 Run cmake @('--build', $BuildDirectory, '--config', 'Release', '--target', 'axrb-direct', '--parallel')
 
 $stage = [IO.Path]::GetFullPath((Join-Path $AxrbRoot 'out/direct.new'))
