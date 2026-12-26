@@ -4,12 +4,13 @@ patches applied. Then checks that the pinned sources plus all patches reproduce
 the working tree. Run it after changing Dynarmic, and scripts/build/direct_deps.ps1
 afterwards (it records which patches the tree was made from).
 
-dynarmic-arm64-host.patch, the arm64 host backend (Apple Silicon Macs), applies
-last. Without an argument it stays as it is: its changes are taken out of the
-tree's copy first, and everything else goes to z-fast-paths. After changing the
-arm64 backend, use `arm64-host`: that patch then takes all the others lack.
+The patches that apply after it stay as they are: their changes are taken out of
+the tree's copy first, and everything else goes to z-fast-paths. These are
+dynarmic-zz-lone-jump.patch, and last dynarmic-arm64-host.patch, the arm64 host
+backend (Apple Silicon Macs). After changing what one of them holds, name it
+(`zz-lone-jump`, `arm64-host`): it then takes all that the others lack.
 
-usage: make_dynarmic_patch.py [arm64-host]
+usage: make_dynarmic_patch.py [zz-lone-jump | arm64-host]
 """
 import pathlib
 import shutil
@@ -20,9 +21,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[3]
 TREE = ROOT / "third_party" / "dynarmic"
 PATCHES = ROOT / "direct" / "patches"
 LAST = PATCHES / "dynarmic-arm64-host.patch"
-if sys.argv[1:] not in ([], ["arm64-host"]):
+if sys.argv[1:] not in ([], ["zz-lone-jump"], ["arm64-host"]):
     sys.exit(__doc__)
-NEW = LAST if sys.argv[1:] else PATCHES / "dynarmic-z-fast-paths.patch"
+NEW = PATCHES / f"dynarmic-{(sys.argv[1:] or ['z-fast-paths'])[0]}.patch"
 
 
 def git(cwd, *args, check=True, capture=False):
@@ -50,11 +51,15 @@ def fresh(name):
 
 def all_patches():
     """In the order scripts/build/direct_deps.ps1 applies them."""
-    return sorted(PATCHES.glob("dynarmic-*.patch"), key=lambda p: (p == LAST, p.name))
+    return sorted({*PATCHES.glob("dynarmic-*.patch"), NEW}, key=lambda p: (p == LAST, p.name))
 
 
 def earlier_patches():
-    return [p for p in all_patches() if p not in (NEW, LAST)]
+    return all_patches()[:all_patches().index(NEW)]
+
+
+def later_patches():
+    return all_patches()[all_patches().index(NEW) + 1:]
 
 
 def normalized(path):
@@ -67,17 +72,19 @@ for patch in earlier_patches():
 git(base, "add", "-A")
 git(base, "-c", "user.name=axrb", "-c", "user.email=axrb@localhost", "commit", "-q", "-m", "base")
 
-# What the new patch leads to: the tree, without the patch that comes after it.
+# What the new patch leads to: the tree, without the patches that come after it.
 wanted = TREE
-if NEW != LAST and LAST.exists():
+if later_patches():
     wanted = ROOT / "build" / "dynarmic-wanted"
     remove(wanted)
     shutil.copytree(TREE, wanted, ignore=shutil.ignore_patterns(".axrb-patches"))
-    result = git(wanted, "apply", "--reverse", "--ignore-whitespace", str(LAST), check=False, capture=True)
+for patch in reversed(later_patches()):
+    result = git(wanted, "apply", "--reverse", "--ignore-whitespace", str(patch), check=False, capture=True)
     if result.returncode:
         remove(base)
         remove(wanted)
-        sys.exit(f"The tree changed where {LAST.name} did. Put it there: make_dynarmic_patch.py arm64-host\n{result.stderr.decode(errors='replace')[:600]}")
+        name = patch.stem.removeprefix("dynarmic-")
+        sys.exit(f"The tree changed where {patch.name} did. Put it there: make_dynarmic_patch.py {name}\n{result.stderr.decode(errors='replace')[:600]}")
 
 changed = 0
 for source in (wanted / "src").rglob("*"):
