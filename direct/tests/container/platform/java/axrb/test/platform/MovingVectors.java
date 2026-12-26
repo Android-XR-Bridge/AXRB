@@ -16,7 +16,7 @@ import java.util.concurrent.FutureTask;
 final class MovingVectors {
     private MovingVectors() {}
 
-    private static final String STILL = "0-20, -, -, ff00ff00", MOVED = "-, 40-80, 10-90, ff0000ff";
+    private static final String STILL = "0-20, -, -, ff00ff00", MOVED = "-, 30-70, 10-90, ff0000ff";
 
     static void run(Activity activity) throws Exception {
         final AnimatedVectorDrawable vector = (AnimatedVectorDrawable) activity.getDrawable(R.drawable.moving_animated);
@@ -74,8 +74,18 @@ final class MovingVectors {
         public void unscheduleDrawable(Drawable who, Runnable what) {}
     }
 
+    /** The box goes to 40 and from there, not from its first place, to 30. */
     private static void finish(Activity activity, AnimatedVectorDrawable vector) throws Exception {
-        for (int i = 0; i < 1000 && onMain(activity, vector::isRunning); i++) Thread.sleep(10);
+        boolean there = false;
+        for (int i = 0; i < 1000 && onMain(activity, vector::isRunning); i++) {
+            final String[] now = picture(activity, vector).split(", ");
+            final String box = now[0].equals("-") ? now[1] : now[0];
+            if (box.equals("-")) continue;
+            final int left = Integer.parseInt(box.substring(0, box.indexOf('-')));
+            there |= left >= 38;
+            if (there) same(left >= 30, true);
+            Thread.sleep(5);
+        }
         same(onMain(activity, vector::isRunning), false);
     }
 

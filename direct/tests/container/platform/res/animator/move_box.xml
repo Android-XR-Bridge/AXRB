@@ -5,4 +5,5 @@
         <propertyValuesHolder android:propertyName="translateY" android:valueFrom="0" android:valueTo="20" />
         <propertyValuesHolder android:propertyName="scaleX" android:valueFrom="1" android:valueTo="2" />
     </objectAnimator>
+    <objectAnimator android:duration="100" android:propertyName="translateX" android:valueTo="30" />
 </set>
