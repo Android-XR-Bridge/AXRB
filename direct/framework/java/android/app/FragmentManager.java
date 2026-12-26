@@ -113,7 +113,7 @@ public class FragmentManager {
         f.mContainerId = container;
         f.mTag = tag;
         f.mActivity = mActivity;
-        f.onInflate(mActivity, attrs, null);
+        f.onInflate((Context) mActivity, attrs, null);
         addFragment(f);
         if (f.mView == null) throw new IllegalStateException("Fragment " + name + " did not create a view.");
         if (id != View.NO_ID) f.mView.setId(id);
