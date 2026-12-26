@@ -4,6 +4,7 @@
            a second activity and a JNI library (bitmaps, sockets, files, threads)
   assets   AssetManager.open and AAsset: stored, compressed and damaged assets
   software NativeActivity (native_app_glue) drawing with ANativeWindow_lock
+  looper   Java only: descriptors that a MessageQueue watches
   gles     the same drawing with EGL and OpenGL ES 3
   vulkan   the same drawing with a Vulkan swapchain
   glview   Java only: GLSurfaceView with OpenGL ES 2 and 1, EGL14 offscreen
@@ -47,6 +48,7 @@ APPS = {
     "views": {"dir": "views", "native": {"arm64-v8a": ["views/native.cpp"]}, "lib": "viewstest", "flags": ["-ljnigraphics", "-landroid", "-llog"]},
     "assets": {"dir": "assets", "native": {"arm64-v8a": ["assets/native.cpp"]}, "lib": "assetstest", "flags": ["-landroid"], "numbers": True},
     "software": {"dir": "native", "define": "SOFTWARE", "flags": []},
+    "looper": {"dir": "looper", "native": {}, "flags": []},
     "gles": {"dir": "native", "define": "GLES", "flags": ["-lEGL", "-lGLESv3"]},
     "vulkan": {"dir": "native", "define": "VULKAN", "flags": ["-lvulkan"]},
     "video": {"dir": "video", "native": {}, "assets": "media/assets", "flags": []},

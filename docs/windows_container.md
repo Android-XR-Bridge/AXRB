@@ -203,7 +203,8 @@ Windows a layer of Direct2D mixes such a group (`kClipGroup` in `render.h`),
 elsewhere a bitmap. `AXRB_DIRECT_BLEND=0` turns this off too.
 
 Java's message loop also serves the descriptors native code gives its thread's
-`ALooper`, and `AChoreographer` (`looper_watch`).
+`ALooper`, those of `MessageQueue.addOnFileDescriptorEventListener`, and
+`AChoreographer` (`looper_watch`).
 
 Input goes from the display's thread through a queue to the app's main thread,
 then to the views (`ViewRootImpl`) or to native code (`AInputQueue`). Keys

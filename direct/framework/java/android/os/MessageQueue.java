@@ -1,5 +1,8 @@
 package android.os;
 
+import android.util.SparseArray;
+import com.axrb.runtime.FileDescriptors;
+import java.io.FileDescriptor;
 import java.util.ArrayList;
 
 /**
@@ -14,9 +17,32 @@ public final class MessageQueue {
     private boolean quitting;
     private boolean blocked;
     private final ArrayList<IdleHandler> idleHandlers = new ArrayList<IdleHandler>();
+    private final SparseArray<Watched> descriptors = new SparseArray<Watched>();  // by number
+    private boolean descriptorsNew;  // the queue's thread has to tell the native side of them
 
     public interface IdleHandler {
         boolean queueIdle();
+    }
+
+    public interface OnFileDescriptorEventListener {
+        int EVENT_INPUT = 1 << 0;
+        int EVENT_OUTPUT = 1 << 1;
+        int EVENT_ERROR = 1 << 2;
+
+        int onFileDescriptorEvents(FileDescriptor fd, int events);
+    }
+
+    /** A descriptor's listener. Never changed: another listener or other events are a new one. */
+    private static final class Watched {
+        final FileDescriptor fd;
+        final int events;
+        final OnFileDescriptorEventListener listener;
+
+        Watched(FileDescriptor fd, int events, OnFileDescriptorEventListener listener) {
+            this.fd = fd;
+            this.events = events | OnFileDescriptorEventListener.EVENT_ERROR;
+            this.listener = listener;
+        }
     }
 
     MessageQueue(boolean quitAllowed) {
@@ -29,9 +55,12 @@ public final class MessageQueue {
     private static native void nativeDestroy(long ptr);
 
     /** Waits up to timeoutMillis (-1: until woken). May dispatch host input. */
-    private static native void nativePollOnce(long ptr, int timeoutMillis);
+    private native void nativePollOnce(long ptr, int timeoutMillis);
 
     private static native void nativeWake(long ptr);
+
+    /** Watches a descriptor (0: no more). False if only the queue's thread can do it so far. */
+    private static native boolean nativeSetFileDescriptorEvents(long ptr, int fd, int events);
 
     public void addIdleHandler(IdleHandler handler) {
         if (handler == null) throw new NullPointerException("Can't add a null IdleHandler");
@@ -46,6 +75,52 @@ public final class MessageQueue {
         }
     }
 
+    public void addOnFileDescriptorEventListener(FileDescriptor fd, int events, OnFileDescriptorEventListener listener) {
+        if (fd == null) throw new IllegalArgumentException("fd must not be null");
+        if (listener == null) throw new IllegalArgumentException("listener must not be null");
+        synchronized (this) {
+            watch(FileDescriptors.get(fd), events == 0 ? null : new Watched(fd, events, listener));
+        }
+    }
+
+    public void removeOnFileDescriptorEventListener(FileDescriptor fd) {
+        if (fd == null) throw new IllegalArgumentException("fd must not be null");
+        synchronized (this) {
+            watch(FileDescriptors.get(fd), null);
+        }
+    }
+
+    // With the lock held.
+    private void watch(int number, Watched next) {
+        if (next == null && descriptors.get(number) == null) return;
+        if (next == null) descriptors.remove(number);
+        else descriptors.put(number, next);
+        if (ptr == 0 || nativeSetFileDescriptorEvents(ptr, number, next == null ? 0 : next.events)) return;
+        descriptorsNew = true;
+        nativeWake(ptr);
+    }
+
+    /** Called by nativePollOnce. */
+    private void dispatchEvents(int number, int events) {
+        final Watched watched;
+        synchronized (this) {
+            watched = descriptors.get(number);
+        }
+        if (watched == null || (events & watched.events) == 0) return;
+        int next = 0;  // also if the listener throws
+        try {
+            next = watched.listener.onFileDescriptorEvents(watched.fd, events & watched.events);
+            if (next != 0) next |= OnFileDescriptorEventListener.EVENT_ERROR;
+        } finally {
+            synchronized (this) {
+                // Unless the listener or another thread has added or removed it meanwhile.
+                if (next != watched.events && descriptors.get(number) == watched) {
+                    watch(number, next == 0 ? null : new Watched(watched.fd, next, watched.listener));
+                }
+            }
+        }
+    }
+
     public boolean isIdle() {
         synchronized (this) {
             return messages == null || SystemClock.uptimeMillis() < messages.when;
@@ -56,6 +131,14 @@ public final class MessageQueue {
         int timeout = 0;
         for (;;) {
             if (ptr == 0) return null;
+            if (descriptorsNew) {
+                synchronized (this) {
+                    descriptorsNew = false;
+                    for (int i = 0; i < descriptors.size(); i++) {
+                        nativeSetFileDescriptorEvents(ptr, descriptors.keyAt(i), descriptors.valueAt(i).events);
+                    }
+                }
+            }
             nativePollOnce(ptr, timeout);
             IdleHandler[] idlers = null;
             synchronized (this) {
@@ -138,6 +221,7 @@ public final class MessageQueue {
 
     private void dispose() {
         if (ptr != 0) {
+            for (int i = 0; i < descriptors.size(); i++) nativeSetFileDescriptorEvents(ptr, descriptors.keyAt(i), 0);
             nativeDestroy(ptr);
             ptr = 0;
         }
