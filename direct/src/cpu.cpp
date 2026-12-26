@@ -253,6 +253,8 @@ public:
         config.fastmem_address_space_bits = 64;
         config.silently_mirror_fastmem = false;
         config.recompile_on_fastmem_failure = true;
+        // A load whose result nobody uses can be a null check: it is made.
+        config.keep_unused_loads = g_hle_cpu.load();
         config.fastmem_exclusive_access = true;
         config.top_byte_ignore = g_top_byte_ignore.load();
         // Blocks continue behind conditional branches forwards (side exits):

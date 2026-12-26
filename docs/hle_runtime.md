@@ -496,6 +496,14 @@ sections below.
   overwritten operand is no longer needed, and upper bits that are known to be
   zero, or that nobody reads, are not cleared again. `Identity` nodes left by
   the IR passes are removed first: they hid most of these cases.
+- A load whose result nobody uses, into `XZR` or into a register that is
+  overwritten in the same block, is made all the same (`keep_unused_loads`).
+  Upstream Dynarmic leaves it out, and with it the fault of a null check that is
+  written that way, as .NET's compilers do: `ldr wzr, [x0]`. Fewer than one load
+  in a thousand of the three games is of this kind. The ART-based mode leaves
+  them out. Tests: `jit-unused-loads` and, in guest code, `unused-loads` (both
+  `direct/tests/jit_unused_loads.cpp`). The handler still runs behind the
+  translated block, not at the load.
 - `FRECPE` of single precision (scalar and vector) is computed in place: the
   exact ARM estimate, not the host's. Zeroes, subnormals, infinities, NaNs and
   results that would be subnormal go to the old routine.
