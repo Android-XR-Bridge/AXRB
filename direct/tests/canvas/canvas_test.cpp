@@ -3,14 +3,17 @@
 // implementation (render.cc); the tolerances leave room for the antialiasing
 // and rounding of others.
 //
-//   canvas_test [--basic] [--one-lock] [--out <directory>] [test name...]
-//   canvas_test --late-free
+//   canvas_test [--basic] [--one-lock] [--out <directory>] [--seeds <first> <count>] [test name...]
+//   canvas_test [--one-lock] --late-free | --exit-busy
 //
 // --basic skips, and names, what the Linux renderer (render_linux.cc) leaves
 // out. --one-lock leaves Graphics::parallel_images off (render.cc). --out
-// writes a PNG of every canvas the tests drew into the directory. --late-free
-// is a test of its own, for a process without other users of the graphics.
+// writes a PNG of every canvas the tests drew into the directory. --seeds
+// chooses the sequences of random-threads. --late-free and --exit-busy are
+// tests of their own: a process without other users of the graphics, and one
+// that ends while images are in work.
 
+#include "image_turns.h"
 #include "render.h"
 
 #include <algorithm>
@@ -18,10 +21,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <numbers>
 #include <string>
 #include <thread>
@@ -1145,21 +1150,31 @@ static void test_threads() {
     for (int count : wrong) CHECK(count == 0);
 }
 
+// The files of a picture that is large enough to wait for its turn, and what
+// they show in full size and as thumbnails.
+struct Photo {
+    Canvas canvas{1200, 900, 0, false};
+    std::vector<uint32_t> pixels = std::vector<uint32_t>(1200 * 900);
+    std::vector<Bytes> files;
+    std::vector<std::vector<uint32_t>> whole, quarter;
+
+    Photo() {
+        std::string error;
+        for (uint32_t i = 0; i < pixels.size(); ++i) pixels[i] = kBlack | i * 2654435761u >> 28 | i / 1200 / 4 << 8 | i % 1200 / 5 << 16;
+        canvas.set(pixels);
+        files = {g->Encode(canvas.b, 1, 100, &error), g->Encode(canvas.b, 0, 90, &error)};
+        if (files[1].empty()) files.pop_back();  // JPEG, where it is known
+        CHECK(decoded(files[0]) == pixels);
+        files.emplace_back(files[0].begin(), files[0].begin() + static_cast<std::ptrdiff_t>(files[0].size() / 2));  // cut off
+        for (const Bytes& file : files) whole.push_back(decoded(file)), quarter.push_back(decoded(file, nullptr, 300, 225));
+    }
+};
+
 // Pictures are loaded, saved and copied while others are drawn into, resized
 // and freed: no draw call is lost, no picture shows what was never there.
 static void test_busy_threads() {
-    std::string error;
-    Canvas photo(1200, 900, 0, false);  // large enough to wait for its turn
-    std::vector<uint32_t> pixels(1200 * 900);
-    for (uint32_t i = 0; i < pixels.size(); ++i) pixels[i] = kBlack | i * 2654435761u >> 28 | i / 1200 / 4 << 8 | i % 1200 / 5 << 16;
-    photo.set(pixels);
-    std::vector<Bytes> files = {g->Encode(photo.b, 1, 100, &error), g->Encode(photo.b, 0, 90, &error)};
-    if (files[1].empty()) files.pop_back();  // JPEG, where it is known
-    CHECK(decoded(files[0]) == pixels);
-    files.emplace_back(files[0].begin(), files[0].begin() + static_cast<std::ptrdiff_t>(files[0].size() / 2));  // cut off
-    std::vector<std::vector<uint32_t>> whole, quarter;
-    for (const Bytes& file : files) whole.push_back(decoded(file)), quarter.push_back(decoded(file, nullptr, 300, 225));
-
+    const Photo photo;
+    const auto& [canvas, pixels, files, whole, quarter] = photo;
     constexpr int kWidth = 240, kHeight = 160, kHalf = kHeight / 2;
     Canvas shared(kWidth, kHeight, kRed);
     std::atomic<NativeBitmap*> doomed{nullptr};
@@ -1188,7 +1203,7 @@ static void test_busy_threads() {
             const Bytes png = g->Encode(shared.b, 1, 100, &e);
             const std::vector<uint32_t> saved = decoded(png);
             if (saved.size() != kWidth * kHeight || !only(saved, kRed, kGreen)) ++wrong[2];
-            if (i % 8 == 0 && decoded(g->Encode(photo.b, 1, 100, &e)) != pixels) ++wrong[2];
+            if (i % 8 == 0 && decoded(g->Encode(canvas.b, 1, 100, &e)) != pixels) ++wrong[2];
         },
         [&](int i) {  // copies it, sometimes scaled
             std::string e;
@@ -1250,6 +1265,279 @@ static void test_busy_threads() {
     for (const std::atomic<int>& found : wrong) CHECK(found == 0);
 }
 
+struct Random {
+    uint64_t state;
+    // 0 to `below` - 1.
+    int operator()(int below) {
+        uint64_t v = state += 0x9e3779b97f4a7c15u;
+        v = (v ^ v >> 30) * 0xbf58476d1ce4e5b9u;
+        v = (v ^ v >> 27) * 0x94d049bb133111ebu;
+        return static_cast<int>((v ^ v >> 31) % static_cast<uint64_t>(below));
+    }
+};
+
+// Large images never exceed what may be in work at once, those above the
+// budget are alone, and everyone gets a turn while others keep coming.
+static void test_turns() {
+    static std::atomic<size_t> budget;
+    budget = 10 * ImageTurns::kSmall;
+    ImageTurns turns(3, [] { return budget.load(); });
+    std::atomic<int> wrong{0}, count{0}, alone{0}, small{0};
+    std::atomic<size_t> total{0};
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t) {
+        threads.emplace_back([&, t] {
+            Random random{static_cast<uint64_t>(t)};
+            // Two threads always want more than there is; the others keep on until those are done.
+            for (int i = 0; t < 2 ? i < 100 : !stop; ++i) {
+                const size_t pixels = t == 0 ? ImageTurns::kAlone : ImageTurns::kSmall * static_cast<size_t>(t == 1 ? 11 : 2 + random(6));
+                const ImageTurns::Turn turn(&turns, pixels);
+                const bool only = pixels > 10 * ImageTurns::kSmall;
+                const size_t now = total += only ? 0 : pixels;
+                if (++count > 3 || now > 10 * ImageTurns::kSmall || (only && count != 1) || (!only && alone != 0)) ++wrong;
+                if (only) ++alone;
+                const ImageTurns::Turn icon(&turns, ImageTurns::kSmall), none(nullptr, ImageTurns::kAlone);  // no waiting
+                ++small;
+                std::this_thread::yield();
+                if (only) --alone;
+                --count;
+                total -= only ? 0 : pixels;
+                if (t == 2 && i % 16 == 0) budget = ImageTurns::kSmall * static_cast<size_t>(1 + random(10));  // memory gets short
+            }
+        });
+    }
+    for (size_t t = 0; t < threads.size(); ++t) {
+        if (t == 2) stop = true;
+        threads[t].join();
+    }
+    CHECK(wrong == 0 && count == 0 && total == 0 && small >= 200);
+}
+
+// Every thread makes its own random sequence of calls for pictures of its own
+// and compares them with a plain model of the pixels. All threads replace,
+// resize, draw into, save and copy the `common` pictures at the same time, of
+// which each has only colours of its own.
+static uint64_t first_seed = 1;
+static int seeds = 2;
+
+class RandomThread {
+public:
+    static constexpr int kCommon = 5;
+    struct Place {
+        std::atomic<NativeBitmap*> bitmap{nullptr};
+        std::atomic<int> freed{0};  // so many are about to be freed, or are
+    };
+    using Common = Place[kCommon];
+
+    RandomThread(uint64_t seed, const Photo& photo, Common& common) : random_{seed}, photo_(photo), common_(common) {}
+    ~RandomThread() {
+        for (Picture& p : own_)
+            if (p.b) g->Free(p.b);
+    }
+    void run(int steps) {
+        for (int i = 0; i < steps && !wrong_; ++i) {
+            const int what = random_(20);
+            if (random_(16) == 0) std::thread([&] { step(what); }).join();  // on a thread that ends right after
+            else step(what);
+            if (wrong_) std::printf("random-threads: wrong after step %d, kind %d\n", i, what);
+        }
+        for (Picture& p : own_) compare(p);
+    }
+    bool wrong() const { return wrong_; }
+
+    // Colours of common picture `which`.
+    static uint32_t color(int which, int shade) { return kBlack | static_cast<uint32_t>((which + 1) * 0x282828 + shade); }
+
+private:
+    struct Picture {
+        NativeBitmap* b = nullptr;
+        int w = 0, h = 0;
+        std::vector<uint32_t> pixels;  // opaque or empty
+    };
+
+    void check(bool right) { wrong_ |= !right; }
+    uint32_t any_color() { return random_(8) ? kBlack | static_cast<uint32_t>(random_(1 << 24)) : 0; }
+    static DrawState all(int w, int h) {
+        DrawState s;
+        s.clip[2] = w;
+        s.clip[3] = h;
+        return s;
+    }
+    void size(int* w, int* h) {
+        const bool large = random_(12) == 0;  // waits for its turn
+        *w = large ? 1100 + random_(200) : 1 + random_(200);
+        *h = large ? 960 + random_(60) : 1 + random_(200);
+    }
+    void take(Picture& p, NativeBitmap* b, int w, int h, std::vector<uint32_t> pixels) {
+        if (p.b) g->Free(p.b);
+        p = {b, w, h, std::move(pixels)};
+        check(b != nullptr);
+        if (b) compare(p);
+        else p = {};
+    }
+    void compare(const Picture& p) {
+        std::vector<uint32_t> stored;
+        if (p.b) check(g->CopyPixels(p.b, &stored) && stored == p.pixels && g->Width(p.b) == p.w && g->Height(p.b) == p.h);
+    }
+    void step(int what) {
+        if (what >= 13) return step_common(what);
+        Picture& p = own_[random_(4)];
+        std::string e;
+        if (!p.b || what == 0) {
+            int w, h;
+            size(&w, &h);
+            NativeBitmap* b = g->CreateBitmap(w, h, true, &e);
+            return take(p, b, w, h, std::vector<uint32_t>(static_cast<size_t>(w) * h));
+        }
+        // A part of it.
+        const int x = random_(p.w), y = random_(p.h), w = 1 + random_(p.w - x), h = 1 + random_(p.h - y);
+        const auto at = [&](std::vector<uint32_t>& pixels, int col, int row) -> uint32_t& { return pixels[static_cast<size_t>(row) * p.w + col]; };
+        std::vector<uint32_t> part(static_cast<size_t>(w) * h);
+        const auto cut_out = [&] {
+            for (int row = 0; row < h; ++row) std::copy_n(&at(p.pixels, x, y + row), w, part.data() + static_cast<size_t>(row) * w);
+        };
+        const uint32_t c = any_color();
+        Picture& other = own_[random_(4)];
+        switch (what) {
+            case 1:
+                check(g->EraseColor(p.b, c));
+                std::fill(p.pixels.begin(), p.pixels.end(), c);
+                break;
+            case 2:
+            case 3:
+                for (uint32_t& v : part) v = any_color();
+                check(g->SetPixels(p.b, x, y, w, h, part.data(), w));
+                for (int row = 0; row < h; ++row) std::copy_n(part.data() + static_cast<size_t>(row) * w, w, &at(p.pixels, x, y + row));
+                break;
+            case 4:
+            case 5:
+                g->DrawRect(p.b, all(p.w, p.h), static_cast<float>(x), static_cast<float>(y), static_cast<float>(x + w), static_cast<float>(y + h), 0, 0, paint(c | kBlack));
+                for (int row = 0; row < h; ++row) std::fill_n(&at(p.pixels, x, y + row), w, c | kBlack);
+                break;
+            case 6: {
+                std::vector<uint32_t> read(part.size());
+                cut_out();
+                check(g->GetPixels(p.b, x, y, w, h, read.data(), w) && read == part);
+                break;
+            }
+            case 7: {
+                cut_out();
+                NativeBitmap* copy = g->Copy(p.b, x, y, w, h, w, h, random_(2) != 0, &e);
+                take(other, copy, w, h, std::move(part));
+                break;
+            }
+            case 8:
+            case 9: {
+                const Bytes png = g->Encode(p.b, 1, 100, &e);
+                NativeBitmap* back = g->Decode(png, 0, 0, &e);
+                take(other, back, p.w, p.h, std::vector<uint32_t>(p.pixels));
+                break;
+            }
+            case 10: {
+                int to_w, to_h;
+                size(&to_w, &to_h);
+                check(g->Resize(p.b, to_w, to_h, c, &e));
+                p = {p.b, to_w, to_h, std::vector<uint32_t>(static_cast<size_t>(to_w) * to_h, c)};
+                compare(p);
+                break;
+            }
+            default: {
+                const size_t file = static_cast<size_t>(random_(static_cast<int>(photo_.files.size())));
+                if (what == 11) check(decoded(photo_.files[file]) == photo_.whole[file]);
+                else check(decoded(photo_.files[file], nullptr, 300, 225) == photo_.quarter[file]);
+            }
+        }
+    }
+    // With one lock nobody may use a bitmap that another thread may free: whoever uses it takes it away.
+    void step_common(int what) {
+        std::string e;
+        const int which = random_(kCommon), shade = random_(8);
+        std::atomic<NativeBitmap*>& place = common_[which].bitmap;
+        const auto free = [&](NativeBitmap* b) { ++common_[which].freed, g->Free(b); };
+        const bool parallel = Graphics::parallel_images;
+        if (what == 13) {
+            if (parallel && random_(4) == 0) Graphics::failures_to_test = 1 + random_(3);
+            int w, h;
+            size(&w, &h);
+            NativeBitmap* fresh = g->CreateBitmap(w, h, true, &e);
+            g->EraseColor(fresh, color(which, shade));
+            if (NativeBitmap* old = place.exchange(fresh)) free(old);
+        } else if (what <= 15) {
+            NativeBitmap* mine = place.exchange(nullptr);
+            if (!mine) return;
+            if (what == 14) {
+                int w, h;
+                size(&w, &h);
+                check(g->Resize(mine, w, h, color(which, shade), &e));
+            } else {
+                const int w = g->Width(mine), h = g->Height(mine), x = random_(w), y = random_(h);
+                g->DrawRect(mine, all(w, h), 0, 0, static_cast<float>(w), static_cast<float>(y + 1), 0, 0, paint(color(which, shade)));
+                uint32_t pixel = 0;
+                check(g->GetPixels(mine, x, y, 1, 1, &pixel, 1) && pixel == color(which, shade));
+            }
+            NativeBitmap* none = nullptr;
+            if (!place.compare_exchange_strong(none, mine)) free(mine);
+        } else {
+            const int freed = common_[which].freed;
+            NativeBitmap* b = parallel ? place.load() : place.exchange(nullptr);
+            if (!b) return;
+            std::vector<uint32_t> seen;
+            if (what <= 17) {
+                seen = decoded(g->Encode(b, 1, 100, &e));
+            } else {
+                const int w = 1 + random_(150), h = 1 + random_(150), part = 1 + random_(2);
+                if (NativeBitmap* copy = g->Copy(b, 0, 0, w, h, w * part, h * part, false, &e)) {
+                    check(g->CopyPixels(copy, &seen) && seen.size() == static_cast<size_t>(w * part) * (h * part));
+                    g->Free(copy);
+                }
+            }
+            // Freed meanwhile: it may have been a picture of any thread that got the address.
+            if (common_[which].freed == freed) {
+                check(!seen.empty() || (what > 17 && e == "bitmap region out of range"));
+                // Resize empties it before it fills it.
+                for (const uint32_t p : seen) check(p == 0 || p >> 3 == color(which, 0) >> 3);
+            }
+            if (!parallel) {
+                NativeBitmap* none = nullptr;
+                if (!place.compare_exchange_strong(none, b)) free(b);
+            }
+        }
+    }
+
+    Random random_;
+    const Photo& photo_;
+    Common& common_;
+    Picture own_[4];
+    bool wrong_ = false;
+};
+
+static void test_random_threads() {
+    const Photo photo;
+    static int retries;
+    retries = 0;
+    Graphics::on_retry = [](const char*) { ++retries; };
+    for (uint64_t seed = first_seed; seed < first_seed + static_cast<uint64_t>(seeds); ++seed) {
+        RandomThread::Common common;
+        std::vector<std::unique_ptr<RandomThread>> work;
+        std::vector<std::thread> threads;
+        for (uint64_t t = 0; t < 8; ++t) work.push_back(std::make_unique<RandomThread>(seed << 8 | t, photo, common));
+        for (const auto& w : work) threads.emplace_back([&w] { w->run(100); });
+        for (std::thread& t : threads) t.join();
+        const bool wrong = std::any_of(work.begin(), work.end(), [](const auto& w) { return w->wrong(); });
+        CHECK(!wrong);
+        for (RandomThread::Place& place : common)
+            if (place.bitmap) g->Free(place.bitmap);
+        if (wrong) {
+            std::printf("random-threads: seed %llu\n", static_cast<unsigned long long>(seed));
+            break;
+        }
+    }
+    Graphics::on_retry = nullptr;
+    Graphics::failures_to_test = 0;
+    CHECK(retries == (Graphics::parallel_images ? 1 : 0));  // one line in the log for all of them
+}
+
 // The collector frees bitmaps when every thread that drew is gone. On Windows
 // the system's image library must still be there then.
 static int late_free() {
@@ -1265,7 +1553,32 @@ static int late_free() {
     return bitmaps.size() == 100 ? 0 : 1;
 }
 
+// An app that ends while other threads load, save, copy and draw.
+static int exit_busy() {
+    std::string error;
+    g = Graphics::Get(&error);
+    if (!g) return 1;
+    const Photo& photo = *new Photo;  // stays: the threads use it to the end
+    static std::atomic<int> done{0};
+    for (int t = 0; t < 8; ++t) {
+        std::thread([&photo, t] {
+            std::string e;
+            const Canvas& canvas = *new Canvas(400, 300, kRed);
+            for (;; ++done) {
+                if (t % 4 == 0) decoded(photo.files[1], nullptr, 300, 225);
+                if (t % 4 == 1) g->Encode(t == 1 ? photo.canvas.b : canvas.b, t / 5, 90, &e);
+                if (t % 4 == 2) g->Free(g->Copy(photo.canvas.b, 0, 0, 1200, 900, 1200, 900, false, &e));
+                if (t % 4 == 3) g->DrawRect(canvas.b, canvas.s, 0, 0, 400, 300, 0, 0, paint(kGreen));
+            }
+        }).detach();
+    }
+    while (done < 40) std::this_thread::yield();
+    std::printf("exit busy\n");
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);  // a crash loses nothing
     static const struct {
         const char* name;
         void (*run)();
@@ -1302,15 +1615,21 @@ int main(int argc, char** argv) {
         {"text-shapes", test_text_shapes, false},
         {"threads", test_threads, true},
         {"busy-threads", test_busy_threads, true},
+        {"turns", test_turns, true},
+        {"random-threads", test_random_threads, true},
     };
     bool basic = false;
+#ifdef _WIN32
     Graphics::parallel_images = true;
+#endif
     std::vector<std::string> names;
     for (int i = 1; i < argc; ++i) {
         const std::string argument = argv[i];
         if (argument == "--basic") basic = true;
         else if (argument == "--one-lock") Graphics::parallel_images = false;
         else if (argument == "--late-free") return late_free();
+        else if (argument == "--exit-busy") return exit_busy();
+        else if (argument == "--seeds" && i + 2 < argc) first_seed = std::strtoull(argv[++i], nullptr, 10), seeds = std::atoi(argv[++i]);
         else if (argument == "--out" && i + 1 < argc) out_folder = argv[++i];
         else if (!argument.empty()) names.push_back(argument);
     }
