@@ -68,7 +68,7 @@ off. The code is the macOS launcher's (`launcher/core/hle.mjs`,
 `hle-deps.mjs`); what differs on Windows:
 
 - First-run setup asks for the runtime data folder and the downloads folder. It
-  downloads Eclipse Temurin 21 (205 MB) if there is no 64-bit JDK 21, and, if
+  downloads Eclipse Temurin 21 (205 MB) if that Java is not there, and, if
   the user wants OpenGL ES and accepts Google's license, the Android Emulator
   package (420 MB), of which it keeps ANGLE. Both are pinned by SHA-256 and go
   to `hle-deps` in the runtime data folder.
@@ -77,7 +77,14 @@ off. The code is the macOS launcher's (`launcher/core/hle.mjs`,
   launcher keeps them in its folder. `AXRB_CONTAINERS` names another place.
 - It looks for a JDK in `AXRB_JDK`, `JAVA_HOME`, its own folder and Program
   Files, takes only a 64-bit 21, and hands it to `axrb-container` as `AXRB_JDK`;
-  the same for ANGLE and `AXRB_ANGLE_DIR`.
+  the same for ANGLE and `AXRB_ANGLE_DIR`. A packaged launcher takes only the
+  Java its runtime was built with (`java` in `resources\hle\distribution.json`:
+  version and vendor), or what a developer names with `AXRB_JDK`: the classes in
+  `java-base-patch.jar` replace that Java's own and may not fit another update.
+- ANGLE needs `vulkan-1.dll` of the emulator package beside its two libraries,
+  because it looks for a Vulkan loader only there. Without it the runtime takes
+  ANGLE's Direct3D 11 backend, which has OpenGL ES 3.0 only and left the test apps
+  `gles` and `glview` black. The log says which one is used (`EGL 1.5 on Vulkan`).
 - A game with the `xr` module needs an active OpenXR runtime
   (`XR_RUNTIME_JSON`, or `ActiveRuntime` in the registry). Without one Play says
   so and does not start the game.
@@ -95,11 +102,6 @@ Windows has no OpenGL ES. The runtime uses ANGLE's `libEGL.dll` and
 program, and in the Android SDK's emulator (`emulator\lib64\gles_angle`). It
 does not ship them. Without them apps get no EGL display; Vulkan and Android's
 own drawing work.
-
-ANGLE looks for a Vulkan loader only in its own folder, so `vulkan-1.dll` of the
-emulator package belongs beside the two. Without it the runtime takes ANGLE's
-Direct3D 11 backend, which has OpenGL ES 3.0 only and left the test apps `gles`
-and `glview` black. The log says which one is used (`EGL 1.5 on Vulkan`).
 
 ## How it is divided
 

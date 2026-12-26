@@ -8,8 +8,8 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { HleCli, HleRuntime, HleSetup, findAngle, findJdk, findOpenXr, hleResources } from '../core/hle.mjs';
-import { EMULATOR_ANGLE, TEMURIN_21, jdkHome, readReceipt } from '../core/hle-deps.mjs';
+import { HleCli, HleRuntime, HleSetup, builtJava, findAngle, findJdk, findOpenXr, hleResources } from '../core/hle.mjs';
+import { EMULATOR_ANGLE, TEMURIN_21, javaRelease, jdkHome, readReceipt, sameJava } from '../core/hle-deps.mjs';
 import { buildProfile, checkBackendRequest, windowsUsesHle } from '../core/build-profile.mjs';
 
 const host = 'windows';
@@ -20,9 +20,9 @@ async function temporary(t) {
   return dir;
 }
 async function touch(file, text = '') { await fs.mkdir(path.dirname(file), { recursive: true }); await fs.writeFile(file, text); return file; }
-async function fakeJdk(home, { version = '21.0.13.1', arch = 'x86_64' } = {}) {
+async function fakeJdk(home, { version = '21.0.13.1', build = '2', vendor = 'Eclipse Adoptium', arch = 'x86_64' } = {}) {
   await touch(path.join(home, 'bin', 'server', 'jvm.dll')); await touch(path.join(home, 'bin', 'java.exe'));
-  await touch(path.join(home, 'release'), `IMPLEMENTOR="Test"\nJAVA_VERSION="${version}"\nOS_ARCH="${arch}"\n`);
+  await touch(path.join(home, 'release'), `IMPLEMENTOR="${vendor}"\nJAVA_RUNTIME_VERSION="${version}+${build}-LTS"\nJAVA_VERSION="${version}"\nOS_ARCH="${arch}"\n`);
   return home;
 }
 async function fakeAngle(directory) { for (const name of ['libEGL.dll', 'libGLESv2.dll', 'vulkan-1.dll']) await touch(path.join(directory, name)); return directory; }
@@ -76,6 +76,28 @@ test('Java: the variables, setup\u2019s own, then Program Files; only a 64-bit 2
   assert.equal(await findJdk({ host, env: { ProgramFiles: programs, JAVA_HOME: home, AXRB_JDK: named }, extras: [own] }), named);
 });
 
+test('Java: a packaged runtime takes only the one it was built with', async t => {
+  const dir = await temporary(t), programs = path.join(dir, 'Program Files'), built = { version: TEMURIN_21.version, vendor: TEMURIN_21.vendor };
+  const own = path.join(dir, 'hle-deps', 'jdk'), env = { ProgramFiles: programs };
+  // Another update, another build of the same update, and another vendor's.
+  await fakeJdk(path.join(programs, 'Java', 'jdk-21.0.10'), { version: '21.0.10', build: '8', vendor: 'Oracle Corporation' });
+  await fakeJdk(path.join(programs, 'Eclipse Adoptium', 'jdk-21.0.13.1'), { build: '1' });
+  await fakeJdk(path.join(programs, 'Microsoft', 'jdk-21.0.13.1'), { vendor: 'Microsoft' });
+  await fakeJdk(own, { version: '21.0.9' });  // from an older AXRB
+  const home = await fakeJdk(path.join(dir, 'home'), { version: '21.0.12' });
+  assert.equal(await findJdk({ host, env: { ...env, JAVA_HOME: home }, extras: [own], built }), '');
+  // The same folders do in a source checkout, which records nothing.
+  assert.equal(await findJdk({ host, env: { ...env, JAVA_HOME: home }, extras: [own] }), home);
+  // A developer's word counts, as long as it is a Java 21.
+  assert.equal(await findJdk({ host, env: { ...env, AXRB_JDK: home }, extras: [own], built }), home);
+  const right = await fakeJdk(path.join(programs, 'Eclipse Adoptium', 'jdk-21.0.13.1+2'));
+  assert.equal(await findJdk({ host, env: { ...env, JAVA_HOME: home }, extras: [own], built }), right);
+  assert.equal(await findJdk({ host, env, extras: [await fakeJdk(own)], built }), own);
+  assert.deepEqual(await javaRelease(own), { ...built, feature: '21', x64: true });
+  // Nothing equals a Java that says nothing about itself.
+  assert.equal(sameJava({ version: '', vendor: '' }, { version: '', vendor: '' }), false);
+});
+
 test('ANGLE: the variable, beside the runtime, setup\u2019s own, then Android SDKs', async t => {
   const dir = await temporary(t), bin = path.join(dir, 'bin'), below = ['emulator', 'lib64', 'gles_angle'];
   const env = { LOCALAPPDATA: path.join(dir, 'local') };
@@ -124,7 +146,7 @@ async function windowsPc(t, { env = {}, openXr = { found: true, detail: 'SteamVR
     angle: async ({ runtimeDirectory }) => { installed.push('angle'); return fakeAngle(path.join(runtimeDirectory, 'hle-deps', 'angle')); },
   };
   const environment = { ...process.env };
-  t.after(() => { for (const name of ['AXRB_JDK', 'AXRB_ANGLE_DIR', 'AXRB_DATA_HOME']) if (environment[name] === undefined) delete process.env[name]; else process.env[name] = environment[name]; });
+  t.after(() => { for (const name of ['AXRB_JDK', 'AXRB_LAUNCHER_JDK', 'AXRB_ANGLE_DIR', 'AXRB_DATA_HOME']) if (environment[name] === undefined) delete process.env[name]; else process.env[name] = environment[name]; });
   const check = id => setup.status.hle.checks.find(item => item.id === id);
   return { dir, setup, saved, installed, check };
 }
@@ -176,6 +198,31 @@ test('with Java and ANGLE on the PC setup only asks for the folders', async t =>
   await fs.rm(path.join(dir, 'programs'), { recursive: true });
   assert.equal((await setup.check()).phase, 'install');
   assert.equal(setup.status.configured, true);
+});
+
+test('after an update that needs another Java, setup is back and replaces its own', async t => {
+  const { dir, setup, installed, check } = await windowsPc(t), record = path.join(dir, 'resources', 'hle', 'distribution.json');
+  const builtWith = version => touch(record, JSON.stringify({ version: 1, java: { version, vendor: TEMURIN_21.vendor }, sha256: {} }));
+  await builtWith(TEMURIN_21.version);
+  assert.deepEqual(await builtJava(setup.resources.bin), { version: TEMURIN_21.version, vendor: TEMURIN_21.vendor });
+  assert.equal((await setup.start({ skipAngle: true })).phase, 'ready');
+  // The next version of AXRB, started by the update with this one's variables.
+  assert.equal(setup.env.AXRB_JDK, check('jdk').detail);
+  await builtWith('21.0.14+7');
+  assert.equal((await setup.check()).phase, 'install');
+  assert.deepEqual([check('jdk').ok, setup.status.configured], [false, true]);
+  setup.installers.jdk = async ({ runtimeDirectory }) => { installed.push('new'); return fakeJdk(path.join(runtimeDirectory, 'hle-deps', 'jdk'), { version: '21.0.14', build: '7' }); };
+  assert.equal((await setup.start({ skipAngle: true })).phase, 'ready');
+  assert.deepEqual(installed, ['jdk', 'new']);
+  // A package may also bring its Java along: then nothing is downloaded.
+  const bundled = await windowsPc(t); await touch(path.join(bundled.dir, 'resources', 'hle', 'distribution.json'), JSON.stringify({ java: { version: TEMURIN_21.version, vendor: TEMURIN_21.vendor } }));
+  const jre = await fakeJdk(path.join(bundled.dir, 'resources', 'hle', 'jdk'));
+  assert.equal((await bundled.setup.start({ skipAngle: true })).phase, 'ready');
+  assert.deepEqual([bundled.installed, bundled.check('jdk').detail], [[], jre]);
+  // A developer's AXRB_JDK stays a developer's after the first check.
+  const other = await windowsPc(t, { env: { AXRB_JDK: await fakeJdk(path.join(dir, 'other'), { version: '21.0.2' }) } });
+  await touch(path.join(other.dir, 'resources', 'hle', 'distribution.json'), JSON.stringify({ java: { version: TEMURIN_21.version, vendor: TEMURIN_21.vendor } }));
+  for (let i = 0; i < 2; i++) { await other.setup.check(); assert.equal(other.check('jdk').detail, path.join(dir, 'other')); }
 });
 
 test('no OpenXR runtime and no Vulkan are said, and do not block', async t => {

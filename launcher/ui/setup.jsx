@@ -139,7 +139,7 @@ function HleWindowsSetupScreen({ setup }) {
         <FolderField id="download-directory" label="Game downloads folder" value={downloads} setValue={setDownloads} recommended={setup.recommendedDownloadDirectory} disabled={working} setError={setError}
           description="Downloaded games and imported ZIPs." />
       </>}
-      {jdkMissing && <p className="text-sm" data-jdk-download>Java 21 is not on this PC. Setup downloads Eclipse Temurin 21 from Adoptium (205 MB, 345 MB unpacked) into the runtime data folder; nothing else on the PC uses it.</p>}
+      {jdkMissing && <p className="text-sm" data-jdk-download>Setup downloads Java 21 (Eclipse Temurin, 205 MB, 345 MB unpacked) from Adoptium into the runtime data folder. AXRB needs exactly the version it was built with; another Java on this PC is left alone.</p>}
       {angleMissing && <AngleChoice accepted={accepted} setAccepted={setAccepted} disabled={working} />}
       {angleMissing && !accepted && <p className="text-xs text-muted-foreground">You can also add OpenGL ES support later in Settings.</p>}
       <HleFacts hle={setup.hle} only={check => !check.ok && !['jdk', 'angle'].includes(check.id)} />

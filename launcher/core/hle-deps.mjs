@@ -26,6 +26,7 @@ export const HOST_FILES = {
 
 export const TEMURIN_21 = {
   version: '21.0.13.1+2',
+  vendor: 'Eclipse Adoptium',
   license: 'https://adoptium.net/about/',
   packages: {
     arm64: {
@@ -104,20 +105,31 @@ export async function writeReceipt(runtimeDirectory, receipt) {
 
 const isFile = async file => { try { return (await fs.stat(file)).isFile(); } catch { return false; } };
 
-// The Windows launcher hands the JDK it finds to axrb-container, which takes it
-// without asking its version. JAVA_HOME often names another one there (Java 8 or
-// 17 of another program), so its `release` file has to say 21 and 64 bit.
-async function isJdk21(home) {
+// Which Java a folder holds, as its `release` file says: '21.0.13.1+2' of
+// 'Eclipse Adoptium' for the pinned one.
+export async function javaRelease(home) {
   const release = await fs.readFile(path.join(home, 'release'), 'utf8').catch(() => '');
   const value = name => new RegExp(`^${name}="([^"]*)"`, 'm').exec(release)?.[1] ?? '';
-  return value('JAVA_VERSION').split('.')[0] === '21' && ['x86_64', 'amd64'].includes(value('OS_ARCH'));
+  return { version: value('JAVA_RUNTIME_VERSION').replace(/-LTS.*$/, ''), vendor: value('IMPLEMENTOR'),
+    feature: value('JAVA_VERSION').split('.')[0], x64: ['x86_64', 'amd64'].includes(value('OS_ARCH')) };
 }
+// java-base-patch.jar replaces classes of Java itself with changed ones of the Java
+// it was built with. Beside the inner classes of another update of Java 21 they may
+// not even let it start, so a release runs with that one version and no other.
+export const sameJava = (one, other) => Boolean(one?.version) && one.version === other?.version && one.vendor === other?.vendor;
 
-export async function jdkHome(directory, host = hleHost()) {
+// The home of a Java 21, '' if there is none in the folder. The Windows launcher
+// hands it to axrb-container, which does not ask its version, and JAVA_HOME often
+// names another one there (Java 8 or 17 of another program). built: the only Java
+// that will do, as { version, vendor }.
+export async function jdkHome(directory, host = hleHost(), built = null) {
   if (!directory) return '';
   const { jvm, java } = HOST_FILES[host];
   for (const home of host === 'windows' ? [directory] : [directory, path.join(directory, 'Contents', 'Home')]) {
-    if (await isFile(path.join(home, ...jvm)) && await isFile(path.join(home, ...java)) && (host !== 'windows' || await isJdk21(home))) return home;
+    if (!await isFile(path.join(home, ...jvm)) || !await isFile(path.join(home, ...java))) continue;
+    if (host !== 'windows') return home;
+    const found = await javaRelease(home);
+    if (found.feature === '21' && found.x64 && (!built || sameJava(found, built))) return home;
   }
   return '';
 }

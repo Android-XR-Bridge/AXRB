@@ -40,6 +40,8 @@ export function hleResources({ packaged = false, resourcesPath = '', root = '', 
       container: path.join(bin, HOST_FILES.windows.container),
       runtime: path.join(bin, HOST_FILES.windows.runtime),
       get containers() { return env.AXRB_CONTAINERS || path.join(runtimeDirectory(), 'containers'); },
+      // Taken when a package brings its Java along; then setup downloads none.
+      ...(packaged ? { bundledJdk: path.join(resourcesPath, 'hle', 'jdk') } : {}),
       packaged,
     };
   }
@@ -60,15 +62,15 @@ const isFile = async file => { try { return (await fs.stat(file)).isFile(); } ca
 const firstFile = async files => { for (const file of files) if (file && await isFile(file)) return file; return ''; };
 
 // The runtime's own search orders (docs/macos_build.md, docs/windows_container.md),
-// so setup reports what the runtime will find rather than guessing.
-export async function findJdk({ env = process.env, home = os.homedir(), roots, extras = [], host = hleHost() } = {}) {
-  const usable = async directory => Boolean(await jdkHome(directory, host));
-  for (const name of ['AXRB_JDK', 'JAVA_HOME']) {
-    const found = await jdkHome(env[name], host);
-    if (found) return found;
-  }
-  for (const extra of extras) {
-    const found = await jdkHome(extra, host);
+// so setup reports what the runtime will find rather than guessing. built is the
+// Java a packaged Windows runtime was built with (builtJava): any other is passed
+// over, except the one a developer names with AXRB_JDK. The launcher sets that
+// variable too, and AXRB_LAUNCHER_JDK with it: an update starts the new launcher with
+// the old one's variables, and what that one found is not a developer's word.
+export async function findJdk({ env = process.env, home = os.homedir(), roots, extras = [], host = hleHost(), built = null } = {}) {
+  const usable = async directory => Boolean(await jdkHome(directory, host, built));
+  for (const [directory, wanted] of [[env.AXRB_JDK, env.AXRB_JDK === env.AXRB_LAUNCHER_JDK ? built : null], [env.JAVA_HOME, built], ...extras.map(extra => [extra, built])]) {
+    const found = await jdkHome(directory, host, wanted);
     if (found) return found;
   }
   if (isolateDeps(env)) return '';
@@ -135,6 +137,10 @@ export async function findOpenXr({ env = process.env, activeRuntime = activeOpen
   let name = '';
   try { name = JSON.parse(manifest.replace(/^\uFEFF/, '')).runtime?.name; } catch { /* The loader says what it thinks of it. */ }
   return { found: true, detail: name ? `${name} (${file})` : file };
+}
+// The Java a packaged runtime was built with, null for a build in a source checkout.
+export async function builtJava(bin) {
+  try { return JSON.parse(await fs.readFile(path.join(bin, '..', 'distribution.json'), 'utf8')).java ?? null; } catch { return null; }
 }
 // axrb-container finds framework/ and guest/ beside its folder or one up.
 export async function findRuntimeFiles(bin) {
@@ -247,8 +253,7 @@ export class HleRuntime extends Runtime {
     update('Preparing content files');
     const { obb, external } = hleGameFiles(game);
     for (const file of [...obb, ...external]) if (!await isFile(file.host)) throw new Error(`Content file is missing: ${file.host}. Download the game again.`);
-    // axrb-container copies the folder. The staged copy is free where the drive
-    // allows it: a clone on APFS, a hard link on Windows.
+    // axrb-container copies the folder. APFS clones make the staged copy free.
     const staging = obb.length ? path.join(this.resources.containers, '.axrb-launcher-staging', game.package) : null;
     try {
       if (staging) {
@@ -257,6 +262,7 @@ export class HleRuntime extends Runtime {
         for (const file of obb) {
           const target = path.join(staging, ...file.name.split('/'));
           await fs.mkdir(path.dirname(target), { recursive: true });
+          // On NTFS a hard link does it.
           if (this.host === 'windows' && await fs.link(file.host, target).then(() => true, () => false)) continue;
           await fs.copyFile(file.host, target, constants.COPYFILE_FICLONE);
         }
@@ -357,7 +363,10 @@ export class HleSetup {
     const jdk = hle.checks.find(check => check.id === 'jdk');
     const vulkan = hle.checks.find(check => check.id === 'vulkan');
     const angle = hle.checks.find(check => check.id === 'angle');
-    if (jdk?.ok) { this.env.AXRB_JDK = jdk.detail; process.env.AXRB_JDK = jdk.detail; }
+    if (jdk?.ok) {
+      if (this.host === 'windows' && jdk.detail !== this.env.AXRB_JDK) this.env.AXRB_LAUNCHER_JDK = process.env.AXRB_LAUNCHER_JDK = jdk.detail;
+      this.env.AXRB_JDK = jdk.detail; process.env.AXRB_JDK = jdk.detail;
+    }
     if (vulkan?.ok && this.host !== 'windows') { this.env.AXRB_VULKAN_LIBRARY = vulkan.detail; process.env.AXRB_VULKAN_LIBRARY = vulkan.detail; }
     if (angle?.ok) { this.env.AXRB_ANGLE_DIR = angle.detail; process.env.AXRB_ANGLE_DIR = angle.detail; }
   }
@@ -392,10 +401,10 @@ export class HleSetup {
   // The same for Windows. note: what an optional part is for.
   async inspectWindows() {
     const { bin, packaged } = this.resources, { env, host } = this, extras = this.extras();
-    const [files, supportJdk, supportAngle] = await Promise.all([findRuntimeFiles(bin), findSupportJdk(this.directory, host), findSupportAngle(this.directory, host)]);
+    const [files, built, supportAngle] = await Promise.all([findRuntimeFiles(bin), builtJava(bin), findSupportAngle(this.directory, host)]);
     const loader = path.join(bin, 'openxr_loader.dll');
     const [container, runtime, openxrLoader, jdk, vulkan, angle, openxr] = await Promise.all([isFile(this.resources.container), isFile(this.resources.runtime), isFile(loader),
-      findJdk({ env, host, extras: [...extras.jdks, supportJdk] }), findVulkanLoader({ env }), findAngle({ bin, env, host, extras: [...extras.angles, supportAngle] }), this.openXr({ env })]);
+      findJdk({ env, host, extras: extras.jdks, built }), findVulkanLoader({ env }), findAngle({ bin, env, host, extras: [...extras.angles, supportAngle] }), this.openXr({ env })]);
     const item = (id, label, found, detail, help, note) => ({ id, label, ok: Boolean(found), required: !note, detail: found ? detail || String(found) : '', help, ...(note ? { note } : {}) });
     const incomplete = packaged ? 'This file belongs to AXRB-Emulatorless and is missing. Install AXRB-Emulatorless again; an antivirus program may have removed it.'
       : 'Build it with scripts/build/build_direct.ps1.';
@@ -405,7 +414,7 @@ export class HleSetup {
       item('framework', 'AXRB Android framework', files.framework, files.framework, incomplete),
       item('guest', 'AXRB guest libraries', files.guest, files.guest, incomplete),
       item('openxr-loader', 'OpenXR loader', openxrLoader, loader, incomplete),
-      item('jdk', 'Java 21', jdk, jdk, 'Games\u2019 Java code runs in it. Setup downloads Eclipse Temurin 21.'),
+      item('jdk', 'Java 21', jdk, jdk, 'Games\u2019 Java code runs in it. Setup downloads Eclipse Temurin 21, in the version this AXRB was built with.'),
       item('vulkan', 'Vulkan', vulkan, vulkan, 'Install the current driver of your graphics card (NVIDIA, AMD or Intel); Vulkan comes with it.', 'nearly every game needs it'),
       item('angle', 'OpenGL ES (ANGLE)', angle, angle, 'Not installed. Games that draw with OpenGL ES start without a picture until it is.', 'for OpenGL ES games'),
       item('openxr', 'OpenXR runtime', openxr.found, openxr.detail, openxr.detail ? `The active OpenXR runtime names a file that is not there: ${openxr.detail}. Set the runtime again in the settings of your headset\u2019s program.` : OPENXR_HELP, 'for VR games'),
