@@ -856,6 +856,7 @@
     <attr name="controlY1" />
     <attr name="controlX2" />
     <attr name="controlY2" />
+    <attr name="pathData" />
   </declare-styleable>
 
   <declare-styleable name="ViewTag">
