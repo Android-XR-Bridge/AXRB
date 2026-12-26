@@ -355,10 +355,10 @@ The microphone is the PC's default one for apps with the permission;
 - The Java Platform SDK (`com.meta.horizon.platform`).
 - Split APKs, cameras, MIDI, OpenMAX AL, mounting OBB files, starting other
   programs, SQLite functions in Java that aggregate.
-- On Windows the launcher starts the HLE runtime only when it is built for it
-  (`windows_container.md`, "The launcher"); by default it still starts the
-  ART-based direct mode and asks for a patched APK. On macOS the launcher starts
-  the HLE runtime through `axrb-container` (`macos_build.md`, "The launcher").
+
+The launcher plays games with this runtime on Windows (`windows_container.md`,
+"The launcher") and on macOS (`macos_build.md`, "The launcher"), through
+`axrb-container`. Releases for Windows contain it and not the ART-based mode.
 
 Tests: `meta-extensions` and `xr-frame` in ctest, and
 
