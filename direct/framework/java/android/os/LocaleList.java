@@ -4,7 +4,7 @@ import java.util.Arrays;
 import java.util.Locale;
 
 /** An ordered list of locales (the runtime has exactly one configured locale). */
-public final class LocaleList {
+public final class LocaleList implements Parcelable {
     private final Locale[] mList;
 
     public LocaleList(Locale... list) {
@@ -72,5 +72,27 @@ public final class LocaleList {
     @Override
     public String toString() {
         return "[" + toLanguageTags() + "]";
+    }
+
+    public static final Parcelable.Creator<LocaleList> CREATOR = new Parcelable.Creator<LocaleList>() {
+        @Override
+        public LocaleList createFromParcel(Parcel in) {
+            return forLanguageTags(in.readString());
+        }
+
+        @Override
+        public LocaleList[] newArray(int size) {
+            return new LocaleList[size];
+        }
+    };
+
+    @Override
+    public int describeContents() {
+        return 0;
+    }
+
+    @Override
+    public void writeToParcel(Parcel out, int flags) {
+        out.writeString(toLanguageTags());
     }
 }
