@@ -572,6 +572,12 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     }
 
     @Override
+    public void dispatchConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.dispatchConfigurationChanged(newConfig);
+        for (int i = 0; i < mChildren.size(); i++) mChildren.get(i).dispatchConfigurationChanged(newConfig);
+    }
+
+    @Override
     public void dispatchWindowVisibilityChanged(int visibility) {
         super.dispatchWindowVisibilityChanged(visibility);
         for (int i = 0; i < mChildren.size(); i++) mChildren.get(i).dispatchWindowVisibilityChanged(visibility);

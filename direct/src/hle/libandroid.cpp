@@ -22,11 +22,14 @@
 
 #include <jni.h>
 
+#include <array>
 #include <bit>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
+#include <string_view>
 #include <thread>
 
 namespace axrb::hle {
@@ -427,15 +430,35 @@ void AAssetDir_close_(AssetDir* d) { delete d; }
 // --- AConfiguration -------------------------------------------------------------
 
 struct Configuration {
+    using Code = std::array<char, 2>;
     int32_t density = 0, orientation = 0, screen_size = 0, sdk = kAndroidSdk;
     int32_t width_dp = 0, height_dp = 0, smallest_dp = 0, touchscreen = 1, keyboard = 1, navigation = 1;
     int32_t ui_mode_type = 1, ui_mode_night = 1, layout_direction = 0, keys_hidden = 1, nav_hidden = 1, screen_long = 2,
             screen_round = 1, mcc = 0, mnc = 0;
-    char language[2] = {'e', 'n'}, country[2] = {'U', 'S'};
+    Code language{'e', 'n'}, country{'U', 'S'};
 };
+// A language (base 'a') or country ('0') as resource tables have it: two letters, or three characters in 15 bits
+// (ResTable_config::packLanguageOrRegion).
+Configuration::Code packed_code(std::string_view code, char base) {
+    if (code.size() < 2) return {};
+    if (code.size() == 2 || code[2] == '-') return {code[0], code[1]};
+    const auto bits = [&](size_t i) { return (code[i] - base) & 0x7f; };
+    return {static_cast<char>(0x80 | bits(2) << 2 | bits(1) >> 3), static_cast<char>(bits(1) << 5 | bits(0))};
+}
+// The same of a Java Locale's: tables have the old codes of three languages (ResourcesImpl.adjustLanguageTag), and none longer than three.
+Configuration::Code packed_language(std::string_view code) {
+    if (code == "he") return {'i', 'w'};
+    if (code == "id") return {'i', 'n'};
+    if (code == "yi") return {'j', 'i'};
+    return code.size() > 3 ? Configuration::Code{} : packed_code(code, 'a');
+}
+
+std::mutex g_app_configuration_lock;
+std::optional<AppConfiguration> g_app_configuration;  // none until the app has Java resources
+
 // The display's, as the framework computes them (ResourcesHost.java), unless
 // the device has its own.
-Configuration current_configuration() {
+Configuration display_configuration() {
     Configuration c;
     const DisplayInfo display = display_info();
     c.density = display.density;
@@ -457,6 +480,36 @@ Configuration current_configuration() {
         c.keyboard = 2;     // QWERTY
         c.touchscreen = 3;  // FINGER
     }
+    return c;
+}
+// With what Java's resources say laid over it.
+Configuration current_configuration() {
+    Configuration c = display_configuration();
+    std::lock_guard lock(g_app_configuration_lock);
+    if (!g_app_configuration) return c;
+    const AppConfiguration& app = *g_app_configuration;
+    const auto set = [](int32_t& field, int32_t value) {
+        if (value) field = value;
+    };
+    c.language = packed_language(app.language);
+    c.country = packed_code(app.country, '0');
+    set(c.layout_direction, app.screen_layout >> 6 & 3);
+    set(c.ui_mode_type, app.ui_mode & 0x0f);
+    set(c.ui_mode_night, app.ui_mode >> 4 & 3);
+    set(c.mcc, app.mcc);
+    set(c.mnc, app.mnc);
+    set(c.density, app.density);
+    if (app_environment().device.native_configuration) return c;  // screen and input stay the device's
+    set(c.orientation, app.orientation);
+    set(c.touchscreen, app.touchscreen);
+    set(c.keyboard, app.keyboard);
+    set(c.navigation, app.navigation);
+    set(c.smallest_dp, app.smallest_dp);
+    set(c.width_dp, app.width_dp);
+    set(c.height_dp, app.height_dp);
+    set(c.screen_size, app.screen_layout & 0x0f);
+    set(c.screen_long, app.screen_layout >> 4 & 3);
+    set(c.screen_round, app.screen_layout >> 8 & 3);
     return c;
 }
 uint64_t AConfiguration_new_() { return reinterpret_cast<uint64_t>(new Configuration(current_configuration())); }
@@ -510,10 +563,10 @@ CONFIG_SET(Mcc, mcc)
 CONFIG_SET(Mnc, mnc)
 #undef CONFIG_SET
 void AConfiguration_setLanguage_(Configuration* c, const char* code) {
-    if (c && code) std::memcpy(c->language, code, 2);
+    if (c && code) c->language = packed_code({code, strnlen(code, 3)}, 'a');
 }
 void AConfiguration_setCountry_(Configuration* c, const char* code) {
-    if (c && code) std::memcpy(c->country, code, 2);
+    if (c && code) c->country = packed_code({code, strnlen(code, 3)}, '0');
 }
 // The ACONFIGURATION_* bits of what differs.
 int32_t AConfiguration_diff_(const Configuration* a, const Configuration* b) {
@@ -522,7 +575,7 @@ int32_t AConfiguration_diff_(const Configuration* a, const Configuration* b) {
     auto differs = [&](bool different, int32_t bit) { d |= different ? bit : 0; };
     differs(a->mcc != b->mcc, 0x1);
     differs(a->mnc != b->mnc, 0x2);
-    differs(std::memcmp(a->language, b->language, 2) || std::memcmp(a->country, b->country, 2), 0x4);
+    differs(a->language != b->language || a->country != b->country, 0x4);
     differs(a->touchscreen != b->touchscreen, 0x8);
     differs(a->keyboard != b->keyboard, 0x10);
     differs(a->keys_hidden != b->keys_hidden || a->nav_hidden != b->nav_hidden, 0x20);
@@ -542,8 +595,8 @@ int32_t AConfiguration_match_(const Configuration* c, const Configuration* devic
     if (!c || !device) return 0;
     auto same = [](int32_t wanted, int32_t is) { return !wanted || wanted == is; };
     auto fits = [](int32_t wanted, int32_t is) { return !wanted || wanted <= is; };
-    return same(c->mcc, device->mcc) && same(c->mnc, device->mnc) && (!c->language[0] || !std::memcmp(c->language, device->language, 2)) &&
-           (!c->country[0] || !std::memcmp(c->country, device->country, 2)) && same(c->orientation, device->orientation) &&
+    return same(c->mcc, device->mcc) && same(c->mnc, device->mnc) && (!c->language[0] || c->language == device->language) &&
+           (!c->country[0] || c->country == device->country) && same(c->orientation, device->orientation) &&
            same(c->touchscreen, device->touchscreen) && same(c->keyboard, device->keyboard) && same(c->navigation, device->navigation) &&
            same(c->ui_mode_type, device->ui_mode_type) && same(c->ui_mode_night, device->ui_mode_night) &&
            fits(c->screen_size, device->screen_size) && fits(c->width_dp, device->width_dp) && fits(c->height_dp, device->height_dp) &&
@@ -555,10 +608,10 @@ int32_t AConfiguration_isBetterThan_(const Configuration* base, const Configurat
     return std::popcount(static_cast<unsigned>(from_test)) < std::popcount(static_cast<unsigned>(from_base));
 }
 void AConfiguration_getLanguage_(const Configuration* c, char* out) {
-    if (c && out) std::memcpy(out, c->language, 2);
+    if (c && out) std::memcpy(out, c->language.data(), 2);
 }
 void AConfiguration_getCountry_(const Configuration* c, char* out) {
-    if (c && out) std::memcpy(out, c->country, 2);
+    if (c && out) std::memcpy(out, c->country.data(), 2);
 }
 
 // --- sensors: a PC has none (a headset's are its XR runtime's) ----------------------
@@ -779,6 +832,11 @@ NativeWindowHle* native_window(uint64_t address) {
     auto* w = reinterpret_cast<NativeWindowHle*>(address);
     std::lock_guard<std::mutex> held(g_windows_lock);
     return g_windows.count(w) ? w : nullptr;
+}
+
+void set_app_configuration(AppConfiguration configuration) {
+    std::lock_guard lock(g_app_configuration_lock);
+    g_app_configuration = std::move(configuration);
 }
 
 void native_window_resized(uint64_t handle, int32_t width, int32_t height) {

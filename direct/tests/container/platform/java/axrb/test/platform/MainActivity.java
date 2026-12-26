@@ -64,7 +64,7 @@ import org.json.JSONTokener;
 
 /** The parts of Android's Java API that are more than a call to nowhere. Each area reports "ok" or what went wrong. */
 public class MainActivity extends Activity {
-    private interface Test {
+    interface Test {
         void run() throws Exception;
     }
 
@@ -89,11 +89,11 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static void same(Object got, Object want) {
+    static void same(Object got, Object want) {
         if (got == null ? want != null : !got.equals(want)) throw new AssertionError("got <" + got + ">, want <" + want + ">");
     }
 
-    private static void fails(Class<? extends Throwable> how, Test test) {
+    static void fails(Class<? extends Throwable> how, Test test) {
         try {
             test.run();
         } catch (Throwable e) {
@@ -101,6 +101,12 @@ public class MainActivity extends Activity {
             return;
         }
         throw new AssertionError("did not throw " + how);
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration changed) {
+        super.onConfigurationChanged(changed);
+        Languages.sTold.add("activity " + changed.locale);
     }
 
     private static boolean recreated;
@@ -111,6 +117,7 @@ public class MainActivity extends Activity {
         if (recreated) {
             report("recreated", state != null ? state.getString("kept") : "no state");
             report("retained", getLastNonConfigurationInstance());
+            test("recreated_language", () -> Configurations.recreated(this));
             finish();
             return;
         }
@@ -126,11 +133,24 @@ public class MainActivity extends Activity {
             test("services", this::services);
             test("broadcasts", this::broadcasts);
             test("managers", this::managers);
+            test("parcel_values", () -> ParcelValues.run(this));
+            test("configurations", Configurations::values);
+            test("user_languages", () -> Configurations.user(this));
+            test("language_choice", () -> Configurations.texts(this));
+            test("locale_lists", Configurations::locales);
+            test("configuration_update", () -> Configurations.update(this));
+            test("configuration_contexts", () -> Configurations.contexts(this));
+            test("configuration_threads", () -> Configurations.contextThreads(this));
+            test("native_configuration", () -> NativeConfiguration.run(this));
+            test("app_languages", () -> Languages.choose(this));
             test("package", this::packages);
             test("web", this::web);
             test("plugin", this::plugin);
             recreated = true;
-            runOnUiThread(this::recreate);
+            runOnUiThread(() -> {
+                Configurations.setHebrew(this);
+                recreate();
+            });
         }).start();
     }
 

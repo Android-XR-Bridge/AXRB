@@ -2,11 +2,13 @@ package android.content.res;
 
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
+import android.os.LocaleList;
 import android.util.AndroidRuntimeException;
 import android.util.AttributeSet;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.util.TypedValue;
+import com.axrb.runtime.ResourceLocales;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.HashMap;
@@ -53,40 +55,85 @@ public class Resources {
     private final HashMap<String, ColorStateList> mColorStateListCache = new HashMap<String, ColorStateList>();
     private final TypedValue mTmpValue = new TypedValue();
 
-    private static final java.util.ArrayList<Resources> sDisplayResources = new java.util.ArrayList<Resources>();
+    /** What was laid over the display's configuration when this was made, null for nothing. */
+    private Configuration mOverride;
+
+    /** The app's own, with nothing laid over them: native code gets their configuration too. */
+    private boolean mOfApp;
+
+    private static final java.util.ArrayList<java.lang.ref.WeakReference<Resources>> sDisplayResources =
+            new java.util.ArrayList<java.lang.ref.WeakReference<Resources>>();
 
     public Resources(AssetManager assets, DisplayMetrics metrics, Configuration config) {
         mAssets = assets != null ? assets : AssetManager.getSystem();
+        mMetrics.setToDefaults();
         updateConfiguration(config, metrics);
     }
 
     /**
-     * Registers resources that follow the host display (the system and the
-     * application's); they are updated when the host window is resized.
+     * Hidden: the application's resources for the host's display, with what `override` defines (null: nothing) laid over
+     * its configuration.
      */
-    public static void trackDisplay(Resources res) {
+    public static Resources forDisplay(Configuration override) {
+        final Resources system = getSystem();
+        final Configuration config = new Configuration(system.mConfiguration);
+        if (override != null) config.updateFrom(override);
+        final Resources res = new Resources(new AssetManager(), system.mMetrics, config);
+        if (override != null) {
+            res.mOverride = new Configuration(override);
+        } else {
+            res.mOfApp = true;
+            res.tellNativeCode();
+        }
+        trackDisplay(res);
+        return res;
+    }
+
+    /** Has the resources updated when the host's window gets another size. */
+    private static void trackDisplay(Resources res) {
         synchronized (sDisplayResources) {
-            if (!sDisplayResources.contains(res)) sDisplayResources.add(res);
+            sDisplayResources.removeIf(known -> known.get() == null);
+            sDisplayResources.add(new java.lang.ref.WeakReference<Resources>(res));
         }
     }
 
-    /** The host window's size changed: new metrics and screen configuration (no activity restarts). */
-    public static void onDisplaySizeChanged(int width, int height) {
-        Resources[] all;
-        synchronized (sDisplayResources) {
-            all = sDisplayResources.toArray(new Resources[0]);
-        }
-        DisplayMetrics metrics = ResourcesHost.displayMetrics();
-        Configuration config = ResourcesHost.configuration();
-        for (Resources r : all) {
-            Configuration c = new Configuration(r.mConfiguration);
+    /**
+     * Hidden: the host window's size changed: new metrics and screen configuration (no activity restarts). Returns what
+     * became another one, as ActivityInfo.CONFIG_ flags.
+     */
+    public static int onDisplaySizeChanged() {
+        final Configuration config = ResourcesHost.configuration();
+        return follow(ResourcesHost.displayMetrics(), c -> {
             c.screenWidthDp = config.screenWidthDp;
             c.screenHeightDp = config.screenHeightDp;
             c.smallestScreenWidthDp = config.smallestScreenWidthDp;
             c.orientation = config.orientation;
-            c.screenLayout = config.screenLayout;
+            c.screenLayout = config.screenLayout & ~Configuration.SCREENLAYOUT_LAYOUTDIR_MASK
+                    | c.screenLayout & Configuration.SCREENLAYOUT_LAYOUTDIR_MASK;
+        });
+    }
+
+    /** Hidden: the languages of the app became other ones. Returns as onDisplaySizeChanged does. */
+    public static int onLocalesChanged(LocaleList locales) {
+        return follow(null, c -> c.setLocales(locales));
+    }
+
+    private static int follow(DisplayMetrics metrics, java.util.function.Consumer<Configuration> change) {
+        final Configuration before = new Configuration(getSystem().mConfiguration);
+        final java.util.ArrayList<Resources> all = new java.util.ArrayList<Resources>();
+        synchronized (sDisplayResources) {
+            for (java.lang.ref.WeakReference<Resources> known : sDisplayResources) {
+                final Resources r = known.get();
+                if (r != null) all.add(r);
+            }
+        }
+        for (Resources r : all) {
+            final Configuration c = new Configuration(r.mConfiguration);
+            change.accept(c);
+            if (r.mOverride != null) c.updateFrom(r.mOverride);
             r.updateConfiguration(c, metrics);
         }
+        return before.diff(getSystem().mConfiguration);
     }
 
     public static Resources getSystem() {
@@ -121,24 +168,49 @@ public class Resources {
         return mConfiguration;
     }
 
+    /** Takes over what config defines; no language in it means the default one. */
+    @Deprecated
     public void updateConfiguration(Configuration config, DisplayMetrics metrics) {
-        if (metrics != null) mMetrics.setTo(metrics); else mMetrics.setToDefaults();
-        if (config != null) mConfiguration.setTo(config);
-        if (mConfiguration.densityDpi == 0) mConfiguration.densityDpi = mMetrics.densityDpi;
-        Locale l = mConfiguration.locale != null ? mConfiguration.locale : Locale.getDefault();
-        String locale = l.getLanguage() + (l.getCountry().length() > 0 ? "-" + l.getCountry() : "");
+        if (metrics != null) mMetrics.setTo(metrics);
+        if (config != null) {
+            final Configuration delta = new Configuration(config);
+            if (delta.getLocales().isEmpty()) delta.setLocales(LocaleList.getDefault());
+            mConfiguration.updateFrom(delta);
+        }
+        if (mConfiguration.densityDpi == Configuration.DENSITY_DPI_UNDEFINED) mConfiguration.densityDpi = mMetrics.densityDpi;
+        mMetrics.densityDpi = mConfiguration.densityDpi;
+        mMetrics.density = mConfiguration.densityDpi / (float) DisplayMetrics.DENSITY_DEFAULT;
+        mMetrics.scaledDensity = mMetrics.density * (mConfiguration.fontScale != 0 ? mConfiguration.fontScale : 1);
+        final LocaleList wanted = mConfiguration.getLocales();
+        final Locale chosen = wanted.size() > 1 ? ResourceLocales.choose(wanted, mAssets.getNonSystemLocales()) : locale();
+        // The language that the app has texts for goes first. The system's resources still tell what the user wants most.
+        if (mAssets != AssetManager.getSystem() && !chosen.equals(locale())) mConfiguration.setLocales(new LocaleList(chosen, wanted));
+        // Views are laid out from left to right in every language, so pictures and values are the ones for that.
+        final int layout = mConfiguration.screenLayout & ~Configuration.SCREENLAYOUT_LAYOUTDIR_MASK
+                | Configuration.SCREENLAYOUT_LAYOUTDIR_LTR;
         int keysHidden = 1;  // KEYBOARDHIDDEN_NO: a hardware keyboard is present
-        AssetManager.setConfiguration(0, 0, locale, mConfiguration.orientation, mConfiguration.touchscreen,
+        mAssets.setConfiguration(chosen, mConfiguration.mcc, mConfiguration.mnc, mConfiguration.orientation, mConfiguration.touchscreen,
                 mMetrics.densityDpi, mConfiguration.keyboard, keysHidden, mConfiguration.navigation,
                 Math.max(mMetrics.widthPixels, mMetrics.heightPixels),
                 Math.min(mMetrics.widthPixels, mMetrics.heightPixels), mConfiguration.smallestScreenWidthDp,
-                mConfiguration.screenWidthDp, mConfiguration.screenHeightDp, mConfiguration.screenLayout,
+                mConfiguration.screenWidthDp, mConfiguration.screenHeightDp, layout,
                 mConfiguration.uiMode, 0, android.os.Build.VERSION.SDK_INT);
+        if (mOfApp) tellNativeCode();
         synchronized (mDrawableCache) {
             mDrawableCache.clear();
             mColorStateListCache.clear();
         }
     }
+
+    /** What AConfiguration_fromAssetManager says from now on. */
+    private void tellNativeCode() {
+        final Configuration c = mConfiguration;
+        nativeSetAppConfiguration(locale().getLanguage(), locale().getCountry(), c.mcc, c.mnc, c.orientation, c.touchscreen, c.densityDpi,
+                c.keyboard, c.navigation, c.smallestScreenWidthDp, c.screenWidthDp, c.screenHeightDp, c.screenLayout, c.uiMode);
+    }
+
+    private static native void nativeSetAppConfiguration(String language, String country, int mcc, int mnc, int orientation, int touchscreen,
+            int density, int keyboard, int navigation, int smallestDp, int widthDp, int heightDp, int screenLayout, int uiMode);
 
     public final Theme newTheme() {
         return new Theme();
@@ -617,7 +689,7 @@ public class Resources {
         TypedArray array = new TypedArray(this, attrs.length);
         XmlBlock.Parser parser = set instanceof XmlBlock.Parser ? (XmlBlock.Parser) set : null;
         int[][] xml = xmlArrays(parser);
-        AssetManager.retrieveAttributes(xml[0], xml[1], xml[2], attrs, array.mData, array.mIndices);
+        mAssets.retrieveAttributes(xml[0], xml[1], xml[2], attrs, array.mData, array.mIndices);
         array.mXml = parser;
         return array;
     }
@@ -677,7 +749,7 @@ public class Resources {
             int[][] xml = xmlArrays(parser);
             int[] style = parser != null && parser.getAttributeCount() > 0 ? parser.styleAttributeValue()
                     : new int[] {TypedValue.TYPE_NULL, 0};
-            AssetManager.applyStyle(nativeTheme(), xml[0], xml[1], xml[2], style[0], style[1], defStyleAttr,
+            mAssets.applyStyle(nativeTheme(), xml[0], xml[1], xml[2], style[0], style[1], defStyleAttr,
                     defStyleRes, attrs, array.mData, array.mIndices);
             array.mTheme = this;
             array.mXml = parser;

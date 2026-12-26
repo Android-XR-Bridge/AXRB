@@ -122,7 +122,9 @@ class Run:
         if fresh and data.exists():
             shutil.rmtree(data)
         (self.dir / "script.txt").write_text(script, encoding="utf-8")
-        command = [program("axrb-direct"), "--data", data, "--hle-apk", apk, "--app-jar", jar, "--jdk", jdk,
+        # The same languages on every PC. The platform app has texts for the second, no app has any for the first.
+        languages = "ro.axrb.host_locales=ca-ES,de-DE,en-US"
+        command = [program("axrb-direct"), "--prop", languages, "--data", data, "--hle-apk", apk, "--app-jar", jar, "--jdk", jdk,
                    "--framework", OPTIONS.build / "framework", "--hle-companion", OPTIONS.build / "guest" / "lib64" / "libaxrb_libc.so",
                    "--display", OPTIONS.display, "--audio", "none", "--input-script", self.dir / "script.txt", "--time-limit", limit]
         if size:
@@ -214,6 +216,7 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual(r["surface_destroyed"], ["true"])
         self.assertEqual(r["activity_result"], ["5/0"])
         self.assertEqual(r["destroyed"], ["true"])
+        self.assertEqual(r["configuration"], ["640x480/640"])
         first = run.image("first.png")
         self.assertEqual(first[:2], (800, 600))
         self.near(first, 50, 166, (0x20, 0x60, 0xA0), "the panel")
@@ -232,6 +235,7 @@ class ContainerTest(unittest.TestCase):
         run = Run("views", "wait 100\nclose", label="views-twice", fresh=False)
         self.finished(run)
         self.assertEqual(run.results["runs"], ["2"])
+        self.assertEqual(run.results["languages"], ["fr fr"])
 
     def test_phone_profile(self):
         run = Run("views", "screenshot phone.png\nclose", label="views-phone", options=["--profile", "phone"], size=None)
@@ -371,6 +375,7 @@ class ContainerTest(unittest.TestCase):
         self.finished(run)
         areas = ("json sqlite sqlite_helper sqlite_threads sqlite_errors os_files os_sockets text services broadcasts managers package web plugin").split()
         self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
+        self.assertEqual({name: got for name, got in run.results.items() if got != ["ok"] and name not in ("recreated", "retained")}, {})
         self.assertEqual((run.results["recreated"], run.results["retained"]), (["yes"], ["object"]))
 
     def test_hardware_buffers_in_vulkan(self):

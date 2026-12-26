@@ -372,6 +372,16 @@ public abstract class Context {
         return f != null ? new File[] {f} : new File[0];
     }
 
+    /** With the application, however short the life of this context is. */
+    public void registerComponentCallbacks(ComponentCallbacks callback) {
+        getApplicationContext().registerComponentCallbacks(callback);
+    }
+
+    public void unregisterComponentCallbacks(ComponentCallbacks callback) {
+        getApplicationContext().unregisterComponentCallbacks(callback);
+    }
+
+    /** This app's resources for another configuration: what overrideConfiguration defines is laid over the display's. */
     public Context createConfigurationContext(android.content.res.Configuration overrideConfiguration) {
         return this;
     }

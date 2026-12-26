@@ -1,13 +1,15 @@
 package android.content;
 
 import android.net.Uri;
+import android.os.Parcel;
+import android.os.Parcelable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.util.ArrayList;
 
 /** Clipped data: a description and one or more items of text, HTML, an intent or a URI. */
-public class ClipData {
+public class ClipData implements Parcelable {
     static final String[] MIMETYPES_TEXT_PLAIN = {ClipDescription.MIMETYPE_TEXT_PLAIN};
     static final String[] MIMETYPES_TEXT_HTML = {ClipDescription.MIMETYPE_TEXT_HTML};
     static final String[] MIMETYPES_TEXT_URILIST = {ClipDescription.MIMETYPE_TEXT_URILIST};
@@ -139,6 +141,17 @@ public class ClipData {
         mItems = new ArrayList<Item>(other.mItems);
     }
 
+    private ClipData(Parcel in) {
+        mClipDescription = ClipDescription.CREATOR.createFromParcel(in);
+        mItems = new ArrayList<Item>();
+        for (int i = in.readInt(); i > 0; i--) {
+            final CharSequence text = in.readCharSequence();
+            final String html = in.readString();
+            final Intent intent = in.readTypedObject(Intent.CREATOR);
+            mItems.add(new Item(text, html, intent, in.readTypedObject(Uri.CREATOR)));
+        }
+    }
+
     public static ClipData newPlainText(CharSequence label, CharSequence text) {
         return new ClipData(label, MIMETYPES_TEXT_PLAIN, new Item(text));
     }
@@ -183,5 +196,34 @@ public class ClipData {
     @Override
     public String toString() {
         return "ClipData { " + mClipDescription + " " + mItems + " }";
+    }
+
+    public static final Parcelable.Creator<ClipData> CREATOR = new Parcelable.Creator<ClipData>() {
+        @Override
+        public ClipData createFromParcel(Parcel in) {
+            return new ClipData(in);
+        }
+
+        @Override
+        public ClipData[] newArray(int size) {
+            return new ClipData[size];
+        }
+    };
+
+    @Override
+    public int describeContents() {
+        return 0;
+    }
+
+    @Override
+    public void writeToParcel(Parcel out, int flags) {
+        mClipDescription.writeToParcel(out, flags);
+        out.writeInt(mItems.size());
+        for (Item item : mItems) {
+            out.writeCharSequence(item.mText);
+            out.writeString(item.mHtmlText);
+            out.writeTypedObject(item.mIntent, flags);
+            out.writeTypedObject(item.mUri, flags);
+        }
     }
 }

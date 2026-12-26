@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <attr name="ground" format="color" />
+    <color name="ground">#FFFFFF</color>
+    <string name="shape">tall</string>
+    <style name="Configured">
+        <item name="ground">@color/ground</item>
+    </style>
+</resources>

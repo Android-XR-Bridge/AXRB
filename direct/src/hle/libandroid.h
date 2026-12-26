@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -41,6 +42,14 @@ void native_window_size(NativeWindowHle* window, int32_t* width, int32_t* height
 void native_window_resized(uint64_t handle, int32_t width, int32_t height);
 // The window its swapchains show in (display.h), null for no such window.
 void* native_window_host(uint64_t address, int32_t width, int32_t height);
+
+// The configuration of the app's Java Resources, which AConfiguration_fromAssetManager tells. Fields as in
+// android.content.res.Configuration, 0 for what it leaves undefined; the codes are ISO ones, empty for none.
+struct AppConfiguration {
+    std::string language, country;
+    int32_t mcc, mnc, orientation, touchscreen, density, keyboard, navigation, smallest_dp, width_dp, height_dp, screen_layout, ui_mode;
+};
+void set_app_configuration(AppConfiguration configuration);
 
 // The calling thread's looper (made when `prepare`), and descriptors on one.
 // `host`, in place of a guest callback, returns whether to keep the descriptor.
