@@ -129,6 +129,7 @@ public class MainActivity extends Activity {
             test("package", this::packages);
             test("web", this::web);
             test("plugin", this::plugin);
+            test("public_members", PublicMembers::run);
             recreated = true;
             runOnUiThread(this::recreate);
         }).start();
