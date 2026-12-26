@@ -27,15 +27,18 @@ function DirectModeSkip({ setup, invoke, directory, licensed, accepted, setAccep
 
 export function SetupScreen({ setup }) {
   return setup.backend === 'frame' ? <FrameSetupScreen setup={setup} /> : setup.backend === 'waydroid' ? <WaydroidSetupScreen setup={setup} />
+    : setup.backend === 'hle' && setup.host === 'windows' ? <HleWindowsSetupScreen setup={setup} />
     : setup.backend === 'hle' ? <HleSetupScreen setup={setup} />
     : !buildProfile.emulatorEnabled || setup.emulatorDisabled ? <DirectSetupScreen setup={setup} /> : <LegacySetupScreen setup={setup} />;
 }
-// macOS: what the HLE runtime needs (core/hle.mjs, HleSetup.inspectHle), for setup and Settings.
-export function HleFacts({ hle }) {
-  if (!hle) return null;
-  return <ul className="space-y-2 text-sm" data-hle-checks>{hle.checks.map(check => <li key={check.id} data-check={check.id} data-ok={check.ok}>
+// macOS and Windows: what the HLE runtime needs (core/hle.mjs, HleSetup.inspectHle),
+// for setup and Settings. only: a filter for the checks to show.
+export function HleFacts({ hle, only = () => true }) {
+  const checks = hle?.checks.filter(only);
+  if (!checks?.length) return null;
+  return <ul className="space-y-2 text-sm" data-hle-checks>{checks.map(check => <li key={check.id} data-check={check.id} data-ok={check.ok}>
     <div className="flex gap-2"><span aria-hidden="true">{check.ok ? '✓' : check.required ? '✗' : '–'}</span><span className="font-medium">{check.label}</span>
-      {!check.required && <span className="text-muted-foreground">(optional)</span>}</div>
+      {!check.required && <span className="text-muted-foreground">({check.note || 'optional'})</span>}</div>
     {check.ok ? <p className="ml-6 break-all text-xs text-muted-foreground">{check.detail}</p> : <p className="ml-6 text-xs text-muted-foreground">{check.help}</p>}
   </li>)}</ul>;
 }
@@ -77,6 +80,75 @@ function HleSetupScreen({ setup }) {
         <Button variant="outline" disabled={busy} onClick={check}>{checking ? 'Checking…' : 'Check again'}</Button>
       </div>
     </>}
+  </section></main>;
+}
+// One of the folders setup asks for on Windows.
+function FolderField({ id, label, value, setValue, recommended, description, disabled, setError }) {
+  const browse = async () => {
+    try { setError(''); const chosen = await call('chooseFolder'); if (chosen) setValue(chosen); }
+    catch (e) { setError(e.message); }
+  };
+  return <div className="space-y-2">
+    <label htmlFor={id} className="text-sm font-medium">{label}</label>
+    <div className="flex gap-2"><Input id={id} value={value} disabled={disabled} onChange={e => setValue(e.target.value)} />
+      <Button variant="outline" disabled={disabled} onClick={browse} aria-label={`Browse ${label.toLowerCase()}`}>Browse</Button></div>
+    <p className="text-xs text-muted-foreground">{description}</p>
+    <p className="break-all text-xs text-muted-foreground">Recommended: {recommended}</p>
+    <button className="text-xs underline" disabled={disabled || !recommended} onClick={() => setValue(recommended)}>Use recommended</button>
+  </div>;
+}
+// The choice to download ANGLE, for setup and Settings on Windows.
+export function AngleChoice({ accepted, setAccepted, disabled }) {
+  return <label className="flex items-start gap-3 text-sm" data-angle-choice><input id="hle-sdk-license" type="checkbox" checked={accepted} disabled={disabled} onChange={e => setAccepted(e.target.checked)} className="mt-1" />
+    <span>Install OpenGL ES support<span className="block text-xs text-muted-foreground">Needed by games and apps that draw with OpenGL ES instead of Vulkan. AXRB downloads Google's Android Emulator package (420 MB) and keeps only its ANGLE libraries (14 MB). By choosing this you accept the <button type="button" className="underline" onClick={e => { e.preventDefault(); call('setupLicense').catch(() => {}); }}>Android SDK license</button>.</span></span></label>;
+}
+function HleWindowsSetupScreen({ setup }) {
+  const [directory, setDirectory] = useState(setup.directory || '');
+  const [downloads, setDownloads] = useState(setup.downloadDirectory || setup.recommendedDownloadDirectory || '');
+  const [accepted, setAccepted] = useState(false);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const attempt = async (name, options) => {
+    setBusy(true); setError('');
+    try { await call(name, options); } catch (e) { setError(e.message); } finally { setBusy(false); }
+  };
+  const absent = id => setup.hle?.checks.some(check => check.id === id && !check.ok);
+  const jdkMissing = absent('jdk'), angleMissing = absent('angle');
+  const working = busy || setup.active, asking = ['install', 'deps'].includes(setup.phase);
+  const folders = !setup.configured;
+  const start = () => attempt('setupStart', { ...(folders ? { runtimeDirectory: directory, downloadDirectory: downloads } : {}), accepted, skipAngle: !accepted });
+  const megabytes = value => Math.round(value / 1e6);
+  return <main className="flex min-h-screen items-center justify-center p-6"><section className="w-full max-w-xl space-y-5" aria-label="HLE runtime setup">
+    <h1 className="text-xl font-semibold">AXRB-Emulatorless</h1>
+    <p>Quest games and other Android apps run in AXRB's own runtime on this PC, without an emulator or an Android image. VR games appear in your headset through the PC's OpenXR runtime, such as SteamVR or Meta Quest Link.</p>
+    <p className="text-sm text-muted-foreground">Requires Windows x64, a GPU with Vulkan support, and at least {buildProfile.minimumMemoryGB} GB of system RAM.</p>
+    {setup.phase === 'checking' && <div className="flex items-center gap-3" role="status"><Loader2 className="size-4 animate-spin" />Checking this PC…</div>}
+    {setup.phase === 'unsupported' && <p role="alert">At least {buildProfile.minimumMemoryGB} GB of system RAM is required. This PC reports {Number(setup.memoryGB).toFixed(1)} GB.</p>}
+    {setup.phase === 'missing' && <><p role="alert" className="font-medium">This installation of AXRB-Emulatorless is incomplete.</p>
+      <HleFacts hle={setup.hle} only={check => check.required && check.id !== 'jdk' && !check.ok} /></>}
+    {setup.phase === 'installing' && <div className="space-y-2" role="status">
+      <div className="flex items-center gap-3"><Loader2 className="size-4 animate-spin" />{setup.logs?.at(-1)?.trim() || 'Installing…'}</div>
+      {setup.total > 0 && setup.received < setup.total && <><progress className="w-full" max={setup.total} value={setup.received} aria-label="Download progress" />
+        <p className="text-xs text-muted-foreground tabular-nums">{megabytes(setup.received)} of {megabytes(setup.total)} MB</p></>}
+      <Button variant="outline" onClick={() => call('setupCancel').catch(() => {})}>Cancel</Button>
+    </div>}
+    {asking && <>
+      {folders && <>
+        <FolderField id="runtime-directory" label="Runtime data folder" value={directory} setValue={setDirectory} recommended={setup.recommendedDirectory || setup.directory} disabled={working} setError={setError}
+          description="Installed games with their saves, and Java. Each installed game needs its full size here. The exact folder shown will be used." />
+        <FolderField id="download-directory" label="Game downloads folder" value={downloads} setValue={setDownloads} recommended={setup.recommendedDownloadDirectory} disabled={working} setError={setError}
+          description="Downloaded games and imported ZIPs." />
+      </>}
+      {jdkMissing && <p className="text-sm" data-jdk-download>Setup downloads Java 21 (Eclipse Temurin, 205 MB, 345 MB unpacked) from Adoptium into the runtime data folder. AXRB needs exactly the version it was built with; another Java on this PC is left alone.</p>}
+      {angleMissing && <AngleChoice accepted={accepted} setAccepted={setAccepted} disabled={working} />}
+      {angleMissing && !accepted && <p className="text-xs text-muted-foreground">You can also add OpenGL ES support later in Settings.</p>}
+      <HleFacts hle={setup.hle} only={check => !check.ok && !['jdk', 'angle'].includes(check.id)} />
+    </>}
+    {(error || setup.error) && !setup.active && <p role="alert" className="break-words text-sm text-destructive">{error || setup.error}</p>}
+    <div className="flex flex-wrap gap-2">
+      {asking && <Button data-setup-start disabled={working || (folders && (!directory.trim() || !downloads.trim()))} onClick={start}>{jdkMissing || accepted ? 'Download and continue' : 'Continue'}</Button>}
+      {!['checking', 'installing'].includes(setup.phase) && <Button variant="outline" disabled={working} onClick={() => attempt('setupCheck')}>Check again</Button>}
+    </div>
   </section></main>;
 }
 const gigabytes = value => value === null || value === undefined ? 'unknown' : `${(value / 1024 ** 3).toFixed(1)} GB`;
@@ -253,18 +325,8 @@ function DirectSetupScreen({ setup }) {
     try { await call('setupStart', { runtimeDirectory: directory, downloadDirectory: downloads, accepted }); } catch (e) { setError(e.message); }
     finally { setStarting(false); }
   };
-  const browse = async setter => {
-    try { setError(''); const value = await call('chooseFolder'); if (value) setter(value); }
-    catch (e) { setError(e.message); }
-  };
-  const folder = (id, label, value, setter, recommended, description) => <div className="space-y-2">
-    <label htmlFor={id} className="text-sm font-medium">{label}</label>
-    <div className="flex gap-2"><Input id={id} value={value} disabled={starting} onChange={e => setter(e.target.value)} />
-      <Button variant="outline" disabled={starting} onClick={() => browse(setter)} aria-label={`Browse ${label.toLowerCase()}`}>Browse</Button></div>
-    <p className="text-xs text-muted-foreground">{description}</p>
-    <p className="break-all text-xs text-muted-foreground">Recommended: {recommended}</p>
-    <button className="text-xs underline" disabled={starting || !recommended} onClick={() => setter(recommended)}>Use recommended</button>
-  </div>;
+  const folder = (id, label, value, setValue, recommended, description) =>
+    <FolderField id={id} label={label} value={value} setValue={setValue} recommended={recommended} description={description} disabled={starting} setError={setError} />;
   return <main className="flex min-h-screen items-center justify-center p-6"><section className="w-full max-w-xl space-y-5" aria-label="Direct runtime setup">
     <h1 className="text-xl font-semibold">AXRB-Emulatorless</h1>
     <p>Run APKs with the Android framework directly on Windows. Android system libraries download automatically the first time you play.</p>

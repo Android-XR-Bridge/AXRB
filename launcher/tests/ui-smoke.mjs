@@ -90,12 +90,17 @@ export async function uiSmoke(window, directory, snapshot, errors) {
   await capture('ai-help');
   await click('[data-nav="settings"]');
   await check(`Boolean(document.querySelector('#settings-form'))`, 'Settings did not render');
-  await check(`document.querySelector('#directTranslator')?.value === 'dynarmic'`, 'Default ARM64 translator missing');
-  await js(`{
-    const selector = document.querySelector('#directTranslator');
-    selector.value = 'digitalis'; selector.dispatchEvent(new Event('change', { bubbles: true }));
-  }`);
-  await check(`document.querySelector('#directTranslator')?.value === 'digitalis'`, 'Digitalis selection did not update');
+  // The HLE runtime knows none of the older direct mode's settings.
+  const hle = snapshot().platform === 'windows';
+  if (hle) await check(`Boolean(document.querySelector('[data-hle-settings]')) && !document.querySelector('#directTranslator, #direct-gles, #texture-mode, #fps-hud, #precompose-projection-layers, #ovrportCli, #gameplay-window')`, 'Settings of the older direct mode are shown');
+  else {
+    await check(`document.querySelector('#directTranslator')?.value === 'dynarmic'`, 'Default ARM64 translator missing');
+    await js(`{
+      const selector = document.querySelector('#directTranslator');
+      selector.value = 'digitalis'; selector.dispatchEvent(new Event('change', { bubbles: true }));
+    }`);
+    await check(`document.querySelector('#directTranslator')?.value === 'digitalis'`, 'Digitalis selection did not update');
+  }
   await input('#downloadDir', 'C:\\AXRB UI draft');
   wc.send('axrb:changed', snapshot());
   await tick();
@@ -103,14 +108,16 @@ export async function uiSmoke(window, directory, snapshot, errors) {
   if (snapshot().build?.emulatorEnabled !== false) {
     await click('[data-runtime-settings] summary');
     await check(`document.querySelector('[data-runtime-settings]').open`, 'Runtime settings did not expand');
-  } else {
+  } else if (!hle) {
     await check(`Boolean(document.querySelector('[data-emulatorless]')) && !document.querySelector('[data-runtime-settings], [data-direct-only]')`, 'Emulator controls exposed in Emulatorless settings');
   }
-  const originalHud = await js(`document.querySelector('#fps-hud').checked`);
-  await click('#fps-hud');
-  await check(`document.querySelector('#fps-hud').checked !== ${originalHud}`, 'FPS HUD toggle did not update');
-  await click('#fps-hud');
-  await check(`document.querySelector('#fps-hud').checked === ${originalHud}`, 'FPS HUD toggle did not restore');
+  if (!hle) {
+    const originalHud = await js(`document.querySelector('#fps-hud').checked`);
+    await click('#fps-hud');
+    await check(`document.querySelector('#fps-hud').checked !== ${originalHud}`, 'FPS HUD toggle did not update');
+    await click('#fps-hud');
+    await check(`document.querySelector('#fps-hud').checked === ${originalHud}`, 'FPS HUD toggle did not restore');
+  }
   await capture('settings');
   await click('[data-nav="downloads"]');
   await check(`Boolean(document.querySelector('.jobs'))`, 'Downloads did not render');
@@ -168,7 +175,26 @@ export async function uiSmoke(window, directory, snapshot, errors) {
   await capture('store-small');
   wc.send('axrb:launch-error', 'Game launch test failed');
   await check(`document.querySelector('[role="alert"]')?.textContent.includes('Game launch test failed')`, 'Launch failure was not shown');
-  if (snapshot().build?.emulatorEnabled === false) {
+  if (hle) {
+    const fact = (id, ok, note) => ({ id, label: id, ok, required: !note, detail: ok ? `C:\\${id}` : '', help: `help for ${id}`, ...(note ? { note } : {}) });
+    const status = { backend: 'hle', host: 'windows', phase: 'install', configured: false, directory: 'C:\\AXRB-Emulatorless Runtime', recommendedDirectory: 'C:\\AXRB-Emulatorless Runtime', recommendedDownloadDirectory: 'C:\\Downloads',
+      hle: { containers: 'C:\\containers', checks: [fact('runtime', true), fact('jdk', false), fact('angle', false, 'for OpenGL ES games'), fact('openxr', false, 'for VR games')] } };
+    const button = text => `Array.from(document.querySelectorAll('button')).find(b => b.textContent === '${text}')`;
+    wc.send('axrb:changed', { ...snapshot(), setup: status });
+    await check(`Boolean(document.querySelector('[aria-label="HLE runtime setup"]'))`, 'HLE onboarding missing');
+    await check(`!/Hypervisor|macOS|this Mac|RinCast|ovrport/i.test(document.querySelector('[aria-label="HLE runtime setup"]').textContent)`, 'Texts of another build in the HLE onboarding');
+    await check(`document.querySelector('#runtime-directory')?.value === 'C:\\\\AXRB-Emulatorless Runtime' && Boolean(document.querySelector('[data-jdk-download]')) && Boolean(document.querySelector('[data-check="openxr"]'))`, 'HLE onboarding does not say what is missing');
+    await check(`${button('Download and continue')}?.disabled === false`, 'HLE onboarding cannot start');
+    await capture('setup-hle');
+    // Complete but for OpenGL ES: no folders, and the license is a choice.
+    wc.send('axrb:changed', { ...snapshot(), setup: { ...status, configured: true, phase: 'deps', hle: { ...status.hle, checks: status.hle.checks.map(item => item.id === 'jdk' ? { ...item, ok: true } : item) } } });
+    await check(`!document.querySelector('#runtime-directory') && !document.querySelector('[data-jdk-download]') && Boolean(${button('Continue')})`, 'HLE onboarding asks for folders again');
+    await click('#hle-sdk-license');
+    await check(`Boolean(${button('Download and continue')})`, 'OpenGL ES choice did not change the button');
+    wc.send('axrb:changed', { ...snapshot(), setup: { ...status, phase: 'installing', active: true, received: 50e6, total: 200e6, logs: ['Downloading\n'] } });
+    await check(`document.querySelector('progress')?.value === 50000000 && Boolean(${button('Cancel')}) && !document.querySelector('[data-setup-start]')`, 'HLE download progress missing');
+    await capture('setup-hle-installing');
+  } else if (snapshot().build?.emulatorEnabled === false) {
     wc.send('axrb:changed', { ...snapshot(), setup: { phase: 'install', directory: 'C:\\AXRB-Emulatorless Runtime', recommendedDownloadDirectory: 'C:\\AXRB-Emulatorless Downloads', emulatorDisabled: true, directOnly: true } });
     await check(`Boolean(document.querySelector('[aria-label="Direct runtime setup"]'))`, 'Direct onboarding missing');
     await check(`!document.body.textContent.includes('Hypervisor') && !document.querySelector('[data-setup-skip-button]')`, 'Emulator setup leaked into Direct onboarding');
@@ -177,6 +203,8 @@ export async function uiSmoke(window, directory, snapshot, errors) {
     await check(`!Array.from(document.querySelectorAll('button')).find(b => b.textContent === 'Continue')?.disabled`, 'Direct license did not enable continue');
     await capture('setup-emulatorless');
   }
+  // The emulator's setup screen; a build without the emulator does not have it.
+  const emulatorSetup = async () => {
   const setup = { phase: 'hypervisor', directory: 'C:\\AXRB Runtime', active: false };
   wc.send('axrb:changed', { ...snapshot(), setup });
   await check(`document.body.textContent.includes('Enable Windows Hypervisor Platform')`, 'Virtualization instructions missing');
@@ -234,6 +262,8 @@ export async function uiSmoke(window, directory, snapshot, errors) {
   await js(`document.querySelector('[data-setup-start]').scrollIntoView({ block: 'center' })`);
   await check(`(() => { const box = document.querySelector('[data-setup-start]').getBoundingClientRect(); return box.top >= 0 && box.bottom <= window.innerHeight; })()`, 'Setup action is unreachable at minimum window size');
   await capture('setup-small');
+  };
+  if (snapshot().build?.emulatorEnabled !== false) await emulatorSetup();
   if (errors.length) throw new Error(`Renderer errors: ${errors.join('; ')}`);
   console.log(`AXRB React smoke passed: navigation, settings draft, ${count} local store fixture, library add/filter, dialog/menu keyboard focus, download progress, 920px layout`);
   } finally { QuestStore.prototype.search = originalSearch; }

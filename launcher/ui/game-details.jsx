@@ -22,9 +22,9 @@ export function GameDetails({ game, state, local, onClose, run, pending, setPage
   const running = state.running === game.id;
   // The Linux build installs games into Waydroid and plays them there.
   // Linux (Waydroid) and the Steam Frame (Lepton) install games and play them there.
-  // macOS (the HLE runtime) installs each game into a container and plays it there too.
-  const linux = ['linux', 'frame', 'macos'].includes(state.platform);
-  const frame = state.platform === 'frame', mac = state.platform === 'macos';
+  // macOS and Windows (the HLE runtime) install each game into a container and play it there too.
+  const linux = ['linux', 'frame', 'macos', 'windows'].includes(state.platform);
+  const frame = state.platform === 'frame', mac = state.platform === 'macos', windows = state.platform === 'windows';
   // Without the emulator's setup, direct mode is the only way to play.
   const directOnly = !linux && Boolean(state.setup?.directOnly || state.build?.emulatorEnabled === false);
   const installed = game.installed && !directOnly;
@@ -68,6 +68,7 @@ export function GameDetails({ game, state, local, onClose, run, pending, setPage
       {installed && !linux && <p className="mx-6 mt-3 text-xs text-muted-foreground">Play checks the version installed in Android.{game.apk && ' Patching checks the local APK separately.'}</p>}
       {linux && game.apk && <p className="mx-6 mt-3 text-xs text-muted-foreground" data-waydroid-hint>{frame ? (game.framePatched ? 'Installed for Lepton and added to your Steam library. Play installs the current APK first if it changed since the last install.' : 'Install patches the APK with OVRPort for the Steam Frame (with the launcher entry and AXRB’s OpenXR compatibility layer), copies it for Lepton and adds it to your Steam library.')
     : mac ? 'Plays in AXRB’s HLE runtime on this Mac; VR games stream to your headset through RinCast. Play installs the current APK into its container first if it changed since the last install.'
+    : windows ? 'Runs on this PC in AXRB’s own runtime; VR games use the PC’s active OpenXR runtime. Play installs the current APK first if it changed since the last install.'
     : game.patched ? 'Plays in Waydroid. Play installs the current APK first if it changed since the last install.' : 'This APK is not patched with ovrport. Quest games that use VrApi need the patched APK; patch it from the game actions.'}</p>}
       {game.apk && game.compatibility?.status !== 'none' && game.compatibility && <div data-compatibility={game.compatibility.status} className="mx-6 mt-4 rounded-md border p-3 text-xs">
         {game.compatibility.status === 'matched' && <div className="mb-1 font-medium">APK compatibility profile: {game.compatibility.label}</div>}
@@ -105,7 +106,7 @@ export function GameDetails({ game, state, local, onClose, run, pending, setPage
             <DropdownMenuContent align="end">
               {game.apk && !linux && <DropdownMenuItem disabled={busy || Boolean(state.running) || Boolean(activeJob)} onSelect={() => operate(async () => { await call('play', game.id, 'quest-bridge'); notify('Quest Bridge experiment: separate saves; Android-only features do not apply'); onClose(); })}>Test with Quest Bridge (experimental)</DropdownMenuItem>}
               {game.source === 'meta' && <><DropdownMenuItem disabled={busy || !state.signedIn || Boolean(activeJob)} onSelect={() => setChoosingDownload(true)}>Versions and optional files</DropdownMenuItem><DropdownMenuItem disabled={busy || !state.signedIn} onSelect={() => loadExtra('dlc')}>Add-ons</DropdownMenuItem></>}
-              {game.apk && <>{game.source === 'meta' && <DropdownMenuSeparator />}<DropdownMenuItem disabled={busy} onSelect={() => patch()}>Patch with ovrport</DropdownMenuItem><DropdownMenuItem disabled={busy} onSelect={() => operate(async () => { await call('importAssets', game.id); notify('Install to apply content files'); })}>Add content files</DropdownMenuItem><DropdownMenuItem onSelect={() => operate(() => call('openFolder', game.id))}>Open folder</DropdownMenuItem>{installed && <DropdownMenuItem disabled={busy} onSelect={install}>Update installation</DropdownMenuItem>}</>}
+              {game.apk && <>{game.source === 'meta' && <DropdownMenuSeparator />}{!windows && <DropdownMenuItem disabled={busy} onSelect={() => patch()}>Patch with ovrport</DropdownMenuItem>}<DropdownMenuItem disabled={busy} onSelect={() => operate(async () => { await call('importAssets', game.id); notify('Install to apply content files'); })}>Add content files</DropdownMenuItem><DropdownMenuItem onSelect={() => operate(() => call('openFolder', game.id))}>Open folder</DropdownMenuItem>{installed && <DropdownMenuItem disabled={busy} onSelect={install}>Update installation</DropdownMenuItem>}</>}
               {!game.apk && game.source !== 'meta' && <DropdownMenuItem disabled={busy} onSelect={() => run('import', () => call('import'))}>Import APK</DropdownMenuItem>}
               {installed && !linux && <DropdownMenuItem disabled={busy} onSelect={() => loadExtra('permissions')}>Android permissions</DropdownMenuItem>}
               {installed && <><DropdownMenuSeparator /><DropdownMenuItem className="text-destructive" disabled={busy || Boolean(state.running) || Boolean(activeJob)} onSelect={() => operate(() => call('uninstall', game.id))}>Uninstall</DropdownMenuItem></>}
