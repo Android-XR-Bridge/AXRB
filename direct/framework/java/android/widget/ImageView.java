@@ -27,6 +27,10 @@ public class ImageView extends View {
     private int mMaxHeight;
     private int mAlpha;
     private int mLevel;
+    private ColorFilter mColorFilter;
+    private ColorStateList mTintList;
+    private PorterDuff.Mode mTintMode;
+    private boolean mHasColorFilter, mHasTint;  // otherwise the drawable keeps its own
     private final Matrix mMatrix = new Matrix();
 
     public ImageView(Context context) {
@@ -61,7 +65,13 @@ public class ImageView extends View {
         final Drawable image = a.getDrawable(android.R.styleable.ImageView_src);
         if (image != null) setImageDrawable(image);
         final ColorStateList tint = a.getColorStateList(android.R.styleable.ImageView_tint);
-        if (tint != null) setImageTintList(tint);
+        if (tint != null) {
+            mTintMode = PorterDuff.Mode.SRC_ATOP;  // "for backward compatibility", as AOSP has it
+            setImageTintList(tint);
+        }
+        if (a.hasValue(android.R.styleable.ImageView_tintMode)) {
+            setImageTintMode(Drawable.parseTintMode(a.getInt(android.R.styleable.ImageView_tintMode, -1), mTintMode));
+        }
         a.recycle();
     }
 
@@ -83,6 +93,8 @@ public class ImageView extends View {
             drawable.setVisible(getVisibility() == VISIBLE, true);
             drawable.setLevel(mLevel);
             if (mAlpha != 255) drawable.setAlpha(mAlpha);
+            tint();
+            if (mHasColorFilter) drawable.setColorFilter(mColorFilter);
         }
         if (width != width(drawable) || height != height(drawable)) requestLayout();
         invalidate();
@@ -126,11 +138,40 @@ public class ImageView extends View {
     }
 
     public void setImageTintList(ColorStateList tint) {
-        if (mDrawable != null) mDrawable.setTintList(tint);
+        mTintList = tint;
+        mHasTint = true;
+        tint();
         invalidate();
     }
 
+    public ColorStateList getImageTintList() {
+        return mTintList;
+    }
+
+    public void setImageTintMode(PorterDuff.Mode tintMode) {
+        mTintMode = tintMode;
+        tint();
+        invalidate();
+    }
+
+    public PorterDuff.Mode getImageTintMode() {
+        return mTintMode;
+    }
+
+    /** Also for a drawable that comes later. */
+    private void tint() {
+        if (mDrawable == null) return;
+        if (mTintMode != null) mDrawable.setTintMode(mTintMode);
+        if (mHasTint) mDrawable.setTintList(mTintList);
+    }
+
+    public ColorFilter getColorFilter() {
+        return mColorFilter;
+    }
+
     public void setColorFilter(ColorFilter filter) {
+        mColorFilter = filter;
+        mHasColorFilter = true;
         if (mDrawable != null) mDrawable.setColorFilter(filter);
         invalidate();
     }

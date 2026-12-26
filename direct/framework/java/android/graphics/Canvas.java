@@ -543,21 +543,32 @@ public class Canvas {
             Paint paint) {
         if (bitmap.isRecycled()) throw new RuntimeException("Canvas: trying to use a recycled bitmap " + bitmap);
         if (!(dl < dr) || !(dt < db)) return;
-        int alpha = paint != null ? paint.getAlpha() : 255;
         boolean filter = paint == null || paint.isFilterBitmap() || !mMatrix.isIdentity() || (sr - sl) != (dr - dl)
                 || (sb - st) != (db - dt);
-        if (bitmap.getConfig() == Bitmap.Config.ALPHA_8) {
+        int color = paint != null ? paint.getColor() : Color.BLACK;
+        final ColorFilter colorFilter = paint != null ? paint.getColorFilter() : null;
+        final int[] spec = colorFilter != null ? colorFilter.spec() : null;
+        final boolean mask = bitmap.getConfig() == Bitmap.Config.ALPHA_8;
+        if (mask || spec != null) {
+            final int width = bitmap.getWidth(), height = bitmap.getHeight();
             final Rect part = new Rect((int) sl, (int) st, (int) sr, (int) sb);  // they are whole numbers
-            if (!part.intersect(0, 0, bitmap.getWidth(), bitmap.getHeight())) return;
-            final int color = paint != null ? paint.hostColor() : Color.BLACK;
+            if (!part.intersect(0, 0, width, height)) return;
+            if (width * height <= 65536) part.set(0, 0, width, height);  // one copy for all nine parts of a button
+            if (!mask) color |= 0xffffff;
+            // Most filters may as well come before the paint's alpha: then it is the same copy while a mask or an icon fades.
+            int alpha = 255;
+            if (spec == null || colorFilter.scales()) {
+                alpha = color >>> 24;
+                color |= 0xff000000;
+            }
             synchronized (bitmap) {
-                final long tinted = bitmap.tinted(color | 0xff000000, part);  // the same one while a mask fades
-                nativeDrawBitmap(mTarget, state(), tinted, sl - part.left, st - part.top, sr - part.left, sb - part.top, dl, dt, dr, db,
-                        color >>> 24, filter);
+                final long filtered = bitmap.filtered(color, spec, part);
+                nativeDrawBitmap(mTarget, state(), filtered, sl - part.left, st - part.top, sr - part.left, sb - part.top, dl, dt, dr, db,
+                        alpha, filter);
             }
             return;
         }
-        nativeDrawBitmap(mTarget, state(), bitmap.mNativePtr, sl, st, sr, sb, dl, dt, dr, db, alpha, filter);
+        nativeDrawBitmap(mTarget, state(), bitmap.mNativePtr, sl, st, sr, sb, dl, dt, dr, db, color >>> 24, filter);
     }
 
     // --- text ------------------------------------------------------------------------------------

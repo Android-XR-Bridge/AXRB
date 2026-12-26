@@ -41,10 +41,11 @@ public final class Bitmap implements Parcelable {
     private boolean mPremultiplied = true;
     int mDensity = sDefaultDensity();
     byte[] mNinePatchChunk;
-    private Bitmap mTinted;
-    private int mTint;
-    private long mTintedGeneration;
-    private final Rect mTintedPart = new Rect();
+    private Bitmap mFiltered;
+    private int mFilteredColor;
+    private int[] mFilter;
+    private long mFilteredGeneration;
+    private final Rect mFilteredPart = new Rect();
 
     static int sDefaultDensity() {
         return DisplayMetrics.DENSITY_DEVICE_STABLE;
@@ -177,7 +178,7 @@ public final class Bitmap implements Parcelable {
             return b;
         }
         if (mConfig == Config.ALPHA_8 && config != Config.ALPHA_8) {
-            b = new Bitmap(nativeTinted(mNativePtr, Color.BLACK, 0, 0, mWidth, mHeight), mWidth, mHeight, config, isMutable);
+            b = new Bitmap(nativeFiltered(mNativePtr, 0, 0, mWidth, mHeight, true, Color.BLACK, null), mWidth, mHeight, config, isMutable);
             b.setHasAlpha(hasAlpha());
         } else {
             b = new Bitmap(nativeCopy(mNativePtr, 0, 0, mWidth, mHeight, mWidth, mHeight, false), mWidth, mHeight, config,
@@ -192,21 +193,24 @@ public final class Bitmap implements Parcelable {
     }
 
     /**
-     * What Canvas.drawBitmap draws of a part of an ALPHA_8 bitmap: its alpha in the paint's colour. The last one is kept, as
-     * masks are often drawn again. The caller holds this object's lock until it is drawn.
+     * What Canvas.drawBitmap draws of a part of this bitmap, if that is not just its pixels: ALPHA_8 has the paint's colour, the
+     * others only the alpha of that, and then comes the ColorFilter.spec(), or null. The last one is kept, as masks and icons are
+     * often drawn again. The caller holds this object's lock until it is drawn.
      */
-    long tinted(int color, Rect part) {
+    long filtered(int color, int[] filter, Rect part) {
         final long generation = nativeGeneration(mNativePtr);
-        if (mTinted == null || mTint != color || mTintedGeneration != generation || !mTintedPart.equals(part)) {
-            if (mTinted != null) mTinted.recycle();
-            mTinted = null;
-            mTinted = new Bitmap(nativeTinted(mNativePtr, color, part.left, part.top, part.width(), part.height()), part.width(),
-                    part.height(), Config.ARGB_8888, false);
-            mTint = color;
-            mTintedGeneration = generation;
-            mTintedPart.set(part);
+        if (mFiltered == null || mFilteredColor != color || !java.util.Arrays.equals(mFilter, filter) || mFilteredGeneration != generation
+                || !mFilteredPart.equals(part)) {
+            if (mFiltered != null) mFiltered.recycle();
+            mFiltered = null;
+            mFiltered = new Bitmap(nativeFiltered(mNativePtr, part.left, part.top, part.width(), part.height(), mConfig == Config.ALPHA_8,
+                    color, filter), part.width(), part.height(), Config.ARGB_8888, false);
+            mFilteredColor = color;
+            mFilter = filter;
+            mFilteredGeneration = generation;
+            mFilteredPart.set(part);
         }
-        return mTinted.mNativePtr;
+        return mFiltered.mNativePtr;
     }
 
     // --- reuse ---------------------------------------------------------------------------
@@ -366,8 +370,8 @@ public final class Bitmap implements Parcelable {
         mRecycled = true;
         mCleanable.clean();
         synchronized (this) {
-            if (mTinted != null) mTinted.recycle();
-            mTinted = null;
+            if (mFiltered != null) mFiltered.recycle();
+            mFiltered = null;
         }
     }
 
@@ -618,8 +622,8 @@ public final class Bitmap implements Parcelable {
     static native boolean nativeCopyPixels(long ptr, int width, int height, int format, Object memory, boolean array,
             long start, boolean toBitmap);
 
-    /** A new ARGB_8888 bitmap with the alpha of a part of this one, in one colour. */
-    static native long nativeTinted(long ptr, int color, int x, int y, int width, int height);
+    /** A new ARGB_8888 bitmap of a part of this one: its alpha in one colour, or its pixels with that alpha; then filtered. */
+    static native long nativeFiltered(long ptr, int x, int y, int width, int height, boolean mask, int color, int[] filter);
 
     /** Hidden: the host's handle, for Surface.unlockCanvasAndPost. */
     public long getNativeInstance() {

@@ -205,7 +205,7 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual(r["checked"], ["true"])
         self.assertIn("true", r["scrolled"])
         self.assertEqual(r["jnigraphics"], ["4:ff112233"])
-        self.assertEqual((r["bitmap_configs"], r["bitmap_reuse"], r["bitmap_parcels"]), (["ok"], ["ok"], ["ok"]))
+        self.assertEqual([r[name] for name in ("bitmap_configs", "bitmap_reuse", "bitmap_parcels", "color_filters")], [["ok"]] * 4)
         self.assertEqual(r["native"], ["ok"])
         self.assertEqual((r["looper"], r["frames"]), (["ping"], ["ok"]))
         self.assertEqual((r["runs"], r["external"], r["asset"]), (["1"], ["1"], ["asset text"]))

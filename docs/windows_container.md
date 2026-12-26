@@ -142,6 +142,10 @@ bits of each colour. An `ALPHA_8` bitmap is drawn in the colour of the paint.
 and the size of its allocation; the host gets new pixels if width or height
 change.
 
+A colour filter or tint draws a filtered copy of the bitmap
+(`hle/color_filter.h`), kept until the bitmap, the part of it or the filter
+is another.
+
 Java's message loop also serves the descriptors native code gives its thread's
 `ALooper`, and `AChoreographer` (`looper_watch`).
 
