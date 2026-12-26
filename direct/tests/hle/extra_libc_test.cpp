@@ -217,6 +217,19 @@ void test_search() {
     CHECK(lfind(&wanted, keys, &count, sizeof(int), compare) == &keys[2]);
 }
 
+void test_patterns() {
+    const auto matches = [](const char* pattern, const char* text, int flags = 0) { return fnmatch(pattern, text, flags) == 0; };
+    CHECK(matches("*.t[xy]t", "a.txt") && !matches("*.t[!xy]t", "a.txt") && matches("a?c*", "abc") && !matches("a?c", "a"));
+    CHECK(matches("[a-c-]x", "-x") && matches("[[:digit:]]*", "7a") && !matches("[[:digit:]]*", "a7") && matches("[a", "[a") && matches("[\\]]", "]"));
+    CHECK(matches("\\*", "*") && !matches("\\*", "a") && matches("\\*", "\\a", FNM_NOESCAPE));
+    CHECK(matches("*", "a/b") && !matches("*", "a/b", FNM_PATHNAME) && matches("*/?", "a/b", FNM_PATHNAME));
+    CHECK(matches("*", ".a") && !matches("*", ".a", FNM_PERIOD) && !matches("a/*", "a/.b", FNM_PATHNAME | FNM_PERIOD));
+    CHECK(!matches("a", "a/b") && matches("a", "a/b", FNM_LEADING_DIR) && !matches("a*", "ABC") && matches("a*", "ABC", FNM_CASEFOLD));
+    // Trying every place for every star would take longer than the test may.
+    const std::string text(4000, 'a');
+    CHECK(!matches("a*a*a*a*a*a*a*a*a*a*b", text.c_str()) && matches("a*a*a*a*a*a*a*a*a*a*a", text.c_str()));
+}
+
 void test_math() {
     // Through volatile, so the compiler cannot answer.
     volatile double re = 3, im = -4;
@@ -409,6 +422,7 @@ extern "C" __attribute__((visibility("default"))) int axrb_extra_libc_test() {
     test_streams();
     test_files();
     test_search();
+    test_patterns();
     test_math();
     test_time();
     test_zlib();
