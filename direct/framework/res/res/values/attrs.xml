@@ -858,6 +858,42 @@
     <attr name="controlY2" />
   </declare-styleable>
 
+  <!-- ===== Animators ===== -->
+  <declare-styleable name="Animator">
+    <attr name="duration" />
+    <attr name="startOffset" />
+    <attr name="repeatCount" />
+    <attr name="repeatMode" />
+    <attr name="interpolator" />
+    <attr name="valueFrom" />
+    <attr name="valueTo" />
+    <attr name="valueType" />
+  </declare-styleable>
+
+  <declare-styleable name="PropertyAnimator">
+    <attr name="propertyName" />
+    <attr name="propertyXName" />
+    <attr name="propertyYName" />
+    <attr name="pathData" />
+  </declare-styleable>
+
+  <declare-styleable name="AnimatorSet">
+    <attr name="ordering" />
+  </declare-styleable>
+
+  <declare-styleable name="PropertyValuesHolder">
+    <attr name="propertyName" />
+    <attr name="valueFrom" />
+    <attr name="valueTo" />
+    <attr name="valueType" />
+  </declare-styleable>
+
+  <declare-styleable name="Keyframe">
+    <attr name="fraction" />
+    <attr name="value" />
+    <attr name="interpolator" />
+  </declare-styleable>
+
   <declare-styleable name="ViewTag">
     <attr name="id" />
     <attr name="value" />

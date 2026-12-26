@@ -131,6 +131,7 @@ public class MainActivity extends Activity {
             test("path_op", Unions::run);
             test("path_animation", () -> PathAnimations.run(this));
             test("keyframes", () -> Keyframes.run(this));
+            test("xml_animators", () -> XmlAnimators.run(this));
             test("web", this::web);
             test("plugin", this::plugin);
             recreated = true;
