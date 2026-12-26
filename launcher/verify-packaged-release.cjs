@@ -14,9 +14,9 @@ module.exports = async context => {
       if (present) throw new Error('Emulator component leaked into Emulatorless package: ' + name);
     }
     if (context.packager.config.appId !== 'org.axrb.emulatorless') throw new Error('Emulatorless package must use its own install identity.');
-    if (context.packager.config.publish?.length) throw new Error('The old update channel must remain disabled.');
     console.log('Independent Emulatorless identity and excluded emulator payload verified.');
   }
+  await verifyUpdates(context, buildProfile);
   await require('./verify-nsis-extraction.cjs')(context);
   const root = path.join(context.appOutDir, 'resources/runtime');
   // Exercise the shipped reader with only Windows on PATH, no SDK or Java.
@@ -33,6 +33,15 @@ module.exports = async context => {
     [path.join(root, 'direct/tools/prepare_art_session.py'), '--help'], { env, windowsHide: true });
   console.log('Bundled APK reader verified without SDK, Java or system Python on PATH.');
 };
+// Only the setup's launcher updates itself, from this project's releases
+// (core/updates.mjs). electron-builder writes the address before this hook runs.
+async function verifyUpdates({ appOutDir, packager, targets }, { updatesEnabled }) {
+  const feed = await require('node:fs/promises').readFile(path.join(appOutDir, 'resources/app-update.yml'), 'utf8').catch(() => '');
+  if (packager.config.publish) throw new Error('Only build.win may name an update channel: the other systems take the rest of the settings over.');
+  const expected = updatesEnabled && targets.some(target => target.name === 'nsis');
+  if (Boolean(feed) !== expected) throw new Error(expected ? 'The setup would install a launcher without updates.' : 'Only the setup may contain an update channel.');
+  if (feed && !['provider: github', 'owner: Android-XR-Bridge', 'repo: AXRB'].every(line => feed.split(/\r?\n/).includes(line))) throw new Error(`Unexpected update channel:\n${feed}`);
+}
 // Both programs start with nothing but Windows on PATH: no Visual C++ runtime,
 // no Java, and the framework and guest libraries found from where they are. So does
 // Java with its changed classes, which it refuses at once if they are of another update.

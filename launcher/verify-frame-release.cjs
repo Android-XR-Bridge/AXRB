@@ -49,7 +49,7 @@ module.exports = async context => {
     if (bytes.subarray(0, 512).toString('latin1').includes('AXRB-PLACEHOLDER')) placeholders.push(name);
   }
   if (context.packager.config.appId !== 'org.axrb.emulatorless') throw new Error('The Frame package must use the Emulatorless identity.');
-  if (context.packager.config.publish?.length) throw new Error('The update channel must remain disabled.');
+  if (context.packager.config.publish || await fs.access(path.join(resources, 'app-update.yml')).then(() => true, () => false)) throw new Error('The update channel must remain disabled.');
   console.log(`Frame package: ${elf} ELF files, all ARM64; Java ${version}.`);
   if (placeholders.length) console.warn(`WARNING: the Frame package contains PLACEHOLDERS for ${placeholders.join(', ')}. Patching for the Frame will refuse to run.`);
 };

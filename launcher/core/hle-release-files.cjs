@@ -24,7 +24,7 @@ const listed = new Set([...hleFiles, ...launcherFiles, ...manifests]);
 const allowed = name => listed.has(name) || /^hle\/framework\/lib\/[^/]+\.jar$/.test(name) || /^runtime\/tools\/python\//.test(name) ||
   // Of the JDK neither its tools nor its sources.
   (/^hle\/jdk\/(bin|conf|legal|lib)\//.test(name) && !/\/(jlink|javac)\.exe$|\/src\.zip$/.test(name)) ||
-  (name.startsWith('licenses/') && !/AOSP-NOTICE|MinHook/.test(name)) || /^(app\.asar$|app\.asar\.unpacked\/|elevate\.exe$)/.test(name);
+  (name.startsWith('licenses/') && !/AOSP-NOTICE|MinHook/.test(name)) || /^(app\.asar$|app\.asar\.unpacked\/|elevate\.exe$|app-update\.yml$)/.test(name);
 
 // The reasons why these files are not a complete release, [] if they are one.
 function releaseProblems(names) {

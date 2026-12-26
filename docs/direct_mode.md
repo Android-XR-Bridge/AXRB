@@ -235,9 +235,7 @@ and IPC requests cannot change them.
 Set one and rebuild with `scripts/build/installer.ps1 -Setup`. A package has the
 files of one way only: a release contains no part of the ART-based mode, and
 `launcher/core/hle-release-files.cjs` makes the build fail if one gets in. All
-configurations keep the independent AXRB-Emulatorless identity. Automatic updates
-from the original AXRB repository are disabled; configure a separate release
-channel before enabling updates.
+configurations keep the independent AXRB-Emulatorless identity.
 
 Someone who used a build with this mode and then installs a release keeps the
 library and the downloads. The games have to be installed once, into containers.

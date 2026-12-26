@@ -75,7 +75,12 @@
         }
       ],
       "artifactName": "AXRB-Emulatorless-${version}.${ext}",
-      "icon": "assets/axrb.ico"
+      "icon": "assets/axrb.ico",
+      "publish": {
+        "provider": "github",
+        "owner": "Android-XR-Bridge",
+        "repo": "AXRB"
+      }
     },
     "portable": {
       "unpackDirName": false

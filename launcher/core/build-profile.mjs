@@ -5,12 +5,14 @@
 // This is deliberately independent of user settings and environment variables.
 // The flags also choose what the packaged launcher carries (prepare-release.mjs,
 // scripts/build/installer.ps1): a release has the files of one way only.
+// updatesEnabled: the launcher that the Windows setup installs offers new releases
+// (core/updates.mjs). No other build does, whatever this says.
 export const buildProfile = Object.freeze({
   productName: 'AXRB-Emulatorless',
   runtimeDirectory: 'AXRB-Emulatorless Runtime',
   emulatorEnabled: false,
   artDirectEnabled: false,
-  updatesEnabled: false,
+  updatesEnabled: true,
   minimumMemoryGB: 6,
 });
 export const windowsUsesHle = (profile = buildProfile) => !profile.emulatorEnabled && !profile.artDirectEnabled;

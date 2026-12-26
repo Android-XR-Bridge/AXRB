@@ -1,6 +1,7 @@
 name: Windows setup
 # Builds the complete setup of the Windows launcher with the HLE runtime, as
-# release.yml does, whenever something in it changes. It publishes nothing.
+# release.yml does, whenever something in it changes, and installs, updates and
+# removes it on another machine. It publishes nothing.
 on:
   pull_request:
     paths: ['direct/**', 'launcher/**', 'runtime/vulkan/**', 'scripts/build/**', '.github/workflows/windows-setup.yml']
@@ -58,3 +59,47 @@ jobs:
           name: axrb-hle-windows-${{ github.sha }}
           if-no-files-found: error
           path: out/hle/
+      - name: Build what the installation test needs
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Check { if ($LASTEXITCODE -ne 0) { throw "The last command failed ($LASTEXITCODE)" } }
+          New-Item -ItemType Directory -Force out/setup-check/next | Out-Null
+          Copy-Item out/releases/latest.yml, out/releases/*-Setup-*.exe, out/releases/*-Setup-*.blockmap out/setup-check
+          python direct/tests/container/build_apps.py --out out/setup-check-app --only views; Check
+          Copy-Item out/setup-check-app/views.apk out/setup-check/app.apk
+          # The same launcher as an update, with a version that is never released.
+          Push-Location launcher
+          npm.cmd exec -- electron-builder --win nsis --x64 --publish never '-c.extraMetadata.version=99.0.0' '-c.directories.output=../out/setup-check-next'; Check
+          node verify-update-feed.cjs ../out/setup-check-next 99.0.0; Check
+          Pop-Location
+          Copy-Item out/setup-check-next/latest.yml, out/setup-check-next/*-Setup-*.exe, out/setup-check-next/*-Setup-*.blockmap out/setup-check/next
+      - uses: actions/upload-artifact@v4
+        with:
+          name: axrb-setup-check
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+          path: out/setup-check/
+  install:
+    needs: setup
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v4
+        with:
+          name: axrb-setup-check
+          path: setup-check
+      - name: Install, update and remove AXRB
+        run: node launcher/tests/setup/check-setup.mjs setup-check
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: axrb-setup-check-result
+          path: setup-check/result/

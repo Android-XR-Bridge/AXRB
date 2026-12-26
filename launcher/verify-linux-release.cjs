@@ -39,7 +39,7 @@ module.exports = async context => {
     if (head.includes('AXRB-PLACEHOLDER')) placeholders.push(name);
   }
   if (context.packager.config.appId !== 'org.axrb.emulatorless') throw new Error('The Linux package must use the Emulatorless identity.');
-  if (context.packager.config.publish?.length) throw new Error('The update channel must remain disabled.');
+  if (context.packager.config.publish || await fs.access(path.join(resources, 'app-update.yml')).then(() => true, () => false)) throw new Error('The update channel must remain disabled.');
   // The bundled APK reader must run without an SDK on PATH.
   const { stdout, stderr } = await execFile(path.join(root, 'tools/aapt2/aapt2'), ['version'], { env: { PATH: '/usr/bin:/bin' } });
   console.log(`Bundled Linux APK reader: ${(stdout || stderr).trim()}`);

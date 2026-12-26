@@ -12,7 +12,6 @@ import { performanceScanArgs } from '../core/performance.mjs';
 test('Emulatorless identity and IPC capability cannot be enabled by settings', async () => {
   assert.equal(buildProfile.productName, 'AXRB-Emulatorless');
   assert.equal(typeof buildProfile.emulatorEnabled, 'boolean');
-  assert.equal(buildProfile.updatesEnabled, false);
   const pkg = JSON.parse(await fs.readFile(new URL('../package.json', import.meta.url)));
   assert.equal(pkg.version, '2.0.0');
   assert.equal(pkg.build.appId, 'org.axrb.emulatorless');
