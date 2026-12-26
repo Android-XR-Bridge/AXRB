@@ -3,6 +3,7 @@
 #include "net.h"
 
 #include "cpu.h"
+#include "linux_sockets.h"
 #include "log.h"
 #include "memory.h"
 
@@ -282,6 +283,9 @@ public:
             mask |= POLLOUT_;
             if (state_ == State::Connecting && !now.failed) state_ = State::Connected;
         }
+        // Full: the watch has to tell when there is room again.
+        if (linux_sockets && !now.writable && type_ == SOCK_STREAM_ && state_ == State::Connected && os::socket_await_room(socket_))
+            mask |= POLLOUT_;
         if (now.hung_up) mask |= POLLHUP_ | POLLIN_ | POLLRDHUP_;
         if (now.failed) mask |= POLLERR_;
         return mask;
@@ -551,6 +555,10 @@ public:
     WaitQueue* wait_queue() override {
         if (auto p = peer()) return p->wait_queue();
         return &waiters_;
+    }
+    WaitQueue* write_queue() override {
+        auto p = peer();
+        return p ? p->write_queue() : nullptr;
     }
 
     int64_t bind(const std::string& path, const std::shared_ptr<UnixSocketFile>& self) {

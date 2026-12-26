@@ -40,6 +40,8 @@ public:
     virtual int64_t truncate(int64_t length);
     virtual int64_t sync() { return 0; }
     virtual int64_t fallocate(int mode, int64_t offset, int64_t length);
+    // Where who waits to write is woken, if wait_queue() is for reading alone.
+    virtual WaitQueue* write_queue() { return nullptr; }
     // Readiness for poll/epoll (POLLIN, POLLOUT, ...).
     virtual uint32_t poll_mask() { return linux_abi::POLLIN_ | linux_abi::POLLOUT_; }
     // Where to register to be woken when readiness may change (null: never changes).
@@ -184,6 +186,7 @@ public:
     int64_t stat(linux_abi::kstat& st) override;
     int64_t ioctl(GuestThread& t, uint64_t request, uint64_t arg) override;
     uint32_t poll_mask() override;
+    WaitQueue* write_queue() override { return in_ && out_ ? &out_->waiters : nullptr; }
     WaitQueue* wait_queue() override;
     void shutdown(int how);
     bool is_socket() const { return socket_; }

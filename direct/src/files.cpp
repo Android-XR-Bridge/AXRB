@@ -6,6 +6,7 @@
 #include "platform/host_fs.h"
 #include "platform/os.h"
 #include "sigmask_wait.h"
+#include "linux_sockets.h"
 #include "time_math.h"
 
 #include <algorithm>
@@ -1039,6 +1040,25 @@ static int64_t rename_path(const std::string& from, const std::string& to, uint3
     return os::rename_path(a.host, b.host, replace);
 }
 
+// The queues of those who wait to write to files that have two (linux_sockets.h).
+class WriteQueues {
+public:
+    explicit WriteQueues(GuestThread& thread) : thread_(thread) {}
+    ~WriteQueues() {
+        for (WaitQueue* q : queues_) q->remove(&thread_);
+    }
+    void add(OpenFile& file) {
+        WaitQueue* q = linux_sockets ? file.write_queue() : nullptr;
+        if (!q) return;
+        q->add(&thread_);
+        queues_.push_back(q);
+    }
+
+private:
+    GuestThread& thread_;
+    std::vector<WaitQueue*> queues_;
+};
+
 static int64_t poll_files(GuestThread& t, uint64_t fds_addr, uint64_t count, int64_t deadline) {
     if (count > 4096) return -EINVAL_;
     std::vector<kpollfd> polls(static_cast<size_t>(count));
@@ -1066,6 +1086,9 @@ static int64_t poll_files(GuestThread& t, uint64_t fds_addr, uint64_t count, int
     for (auto& f : files)
         if (f)
             if (auto* q = f->wait_queue()) q->add(&t);
+    WriteQueues writers(t);
+    for (size_t i = 0; i < files.size(); ++i)
+        if (files[i] && (polls[i].events & (POLLOUT_ | POLLWRNORM_))) writers.add(*files[i]);
     int64_t r = 0;
     const auto next = [&] {
         int64_t first = -1;
@@ -1129,6 +1152,9 @@ static int64_t select_files(GuestThread& t, int n, const uint64_t sets[3], int64
     };
     for (const Selected& e : selected)
         if (auto* q = e.file->wait_queue()) q->add(&t);
+    WriteQueues writers(t);
+    for (const Selected& e : selected)
+        if (bits[1][static_cast<size_t>(e.fd) / 64] & (1ull << (e.fd % 64))) writers.add(*e.file);
     int64_t r = 0;
     const auto next = [&] {
         int64_t first = -1;

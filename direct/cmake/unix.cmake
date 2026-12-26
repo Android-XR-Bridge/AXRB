@@ -265,6 +265,7 @@ function(axrb_guest_test name library api)  # further arguments: flags
   endif()
 endfunction()
 axrb_guest_test(syscall-gate syscall_gate 29)
+axrb_guest_test(poll-writable poll_writable 29 -std=c++20)
 axrb_guest_test(extra-libc extra_libc 35 -Wl,--no-undefined -landroid -lz -lm)
 foreach(_pair "syscall-gate;syscall gate test: 0 failure" "extra-libc;extra libc test: 0 failure")
   list(GET _pair 0 _name)
