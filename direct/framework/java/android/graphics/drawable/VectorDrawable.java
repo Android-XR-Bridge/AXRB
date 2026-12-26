@@ -9,6 +9,7 @@ import android.graphics.ColorFilter;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.PathMeasure;
 import android.graphics.PixelFormat;
 import android.graphics.RadialGradient;
 import android.graphics.Rect;
@@ -23,13 +24,15 @@ import org.xmlpull.v1.XmlPullParserException;
 
 /**
  * A vector graphic: XML <vector> with groups, paths and clip paths, drawn with
- * the renderer's path support. <animated-vector> is drawn as its static target.
+ * the renderer's path support. <animated-vector> is drawn as its static target,
+ * without trims: they often hide a path until its animation has run.
  */
 public class VectorDrawable extends Drawable {
     private float mViewportWidth = 0, mViewportHeight = 0;
     private int mBaseWidth = 0, mBaseHeight = 0;
     private float mRootAlpha = 1.0f;
     private boolean mAutoMirrored;
+    private boolean mAnimated;
     private ColorFilter mColorFilter;
     private int mAlpha = 255;
     private final Group mRoot = new Group();
@@ -44,6 +47,7 @@ public class VectorDrawable extends Drawable {
 
     static final class VPath extends Node {
         Path path;
+        Path trimmed;  // the part to draw, or null: all of it
         boolean clip;
         ColorStateList fillColor;
         Shader fillShader;
@@ -168,6 +172,7 @@ public class VectorDrawable extends Drawable {
                     canvas.clipPath(p.path);
                     continue;
                 }
+                final Path path = p.trimmed != null && !mAnimated ? p.trimmed : p.path;
                 if (p.fillColor != null || p.fillShader != null) {
                     int color = p.fillColor != null ? p.fillColor.getColorForState(state, p.fillColor.getDefaultColor())
                             : 0xFF000000;
@@ -175,8 +180,8 @@ public class VectorDrawable extends Drawable {
                     mFill.setShader(p.fillShader);
                     mFill.setColor(applyAlpha(color, p.fillAlpha * alpha));
                     mFill.setColorFilter(filter);
-                    p.path.setFillType(p.evenOdd ? Path.FillType.EVEN_ODD : Path.FillType.WINDING);
-                    if ((mFill.getColor() >>> 24) != 0) canvas.drawPath(p.path, mFill);
+                    path.setFillType(p.evenOdd ? Path.FillType.EVEN_ODD : Path.FillType.WINDING);
+                    if ((mFill.getColor() >>> 24) != 0) canvas.drawPath(path, mFill);
                 }
                 if ((p.strokeColor != null || p.strokeShader != null) && p.strokeWidth > 0) {
                     int color = p.strokeColor != null
@@ -189,7 +194,7 @@ public class VectorDrawable extends Drawable {
                     mStroke.setStrokeJoin(p.join);
                     mStroke.setStrokeMiter(p.miter);
                     mStroke.setColorFilter(filter);
-                    if ((mStroke.getColor() >>> 24) != 0) canvas.drawPath(p.path, mStroke);
+                    if ((mStroke.getColor() >>> 24) != 0) canvas.drawPath(path, mStroke);
                 }
             }
         }
@@ -266,6 +271,7 @@ public class VectorDrawable extends Drawable {
             throw new XmlPullParserException(parser.getPositionDescription() + ": target is not a vector");
         }
         VectorDrawable v = (VectorDrawable) target;
+        mAnimated = true;
         mViewportWidth = v.mViewportWidth;
         mViewportHeight = v.mViewportHeight;
         mBaseWidth = v.mBaseWidth;
@@ -319,8 +325,24 @@ public class VectorDrawable extends Drawable {
         p.join = join == 1 ? Paint.Join.ROUND : join == 2 ? Paint.Join.BEVEL : Paint.Join.MITER;
         p.miter = a.getFloat(android.R.styleable.VectorDrawablePath_strokeMiterLimit, 4);
         p.evenOdd = a.getInt(android.R.styleable.VectorDrawablePath_fillType, 0) == 1;
+        p.trimmed = trim(p.path, a.getFloat(android.R.styleable.VectorDrawablePath_trimPathStart, 0),
+                a.getFloat(android.R.styleable.VectorDrawablePath_trimPathEnd, 1), a.getFloat(android.R.styleable.VectorDrawablePath_trimPathOffset, 0));
         a.recycle();
         return p;
+    }
+
+    /** The part between two shares of its length, moved on by an offset; past the end it starts again. Only the first outline counts, as on Android. */
+    private static Path trim(Path path, float start, float end, float offset) {
+        if (start == 0 && end == 1) return null;
+        final Path part = new Path();
+        if (start == end) return part;
+        final PathMeasure measure = new PathMeasure(path, false);
+        final float length = measure.getLength();
+        final float from = (start + offset) % 1 * length;
+        final float to = (end + offset) % 1 * length;
+        measure.getSegment(from, from > to ? length : to, part, true);
+        if (from > to && to > 0) measure.getSegment(0, to, part, true);
+        return part;
     }
 
     /** A color, color state list, or gradient (<gradient> color resource) as a Shader; null if absent. */
@@ -418,6 +440,8 @@ public class VectorDrawable extends Drawable {
                 d.mBaseHeight = self.mBaseHeight;
                 d.mRootAlpha = self.mRootAlpha;
                 d.mAutoMirrored = self.mAutoMirrored;
+                d.mAnimated = self.mAnimated;
+
                 d.mRoot.children.addAll(self.mRoot.children);
                 d.mTintList = self.mTintList;
                 d.mTintMode = self.mTintMode;
