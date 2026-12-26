@@ -94,6 +94,7 @@ void main_thread(void* param) {
             jvm.options = framework_options(start->plan->profile);
             for (const Module* module : start->plan->modules)
                 jvm.options.insert(jvm.options.end(), module->jvm_options.begin(), module->jvm_options.end());
+            jvm.temporary_directory = "/data/data/" + o.package + "/cache";
             if (!start_jvm(jvm)) {
                 start->result = 126;
                 return;
@@ -264,7 +265,7 @@ int hle_main(const HleOptions& input) {
                 LOGI("hle", "expansion file %s as %s.%lld%s", name.c_str(), kind.c_str(), static_cast<long long>(version), suffix.c_str());
             });
         }
-        os::make_directories(o.data_root + L"\\data\\data\\" + widen(o.package));
+        os::make_directories(o.data_root + L"\\data\\data\\" + widen(o.package) + L"\\cache");
         o.library_paths.insert(o.library_paths.begin(), app_dir + "/lib/arm64");
         AppEnvironment app;
         app.package = o.package;

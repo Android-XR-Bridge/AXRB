@@ -336,6 +336,11 @@ except that a matching pair of `setX` and `getX` keeps its value. The first use
 of each is logged as `not implemented, did nothing`: **look for this line first
 when a game misses something.**
 
+What the runtime makes up when it is read (`/proc`, `/sys`) Java reads from
+files of the host, `axrb-<process>_proc_...` in its temporary directory. Windows
+deletes them when the process ends, in whatever way; elsewhere the next session
+does. `File.createTempFile()` uses the app's cache directory, as on Android.
+
 `WebView` exists, but every page fails to load as without a network. Services
 that ask for a process of their own run in the app's. Android's other apps and
 Google Play services do not exist.

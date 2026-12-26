@@ -45,6 +45,7 @@ struct JvmOptions {
     std::vector<std::string> options;     // extra -X/-D options
     std::wstring app_jar;                 // the app's converted code (axrb.appJar)
     std::wstring java_base_patch;         // java-base-patch.jar
+    std::string temporary_directory;      // the guest's, where File.createTempFile() puts its files
 };
 
 // Creates the JVM on the calling (main guest) thread and registers the

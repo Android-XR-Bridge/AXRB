@@ -25,6 +25,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <thread>
 
 namespace axrb::hle {
 
@@ -183,22 +184,68 @@ jstring JNICALL native_canonical_path(JNIEnv* env, jclass, jstring path) {
     return env->NewStringUTF(out.guest.c_str());
 }
 
+// What the runtime makes up when it is read (/proc/self/status, /sys/...) lies
+// in a file of the host for Java: one per name, written anew each time Java asks
+// for the path. It must not outlive the session: Windows deletes it with the last
+// handle, which this process keeps until it ends in whatever way. Hosts without
+// that leave it to the next session.
+std::wstring snapshot_prefix() { return os::temporary_directory() + L"axrb-" + std::to_wstring(os::process_id()) + L"_"; }
+
+// Deletes the snapshots of sessions that have ended: "axrb-<process>_proc_..."
+// and "..._sys_...", which nothing else is called.
+void remove_old_snapshots(const std::wstring& directory) {
+    std::vector<std::wstring> old;
+    os::list_directory(directory, [&](const std::wstring& name, bool is_directory) {
+        constexpr std::wstring_view kStart = L"axrb-";
+        if (is_directory || name.compare(0, kStart.size(), kStart) != 0) return;
+        size_t at = kStart.size();
+        uint64_t process = 0;
+        for (; at < name.size() && at < kStart.size() + 10 && name[at] >= L'0' && name[at] <= L'9'; ++at) process = process * 10 + (name[at] - L'0');
+        if (at == kStart.size() || process > UINT32_MAX) return;
+        if (name.compare(at, 6, L"_proc_") != 0 && name.compare(at, 5, L"_sys_") != 0) return;
+        // Their names have no dot: the runtime makes up no file that has one.
+        if (name.find(L'.', at) != std::wstring::npos) return;
+        if (!os::process_running(static_cast<uint32_t>(process))) old.push_back(directory + name);
+    });
+    for (const std::wstring& file : old) os::remove_file(file);
+}
+
+bool write_snapshot(const std::string& guest, const std::string& content, std::wstring& host) {
+    static std::mutex lock;
+    static std::map<std::string, os::File>* files = new std::map<std::string, os::File>();  // open until the process has ended
+    std::wstring name = widen(guest.substr(1));
+    for (wchar_t& c : name)
+        if (c == L'/') c = L'_';
+    host = snapshot_prefix() + name;
+    std::lock_guard<std::mutex> held(lock);
+    auto it = files->find(guest);
+    if (it == files->end()) {
+        if (files->empty()) std::thread(remove_old_snapshots, os::temporary_directory()).detach();
+        os::File file = os::kNoFile;
+        if (os::file_until_exit(host, file) != 0) return false;
+        it = files->emplace(guest, file).first;
+    }
+    // Never empty meanwhile: another thread may read the last snapshot.
+    if (os::file_write(it->second, content.data(), content.size(), 0) != static_cast<int64_t>(content.size())) return false;
+    return os::file_resize(it->second, content.size()) == 0;
+}
+
+#ifdef _WIN32
+// java.io's streams do not share a file for deletion, which the open handle
+// asks for: they get this handle (java.io.AxrbSnapshots).
+jlong JNICALL native_open_snapshot(JNIEnv* env, jclass, jstring path) {
+    const HANDLE file = CreateFileW(widen(utf8(env, path)).c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, 0, nullptr);
+    return file == INVALID_HANDLE_VALUE ? 0 : static_cast<jlong>(reinterpret_cast<intptr_t>(file));
+}
+#endif
+
 jstring JNICALL native_host_path(JNIEnv* env, jclass, jstring path) {
     Resolved out;
     if (Vfs::is_host_path(utf8(env, path))) return path;
     if (vfs().resolve(Vfs::normalize("/", utf8(env, path)), true, out) < 0) return nullptr;
     if (out.kind == Resolved::Synthetic && out.reader) {
-        // A file the runtime generates (/proc/self/status, /proc/meminfo...):
-        // Java reads a snapshot of it from a host file.
-        std::wstring name = widen(out.guest);
-        for (wchar_t& c : name)
-            if (c == L'/') c = L'_';
-        out.host = os::temporary_directory() + L"axrb-" + std::to_wstring(os::process_id()) + name;
-        const std::string content = out.reader();
-        os::File file = os::kNoFile;
-        if (os::file_open(out.host, {.write = true, .create = true, .truncate = true}, file) != 0) return nullptr;
-        os::file_write(file, content.data(), content.size(), 0);
-        os::file_close(file);
+        if (!write_snapshot(out.guest, out.reader(), out.host)) return nullptr;
     } else if (out.kind != Resolved::Host) {
         return nullptr;
     }
@@ -322,11 +369,6 @@ bool start_jvm(const JvmOptions& o) {
         "--enable-native-access=ALL-UNNAMED",
         "-Xlog:jni+resolve=off",
     };
-#ifndef _WIN32
-    // Java's default is /tmp even where the user's directory is another; a
-    // file it makes there would be looked for among the guest's.
-    texts.push_back("-Djava.io.tmpdir=" + narrow(host_path(os::temporary_directory())));
-#endif
 #ifdef __linux__
     // Java names files in the encoding of the locale.
     setlocale(LC_CTYPE, "");
@@ -381,6 +423,26 @@ bool start_jvm(const JvmOptions& o) {
         env->ExceptionClear();
         LOGW("jvm", "java.io has no guest paths (java-base-patch.jar missing)");
     }
+#ifdef _WIN32
+    if (jclass snapshots = env->FindClass("java/io/AxrbSnapshots")) {
+        const JNINativeMethod snapshot_method = {const_cast<char*>("openSnapshot"), const_cast<char*>("(Ljava/lang/String;)J"), (void*)&native_open_snapshot};
+        if (env->RegisterNatives(snapshots, &snapshot_method, 1) == JNI_OK)
+            env->SetStaticObjectField(snapshots, env->GetStaticFieldID(snapshots, "prefix", "Ljava/lang/String;"), java_path(env, snapshot_prefix()));
+    }
+    if (env->ExceptionCheck()) env->ExceptionDescribe();
+#endif
+    // java.io.tmpdir, as Android's ActivityThread sets it. Not as an option:
+    // Java then looks for the directory before it knows the guest's paths, and warns.
+    if (jclass values = env->FindClass("jdk/internal/util/StaticProperty")) {
+        const jstring directory = env->NewStringUTF(o.temporary_directory.c_str());
+        if (jfieldID value = env->GetStaticFieldID(values, "JAVA_IO_TMPDIR", "Ljava/lang/String;")) {
+            env->SetStaticObjectField(values, value, directory);
+            const jclass system = env->FindClass("java/lang/System");
+            env->CallStaticObjectMethod(system, env->GetStaticMethodID(system, "setProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"),
+                                        env->NewStringUTF("java.io.tmpdir"), directory);
+        }
+    }
+    if (env->ExceptionCheck()) env->ExceptionDescribe();
     jclass files = env->FindClass("com/axrb/runtime/GuestFiles");
     const JNINativeMethod file_methods[] = {
         {const_cast<char*>("nativeHostPath"), const_cast<char*>("(Ljava/lang/String;)Ljava/lang/String;"), (void*)&native_host_path}};

@@ -493,6 +493,17 @@ void test_files() {
     CHECK(os::file_temporary(file, temporary) == 0 && os::file_write(file, "x", 1, 0) == 1);
     os::file_close(file);
     CHECK(!os::path_exists(temporary));
+    // Others read it while it is open here, and it goes with this process.
+    CHECK(os::file_until_exit(root / L"while open", file) == 0 && os::file_write(file, "seen", 4, 0) == 4);
+    how = {};
+    how.read = true;
+    CHECK(os::file_open(root / L"while open", how, again) == 0 && os::file_read(again, text, 32, 0) == 4 && !std::memcmp(text, "seen", 4));
+    os::file_close(again);
+    CHECK(os::path_exists(root / L"while open"));
+    os::file_close(file);
+#ifdef _WIN32
+    CHECK(!os::path_exists(root / L"while open"));
+#endif
     CHECK(os::full_path(root / L"a" / L".." / L"q") == os::full_path(root / L"q"));
     if (std::FILE* f = os::open_stdio(root / L"stdio", "wb")) {
         std::fputs("text", f);
@@ -642,6 +653,7 @@ void test_text_and_process() {
 #endif
     CHECK(os::path_exists(os::program_directory()));
     CHECK(!os::application_data_directory().empty());
+    CHECK(os::process_running(os::process_id()) && !os::process_running(0x7ffffffc));
 
     std::string error;
     CHECK(os::library_open(os::program_directory() + os::library_file_name(L"axrb-no-such"), &error) == nullptr && !error.empty());
