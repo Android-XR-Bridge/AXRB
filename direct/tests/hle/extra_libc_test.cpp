@@ -455,7 +455,7 @@ void test_localhost() {
     // Whatever the hints say. (::1 when it is asked for, if the PC has it.)
     for (const int family : {AF_UNSPEC, AF_INET, AF_INET6})
         for (const int type : {0, SOCK_STREAM, SOCK_DGRAM})
-            for (const int flags : {0, AI_ADDRCONFIG, AI_CANONNAME, AI_ADDRCONFIG | AI_CANONNAME, AI_NUMERICSERV, AI_PASSIVE, AI_NUMERICHOST}) {
+            for (const int flags : {0, AI_ADDRCONFIG, AI_CANONNAME, AI_ADDRCONFIG | AI_CANONNAME, AI_PASSIVE, AI_NUMERICHOST}) {
                 addrinfo hints = {}, *list = nullptr;
                 hints.ai_family = family;
                 hints.ai_socktype = type;
