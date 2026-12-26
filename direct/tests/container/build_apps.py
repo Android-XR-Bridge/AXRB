@@ -40,7 +40,7 @@ APPS = {
     "vulkan": {"dir": "native", "define": "VULKAN", "flags": ["-lvulkan"]},
     "glview": {"dir": "glview", "native": {}, "flags": []},
     "media": {"dir": "media", "native": {"arm64-v8a": ["media/native.cpp", "media/microphone.cpp"]}, "lib": "mediatest", "flags": ["-lmediandk", "-landroid", "-llog", "-laaudio", "-lOpenSLES"]},
-    "platform": {"dir": "platform", "native": {}, "flags": [], "plugin": "platform/plugin"},
+    "platform": {"dir": "platform", "native": {}, "flags": [], "plugin": "platform/plugin", "large_method": "axrb.test.platform.Large"},
     "buffers": {"dir": "buffers", "native": {"arm64-v8a": ["buffers/main.cpp"]}, "define": "BUFFERS", "assets": "media/assets",
                 "shaders": ["buffers/sample.comp"], "flags": ["-lvulkan", "-lmediandk", "-lnativewindow"]},
     "glbuffers": {"dir": "buffers", "native": {"arm64-v8a": ["buffers/gles.cpp"]}, "define": "GLBUFFERS",
@@ -68,6 +68,15 @@ def sdk_home():
 
 def run(command, **options):
     subprocess.run([str(part) for part in command], check=True, stdin=subprocess.DEVNULL, **options)
+
+
+def large_method(name):
+    """The source of a class whose run() has over 8,000 bytes of bytecode: a loop around a switch, as interpreters are written."""
+    package, _, simple = name.rpartition(".")
+    cases = "".join(f"            case {i}: a = b * {2 * i + 3} + c; b ^= m[a >>> 3 & 255]; m[b + {i} & 255] = a; break;\n" for i in range(300))
+    return (f"package {package};\n\nfinal class {simple} {{\n    static int run(int rounds) {{\n        int a = 1, b = 2, c = 3;\n"
+            "        final int[] m = new int[256];\n        for (int i = 0; i < rounds; ++i) {\n            switch ((a >>> 5 ^ i) % 300) {\n"
+            f"{cases}            }}\n            c += a;\n        }}\n        return a + 31 * b + c;\n    }}\n}}\n")
 
 
 def build(name, out, jdk):
@@ -104,6 +113,10 @@ def build(name, out, jdk):
         link.append(work / "res.zip")
     run(link)
 
+    if "large_method" in app:
+        file = work / "gen" / (app["large_method"].replace(".", "/") + ".java")
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(large_method(app["large_method"]), encoding="utf-8")
     java = sorted((source / "java").rglob("*.java")) if (source / "java").is_dir() else []
     if "plugin" in app:  # code of its own, loaded at run time: assets/plugin.dex
         (work / "plugin").mkdir()

@@ -314,6 +314,9 @@ bool start_jvm(const JvmOptions& o) {
         // verifier rejects some valid dex2jar output.
         "-XX:+UnlockDiagnosticVMOptions",
         "-XX:-BytecodeVerificationRemote",
+        // HotSpot leaves methods over 8,000 bytes to its interpreter for good, and
+        // conversion makes some methods longer than javac does.
+        "-XX:-DontCompileHugeMethods",
         "--add-opens=java.base/java.io=ALL-UNNAMED",
         "--add-opens=java.base/java.lang=ALL-UNNAMED",
         "--add-opens=java.base/java.lang.reflect=ALL-UNNAMED",
