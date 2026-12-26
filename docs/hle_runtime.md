@@ -151,6 +151,33 @@ host calls per frame for the same work (North Star's main thread 926 against
 1512 with the new companion), which `compare.py` reports as different work.
 Compare two runtimes with the same companion beside both.
 
+### `scanf`
+
+The scanf family is on the host (`hle/libc_format.cpp`) and reads what Android's
+reads: `tests/hle/scanf_test.cpp` runs bionic's own, taken from the NDK, beside
+it on made-up texts and files and compares results, values and the position in
+the stream. Two differences remain: a `long double` gets the precision of a
+`double`, and a number in a text in memory may be longer than bionic's 512
+characters. Streams used to be read a line at a time, so numbers on the next
+line were not found. `AXRB_DIRECT_SCANF=0` brings that back, together with
+copying the rest of the text for each number.
+
+`%lc`, `%ls` and `%l[` read UTF-8 and store `wchar_t`; `%mc`, `%ms` and `%m[` give
+the app new memory with the text, to be freed by the app. Where a set matches
+nothing, bionic's `%m[` stores the address of memory without a text in it, here
+the app's pointer stays as it was. `%b`, `%w32d` and Android's names of old (`%D`
+is `%ld`, `%O` is `%lo`, any other letter `%d`) work as there; only what ends the
+app there, `%md` and `%w24d`, does not here.
+
+The same test compares `mbrtowc`, `mbrlen`, `mbsnrtowcs`, `mbsrtowcs` and `mbstowcs`
+(`hle/libc_wchar.cpp`). As on Android they refuse UTF-8 that is longer than it needs
+to be, surrogates and what is above U+10FFFF, so also the emojis and zero characters
+in the text of JNI's `GetStringUTFChars`. `swprintf` returns -1 for those that its
+format or `%ls` holds.
+
+It compares `strtol`, `wcstol` and their relatives as well, which are one parser
+(`hle/libc_string.cpp`): since Android 16 the bases 0 and 2 take the prefix `0b`.
+
 ## Loader: `dlopen(NULL)`
 
 `dlopen(NULL)` returns the handle of the main program (`hle/dl_api.h`): not

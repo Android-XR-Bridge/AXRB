@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace axrb::hle::libc {
@@ -107,6 +108,10 @@ u64 getauxval_hwcap2();
 // strftime for wcsftime (tm is a guest struct tm).
 size_t strftime_for_wide(char* out, size_t max, const char* fmt, u64 tm);
 
+// strtol() and strtoul() for wide text (libc_string.cpp).
+int64_t wcstol_(const uint32_t* s, uint32_t** end, int base);
+uint64_t wcstoul_(const uint32_t* s, uint32_t** end, int base);
+
 // strerror's text.
 std::string error_string(int e);
 
@@ -114,5 +119,28 @@ std::string error_string(int e);
 std::string format(const char* fmt, ArgSource& args);
 // scanf-family parsing of a string; returns the conversion count or -1 (EOF).
 int scan(const char* input, const char* fmt, ArgSource& args, size_t* consumed = nullptr);
+// The same from a stream, which gives its characters in pieces.
+class ScanInput {
+public:
+    int peek() { return at_ < end_ || more() ? *at_ : -1; }  // the next character, -1 at the end
+    void take() { ++at_; }                                   // after peek() saw one
+    // Makes `text`, the characters taken last, the next ones again.
+    virtual void give_back(std::string_view text) = 0;
+    // Sets the stream's error: what it holds is not text in UTF-8.
+    virtual void fail() = 0;
+
+protected:
+    ~ScanInput() = default;
+    // Everything up to end_ was taken: the next piece, false at the end.
+    virtual bool more() = 0;
+    const uint8_t *at_ = nullptr, *end_ = nullptr;
+};
+int scan(ScanInput& input, const char* fmt, ArgSource& args);
+// The character that begins at `s`: its bytes, 0 for the null character, -1 if it is
+// no UTF-8, -2 if it goes on after `n` bytes.
+int64_t decode_utf8(const uint8_t* s, size_t n, uint32_t& out);
+bool is_wide_space(uint32_t c);
+// AXRB_DIRECT_SCANF=0: numbers and streams are read the old way.
+bool old_scanf();
 
 }  // namespace axrb::hle::libc

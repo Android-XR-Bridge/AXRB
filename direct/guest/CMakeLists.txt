@@ -108,3 +108,19 @@ add_custom_command(OUTPUT "${_extra}" ${_extract}
 list(APPEND _guest_outputs "${_extra}")
 
 add_custom_target(axrb_guest ALL DEPENDS ${_guest_outputs})
+
+# Android's own scanf family, which tests/hle/scanf_test.cpp compares the
+# runtime's with: bionic's stdio, its parsing of numbers, its UTF-8 and what those need.
+set(_stdio
+    c32rtomb dmisc dtoa gdtoa gdtoa_support gethex gmisc hd_init hexnan makebuf mblen mbrlen mbrtoc32
+    mbstowcs mbtowc misc parsefloat refill rget setvbuf smisc stdio strtod strtodg strtof strtol strtold
+    strtorQ strtord sum ulp ungetc vfscanf vsscanf wchar wctob wsetup)
+list(TRANSFORM _stdio APPEND .o OUTPUT_VARIABLE _members)
+list(TRANSFORM _members PREPEND "${_objects}/stdio/" OUTPUT_VARIABLE _files)
+file(MAKE_DIRECTORY "${_objects}/stdio")
+set(_bionic_stdio "${_objects}/libbionic_stdio.a")
+add_custom_command(OUTPUT "${_bionic_stdio}"
+  COMMAND "${NDK_BIN}/llvm-ar${NDK_EXE}" x --output "${_objects}/stdio" "${_ndk_static}/libc.a" ${_members}
+  COMMAND "${NDK_BIN}/llvm-ar${NDK_EXE}" rcs "${_bionic_stdio}" ${_files}
+  DEPENDS "${CMAKE_CURRENT_LIST_FILE}" VERBATIM)
+add_custom_target(axrb_bionic_stdio ALL DEPENDS "${_bionic_stdio}")

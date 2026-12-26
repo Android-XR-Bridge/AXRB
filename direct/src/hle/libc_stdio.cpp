@@ -606,12 +606,53 @@ int vsscanf_(const char* input, const char* fmt, va_list_arg list) {
     GuestVaList args(list.address);
     return scan(input, fmt, args);
 }
-// Streams are scanned one line at a time, which covers the formats games use
-// (configuration lines, /proc files).
+// The characters of a locked stream, for scan(). The stream itself moves on
+// when the piece that was lent to scan() is settled.
+class LockedStream final : public ScanInput {
+public:
+    explicit LockedStream(Stream& s) : s_(s) {}
+    ~LockedStream() { settle(); }
+    void give_back(std::string_view text) override {
+        settle();
+        for (size_t i = text.size(); i; --i) s_.unread.push_back(static_cast<uint8_t>(text[i - 1]));
+        s_.eof = false;  // as ungetc
+    }
+    void fail() override { s_.error = true; }
+
+private:
+    bool more() override {
+        settle();
+        if (!s_.unread.empty()) {
+            last_ = s_.unread.back();
+            at_ = &last_, end_ = at_ + 1;
+            return true;
+        }
+        if (!s_.readable) s_.error = true;
+        if (!s_.readable || !fill_locked(s_)) return false;
+        at_ = s_.buffer.data() + s_.read_pos, end_ = s_.buffer.data() + s_.read_end;
+        return true;
+    }
+    void settle() {
+        if (end_ == &last_ + 1) {
+            if (at_ == end_) s_.unread.pop_back();
+        } else if (end_) {
+            s_.read_pos = static_cast<size_t>(at_ - s_.buffer.data());
+        }
+        at_ = end_ = nullptr;
+    }
+
+    Stream& s_;
+    uint8_t last_ = 0;  // the piece, where it is a character given back
+};
 int scan_stream(uint64_t file, const char* fmt, ArgSource& args) {
     Stream* s = stream_of(file);
     if (!s) return -1;
     std::lock_guard<std::recursive_mutex> held(s->lock);
+    if (!old_scanf()) {
+        LockedStream stream(*s);
+        return scan(stream, fmt, args);
+    }
+    // One line at a time: numbers in the lines after it are not found.
     std::string line;
     for (;;) {
         const int c = getc_locked(*s);
