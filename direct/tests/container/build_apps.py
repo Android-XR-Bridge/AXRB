@@ -9,6 +9,7 @@
   media    android.media and the NDK's media library on a small clip
   platform  the Java API beside windows and media: databases, JSON, system calls,
            services, broadcasts
+  shrunk   the same after R8, which removes and merges code
   buffers  native only: AHardwareBuffers, of video as well, in Vulkan
   glbuffers  native only: AHardwareBuffers and an ImageReader with OpenGL ES
   x86      a copy of views with x86_64 code only, which must be refused
@@ -47,6 +48,7 @@ APPS = {
                   "flags": ["-lEGL", "-lGLESv3", "-lmediandk", "-lnativewindow"]},
     "x86": {"dir": "views", "native": {"x86_64": ["views/native.cpp"]}, "lib": "viewstest", "flags": ["-ljnigraphics", "-landroid", "-llog"]},
 }
+APPS["shrunk"] = {**APPS["platform"], "r8": "-keep interface axrb.test.** { *; }"}  # what the plugin may use
 
 
 def newest(root, pattern):
@@ -96,7 +98,7 @@ def build(name, out, jdk):
         manifest = work / "AndroidManifest.xml"
         manifest.write_text(text, encoding="utf-8")
     link = [tools / f"aapt2{EXE}", "link", "-o", work / "base.apk", "-I", platform, "--manifest", manifest, "--min-sdk-version", "29",
-            "--target-sdk-version", "32", "--java", work / "gen"]
+            "--target-sdk-version", "32", "--java", work / "gen", "--proguard", work / "rules"]
     if assets.is_dir():
         link += ["-A", assets]
     if (source / "res").is_dir():
@@ -116,7 +118,11 @@ def build(name, out, jdk):
         (work / "classes").mkdir()
         run([jdk / "bin" / f"javac{EXE}", "-nowarn", "-Xlint:-options", "-source", "11", "-target", "11", "-encoding", "UTF-8", "-cp", platform,
              "-d", work / "classes", *java])
-        run([jdk / "bin" / f"java{EXE}", "-cp", tools / "lib" / "d8.jar", "com.android.tools.r8.D8", "--release", "--min-api", "29", "--lib", platform,
+        compiler = ["com.android.tools.r8.D8"]
+        if "r8" in app:
+            (work / "more-rules").write_text(app["r8"])
+            compiler = ["com.android.tools.r8.R8", "--pg-conf", work / "rules", "--pg-conf", work / "more-rules"]
+        run([jdk / "bin" / f"java{EXE}", "-cp", tools / "lib" / "d8.jar", *compiler, "--release", "--min-api", "29", "--lib", platform,
              "--output", work, *sorted((work / "classes").rglob("*.class"))])
 
     clang = ndk / "toolchains" / "llvm" / "prebuilt" / NDK_HOST / "bin" / f"clang++{EXE}"

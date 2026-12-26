@@ -373,6 +373,12 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
         self.assertEqual((run.results["recreated"], run.results["retained"]), (["yes"], ["object"]))
 
+    def test_app_shrunk_with_r8(self):
+        run = Run("shrunk", "wait 20000", limit=40)
+        self.finished(run)
+        self.assertEqual({name: result for name, result in run.results.items() if result != ["ok"]}, {"recreated": ["yes"], "retained": ["object"]})
+        self.assertIn("objects", run.results)
+
     def test_hardware_buffers_in_vulkan(self):
         run = Run("buffers", "wait 15000", limit=20)
         r = run.results
@@ -437,13 +443,20 @@ class ContainerTest(unittest.TestCase):
             out = self.tool("run", name, "--jdk", jdk, "--", "--input-script", script, "--time-limit", 20)
             self.assertIn(f"RESULT runs={runs}", out)
             self.assertIn("RESULT display=640x480@160", out)
+        # Code from another converter, here a jar without any, is converted again. So is what the app loaded later.
+        app, record = (OPTIONS.work / "store" / name / n for n in ("app", "container.txt"))
+        (app / "app.jar").write_bytes(b"")
+        (app / "app.jar.loaded").mkdir()
+        record.write_text(re.sub(r"(?m)^converter=.*", "converter=another", record.read_text(encoding="utf-8")), encoding="utf-8")
+        self.assertIn("RESULT runs=3", self.tool("run", name, "--jdk", jdk, "--", "--input-script", script, "--time-limit", 20))
+        self.assertFalse((app / "app.jar.loaded").exists())
 
         self.tool("set", name, "--profile", "phone", "--size", "")
         self.assertEqual(json.loads(self.tool("info", name, "--json"))["size"], "450x900")
         self.tool("run", name, "--detach", "--jdk", jdk, "--", "--time-limit", 60)
         log = OPTIONS.work / "store" / name / "log.txt"
         for _ in range(100):
-            if "RESULT runs=3" in log.read_text(encoding="utf-8", errors="replace"):
+            if "RESULT runs=4" in log.read_text(encoding="utf-8", errors="replace"):
                 break
             time.sleep(0.1)
         self.assertTrue(json.loads(self.tool("list", "--json"))[0]["running"])
