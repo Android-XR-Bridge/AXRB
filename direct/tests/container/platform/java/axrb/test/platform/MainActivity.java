@@ -116,6 +116,8 @@ public class MainActivity extends Activity {
         }
         new Thread(() -> {
             test("json", this::json);
+            test("intents", () -> Intents.copies(this));
+            test("intent_uris", () -> Intents.uris(this));
             test("rects", Rects::values);
             test("sqlite", this::sqlite);
             test("sqlite_helper", this::helper);

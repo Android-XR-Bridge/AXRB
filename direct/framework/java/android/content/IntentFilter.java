@@ -355,7 +355,7 @@ public class IntentFilter implements Parcelable {
     }
 
     public final int match(ContentResolver resolver, Intent intent, boolean resolve, String logTag) {
-        String type = resolve ? intent.resolveType(null) : intent.getType();
+        String type = resolve ? intent.resolveType(resolver) : intent.getType();
         return match(intent.getAction(), type, intent.getScheme(), intent.getData(), intent.getCategories(), logTag);
     }
 
