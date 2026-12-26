@@ -29,6 +29,7 @@ import android.os.ConditionVariable;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
 import android.os.storage.StorageManager;
 import android.system.ErrnoException;
 import android.system.Os;
@@ -56,6 +57,11 @@ import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.nio.ByteBuffer;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.Selector;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -391,6 +397,7 @@ public class MainActivity extends Activity {
     }
 
     private void sockets() throws Exception {
+        selector();
         final InetAddress local = InetAddress.getByName("127.0.0.1");
         final FileDescriptor server = Os.socket(OsConstants.AF_INET, OsConstants.SOCK_STREAM, 0);
         Os.bind(server, local, 0);
@@ -407,6 +414,37 @@ public class MainActivity extends Activity {
         same(got[2], (byte) 3);
         for (FileDescriptor fd : new FileDescriptor[] {client, accepted, server}) Os.close(fd);
         same(Os.inet_pton(OsConstants.AF_INET, "example.com"), null);
+    }
+
+    // One thread for several connections, as network libraries do it.
+    private void selector() throws Exception {
+        final InetAddress local = InetAddress.getByName("127.0.0.1");
+        try (Selector selector = Selector.open(); ServerSocketChannel server = ServerSocketChannel.open()) {
+            server.bind(new InetSocketAddress(local, 0));
+            server.configureBlocking(false);
+            server.register(selector, SelectionKey.OP_ACCEPT);
+            same(selector.selectNow(), 0);
+            try (SocketChannel client = SocketChannel.open(server.getLocalAddress())) {
+                same(selector.select(5000), 1);
+                selector.selectedKeys().clear();
+                try (SocketChannel accepted = server.accept()) {
+                    accepted.configureBlocking(false);
+                    final SelectionKey key = accepted.register(selector, SelectionKey.OP_READ);
+                    client.write(ByteBuffer.wrap(new byte[] {1, 2, 3}));
+                    same(selector.select(5000), 1);
+                    same(key.isReadable(), true);
+                    same(accepted.read(ByteBuffer.allocate(9)), 3);
+                    selector.selectedKeys().clear();
+                    final Thread other = new Thread(() -> {
+                        SystemClock.sleep(100);
+                        selector.wakeup();
+                    });
+                    other.start();
+                    same(selector.select(), 0);
+                    other.join();
+                }
+            }
+        }
     }
 
     private void text() throws Exception {
