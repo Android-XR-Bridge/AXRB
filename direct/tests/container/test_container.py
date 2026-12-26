@@ -864,6 +864,9 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual({name: got for name, got in run.results.items() if got != ["ok"] and name not in ("recreated", "retained")}, {})
         self.assertEqual((run.results["recreated"], run.results["retained"]), (["yes"], ["object"]))
         self.assertEqual(run.results["sqlite_large"], ["ok"])
+        # Once for each database that has to do with one connection.
+        self.assertEqual(sorted(re.findall(r"One connection for all threads that use \S*/databases/(\S+):", run.log)),
+                         ["empty.db", "empty.db/none"] + [f"one{i}.db" for i in range(8)])
 
     def test_preferences(self):
         run = Run("prefs", "wait 30000", label="prefs-rules", options=["--env", "PREFS_TEST=rules"], limit=40)
@@ -965,9 +968,6 @@ class ContainerTest(unittest.TestCase):
         # A thread that ends the app has not ended itself.
         run = Run("threads", "wait 15000", label="threads-exit", options=("--env", "EXIT=1"))
         self.assertEqual(run.code, 5, run.log[-3000:])
-        # Once for each database that has to do with one connection.
-        self.assertEqual(sorted(re.findall(r"One connection for all threads that use \S*/databases/(\S+):", run.log)),
-                         ["empty.db", "empty.db/none"] + [f"one{i}.db" for i in range(8)])
 
     def test_database_programs(self):
         """Random programs of several threads, and the same with one connection. AXRB_TEST_PROGRAMS=from:to runs others."""
