@@ -334,7 +334,9 @@ public:
         uint32_t found = 0;
         {
             std::lock_guard<std::mutex> held(receive_lock_);
-            uint32_t ask = untold_ & (thorough ? ~0u : kReadEvents | kWriteEvents);
+            // POLLRDNORM and POLLWRNORM say the same as POLLIN and POLLOUT, of which
+            // the watch tells.
+            uint32_t ask = untold_ & (thorough ? ~0u : kReadEvents | kWriteEvents) & ~(POLLRDNORM_ | POLLWRNORM_);
             if (counts_data()) {
                 if (new_data(false)) found = POLLIN_;
                 if (!thorough || arrived_ > received_) ask &= ~kReadEvents;  // otherwise it is the end of the data
