@@ -220,7 +220,8 @@ hardware buffers; databases, services, broadcasts, system calls and DEX loaded
 at run time; hundreds of Java threads that call native code and end; both
 profiles; saved data, also when an app ends right after changing it; expansion
 files; an app for another processor; the conversion of code in several DEX
-files, whole and broken; and `axrb-container` from install to uninstall. The
+files (whole, broken, compared with dex2jar's own, failing and interrupted); and
+`axrb-container` from install to uninstall. The
 tests of Vulkan and OpenGL ES measure frame rates and fail while the monitor
 sleeps: Windows then composes about 4 frames a second.
 
