@@ -8,6 +8,7 @@
   vulkan   the same drawing with a Vulkan swapchain
   glview   Java only: GLSurfaceView with OpenGL ES 2 and 1, EGL14 offscreen
   keepalive  Java only: HttpURLConnection's idle connections, with servers of its own
+  watch    Java only: android.os.FileObserver
   media    android.media and the NDK's media library on a small clip
   video    a video beneath views, which moves, hides and is covered by others
   platform  the Java API beside windows and media: databases, JSON, system calls,
@@ -51,6 +52,7 @@ APPS = {
     "video": {"dir": "video", "native": {}, "assets": "media/assets", "flags": []},
     "glview": {"dir": "glview", "native": {}, "flags": []},
     "keepalive": {"dir": "keepalive", "native": {}, "flags": []},
+    "watch": {"dir": "watch", "native": {}, "flags": []},
     "media": {"dir": "media", "native": {"arm64-v8a": ["media/native.cpp", "media/microphone.cpp"]}, "lib": "mediatest", "flags": ["-lmediandk", "-landroid", "-llog", "-laaudio", "-lOpenSLES"]},
     "platform": {"dir": "platform", "native": {"arm64-v8a": ["platform/configuration.cpp", "platform/native.cpp"]}, "lib": "platformtest", "flags": ["-landroid"], "plugin": "platform/plugin", "signed": True},
     "prefs": {"dir": "prefs", "native": {"arm64-v8a": ["prefs/native.cpp"]}, "lib": "prefstest", "flags": []},

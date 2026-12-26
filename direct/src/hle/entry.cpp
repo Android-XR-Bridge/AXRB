@@ -8,6 +8,7 @@
 
 #include "../code_store.h"
 #include "../files.h"
+#include "../file_watch.h"
 #include "../jit_warm.h"
 #include "../log.h"
 #include "../platform/host_fs.h"
@@ -16,6 +17,7 @@
 
 #include "arun/zip_reader.h"
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 
@@ -244,6 +246,9 @@ int launch(LaunchOptions& options) {
     h.env = default_environment();
     for (auto& e : options.env) h.env.push_back(e);
     h.props = options.props;
+    // inotify and android.os.FileObserver. 0: they never report anything.
+    const char* watches = std::getenv("AXRB_DIRECT_FILE_WATCHES");
+    if (!watches || std::strcmp(watches, "0") != 0) use_file_watches();
     const int code = hle_main(h);
     code_store_report();
     if (code == 0) code_store_ended();

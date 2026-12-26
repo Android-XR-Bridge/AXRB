@@ -12,6 +12,7 @@ set(AXRB_HLE_SOURCES
   src/kernel.cpp
   src/vfs.cpp
   src/files.cpp
+  src/file_watch.cpp
   src/binder.cpp
   src/threads.cpp
   src/signals.cpp
