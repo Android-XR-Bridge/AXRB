@@ -246,10 +246,7 @@ Object target, PropertyValuesHolder... values) {
         if (!mInitialized) {
             final Object target = getTarget();
             if (target != null && mValues != null) {
-                for (PropertyValuesHolder v : mValues) {
-                    if (v.mValues != null && v.mValues.length == 1) v.setupStartValue(target);
-                    v.setupSetterAndGetter(target);
-                }
+                for (PropertyValuesHolder v : mValues) v.setupSetterAndGetter(target);
             }
             super.initAnimation();
         }

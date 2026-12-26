@@ -185,6 +185,12 @@ public final class AnimatorSet extends Animator {
         for (Node n : mNodes) n.mAnimation.setupEndValues();
     }
 
+    /** Where two move the same thing, the first has the last word. */
+    @Override
+    public void rewind() {
+        for (int i = mNodes.size() - 1; i >= 0; i--) mNodes.get(i).mAnimation.rewind();
+    }
+
     @Override
     public void start() {
         if (mStarted) return;

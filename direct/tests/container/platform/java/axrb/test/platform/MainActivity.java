@@ -138,6 +138,12 @@ public class MainActivity extends Activity {
             test("package_getters", () -> Packages.run(this));
             test("package_flags", () -> PackageFlags.getters(this));
             test("manifest_properties", () -> Properties.read(this));
+            test("keyframes", () -> Keyframes.run(this));
+            test("xml_animators", () -> XmlAnimators.run(this));
+            test("animator_starts", () -> AnimatorStarts.run(this));
+            test("state_animators", () -> StateAnimators.run(this));
+            test("hidden_setters", HiddenSetters::run);
+            test("moving_vectors", () -> MovingVectors.run(this));
             test("web", this::web);
             test("plugin", this::plugin);
             test("scrollers", () -> Scrolls.run(this));
