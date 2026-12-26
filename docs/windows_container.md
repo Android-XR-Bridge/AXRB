@@ -33,6 +33,7 @@ axrb-container uninstall com.example.app
 | `--profile` | `desktop`, `phone`, or a module's (`quest3`) | the module's; `phone` for an app whose first activity is portrait; else `desktop` |
 | `--module` | `none`, or names (`xr`) | by what the APK contains |
 | `--display` | `window`, `headless`, `none` | the module's; else `window` |
+| `--textures` | `exact`, `small`, `off` | `exact`: ETC2 textures of OpenGL ES lose nothing. `small` needs less graphics memory (`hle_runtime.md`, "OpenGL ES") |
 | `--size`, `--density` | `1280x800`, `160` | the profile's, adapted to the monitor's scale |
 | `--audio` | `device`, `none` | `device`: WASAPI, or CoreAudio on macOS |
 | `--launch` | an activity's class | the launcher activity |
@@ -108,6 +109,12 @@ them, their device and display, libraries that replace the APK's, and Java
 providers. To add one, describe it in a file of its own, list it in
 `modules()` and register its libraries in `module_libraries.cpp`. The core
 does not change.
+
+**A setting** of a container (`container_store.h`) is a text in
+`LaunchSettings` and its line in the table in `container_store.cpp`. The
+record, the options of `install`, `set` and `run`, the help and the command
+line for `axrb-direct` follow from the table. `info` shows what the plan made
+of the settings.
 
 **`AXRB_HLE_XR=OFF`** (CMake) builds the runtime without the XR module, the
 OpenXR headers and `openxr_loader.dll`.

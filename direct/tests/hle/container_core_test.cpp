@@ -165,6 +165,26 @@ void records() {
     CHECK(read_record("package=x\r\nfrom_the_future=1\r\nno equals\r\n", back) && back.package == "x");
     CHECK(!read_record("", back) && !read_record("label=x\n", back));
 
+    // A record as it was before the settings had a table: read, and written the same.
+    const std::string before =
+        "version_code=7\npackage=com.example.app\nlabel=App\nversion_name=1.0\nconverter=12-34\nprofile=phone\nmodule=none\n"
+        "display=headless\nsize=640x480\ndensity=160\naudio=none\nactivity=com.example.app.Main\n";
+    CHECK(read_record(before, back) && write_record(back) == before);
+    CHECK((back.settings.arguments() == std::vector<std::string>{"--profile", "phone", "--module", "none", "--display", "headless", "--size", "640x480",
+                                                                 "--density", "160", "--audio", "none", "--launch", "com.example.app.Main"}));
+    // Every setting of the table has a text, a key and an option of its own.
+    Container all;
+    all.package = "x";
+    std::vector<std::string> arguments;
+    std::set<std::string> keys = {"version_code", "package", "label", "version_name", "converter"};
+    for (const LaunchSetting& s : launch_settings()) {
+        all.settings.*s.text = s.key;
+        arguments.insert(arguments.end(), {s.option, s.key});
+        CHECK(keys.insert(s.key).second && keys.insert(s.option).second);
+    }
+    CHECK(all.settings.arguments() == arguments);
+    CHECK(read_record(write_record(all), back) && back.settings.arguments() == arguments);
+
     LaunchSettings s;
     s.profile = "phone", s.size = "640x480";
     LaunchSettings o;
@@ -178,6 +198,19 @@ void records() {
     CHECK(!s.request(r, error));
     s.density.clear(), s.display = "hologram";
     CHECK(!s.request(r, error) && error.find("hologram") != std::string::npos);
+
+    s = {};  // how ETC2 textures are kept: without loss unless asked for
+    r = {};
+    CHECK(s.request(r, error) && r.textures == Etc2Textures::kExact && planned({}, r).textures == Etc2Textures::kExact);
+    for (Etc2Textures t : {Etc2Textures::kExact, Etc2Textures::kSmall, Etc2Textures::kOff}) {
+        s.textures = etc2_textures_name(t);
+        CHECK(s.request(r, error) && r.textures == t && planned({}, r).textures == t);
+        CHECK((s.arguments() == std::vector<std::string>{"--textures", s.textures}));
+    }
+    for (const char* unknown : {"0", "Small", "small ", "tiny"}) {
+        s.textures = unknown;
+        CHECK(!s.request(r, error) && error == "unknown textures \"" + s.textures + "\" (exact, small, off)");
+    }
 }
 
 void write(const fs::path& path, const std::string& text) {

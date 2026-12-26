@@ -510,6 +510,143 @@ void glEGLImageTargetTexStorageEXT_(unsigned target, Handle image, const int* at
     gles_buffer_image_used(image);
     if (glEGLImageTargetTexStorageEXT) glEGLImageTargetTexStorageEXT(target, image, attributes);
 }
+
+bool is_etc2(int format) { return format == 0x8D64 || (format >= 0x9270 && format <= 0x9279); }  // or EAC
+
+// ANGLE frees deleted textures and used upload buffers after a certain amount of
+// uploads. With angle_etc2_on_gpu it sees only the small blocks, and an app that
+// never waits for the GPU, as without a window, would hold gigabytes. ANGLE also
+// does it when it is asked for a fence. This does not wait for the fence.
+void uploaded(int size) {
+    EGL(eglGetCurrentDisplay, Handle, void);
+    EGL(eglCreateSyncKHR, Handle, Handle, unsigned, const int*);
+    EGL(eglClientWaitSyncKHR, int, Handle, Handle, int, uint64_t);
+    EGL(eglDestroySyncKHR, unsigned, Handle, Handle);
+    constexpr int64_t kOften = 4 << 20;  // blocks of up to 32 MB of pixels
+    thread_local int64_t bytes = 0;
+    if ((bytes += size) < kOften || !eglCreateSyncKHR || !eglClientWaitSyncKHR || !eglDestroySyncKHR) return;
+    bytes = 0;
+    const Handle display = eglGetCurrentDisplay();
+    if (const Handle fence = eglCreateSyncKHR(display, 0x30F9, nullptr)) {  // EGL_SYNC_FENCE_KHR
+        eglClientWaitSyncKHR(display, fence, 0, 0);
+        eglDestroySyncKHR(display, fence);
+    }
+}
+
+// ETC2 and EAC blocks in a pixel buffer object, while the GPU transcodes them
+// (angle_etc2_on_gpu): ANGLE would leave them there for its command buffer to
+// copy, which may also have what writes them. So they are read here, as ANGLE
+// does to decode them.
+template <typename Upload>
+void with_blocks(unsigned format, int size, const void* data, const Upload& upload) {
+    EGL(glGetString, const char*, unsigned);
+    EGL(glGetError, unsigned, void);
+    EGL(glGetIntegerv, void, unsigned, int*);
+    EGL(glGetBufferParameteriv, void, unsigned, unsigned, int*);
+    EGL(glGetBufferParameteri64v, void, unsigned, unsigned, int64_t*);
+    EGL(glGenBuffers, void, int, int*);
+    EGL(glDeleteBuffers, void, int, const int*);
+    EGL(glBindBuffer, void, unsigned, int);
+    EGL(glBufferData, void, unsigned, int64_t, const void*, unsigned);
+    EGL(glCopyBufferSubData, void, unsigned, unsigned, int64_t, int64_t, int64_t);
+    EGL(glMapBufferRange, void*, unsigned, int64_t, int64_t, unsigned);
+    EGL(glUnmapBuffer, uint8_t, unsigned);
+    constexpr unsigned kUnpack = 0x88EC, kUnpackBinding = 0x88EF, kSize = 0x8764, kMapped = 0x88BC, kRead = 1;
+    int buffer = 0;
+    if (is_etc2(static_cast<int>(format)) && size > 0 && angle_etc2_on_gpu()) {
+        const char* version = glGetString(0x1F02);  // "OpenGL ES 3.1.0 (...", or "OpenGL ES-CM 1.1..."
+        if (version && std::strncmp(version, "OpenGL ES ", 10) == 0 && version[10] >= '3') glGetIntegerv(kUnpackBinding, &buffer);
+        uploaded(size);
+    }
+    if (!buffer) return upload(data);
+    int64_t bytes = 0;
+    int mapped = 0;
+    glGetBufferParameteri64v(kUnpack, kSize, &bytes);
+    glGetBufferParameteriv(kUnpack, kMapped, &mapped);
+    const auto offset = reinterpret_cast<int64_t>(data);
+    if (mapped || offset < 0 || offset > bytes - size) return upload(data);  // for its errors
+    if (const void* blocks = glMapBufferRange(kUnpack, offset, size, kRead)) {
+        glBindBuffer(kUnpack, 0);
+        upload(blocks);
+        glBindBuffer(kUnpack, buffer);
+        glUnmapBuffer(kUnpack);
+        return;
+    }
+    // One of glBufferStorageEXT that may not be read (GL_INVALID_OPERATION): by way of one that may.
+    while (glGetError()) {}
+    int copy = 0;
+    glGenBuffers(1, &copy);
+    glBindBuffer(kUnpack, copy);
+    glBufferData(kUnpack, size, nullptr, 0x88E1);  // GL_STREAM_READ
+    constexpr unsigned kSource = 0x8F36;           // GL_COPY_READ_BUFFER, and its binding
+    int source = 0;
+    glGetIntegerv(kSource, &source);
+    glBindBuffer(kSource, buffer);
+    glCopyBufferSubData(kSource, kUnpack, offset, 0, size);
+    glBindBuffer(kSource, source);
+    if (const void* blocks = glMapBufferRange(kUnpack, 0, size, kRead)) {
+        glBindBuffer(kUnpack, 0);
+        upload(blocks);
+    }
+    glBindBuffer(kUnpack, buffer);
+    glDeleteBuffers(1, &copy);
+}
+void glCompressedTexImage2D_(unsigned target, int level, unsigned format, int width, int height, int border, int size, const void* data) {
+    EGL(glCompressedTexImage2D, void, unsigned, int, unsigned, int, int, int, int, const void*);
+    if (!glCompressedTexImage2D) return;
+    with_blocks(format, size, data, [&](const void* p) { glCompressedTexImage2D(target, level, format, width, height, border, size, p); });
+}
+void glCompressedTexSubImage2D_(unsigned target, int level, int x, int y, int width, int height, unsigned format, int size, const void* data) {
+    EGL(glCompressedTexSubImage2D, void, unsigned, int, int, int, int, int, unsigned, int, const void*);
+    if (!glCompressedTexSubImage2D) return;
+    with_blocks(format, size, data, [&](const void* p) { glCompressedTexSubImage2D(target, level, x, y, width, height, format, size, p); });
+}
+void glCompressedTexImage3D_(unsigned target, int level, unsigned format, int width, int height, int depth, int border, int size, const void* data) {
+    EGL(glCompressedTexImage3D, void, unsigned, int, unsigned, int, int, int, int, int, const void*);
+    if (!glCompressedTexImage3D) return;
+    with_blocks(format, size, data, [&](const void* p) { glCompressedTexImage3D(target, level, format, width, height, depth, border, size, p); });
+}
+void glCompressedTexSubImage3D_(unsigned target, int level, int x, int y, int z, int width, int height, int depth, unsigned format, int size, const void* data) {
+    EGL(glCompressedTexSubImage3D, void, unsigned, int, int, int, int, int, int, int, unsigned, int, const void*);
+    if (!glCompressedTexSubImage3D) return;
+    with_blocks(format, size, data, [&](const void* p) { glCompressedTexSubImage3D(target, level, x, y, z, width, height, depth, format, size, p); });
+}
+
+// What the GPU has of an ETC2 or EAC texture then are not the app's blocks, and
+// a copy to or from a texture of integers would show that. Like ANGLE when it
+// decodes the blocks, this gives GL_INVALID_OPERATION.
+int texture_format(int texture, unsigned target, int level) {
+    EGL(glIsTexture, uint8_t, int);
+    EGL(glGetIntegerv, void, unsigned, int*);
+    EGL(glBindTexture, void, unsigned, int);
+    EGL(glGetTexLevelParameterivANGLE, void, unsigned, int, unsigned, int*);
+    constexpr unsigned kInternalFormat = 0x1003, kCube = 0x8513, kCubeFace = 0x8515;
+    const unsigned binding = target == 0x0DE1 ? 0x8069 : target == 0x806F ? 0x806A : target == 0x8C1A ? 0x8C1D  // 2D, 3D, 2D array,
+                             : target == kCube ? 0x8514 : target == 0x9009 ? 0x900A : 0;                        // cube map and array
+    int before = 0, format = 0;
+    if (!binding || !glGetTexLevelParameterivANGLE || !glIsTexture(texture)) return 0;
+    glGetIntegerv(binding, &before);
+    glBindTexture(target, texture);
+    glGetTexLevelParameterivANGLE(target == kCube ? kCubeFace : target, level, kInternalFormat, &format);
+    glBindTexture(target, before);
+    return format;
+}
+// One for each name: ANGLE has the first in OpenGL ES 3.2 only.
+enum CopyImage { kCopyImage, kCopyImageEXT, kCopyImageOES };
+template <CopyImage kWhich>
+void glCopyImageSubData_(int from, unsigned from_target, int from_level, int from_x, int from_y, int from_z, int to, unsigned to_target,
+                         int to_level, int to_x, int to_y, int to_z, int width, int height, int depth) {
+    using Copy = void(__stdcall*)(int, unsigned, int, int, int, int, int, unsigned, int, int, int, int, int, int, int);
+    static const auto copy = egl<Copy>(kWhich == kCopyImage      ? "glCopyImageSubData"
+                                       : kWhich == kCopyImageEXT ? "glCopyImageSubDataEXT"
+                                                                 : "glCopyImageSubDataOES");
+    EGL(glBeginQuery, void, unsigned, int);
+    if (!copy) return;
+    if (angle_etc2_on_gpu() && is_etc2(texture_format(from, from_target, from_level)) != is_etc2(texture_format(to, to_target, to_level)))
+        return glBeginQuery(0x8C2F, 0);  // whose error is this one, always
+    copy(from, from_target, from_level, from_x, from_y, from_z, to, to_target, to_level, to_x, to_y, to_z, width, height, depth);
+}
+
 void eglSetBlobCacheFuncsANDROID_(Handle, uint64_t, uint64_t) {}
 // The host cannot call guest code from its own threads.
 void glDebugMessageCallback_(uint64_t, uint64_t) {}
@@ -580,6 +717,13 @@ const Own kOwn[] = {
     own<&glDebugMessageCallback_>("glDebugMessageCallbackKHR"),
     own<&glEGLImageTargetTexture2DOES_>("glEGLImageTargetTexture2DOES"),
     own<&glEGLImageTargetTexStorageEXT_>("glEGLImageTargetTexStorageEXT"),
+    own<&glCompressedTexImage2D_>("glCompressedTexImage2D"),
+    own<&glCompressedTexSubImage2D_>("glCompressedTexSubImage2D"),
+    own<&glCompressedTexImage3D_>("glCompressedTexImage3D"),
+    own<&glCompressedTexSubImage3D_>("glCompressedTexSubImage3D"),
+    own<&glCopyImageSubData_<kCopyImage>>("glCopyImageSubData"),
+    own<&glCopyImageSubData_<kCopyImageEXT>>("glCopyImageSubDataEXT"),
+    own<&glCopyImageSubData_<kCopyImageOES>>("glCopyImageSubDataOES"),
 #if AXRB_GLES_EXTERNAL_AS_2D
     own<&glBindTexture_>("glBindTexture"),
     own<&glTexParameteri_>("glTexParameteri"),
@@ -613,7 +757,7 @@ const Own kOwn[] = {
     own<&eglDebugMessageControlKHR_>("eglDebugMessageControlKHR"),
     own<&eglGetProcAddress_>("eglGetProcAddress"),
 };
-constexpr size_t kGlesOwn = AXRB_GLES_EXTERNAL_AS_2D ? 8 : 4;
+constexpr size_t kGlesOwn = AXRB_GLES_EXTERNAL_AS_2D ? 15 : 11;
 
 void* own_function(size_t index) {
     static const std::vector<void*> own = [] {

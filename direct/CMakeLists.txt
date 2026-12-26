@@ -96,6 +96,13 @@ target_compile_definitions(axrb-media-engine-test PRIVATE NOMINMAX _CRT_SECURE_N
 target_compile_options(axrb-media-engine-test PRIVATE /W3 /utf-8 /EHsc)
 target_link_libraries(axrb-media-engine-test PRIVATE ole32)
 add_test(NAME media-engine COMMAND axrb-media-engine-test)
+# ETC2 and EAC textures transcoded by this PC's GPUs (runtime/vulkan/texture/gpu_etc2.h).
+add_executable(axrb-gpu-etc2-test tests/gpu_etc2.cpp src/bc7_portable.cpp)
+target_include_directories(axrb-gpu-etc2-test PRIVATE src/compat "${CMAKE_BINARY_DIR}/vulkan-headers" "${AXRB_ROOT}/runtime/vulkan")
+target_compile_definitions(axrb-gpu-etc2-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_options(axrb-gpu-etc2-test PRIVATE /W3 /utf-8 /EHsc)
+add_test(NAME gpu-etc2 COMMAND axrb-gpu-etc2-test)
+set_tests_properties(gpu-etc2 PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL ON)  # it keeps the GPU busy, rincast-runtime measures frame times
 # The Vulkan dispatch caches (src/vk_cache.h).
 add_executable(axrb-vk-cache-test tests/vk_cache.cpp)
 target_include_directories(axrb-vk-cache-test PRIVATE src)

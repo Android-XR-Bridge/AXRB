@@ -55,6 +55,8 @@ public:
         return workers;
     }
     int count() const { return int(threads_.size()); }
+    // Gives the calling thread a worker's priority.
+    static void background_thread() { lower_priority(); }
 
     void submit(const std::shared_ptr<Batch>& batch, std::function<void()> job) {
         batch->add();

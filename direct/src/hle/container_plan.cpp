@@ -10,6 +10,23 @@ bool ContainerPlan::has_module(const std::string& name) const {
     return false;
 }
 
+const char* etc2_textures_name(Etc2Textures textures) {
+    switch (textures) {
+        case Etc2Textures::kSmall: return "small";
+        case Etc2Textures::kOff: return "off";
+        default: return "exact";
+    }
+}
+
+bool parse_etc2_textures(const std::string& name, Etc2Textures& textures) {
+    for (Etc2Textures t : {Etc2Textures::kExact, Etc2Textures::kSmall, Etc2Textures::kOff})
+        if (name == etc2_textures_name(t)) {
+            textures = t;
+            return true;
+        }
+    return false;
+}
+
 bool parse_size(const std::string& text, int& width, int& height) {
     const size_t x = text.find('x');
     if (x == std::string::npos) return false;
@@ -83,6 +100,7 @@ bool plan_container(const ContainerRequest& request, const AppTraits& app, Conta
     }
     if (request.display != DisplayKind::kAuto) display = request.display;
     p.display = display == DisplayKind::kAuto ? DisplayKind::kWindow : display;
+    p.textures = request.textures;
 
     if (request.width > 0 && request.height > 0) {
         p.profile.width = request.width;

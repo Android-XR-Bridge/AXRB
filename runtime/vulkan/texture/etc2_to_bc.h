@@ -407,4 +407,31 @@ inline void transcode_block(Codec codec, const uint8_t* in, uint8_t* out) {
     }
 }
 
+// Without BC and its loss: writes a block's 4x4 pixels into a picture with `row` bytes per row of pixels. They are RGBA8;
+// EAC's 11 bits get 16 (R16 or RG16, signed or not).
+inline uint32_t pixel_bytes(Codec c) { return c == Codec::EacR || c == Codec::EacRSigned ? 2 : 4; }
+inline void decode_block(Codec codec, const uint8_t* in, uint8_t* out, size_t row) {
+    if (codec < Codec::EacR) {
+        uint8_t px[16][4], alpha[16];
+        if (codec == Codec::Etc2Rgba) { decode_eac_alpha(in, alpha); in += 8; }
+        decode_etc2_rgb(in, px, codec == Codec::Etc2RgbA1);
+        if (codec == Codec::Etc2Rgba) for (int i = 0; i < 16; ++i) px[i][3] = alpha[i];
+        for (int y = 0; y < 4; ++y) std::memcpy(out + y * row, px[4 * y], 16);
+        return;
+    }
+    const bool isSigned = codec == Codec::EacRSigned || codec == Codec::EacRgSigned;
+    const uint32_t halves = block_bytes(codec) / 8;
+    for (uint32_t half = 0; half < halves; ++half, in += 8) {
+        const int multiplier = in[1] >> 4, base = isSigned ? std::max(-127, static_cast<int>(static_cast<int8_t>(in[0]))) * 8 : in[0] * 8 + 4;
+        const uint64_t bits = detail::big_endian(in + 2, 6);
+        for (int i = 0; i < 16; ++i) {
+            const int modifier = detail::kEacModifiers[in[1] & 15][bits >> (45 - 3 * (i % 4 * 4 + i / 4)) & 7];
+            const int v = base + (multiplier ? modifier * multiplier * 8 : modifier);
+            const int size = isSigned ? (std::min(std::abs(v), 1023) * 32767 + 511) / 1023 : (std::clamp(v, 0, 2047) * 65535 + 1023) / 2047;
+            const auto value = static_cast<uint16_t>(isSigned && v < 0 ? -size : size);
+            std::memcpy(out + i / 4 * row + 2 * (i % 4 * halves + half), &value, 2);
+        }
+    }
+}
+
 }  // namespace axrb::texture

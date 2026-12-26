@@ -228,6 +228,10 @@ axrb_test(vk-cache SOURCES tests/vk_cache.cpp)
 axrb_test(jit-warm SOURCES tests/jit_warm.cpp)
 axrb_test(profiler-support SOURCES tests/profiler_support.cpp)
 axrb_test(ifunc-arg SOURCES tests/hle/ifunc_arg_test.cpp)
+axrb_test(gpu-etc2 SOURCES tests/gpu_etc2.cpp src/bc7_portable.cpp LIBRARIES ${CMAKE_DL_LIBS}
+  INCLUDES src/compat "${AXRB_VULKAN_HEADERS}" "${AXRB_ROOT}/runtime/vulkan")
+target_compile_options(axrb-gpu-etc2-test PRIVATE -ffp-contract=off)  # the shader rounds every step, as x64 does
+set_tests_properties(gpu-etc2 PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL ON)  # it keeps the GPU busy, rincast-runtime measures frame times
 axrb_test(dl-api SOURCES tests/hle/dl_api_test.cpp)
 axrb_test(lse-advertise SOURCES tests/hle/lse_advertise_test.cpp src/fallback.cpp ${AXRB_PLATFORM_SOURCES})
 axrb_test(host-abi SOURCES tests/hle/host_abi_test.cpp src/hle/libm.cpp src/hle/libc_memory.cpp LIBRARIES mimalloc-static)

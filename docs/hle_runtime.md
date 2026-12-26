@@ -272,6 +272,21 @@ themselves, as ExoPlayer does, only need `MediaCodec`), metadata tags, and the
 rotation a file asks for. A changed playback speed changes the pitch. Formats
 depend on the codecs Windows has installed (HEVC and AV1 come from the Store).
 
+### Textures with Vulkan
+
+PC GPUs read neither ASTC nor ETC2 and EAC. Such textures become BC ones
+(`vk_texture.cpp`, `runtime/vulkan/texture`). For ETC2 and EAC a compute shader
+does it, in front of the app's command buffer (`gpu_etc2.h`). It is compiled in
+the background at the first such texture, and then has to make the CPU's blocks
+out of a small picture in every format. Until it has, and where it cannot be
+used, the CPU does it and the app waits at the submit.
+
+- The log says "ETC2/EAC mode: GPU (CPU fallback)", or "ETC2/EAC mode: CPU" and
+  why.
+- `AXRB_DIRECT_GPU_ETC2=0` leaves ETC2 and EAC to the CPU.
+- As on a headset, the GPU reads the app's upload buffer some time after the
+  submit. An app that overwrites it without waiting gets a mixed texture.
+
 ### OpenGL ES
 
 ANGLE runs on the Vulkan device the PC's OpenXR runtime asks for, and the
@@ -279,6 +294,34 @@ swapchain's images are imported into it (`hle/angle_vulkan.cpp`,
 `hle/xr/gles_session.cpp`). AXRB does not ship ANGLE (`windows_container.md`,
 "OpenGL ES"): **without its two DLLs, games on OpenGL ES do not start.** Depth
 layers are not passed on, and multiview rendering is not multisampled.
+
+PC GPUs do not read ETC2 and EAC. In every app on OpenGL ES, headset or not,
+such textures (ETC1 too) go to a compute shader: ANGLE is told that the GPU
+reads them, and its images and uploads go through `vk_texture.cpp`. The app is
+not kept waiting while they are decoded. How they are stored is a setting of the
+container (`--textures`, also an option of `axrb-direct`):
+
+- `exact` (the default): uncompressed, without loss, in as much memory as ANGLE
+  takes.
+- `small`: as BC, as with Vulkan. A texture takes a quarter to an eighth of the
+  memory, and its colours differ a little. For apps that fill the graphics
+  memory.
+- `off`: ANGLE decodes them, on the app's thread.
+
+On macOS, where ANGLE draws with Metal, the setting has no effect.
+
+For tests, `AXRB_DIRECT_GLES_ETC2` with one of these values (or `0` for `off`)
+goes before the setting, and `AXRB_DIRECT_GPU_ETC2=0` is `off` too.
+
+The log says "ETC2 and EAC textures are decoded by the GPU" or "stored as BC".
+"Decoded by ANGLE in this run" means that the driver has not built the shader
+yet, as after an update, or that the GPU got a test picture wrong. The shader is
+built five seconds after the start, for the next one. NVIDIA's driver keeps
+shaders for each of several apps that run at once, so a second one may be
+without it the first time.
+
+A GPU that reads the formats itself does so. ASTC textures are always decoded by
+ANGLE.
 
 ### VrApi
 
