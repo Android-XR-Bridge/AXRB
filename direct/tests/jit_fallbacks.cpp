@@ -354,10 +354,14 @@ void test(uint64_t seed, uint64_t base) {
                 compiled += jit.Precompile(kCode + i * kProgramWords * 4, jit.GetFpcr(), 0) == A64::Jit::PrecompileResult::Compiled;
             return compiled;
         });
-        beside("emptied by another thread", [&](A64::Jit& jit, size_t running) {
+        // Run returns without running a block when the cache was to be emptied
+        // while that was translated. Requests that always come sooner than a
+        // translation ends (on Linux: this thread sleeps for 20 us if told to)
+        // would keep the program where it is, so some of the pauses are long.
+        beside("emptied by another thread", [&, times = 0u](A64::Jit& jit, size_t running) mutable {
             if (running % 2) jit.ClearCache();
             else jit.InvalidateCacheRange(kCode + running * kProgramWords * 4, kProgramWords * 4);
-            std::this_thread::sleep_for(std::chrono::microseconds(20));
+            std::this_thread::sleep_for(std::chrono::microseconds(20 << times++ % 9));
             return size_t{1};
         });
     }
