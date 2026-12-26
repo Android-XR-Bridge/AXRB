@@ -211,7 +211,7 @@ namespace {
 struct Watcher {
     int queue = -1;
     std::mutex lock;  // held during the calls, so none is running once an entry is gone
-    std::map<uint64_t, const std::function<void(int)>*> watched;
+    std::map<uint64_t, const std::function<void(int, uint32_t)>*> watched;
     uint64_t next = 1;
 
     Watcher() {
@@ -223,11 +223,11 @@ struct Watcher {
         thread_close(thread_start([](void* self) { static_cast<Watcher*>(self)->run(); }, this, 256 << 10, false, nullptr));
     }
 
-    void changed(uint64_t id, int error) {
+    void changed(uint64_t id, int error, uint32_t ready) {
         std::lock_guard<std::mutex> held(lock);
         // A failed connect shows in socket_state and SO_ERROR. Darwin also
         // reports that error in a kqueue EV_EOF event's fflags.
-        if (auto it = watched.find(id); it != watched.end()) (*it->second)(error);
+        if (auto it = watched.find(id); it != watched.end()) (*it->second)(error, ready);
     }
 
     [[noreturn]] void run() {
@@ -240,12 +240,17 @@ struct Watcher {
                 int error = 0;
                 if (events[i].flags & EV_ERROR) error = static_cast<int>(events[i].data);
                 else if (events[i].flags & EV_EOF) error = static_cast<int>(events[i].fflags);
-                changed(reinterpret_cast<uint64_t>(events[i].udata), error);
+                const uint32_t ready = events[i].flags & (EV_ERROR | EV_EOF) ? ~0u : events[i].filter == EVFILT_READ ? POLLIN_ : POLLOUT_;
+                changed(reinterpret_cast<uint64_t>(events[i].udata), error, ready);
             }
 #else
             epoll_event events[32];
             const int n = epoll_wait(queue, events, 32, -1);
-            for (int i = 0; i < n; ++i) changed(events[i].data.u64, 0);
+            for (int i = 0; i < n; ++i) {
+                const uint32_t bits = events[i].events;
+                const uint32_t ready = bits & ~(EPOLLIN | EPOLLOUT) ? ~0u : (bits & EPOLLIN ? POLLIN_ : 0) | (bits & EPOLLOUT ? POLLOUT_ : 0);
+                changed(events[i].data.u64, 0, ready);
+            }
 #endif
         }
     }
@@ -258,11 +263,11 @@ Watcher& watcher() {
 
 }  // namespace
 
-SocketWatch::SocketWatch(Socket socket, std::function<void(int)> changed) : socket_(socket), changed_(std::move(changed)) {
+SocketWatch::SocketWatch(Socket socket, std::function<void(int, uint32_t)> changed) : socket_(socket), changed_{std::move(changed)} {
     Watcher& w = watcher();
     std::lock_guard<std::mutex> held(w.lock);
     id_ = w.next++;
-    w.watched[id_] = &changed_;
+    w.watched[id_] = &changed_.call;
 #ifdef __APPLE__
     struct kevent changes[2];
     EV_SET(&changes[0], socket_, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, reinterpret_cast<void*>(id_));

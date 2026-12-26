@@ -171,16 +171,34 @@ int64_t block_until(GuestThread& thread, const std::function<bool()>& ready, int
 using os::ticks_now;
 using os::ticks_per_second;
 int64_t ticks_from_timespec_relative(const linux_abi::ktimespec& ts);
-// A list of threads to wake when some object changes.
+// Linux's epoll, with EPOLLET, for the HLE runtime, which calls this before it
+// makes a file or a socket. Without it (the ART-based mode) epoll ignores
+// EPOLLET, and neither the wait queues nor the sockets count anything.
+void use_linux_epoll();
+bool linux_epoll();
+// A list of threads to wake when some object changes. A copy is the same
+// queue: it keeps the queue, but not the object, alive.
 class WaitQueue {
 public:
     void add(GuestThread* thread);
     void remove(GuestThread* thread);
-    void wake_all();
+    // Every thread wakes, whatever changed. `events` is for edges(): what may
+    // have become ready (POLLIN, POLLOUT; POLLERR or POLLHUP for a change of
+    // state, which concerns everybody), 0 for nothing.
+    void wake_all(uint32_t events = ~0u);
+    // Counts the wakes that concern `events`, for LinuxEpollFile. A caller that
+    // reads it before it looks at the object misses nothing: what changes after
+    // the look is counted later.
+    uint64_t edges(uint32_t events) const;
+    bool operator==(const WaitQueue& other) const { return state_ == other.state_; }
 
 private:
-    std::mutex lock_;
-    std::vector<GuestThread*> waiters_;
+    struct State {
+        std::mutex lock;
+        std::vector<GuestThread*> waiters;
+        std::atomic<uint64_t> readable{0}, writable{0}, changed{0};
+    };
+    std::shared_ptr<State> state_ = std::make_shared<State>();
 };
 
 // Syscall entry from the run loop (x8 = number, x0..x5 = arguments).
