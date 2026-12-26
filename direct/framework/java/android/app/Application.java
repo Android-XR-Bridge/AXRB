@@ -29,6 +29,11 @@ public class Application extends ContextWrapper implements android.content.Compo
         super(null);
     }
 
+    /** The package's name: apps have one process here. */
+    public static String getProcessName() {
+        return ActivityThread.currentProcessName();
+    }
+
     /** Called by ActivityThread before onCreate. */
     final void attach(Context context) {
         attachBaseContext(context);

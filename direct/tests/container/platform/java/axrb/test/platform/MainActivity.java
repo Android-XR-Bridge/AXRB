@@ -1,6 +1,8 @@
 package axrb.test.platform;
 
 import android.app.Activity;
+import android.app.ActivityManager;
+import android.app.Application;
 import android.app.UiModeManager;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
@@ -192,6 +194,7 @@ public class MainActivity extends Activity {
             test("configuration_threads", () -> Configurations.contextThreads(this));
             test("configuration_lists", () -> Configurations.contextLists(this));
             test("app_languages", () -> Languages.choose(this));
+            test("process_name", this::processName);
             test("package", this::packages);
             test("manifest_properties", () -> Properties.read(this));
             test("package_flags", () -> PackageFlags.getters(this));
@@ -576,6 +579,17 @@ public class MainActivity extends Activity {
         sendBroadcast(new Intent("axrb.test.PLAIN").putExtra("n", 4));
         settle();
         same(seen.toString(), "1 3o ");
+    }
+
+    /** Apps ask for it as early as this. */
+    private static final String PROCESS = Application.getProcessName();
+
+    private void processName() {
+        same(PROCESS, getPackageName());
+        same(Application.getProcessName(), getPackageName());
+        same(android.os.Process.myProcessName(), getPackageName());
+        same(getApplicationInfo().processName, getPackageName());
+        same(((ActivityManager) getSystemService(ACTIVITY_SERVICE)).getRunningAppProcesses().get(0).processName, getPackageName());
     }
 
     private void managers() throws Exception {
