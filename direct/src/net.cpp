@@ -3,6 +3,7 @@
 #include "net.h"
 
 #include "cpu.h"
+#include "linux_sockets.h"
 #include "log.h"
 #include "memory.h"
 
@@ -246,6 +247,10 @@ public:
     }
     int64_t writev(GuestThread& t, const std::vector<kiovec>& vecs) override {
         return send(t, vecs.data(), vecs.size(), 0, nullptr, 0);
+    }
+    int64_t readv(GuestThread& t, const std::vector<kiovec>& vecs) override {
+        if (!linux_sockets) return OpenFile::readv(t, vecs);
+        return receive(t, vecs.data(), vecs.size(), 0, 0, 0);
     }
     int64_t stat(kstat& st) override {
         std::memset(&st, 0, sizeof st);
@@ -568,6 +573,12 @@ public:
         p->status_flags = (p->status_flags & ~O_NONBLOCK_) | (status_flags & O_NONBLOCK_);
         return p->read(t, buf, len);
     }
+    int64_t readv(GuestThread& t, const std::vector<kiovec>& vecs) override {
+        auto p = peer();
+        if (!p) return -ENOTCONN_;
+        p->status_flags = (p->status_flags & ~O_NONBLOCK_) | (status_flags & O_NONBLOCK_);
+        return p->readv(t, vecs);
+    }
     int64_t write(GuestThread& t, uint64_t buf, uint64_t len) override {
         auto p = peer();
         if (!p) return type_ == SOCK_STREAM_ ? -ENOTCONN_ : -EDESTADDRREQ_;
@@ -729,6 +740,16 @@ std::string unix_address(const std::string& path) {
     return out;
 }
 
+// One direction of a local connection.
+std::shared_ptr<PipeBuffer> make_buffer(int type) {
+    auto buffer = std::make_shared<PipeBuffer>();
+    if (linux_sockets && type != SOCK_STREAM_) {
+        buffer->type = type == SOCK_SEQPACKET_ ? SOCK_SEQPACKET_ : SOCK_DGRAM_;
+        buffer->capacity = 212992;  // Linux's net.core.wmem_default: the longest message, too
+    }
+    return buffer;
+}
+
 int64_t unix_connect(GuestThread&, const std::shared_ptr<UnixSocketFile>& self, const std::string& path) {
     if (self->peer()) return -EISCONN_;
     std::function<ServiceSocket::Handler()> service;
@@ -749,8 +770,8 @@ int64_t unix_connect(GuestThread&, const std::shared_ptr<UnixSocketFile>& self, 
     }
     if (listener->type() != self->type()) return -EPROTOTYPE_;
     if (listener->refuses_clients()) return -ECONNREFUSED_;
-    auto a = std::make_shared<PipeBuffer>();
-    auto b = std::make_shared<PipeBuffer>();
+    auto a = make_buffer(self->type());
+    auto b = make_buffer(self->type());
     auto client_end = std::make_shared<PipeFile>(b, a, true);
     auto server_end = std::make_shared<PipeFile>(a, b, true);
     auto accepted = std::make_shared<UnixSocketFile>(self->type());
@@ -1023,6 +1044,7 @@ int64_t send_message(GuestThread& t, int fd, const kmsghdr& msg, const std::vect
         }
         if (!target) return -ENOTCONN_;
     }
+    if (linux_sockets && file->nonblocking()) flags |= MSG_DONTWAIT_;
     if (auto* p = linux_shutdown() ? dynamic_cast<PipeFile*>(target.get()) : nullptr; p && p->is_socket()) return p->send(t, iov, flags);
     return target->writev(t, iov);
 }
@@ -1052,6 +1074,12 @@ int64_t receive_message(GuestThread& t, int fd, std::vector<kiovec>& iov, int fl
         if (auto* u = dynamic_cast<UnixSocketFile*>(file.get())) {
             source = u->peer();
             if (!source) return -ENOTCONN_;
+        }
+        if (auto* p = linux_sockets ? dynamic_cast<PipeFile*>(source.get()) : nullptr; p && p->is_socket()) {
+            r = p->receive(t, iov, flags | (file->nonblocking() ? MSG_DONTWAIT_ : 0), out_flags);
+            uint32_t none = 0;
+            if (r >= 0 && name && name_len_addr) guest_write(name_len_addr, &none, 4);
+            return r;
         }
         uint32_t saved = source->status_flags;
         if (flags & MSG_DONTWAIT_) source->status_flags |= O_NONBLOCK_;
@@ -1135,8 +1163,8 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
         }
         case 199: {  // socketpair
             if (a[0] != AF_UNIX_) return -EAFNOSUPPORT_;
-            auto x = std::make_shared<PipeBuffer>();
-            auto y = std::make_shared<PipeBuffer>();
+            auto x = make_buffer(static_cast<int>(a[1]) & 0xf);
+            auto y = make_buffer(static_cast<int>(a[1]) & 0xf);
             auto one = std::make_shared<PipeFile>(x, y, true);
             auto two = std::make_shared<PipeFile>(y, x, true);
             uint32_t flags = (a[1] & SOCK_NONBLOCK_) ? O_NONBLOCK_ : 0;
@@ -1336,6 +1364,7 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
             int32_t value = 0;
             if (a[1] == SOL_SOCKET_ && a[2] == SO_TYPE_) {
                 if (auto* u = dynamic_cast<UnixSocketFile*>(file.get())) value = u->type();
+                else if (auto* p = dynamic_cast<PipeFile*>(file.get()); p && p->is_socket()) value = p->type();
                 else value = SOCK_STREAM_;
             } else if (a[1] == SOL_SOCKET_ && (a[2] == SO_SNDBUF_ || a[2] == SO_RCVBUF_)) {
                 value = 65536;

@@ -309,6 +309,19 @@ foreach(_translator dynarmic digitalis)
     PASS_REGULAR_EXPRESSION "syscall gate test: 0 failure")
 endforeach()
 
+# Local sockets of every type (tests/hle/local_message_test.cpp).
+set(_local_message_so "${CMAKE_BINARY_DIR}/tests/libaxrb_local_message_test.so")
+add_custom_command(OUTPUT "${_local_message_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -std=c++20 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_local_message_test.so "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/local_message_test.cpp" -o "${_local_message_so}"
+  DEPENDS tests/hle/local_message_test.cpp VERBATIM)
+add_custom_target(axrb-local-message-test ALL DEPENDS "${_local_message_so}")
+add_dependencies(axrb-local-message-test axrb-direct)
+add_test(NAME local-message COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/local-message-data"
+  --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --hle "${_local_message_so}" --hle-entry axrb_local_message_test)
+set_tests_properties(local-message PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "local message test: 0 failure")
+
 # shutdown(2) and the threads that wait on the socket (tests/hle/socket_shutdown_test.cpp),
 # and the shutdown of the ART-based mode, which wakes nobody.
 set(_socket_shutdown_so "${CMAKE_BINARY_DIR}/tests/libaxrb_socket_shutdown_test.so")

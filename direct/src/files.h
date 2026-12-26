@@ -33,6 +33,8 @@ public:
     // Gathering write: datagram sockets need the whole vector in one message;
     // by default the pieces are written one after another.
     virtual int64_t writev(GuestThread& t, const std::vector<linux_abi::kiovec>& vecs);
+    // Scattering read, by default piece after piece as well.
+    virtual int64_t readv(GuestThread& t, const std::vector<linux_abi::kiovec>& vecs);
     virtual int64_t lseek(int64_t offset, int whence);
     virtual int64_t stat(linux_abi::kstat& st);
     virtual int64_t ioctl(GuestThread& t, uint64_t request, uint64_t arg);
@@ -182,6 +184,13 @@ struct PipeBuffer {
     bool writer_shut = false;
     bool reader_shut = false;
     size_t capacity = 65536;
+    // SOCK_DGRAM and SOCK_SEQPACKET (linux_sockets.h) keep the messages apart:
+    // `messages` has the lengths of those in `bytes`.
+    int type = linux_abi::SOCK_STREAM_;
+    std::deque<size_t> messages;
+    bool reader_gone = false;  // closed, not only shut down
+    bool empty() const { return type == linux_abi::SOCK_STREAM_ ? bytes.empty() : messages.empty(); }
+    bool fits(size_t message) const { return bytes.size() + message <= capacity && messages.size() < 2400; }  // (as Android's init.rc sets it)
     WaitQueue waiters;
 };
 
@@ -191,6 +200,8 @@ public:
     ~PipeFile() override;
     int64_t read(GuestThread& t, uint64_t buf, uint64_t len) override;
     int64_t write(GuestThread& t, uint64_t buf, uint64_t len) override;
+    int64_t writev(GuestThread& t, const std::vector<linux_abi::kiovec>& vecs) override;
+    int64_t readv(GuestThread& t, const std::vector<linux_abi::kiovec>& vecs) override;
     int64_t stat(linux_abi::kstat& st) override;
     int64_t ioctl(GuestThread& t, uint64_t request, uint64_t arg) override;
     uint32_t poll_mask() override;
@@ -199,11 +210,15 @@ public:
     bool is_socket() const { return socket_; }
     // sendmsg() on a socket, with MSG_NOSIGNAL and MSG_DONTWAIT.
     int64_t send(GuestThread& t, const std::vector<linux_abi::kiovec>& vecs, int flags);
+    // recvmsg(), with MSG_PEEK, MSG_DONTWAIT and MSG_TRUNC (also in `out_flags`).
+    int64_t receive(GuestThread& t, const std::vector<linux_abi::kiovec>& vecs, int flags, int& out_flags);
+    int type() const { return in_ ? in_->type : out_->type; }
     int64_t rcvtimeo_ns_ = 0;
     int64_t sndtimeo_ns_ = 0;
 
 private:
     int64_t put(GuestThread& t, uint64_t buf, uint64_t len, int flags);
+    int64_t send_message(GuestThread& t, const std::vector<linux_abi::kiovec>& vecs, int flags);
     uint32_t socket_mask();
     std::shared_ptr<PipeBuffer> in_;   // what we read
     std::shared_ptr<PipeBuffer> out_;  // what we write

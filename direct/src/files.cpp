@@ -6,6 +6,7 @@
 #include "platform/host_fs.h"
 #include "platform/os.h"
 #include "sigmask_wait.h"
+#include "linux_sockets.h"
 #include "time_math.h"
 
 #include <algorithm>
@@ -398,6 +399,10 @@ PipeFile::PipeFile(std::shared_ptr<PipeBuffer> in, std::shared_ptr<PipeBuffer> o
     : in_(std::move(in)), out_(std::move(out)), socket_(socket) {}
 
 PipeFile::~PipeFile() {
+    if (in_) {
+        std::lock_guard<std::mutex> held(in_->lock);
+        in_->reader_gone = true;
+    }
     if (socket_ && linux_shutdown()) {
         shutdown(SHUT_RDWR_);
         return;
@@ -438,13 +443,16 @@ uint32_t PipeFile::socket_mask() {
     bool ended, broken;
     {
         std::lock_guard<std::mutex> held(in_->lock);
-        ended = in_->writer_closed || in_->reader_shut;
-        if (!in_->bytes.empty() || ended) mask |= POLLIN_ | POLLRDNORM_;
+        // (A datagram socket does not learn that its peer has gone.)
+        ended = (in_->writer_closed && in_->type != SOCK_DGRAM_) || in_->reader_shut;
+        if (!in_->empty() || ended) mask |= POLLIN_ | POLLRDNORM_;
     }
     {
         std::lock_guard<std::mutex> held(out_->lock);
-        broken = out_->reader_closed || out_->writer_shut;
-        if (out_->bytes.size() < out_->capacity || broken) mask |= POLLOUT_ | POLLWRNORM_;
+        broken = (out_->reader_closed && out_->type != SOCK_DGRAM_) || out_->writer_shut;
+        // Messages need more than some room: as on Linux, a quarter in use is the most.
+        const bool room = out_->type == SOCK_STREAM_ ? out_->bytes.size() < out_->capacity : out_->bytes.size() <= out_->capacity / 4 && out_->fits(0);
+        if (room || broken) mask |= POLLOUT_ | POLLWRNORM_;
     }
     if (ended) mask |= POLLRDHUP_ | (broken ? POLLHUP_ : 0);
     return mask;
@@ -456,6 +464,7 @@ static int64_t deadline_in(int64_t ns) { return ns ? add_time(ticks_now(), scale
 int64_t PipeFile::read(GuestThread& t, uint64_t buf, uint64_t len) {
     if (!in_) return -EBADF_;
     if (!len) return 0;
+    if (in_->type != SOCK_STREAM_) return readv(t, {{buf, len}});
     const int64_t deadline = deadline_in(rcvtimeo_ns_);
     for (;;) {
         {
@@ -481,9 +490,104 @@ int64_t PipeFile::read(GuestThread& t, uint64_t buf, uint64_t len) {
     }
 }
 
-int64_t PipeFile::write(GuestThread& t, uint64_t buf, uint64_t len) { return put(t, buf, len, 0); }
+int64_t PipeFile::readv(GuestThread& t, const std::vector<kiovec>& vecs) {
+    if (!in_) return -EBADF_;
+    if (!linux_sockets) return OpenFile::readv(t, vecs);
+    int unused = 0;
+    return receive(t, vecs, 0, unused);
+}
+
+int64_t PipeFile::receive(GuestThread& t, const std::vector<kiovec>& vecs, int flags, int& out_flags) {
+    if (!in_) return -EBADF_;
+    const bool messages = in_->type != SOCK_STREAM_;
+    uint64_t room = 0;
+    for (const kiovec& v : vecs) room += v.len;
+    if (!room && !messages) return 0;
+    const int64_t deadline = deadline_in(rcvtimeo_ns_);
+    const bool may_wait = !nonblocking() && !(flags & MSG_DONTWAIT_);
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> held(in_->lock);
+            if (!in_->empty()) {
+                const size_t available = messages ? in_->messages.front() : in_->bytes.size();
+                const auto n = static_cast<size_t>(std::min<uint64_t>(room, available));
+                const std::vector<uint8_t> chunk(in_->bytes.begin(), in_->bytes.begin() + static_cast<ptrdiff_t>(n));
+                size_t done = 0;
+                for (const kiovec& v : vecs) {
+                    const auto part = static_cast<size_t>(std::min<uint64_t>(v.len, n - done));
+                    if (part && !guest_write(v.base, chunk.data() + done, part)) return -EFAULT_;
+                    done += part;
+                }
+                if (messages && available > n) out_flags |= MSG_TRUNC_;
+                if (!(flags & MSG_PEEK_)) {
+                    // What does not fit of a message is lost.
+                    in_->bytes.erase(in_->bytes.begin(), in_->bytes.begin() + static_cast<ptrdiff_t>(messages ? available : n));
+                    if (messages) in_->messages.pop_front();
+                    in_->waiters.wake_all();  // writers waiting for space
+                }
+                return static_cast<int64_t>(messages && (flags & MSG_TRUNC_) ? available : n);
+            }
+            // (A datagram socket that is shut down says so only to who waits.)
+            if (in_->type == SOCK_DGRAM_ ? in_->reader_shut && may_wait : in_->writer_closed || in_->reader_shut) return 0;
+        }
+        if (!may_wait) return -EAGAIN_;
+        in_->waiters.add(&t);
+        const int64_t r = block_until(t, [&] {
+            std::lock_guard<std::mutex> held(in_->lock);
+            return !in_->empty() || in_->reader_shut || (in_->writer_closed && in_->type != SOCK_DGRAM_);
+        }, deadline, "pipe read");
+        in_->waiters.remove(&t);
+        if (r < 0) return r == -ETIMEDOUT_ ? -EAGAIN_ : r;
+    }
+}
+
+int64_t PipeFile::write(GuestThread& t, uint64_t buf, uint64_t len) {
+    if (out_ && out_->type != SOCK_STREAM_) return send_message(t, {{buf, len}}, 0);
+    return put(t, buf, len, 0);
+}
+
+int64_t PipeFile::writev(GuestThread& t, const std::vector<kiovec>& vecs) {
+    if (out_ && out_->type != SOCK_STREAM_) return send_message(t, vecs, 0);
+    return OpenFile::writev(t, vecs);
+}
+
+// One message, whole or not at all.
+int64_t PipeFile::send_message(GuestThread& t, const std::vector<kiovec>& vecs, int flags) {
+    std::vector<uint8_t> data;
+    for (const kiovec& v : vecs) {
+        if (v.len > out_->capacity) return -EMSGSIZE_;
+        const size_t at = data.size();
+        data.resize(at + static_cast<size_t>(v.len));
+        if (v.len && !guest_read(v.base, data.data() + at, static_cast<size_t>(v.len))) return -EFAULT_;
+    }
+    if (data.size() + 32 > out_->capacity) return -EMSGSIZE_;
+    const int64_t deadline = deadline_in(sndtimeo_ns_);
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> held(out_->lock);
+            // (Without SIGPIPE, which is for streams.)
+            if (out_->type == SOCK_DGRAM_ && out_->reader_gone && !out_->writer_shut) return -ECONNREFUSED_;
+            if (out_->reader_closed || out_->writer_shut) return -EPIPE_;
+            if (out_->fits(data.size())) {
+                out_->bytes.insert(out_->bytes.end(), data.begin(), data.end());
+                out_->messages.push_back(data.size());
+                out_->waiters.wake_all();
+                return static_cast<int64_t>(data.size());
+            }
+        }
+        if (nonblocking() || (flags & MSG_DONTWAIT_)) return -EAGAIN_;
+        out_->waiters.add(&t);
+        const int64_t r = block_until(t, [&] {
+            std::lock_guard<std::mutex> held(out_->lock);
+            return out_->reader_closed || out_->writer_shut || out_->fits(data.size());
+        }, deadline, "pipe write");
+        out_->waiters.remove(&t);
+        if (r < 0) return r == -ETIMEDOUT_ ? -EAGAIN_ : r;
+    }
+}
 
 int64_t PipeFile::send(GuestThread& t, const std::vector<kiovec>& vecs, int flags) {
+    if (out_ && out_->type != SOCK_STREAM_) return send_message(t, vecs, flags);
     int64_t done = 0;
     for (const kiovec& v : vecs) {
         const int64_t r = put(t, v.base, v.len, done ? flags | MSG_NOSIGNAL_ : flags);
@@ -571,6 +675,7 @@ int64_t PipeFile::ioctl(GuestThread&, uint64_t request, uint64_t arg) {
     if (request == FIONREAD_ && in_) {
         std::lock_guard<std::mutex> held(in_->lock);
         int32_t n = static_cast<int32_t>(in_->bytes.size());
+        if (in_->type == SOCK_DGRAM_) n = in_->messages.empty() ? 0 : static_cast<int32_t>(in_->messages.front());
         return guest_write(arg, &n, 4) ? 0 : -EFAULT_;
     }
     if (request == FIONBIO_) {
@@ -1049,17 +1154,29 @@ int64_t OpenFile::writev(GuestThread& t, const std::vector<kiovec>& vecs) {
     return total;
 }
 
+int64_t OpenFile::readv(GuestThread& t, const std::vector<kiovec>& vecs) {
+    int64_t total = 0;
+    for (auto& v : vecs) {
+        if (!v.len) continue;
+        int64_t n = read(t, v.base, v.len);
+        if (n < 0) return total ? total : n;
+        total += n;
+        if (static_cast<uint64_t>(n) < v.len) break;
+    }
+    return total;
+}
+
 static int64_t do_readv(GuestThread& t, OpenFile& file, uint64_t iov, int64_t count, int64_t offset, bool write) {
     if (count < 0 || count > 1024) return -EINVAL_;
     std::vector<kiovec> vecs(static_cast<size_t>(count));
     if (count && !guest_read(iov, vecs.data(), vecs.size() * sizeof(kiovec))) return -EFAULT_;
     if (write && offset < 0) return file.writev(t, vecs);
+    if (offset < 0) return file.readv(t, vecs);
     int64_t total = 0;
     for (auto& v : vecs) {
         if (!v.len) continue;
         int64_t n;
-        if (offset >= 0) n = write ? file.pwrite(t, v.base, v.len, offset + total) : file.pread(t, v.base, v.len, offset + total);
-        else n = write ? file.write(t, v.base, v.len) : file.read(t, v.base, v.len);
+        n = write ? file.pwrite(t, v.base, v.len, offset + total) : file.pread(t, v.base, v.len, offset + total);
         if (n < 0) return total ? total : n;
         total += n;
         if (static_cast<uint64_t>(n) < v.len) break;
