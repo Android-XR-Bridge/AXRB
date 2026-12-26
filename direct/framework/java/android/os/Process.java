@@ -20,6 +20,10 @@ public class Process {
         return APP_UID;
     }
 
+    public static String myProcessName() {
+        return android.app.ActivityThread.currentProcessName();
+    }
+
     public static UserHandle myUserHandle() {
         return UserHandle.OWNER;
     }
