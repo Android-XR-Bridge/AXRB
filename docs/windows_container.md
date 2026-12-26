@@ -137,6 +137,9 @@ step, as before; the bytes are the same.
 The host has 32 bits per pixel whatever the `Bitmap.Config`. Apps get the sizes
 and bytes of Android: one byte for `ALPHA_8`, two for `RGB_565`, eight for
 `RGBA_F16`. An `ALPHA_8` bitmap is drawn in the colour of the paint.
+`Bitmap.reconfigure` and `BitmapFactory.Options.inBitmap` keep the `Bitmap`
+and the size of its allocation; the host gets new pixels if width or height
+change.
 
 Java's message loop also serves the descriptors native code gives its thread's
 `ALooper`, and `AChoreographer` (`looper_watch`).

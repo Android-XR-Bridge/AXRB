@@ -70,6 +70,20 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_axrb_test_views_BitmapConfigs_excha
     return AndroidBitmap_unlockPixels(env, bitmap) == 0 ? out : nullptr;
 }
 
+extern "C" JNIEXPORT jstring JNICALL Java_axrb_test_views_BitmapReuse_reconfigureLocked(JNIEnv* env, jclass, jobject bitmap, jint width, jint height,
+                                                                                       jobject config) {
+    void *pixels = nullptr, *again = nullptr;
+    const int locked = AndroidBitmap_lockPixels(env, bitmap, &pixels);
+    jclass type = env->GetObjectClass(bitmap);
+    env->CallVoidMethod(bitmap, env->GetMethodID(type, "reconfigure", "(IILandroid/graphics/Bitmap$Config;)V"), width, height, config);
+    if (env->ExceptionCheck()) return nullptr;
+    char results[64];
+    const int second = AndroidBitmap_lockPixels(env, bitmap, &again);
+    const int unlocked = AndroidBitmap_unlockPixels(env, bitmap);
+    snprintf(results, sizeof results, "%d %d %d", locked, second, unlocked);
+    return env->NewStringUTF(results);
+}
+
 static std::string files(const std::string& directory) {
     const std::string path = directory + "/native.txt";
     FILE* f = fopen(path.c_str(), "w");

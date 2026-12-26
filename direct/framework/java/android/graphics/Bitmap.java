@@ -24,11 +24,13 @@ public final class Bitmap {
     /** Read by libjnigraphics.so. */
     final long mNativePtr;
     /** The same. What the Config has in memory: 1 the alpha, 2 a 5-6-5 word, 4 bytes R, G, B, A, 8 the same as floats. */
-    private final int mPixelBytes;
+    private int mPixelBytes;
     private final java.lang.ref.Cleaner.Cleanable mCleanable;
-    private final int mWidth;
-    private final int mHeight;
-    private final Config mConfig;
+    private int mWidth;
+    private int mHeight;
+    private Config mConfig;
+    /** What the first size and Config need, and any later ones may. */
+    private final int mAllocationBytes;
     private boolean mMutable;
     private boolean mRecycled;
     private boolean mPremultiplied = true;
@@ -39,21 +41,30 @@ public final class Bitmap {
     private long mTintedGeneration;
     private final Rect mTintedPart = new Rect();
 
-    private static int sDefaultDensity() {
+    static int sDefaultDensity() {
         return DisplayMetrics.DENSITY_DEVICE_STABLE;
     }
 
     Bitmap(long nativePtr, int width, int height, Config config, boolean mutable) {
         if (nativePtr == 0) throw new RuntimeException("internal error: native bitmap is 0");
         mNativePtr = nativePtr;
+        become(width, height, config);
+        mAllocationBytes = getByteCount();
+        mMutable = mutable;
+        mCleanable = com.axrb.runtime.NativeCleaner.register(this, nativePtr, (long) width * height * 4,
+                Bitmap::nativeFree);
+    }
+
+    private void become(int width, int height, Config config) {
         mWidth = width;
         mHeight = height;
         // "Any bitmap created with [ARGB_4444] will be created using ARGB_8888 instead", says its documentation.
         mConfig = config != null && config != Config.ARGB_4444 ? config : Config.ARGB_8888;
-        mPixelBytes = mConfig == Config.ALPHA_8 ? 1 : mConfig == Config.RGB_565 ? 2 : mConfig == Config.RGBA_F16 ? 8 : 4;
-        mMutable = mutable;
-        mCleanable = com.axrb.runtime.NativeCleaner.register(this, nativePtr, (long) width * height * 4,
-                Bitmap::nativeFree);
+        mPixelBytes = pixelBytes(mConfig);
+    }
+
+    private static int pixelBytes(Config config) {
+        return config == Config.ALPHA_8 ? 1 : config == Config.RGB_565 ? 2 : config == Config.RGBA_F16 ? 8 : 4;
     }
 
     // --- creation ----------------------------------------------------------------
@@ -126,7 +137,8 @@ public final class Bitmap {
         int dh = Math.max(1, Math.round(dst.height()));
         // As on Android: of the others, none has both colours and transparent corners.
         boolean turned = !m.rectStaysRect() && source.mConfig != Config.RGBA_F16;
-        Bitmap b = createBitmap(dw, dh, turned ? Config.ARGB_8888 : source.mConfig, true);
+        boolean hardware = source.mConfig == Config.HARDWARE;  // nothing can draw into such a one
+        Bitmap b = createBitmap(dw, dh, turned || hardware ? Config.ARGB_8888 : source.mConfig, true);
         Canvas c = new Canvas(b);
         c.translate(-dst.left, -dst.top);
         c.concat(m);
@@ -135,6 +147,7 @@ public final class Bitmap {
         c.drawBitmap(source, new Rect(x, y, x + width, y + height), new RectF(0, 0, width, height), p);
         b.mDensity = source.mDensity;
         b.mMutable = false;
+        if (hardware) b.mConfig = Config.HARDWARE;
         return b;
     }
 
@@ -188,6 +201,43 @@ public final class Bitmap {
             mTintedPart.set(part);
         }
         return mTinted.mNativePtr;
+    }
+
+    // --- reuse ---------------------------------------------------------------------------
+
+    public void reconfigure(int width, int height, Config config) {
+        checkRecycled("Can't call reconfigure() on a recycled bitmap");
+        if (width <= 0 || height <= 0) throw new IllegalArgumentException("width and height must be > 0");
+        if (!mMutable) throw new IllegalStateException("only mutable bitmaps may be reconfigured");
+        if (!fits(width, height, config)) {
+            throw new IllegalArgumentException("Bitmap not large enough to support new configuration");
+        }
+        // An opaque bitmap stays opaque, but for RGB_565, which only has to be (Bitmap_reconfigure in libs/hwui/jni/Bitmap.cpp).
+        final boolean alpha = config != Config.RGB_565 && (mConfig == Config.RGB_565 || hasAlpha());
+        nativeReconfigure(mNativePtr, width, height, alpha);
+        become(width, height, config != Config.HARDWARE ? config : Config.ARGB_8888);
+    }
+
+    public void setWidth(int width) {
+        reconfigure(width, mHeight, mConfig);
+    }
+
+    public void setHeight(int height) {
+        reconfigure(mWidth, height, mConfig);
+    }
+
+    public void setConfig(Config config) {
+        reconfigure(mWidth, mHeight, config);
+    }
+
+    boolean fits(int width, int height, Config config) {
+        return (long) width * height * pixelBytes(config) <= mAllocationBytes;
+    }
+
+    /** For BitmapFactory: takes over a decoded image, which has to fit, and frees it. */
+    void take(long decoded, int width, int height, Config config) {
+        nativeTake(mNativePtr, decoded);
+        become(width, height, config);
     }
 
     // --- properties --------------------------------------------------------------------
@@ -306,7 +356,7 @@ public final class Bitmap {
     }
 
     public final boolean isPremultiplied() {
-        return mPremultiplied;
+        return mPremultiplied && (mRecycled || hasAlpha());  // "always false if hasAlpha() is false"
     }
 
     public final void setPremultiplied(boolean premultiplied) {
@@ -373,7 +423,7 @@ public final class Bitmap {
     }
 
     public final int getAllocationByteCount() {
-        return getByteCount();
+        return mAllocationBytes;
     }
 
     public int getGenerationId() {
@@ -493,6 +543,12 @@ public final class Bitmap {
             boolean filter);
 
     static native void nativeFree(long nativePtr);
+
+    /** Another size, with new pixels, or only another alpha. */
+    static native void nativeReconfigure(long ptr, int width, int height, boolean hasAlpha);
+
+    /** Size, pixels and alpha of the other one, which is freed. */
+    static native void nativeTake(long ptr, long other);
 
     /** The bytes that Android has in memory, row by row without padding; pixelBytes as in mPixelBytes. */
     static native void nativeReadPixels(long ptr, byte[] out, int pixelBytes);

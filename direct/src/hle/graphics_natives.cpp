@@ -387,6 +387,40 @@ jlong JNICALL bitmap_tinted(JNIEnv* env, jclass, jlong handle, jint color, jint 
     if (tinted) graphics()->StorePixels(tinted, pixels.data(), w);
     return created(env, tinted, error);
 }
+// Bitmap.reconfigure. The canvas has no bitmaps with room to spare, so another size means new pixels: Android
+// promises nothing about them. Whoever has the handle still has the bitmap.
+void JNICALL bitmap_reconfigure(JNIEnv* env, jclass, jlong handle, jint width, jint height, jboolean alpha) {
+    NativeBitmap* b = bitmap(env, handle);
+    if (!b) return;
+    std::string error;
+    if (graphics()->Width(b) == width && graphics()->Height(b) == height)
+        graphics()->ForEachRow(b, width, height, true, [](int, uint32_t*, bool) {});  // a new generation
+    else if (!graphics()->Resize(b, width, height, alpha ? 0 : 0xff000000u, &error))
+        return throw_new(env, "java/lang/IllegalArgumentException", error);
+    graphics()->SetHasAlpha(b, alpha != 0);
+}
+// BitmapFactory.Options.inBitmap: this bitmap becomes the other one, which is freed.
+void JNICALL bitmap_take(JNIEnv* env, jclass, jlong handle, jlong decoded) {
+    NativeBitmap* from = bitmap(env, decoded);
+    if (!from) return;
+    NativeBitmap* b = graphics()->Validate(handle);
+    const int width = graphics()->Width(from), height = graphics()->Height(from);
+    std::string error = "the bitmap is gone";
+    if (b && ((graphics()->Width(b) == width && graphics()->Height(b) == height) || graphics()->Resize(b, width, height, 0, &error))) {
+        const size_t row = static_cast<size_t>(width) * 4;
+        const PixelCopy copy(PixelMemory::take(row * height));
+        const auto read = [&](int y, uint32_t* p, bool) { std::memcpy(copy.get() + y * row, p, row); };
+        const auto write = [&](int y, uint32_t* p, bool) { std::memcpy(p, copy.get() + y * row, row); };
+        if (copy && graphics()->ForEachRow(from, width, height, false, read) && graphics()->ForEachRow(b, width, height, true, write)) {
+            graphics()->SetHasAlpha(b, graphics()->HasAlpha(from));
+            error.clear();
+        } else {
+            error = "the pixels cannot be reached";
+        }
+    }
+    graphics()->Free(from);
+    if (!error.empty()) throw_new(env, "java/lang/IllegalArgumentException", error);
+}
 void JNICALL bitmap_erase(JNIEnv* env, jclass, jlong handle, jint color) {
     if (NativeBitmap* b = bitmap(env, handle)) graphics()->EraseColor(b, static_cast<uint32_t>(color));
 }
@@ -453,6 +487,8 @@ std::mutex g_locked_lock;
 struct Locked {
     PixelCopy pixels;
     int count = 0;
+    int width = 0, height = 0, pixel = 0;  // a bitmap may be reconfigured meanwhile, though Android forbids it
+    bool fits(NativeBitmap* b, int size) const { return width == graphics()->Width(b) && height == graphics()->Height(b) && pixel == size; }
 };
 std::map<NativeBitmap*, Locked> g_locked;
 
@@ -489,8 +525,10 @@ int AndroidBitmap_lockPixels_(uint64_t, uint64_t object, uint64_t* pixels) {
     if (!b) return kBitmapBadParameter;
     std::lock_guard<std::mutex> held(g_locked_lock);
     Locked& l = g_locked[b];
+    if (l.count && !l.fits(b, pixel)) return kBitmapFailed;
     if (l.count++ == 0) {
         const int width = graphics()->Width(b), height = graphics()->Height(b);
+        l.width = width, l.height = height, l.pixel = pixel;
         l.pixels.reset(PixelMemory::take(static_cast<size_t>(width) * height * pixel));
         if (!l.pixels) {
             g_locked.erase(b);
@@ -513,7 +551,7 @@ int AndroidBitmap_unlockPixels_(uint64_t, uint64_t object) {
     if (it == g_locked.end()) return kBitmapFailed;
     if (--it->second.count == 0) {
         const uint8_t* pixels = it->second.pixels.get();
-        if (!quick_write(b, graphics()->Width(b), graphics()->Height(b), pixels, pixel)) write_pixels(b, pixels, pixel);
+        if (it->second.fits(b, pixel) && !quick_write(b, graphics()->Width(b), graphics()->Height(b), pixels, pixel)) write_pixels(b, pixels, pixel);
         g_locked.erase(it);
     }
     return 0;
@@ -547,6 +585,8 @@ bool register_graphics_natives(JNIEnv* env) {
         {kBitmap, "nativeCreate", "(IIZ)J", (void*)&bitmap_create},
         {kBitmap, "nativeCopy", "(JIIIIIIZ)J", (void*)&bitmap_copy},
         {kBitmap, "nativeFree", "(J)V", (void*)&bitmap_free},
+        {kBitmap, "nativeReconfigure", "(JIIZ)V", (void*)&bitmap_reconfigure},
+        {kBitmap, "nativeTake", "(JJ)V", (void*)&bitmap_take},
         {kBitmap, "nativeGetPixels", "(J[IIIIIII)V", (void*)&bitmap_get_pixels},
         {kBitmap, "nativeSetPixels", "(J[IIIIIII)V", (void*)&bitmap_set_pixels},
         {kBitmap, "nativeReadPixels", "(J[BI)V", (void*)&bitmap_read_pixels},
