@@ -1,5 +1,6 @@
 package axrb.test.views;
 
+import android.app.Dialog;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
@@ -24,6 +25,7 @@ import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.view.View;
 import android.view.ViewOutlineProvider;
+import android.view.Window;
 import android.widget.FrameLayout;
 
 /**
@@ -459,6 +461,24 @@ final class ClipPaths extends Checks {
             card.setBackground(new ColorDrawable(0xffe0a020));
             drawn("card without corners", root, rect(4, 6, 36, 33));
         });
+        // Theme.Material sets windowClipToOutline, and Theme does not: themes_material.xml and themes.xml in AOSP.
+        for (boolean material : new boolean[] {true, false}) {
+            part("a window", () -> {
+                final Dialog dialog = new Dialog(context, material ? android.R.style.Theme_Material_Dialog_NoActionBar : android.R.style.Theme_Dialog);
+                final GradientDrawable shape = new GradientDrawable();
+                shape.setCornerRadius(9);
+                dialog.getWindow().setBackgroundDrawable(shape);
+                dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+                dialog.setContentView(new Plain(context));
+                final View decor = dialog.getWindow().getDecorView();
+                same("clips", material, decor.getClipToOutline());
+                final FrameLayout root = new FrameLayout(context);
+                root.addView(decor);
+                place(root, 0, 0, SIZE, SIZE);
+                place(decor, 4, 6, 36, 33);
+                drawn(material ? "a window with round corners" : "a window that does not clip", root, material ? inside(CARD) : rect(4, 6, 36, 33));
+            });
+        }
     }
 
     private void outline(String what, Drawable d, Rect rect, float radius, boolean path) {

@@ -164,7 +164,8 @@ for each path, which stays for as long as the calls have that path. The renderer
 for macOS leaves the paths out, so there `graphics_natives.cpp` puts back what lies
 outside after each call. The one for Linux draws no paths and clips to their
 bounds. As on Android only outlines that are rectangles or have one corner radius
-clip a view. `AXRB_DIRECT_CLIP_PATHS=0` clips to the bounds everywhere and leaves
+clip a view. A window clips to its background if the theme sets
+`windowClipToOutline`, as `Theme.Material` does. `AXRB_DIRECT_CLIP_PATHS=0` clips to the bounds everywhere and leaves
 outlines alone; `pixels` makes Windows do as macOS does, for tests.
 
 The alpha of a view belongs to all of it: what lies below in the view does not
