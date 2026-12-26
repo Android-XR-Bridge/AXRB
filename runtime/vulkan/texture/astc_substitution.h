@@ -20,6 +20,9 @@
 // mapping is usually uncached memory. Staging memory returns to a pool when
 // the command buffer is reset or freed.
 //
+// ETC2 and EAC are the workers' too, except in the HLE runtime: there the GPU
+// reads the game's buffer and transcodes (gpu_etc2.h, copy_on_gpu).
+//
 // Images that could be viewed or copied as another format, images with
 // extension structures this code does not know, and uploads whose source is
 // not host-readable or whose region does not fall on 4-texel BC7 blocks are
@@ -39,6 +42,8 @@
 #include <vector>
 #include "astc_to_bc7.h"
 #include "etc2_to_bc.h"
+#include "gpu_etc2.h"
+#include "hle_textures.h"
 #include "transcode_workers.h"
 #include "gpu_astc.h"
 
@@ -188,6 +193,7 @@ public:
         if (!substitutable(checked)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
         const VkResult result = state->calls.createImage(device, &bc7, allocator, out);
         if (result != VK_SUCCESS) return result;
+        if (codec != Codec::Astc && state->etc2) state->etc2->prepare();
         std::lock_guard lock(mutex_);
         images_[*out] = {device, info->format, bw, bh, srgb, info->extent, info->mipLevels, codec, target};
         ++stats_.images;
@@ -349,6 +355,9 @@ public:
             stagingSize += region.bc7Bytes;
             planned.push_back(region);
         }
+        if (state->etc2 && image.codec != Codec::Astc && !planned.empty() &&
+            copy_on_gpu(command, *state, source, target, layout, image, planned, stagingSize))
+            return true;
         // The game's bytes: mapped by the game, or mapped here for the copy.
         const uint8_t* bytes = nullptr;
         bool mappedHere = false;
@@ -481,12 +490,40 @@ public:
         report();
     }
 
-    void gpu_commands(VkCommandBuffer command, std::vector<VkCommandBuffer>& result) {
-        std::lock_guard lock(mutex_);
+    // Called inside the game's submit to `queue`: what has to run in front of
+    // `command`. Without a queue the CPU transcodes ETC2.
+    void gpu_commands(VkCommandBuffer command, std::vector<VkCommandBuffer>& result, VkQueue queue = VK_NULL_HANDLE) {
+        std::unique_lock lock(mutex_);
         auto it = commands_.find(command);
         if (it == commands_.end()) return;
         for (const auto& upload : it->second->uploads)
             if (upload->gpu) result.push_back(upload->gpu->command);
+        if (it->second->fetched.empty()) return;
+        const std::shared_ptr<CommandState> owner = it->second;
+        const std::shared_ptr<DeviceState> state = device_of(owner->device);
+        const uint32_t family = families_[pools_[command]];
+        lock.unlock();
+        uint64_t texels = 0;
+        for (const auto& upload : owner->fetched) texels += upload->texels;
+        // The test may take as long as the CPU would for these: some 25 ns per texel.
+        bool transcoded = state->etc2->trusted(queue, family, texels * 25, [&]() -> GpuEtc2::Staging {
+            state->test = state->allocate(GpuEtc2::kTestBytes);
+            return {state->test.buffer, state->test.mapped};
+        });
+        const size_t before = result.size();
+        for (const Chunk& chunk : owner->chunks) {
+            if (!transcoded) break;
+            if (!chunk.etc2 || chunk.etc2->empty()) continue;
+            if (VkCommandBuffer transcodes = chunk.etc2->finish()) result.push_back(transcodes);
+            else transcoded = false;
+        }
+        if (transcoded) return;
+        result.resize(before);
+        for (const auto& upload : owner->fetched) transcode_instead(*state, *upload);
+        for (const auto& upload : owner->fetched) {
+            if (upload->batch) upload->batch->wait();
+            upload->source.reset();
+        }
     }
 
     void warn(const char* what) {
@@ -544,12 +581,14 @@ private:
         VkDeviceSize sourceSize = 0;
         std::atomic<bool> deferred{false};              // gpuSource not filled yet; read live at submit
         uint64_t texels = 0;
+        VkBuffer buffer = VK_NULL_HANDLE;               // the game's, of an upload the GPU fetches
     };
     struct Chunk {
         VkBuffer buffer = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
         uint8_t* mapped = nullptr;
         VkDeviceSize size = 0, used = 0;
+        std::shared_ptr<GpuEtc2::Batch> etc2;  // the transcodes copy_on_gpu put here
     };
     struct Staging {
         VkBuffer buffer = VK_NULL_HANDLE;
@@ -564,11 +603,16 @@ private:
             __system_property_get("debug.axrb.astc_gpu", value);
             if (std::strcmp(value,"0") && c.gdpa && c.loader && c.computeFamilies && c.maxStorageRange >= (16u << 20))
                 gpu = std::make_unique<GpuAstc>(c.device, c.gdpa, c.loader);
+            const char* setting = std::getenv("AXRB_DIRECT_GPU_ETC2");
+            if (gpu && hle_textures() && !(setting && !std::strcmp(setting, "0")))
+                etc2 = std::make_unique<GpuEtc2>(c.device, c.gdpa, c.loader);
         }
         std::unique_ptr<GpuAstc> gpu;
+        std::unique_ptr<GpuEtc2> etc2;  // the HLE runtime's
         DeviceCalls calls;
         std::vector<Chunk> free;
         std::mutex chunks;
+        Chunk test;  // for the ETC2 transcoder's test; kept, as the GPU may still be at it
 
         // Staging space for one upload, from the command buffer's current
         // chunk or a new one. Callers hold the substitution lock.
@@ -592,14 +636,19 @@ private:
                         Chunk chunk = free[i];
                         free.erase(free.begin() + ptrdiff_t(i));
                         chunk.used = 0;
+                        if (chunk.etc2) chunk.etc2->clear();
                         return chunk;
                     }
             }
+            return allocate(std::max<VkDeviceSize>(size, 16u << 20));
+        }
+        Chunk allocate(VkDeviceSize size) {
             Chunk chunk;
-            chunk.size = std::max<VkDeviceSize>(size, 16u << 20);
+            chunk.size = size;
             VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
             info.size = chunk.size;
             info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | (gpu && gpu->ready() ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0);
+            if (etc2) info.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
             if (calls.createBuffer(calls.device, &info, nullptr, &chunk.buffer) != VK_SUCCESS) return {};
             VkMemoryRequirements requirements;
             calls.bufferRequirements(calls.device, chunk.buffer, &requirements);
@@ -650,6 +699,8 @@ private:
                 std::lock_guard lock(chunks);
                 all.swap(free);
             }
+            if (test.buffer) all.push_back(test);
+            test = {};
             for (auto& chunk : all) {
                 calls.unmapMemory(calls.device, chunk.memory);
                 calls.destroyBuffer(calls.device, chunk.buffer, nullptr);
@@ -660,6 +711,7 @@ private:
     struct CommandState {
         DeviceState* device = nullptr;
         std::vector<std::shared_ptr<Upload>> uploads;
+        std::vector<std::shared_ptr<Upload>> fetched;  // those of copy_on_gpu
         std::vector<Chunk> chunks;
         std::vector<VkCommandBuffer> secondaries;
     };
@@ -729,6 +781,86 @@ private:
         r.bc7SliceBytes = r.bc7RowBytes * ((e.height + 3) / 4);
         r.bc7Bytes = VkDeviceSize(r.bc7SliceBytes) * r.slices;
         return true;
+    }
+
+    // ETC2 and EAC in the HLE runtime: the GPU fetches the game's blocks and
+    // transcodes them in front of the game's command buffer, under the ASTC
+    // path's conditions. False if nothing was recorded: the CPU has to do it.
+    bool copy_on_gpu(VkCommandBuffer command, DeviceState& state, VkBuffer source, VkImage target, VkImageLayout layout,
+                     const Image& image, std::vector<Region>& regions, VkDeviceSize outputBytes) {
+        std::lock_guard lock(mutex_);
+        const auto buffer = buffers_.find(source);
+        if (buffer == buffers_.end()) return false;
+        const auto memory = memories_.find(buffer->second.memory);
+        if (memory == memories_.end() || !host_visible(state, memory->second.type)) return false;
+        const uint32_t family = families_.count(pools_[command]) ? families_[pools_[command]] : 32;
+        if (!primaries_[command] || !oneTime_[command] || family >= 32 || !(state.calls.computeFamilies & (1u << family))) return false;
+        VkDeviceSize total = (outputBytes + 15) & ~VkDeviceSize(15);
+        for (Region& region : regions) {
+            if (region.copy.bufferOffset % 4 || region.copy.bufferOffset + region.astcBytes > buffer->second.size) return false;
+            region.sourceOffset = total;
+            total += (region.astcBytes + 15) & ~VkDeviceSize(15);
+        }
+        if (total > state.calls.maxStorageRange || !state.etc2->ready() || state.etc2->refused()) return false;
+        CommandState& owner = command_state(command, &state);
+        const Staging staging = state.take(total, owner);
+        if (!staging.buffer || staging.size > state.calls.maxStorageRange) return false;
+        auto& batch = owner.chunks.back().etc2;
+        if (!batch) batch = state.etc2->batch(staging.buffer, staging.size);
+        if (!batch || !batch->use(family)) return false;
+        std::vector<VkBufferImageCopy> copies;
+        auto upload = std::make_shared<Upload>();
+        upload->image = image;
+        upload->buffer = source;
+        upload->target = staging.mapped;
+        for (const Region& region : regions) {
+            batch->add(source, {region.copy.bufferOffset, staging.offset + region.sourceOffset, region.astcBytes},
+                       {uint32_t((staging.offset + region.sourceOffset) / 4), uint32_t((staging.offset + region.bc7Offset) / 4),
+                        uint32_t(region.astcRowBytes / 4), uint32_t(region.astcSliceBytes / 4), uint32_t((region.width + 3) / 4),
+                        uint32_t((region.height + 3) / 4), uint32_t(image.codec)},
+                       uint32_t(region.slices));
+            VkBufferImageCopy copy = region.copy;
+            copy.bufferOffset = staging.offset + region.bc7Offset;
+            copy.bufferRowLength = copy.bufferImageHeight = 0;
+            copies.push_back(copy);
+            upload->texels += uint64_t(region.width) * region.height * region.slices;
+        }
+        upload->regions = std::move(regions);
+        owner.fetched.push_back(upload);
+        stats_.uploads += 1;
+        stats_.uploadTexels += upload->texels;
+        state.calls.copyBufferToImage(command, staging.buffer, target, layout, uint32_t(copies.size()), copies.data());
+        report();
+        return true;
+    }
+
+    // At the submit of an upload of copy_on_gpu that the GPU cannot transcode
+    // after all: the workers write the blocks to where the GPU would have.
+    void transcode_instead(DeviceState& state, Upload& upload) {
+        Buffer buffer;
+        Memory memory;
+        {
+            std::lock_guard lock(mutex_);
+            if (const auto b = buffers_.find(upload.buffer); b != buffers_.end()) buffer = b->second;
+            if (const auto m = memories_.find(buffer.memory); m != memories_.end()) memory = m->second;
+        }
+        VkDeviceSize first = ~VkDeviceSize(0), last = 0;
+        for (const Region& region : upload.regions) {
+            first = std::min(first, region.copy.bufferOffset);
+            last = std::max(last, region.copy.bufferOffset + region.astcBytes);
+        }
+        const VkDeviceSize begin = buffer.offset + first;
+        const uint8_t* bytes = nullptr;
+        void* mappedHere = nullptr;
+        if (memory.mapped && begin >= memory.mappedOffset) bytes = memory.mapped + (begin - memory.mappedOffset);
+        else if (buffer.memory && !memory.mapped &&
+                 state.calls.mapMemory(state.calls.device, buffer.memory, begin, last - first, 0, &mappedHere) == VK_SUCCESS)
+            bytes = static_cast<const uint8_t*>(mappedHere);
+        if (!bytes) { warn("upload source is not host-readable; texture left without that content"); return; }
+        upload.source = std::make_shared<std::vector<uint8_t>>(bytes, bytes + (last - first));
+        if (mappedHere) state.calls.unmapMemory(state.calls.device, buffer.memory);
+        for (Region& region : upload.regions) region.sourceOffset = region.copy.bufferOffset - first;
+        start(upload);
     }
 
     // Queues the transcode of every region in bands of about 64 K texels.
