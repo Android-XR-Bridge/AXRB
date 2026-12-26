@@ -44,10 +44,31 @@ public class Application extends ContextWrapper implements android.content.Compo
 
     public void onTrimMemory(int level) {}
 
-    /** Configuration and memory events are never sent in this runtime. */
-    public void registerComponentCallbacks(android.content.ComponentCallbacks callback) {}
+    private final ArrayList<android.content.ComponentCallbacks> mComponentCallbacks = new ArrayList<android.content.ComponentCallbacks>();
 
-    public void unregisterComponentCallbacks(android.content.ComponentCallbacks callback) {}
+    /** They hear of a new configuration. The runtime has no news about memory for them. */
+    @Override
+    public void registerComponentCallbacks(android.content.ComponentCallbacks callback) {
+        synchronized (mComponentCallbacks) {
+            mComponentCallbacks.add(callback);
+        }
+    }
+
+    @Override
+    public void unregisterComponentCallbacks(android.content.ComponentCallbacks callback) {
+        synchronized (mComponentCallbacks) {
+            mComponentCallbacks.remove(callback);
+        }
+    }
+
+    void dispatchConfigurationChanged(Configuration config) {
+        onConfigurationChanged(config);
+        final android.content.ComponentCallbacks[] all;
+        synchronized (mComponentCallbacks) {
+            all = mComponentCallbacks.toArray(new android.content.ComponentCallbacks[0]);
+        }
+        for (android.content.ComponentCallbacks c : all) c.onConfigurationChanged(config);
+    }
 
     public void registerActivityLifecycleCallbacks(ActivityLifecycleCallbacks callback) {
         synchronized (mCallbacks) {

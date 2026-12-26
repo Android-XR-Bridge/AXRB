@@ -222,6 +222,16 @@ final class LocalComponents {
         return r;
     }
 
+    void configurationChanged(android.content.res.Configuration config) {
+        final ArrayList<Running> all;
+        synchronized (mServices) {
+            all = new ArrayList<>(mServices.values());
+        }
+        for (Running r : all) {
+            if (r.service != null) r.service.onConfigurationChanged(config);
+        }
+    }
+
     ComponentName start(Intent intent) {
         final ComponentName name = resolve(intent);
         if (name == null) {

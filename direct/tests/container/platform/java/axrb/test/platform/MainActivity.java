@@ -124,6 +124,10 @@ public class MainActivity extends Activity {
     public View onCreateView(View parent, String name, Context context, AttributeSet attrs) {
         final View own = LayoutTags.create(parent, name, context, attrs);
         return own != null ? own : super.onCreateView(parent, name, context, attrs);
+    @Override
+    public void onConfigurationChanged(Configuration changed) {
+        super.onConfigurationChanged(changed);
+        Languages.sTold.add("activity " + changed.locale);
     }
 
     private static boolean recreated;
@@ -178,6 +182,7 @@ public class MainActivity extends Activity {
             test("configuration_contexts", () -> Configurations.contexts(this));
             test("configuration_threads", () -> Configurations.contextThreads(this));
             test("configuration_lists", () -> Configurations.contextLists(this));
+            test("app_languages", () -> Languages.choose(this));
             test("package", this::packages);
             test("manifest_properties", () -> Properties.read(this));
             test("package_flags", () -> PackageFlags.getters(this));

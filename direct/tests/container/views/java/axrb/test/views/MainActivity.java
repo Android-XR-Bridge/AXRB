@@ -2,6 +2,7 @@ package axrb.test.views;
 
 import android.app.Activity;
 import android.app.ActivityManager;
+import android.app.LocaleManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -9,6 +10,7 @@ import android.graphics.Bitmap;
 import android.os.AsyncTask;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.LocaleList;
 import android.util.DisplayMetrics;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -23,6 +25,7 @@ import java.io.FileOutputStream;
 import java.io.InputStreamReader;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.util.Locale;
 
 public class MainActivity extends Activity {
     static {
@@ -91,6 +94,7 @@ public class MainActivity extends Activity {
             int runs = prefs.getInt("runs", 0) + 1;
             prefs.edit().putInt("runs", runs).commit();
             Report.result("runs", runs);
+            Report.result("languages", getSystemService(LocaleManager.class).getApplicationLocales().toLanguageTags() + " " + Locale.getDefault().getLanguage());
             File file = new File(getExternalFilesDir(null), "shared.txt");
             try (FileOutputStream out = new FileOutputStream(file)) {
                 out.write(65);
@@ -153,6 +157,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        getSystemService(LocaleManager.class).setApplicationLocales(LocaleList.forLanguageTags("fr")); // for the next run
         Report.result("destroyed", true);
     }
 }

@@ -320,6 +320,7 @@ final class ContextImpl extends Context {
         if (ACCOUNT_SERVICE.equals(name)) return new android.accounts.AccountManager(this);
         if (STORAGE_SERVICE.equals(name)) return new android.os.storage.StorageManager();
         if ("storagestats".equals(name)) return new android.app.usage.StorageStatsManager();
+        if ("locale".equals(name)) return new LocaleManager(mThread);
         if (UI_MODE_SERVICE.equals(name)) return new UiModeManager();
         if (ACCESSIBILITY_SERVICE.equals(name)) return new android.view.accessibility.AccessibilityManager(this);
         return null;
