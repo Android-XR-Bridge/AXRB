@@ -27,7 +27,15 @@ GuestThread* current_thread() {
     return t;
 }
 }  // namespace axrb
-std::string axrb::hle::libc::error_string(int) { return {}; }
+namespace axrb::hle::libc {
+std::string error_string(int) { return {}; }
+// Only the scanf family's, which are not called here.
+void* gcalloc(size_t, size_t) { return nullptr; }
+void* grealloc(void*, size_t) { return nullptr; }
+void gfree(void*) {}
+int64_t decode_utf8(const uint8_t*, size_t, uint32_t&) { return -1; }
+bool is_wide_space(uint32_t) { return false; }
+}  // namespace axrb::hle::libc
 
 namespace {
 

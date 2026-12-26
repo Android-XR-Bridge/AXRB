@@ -31,10 +31,12 @@ using namespace axrb::linux_abi;
 // The parts of an OpenFile that nothing here calls (files.cpp is not in this program).
 namespace axrb {
 std::atomic<uint64_t> g_syscall_counts[512];
+uint64_t WaitQueue::edges(uint32_t) const { return 0; }
 int64_t OpenFile::read(GuestThread&, uint64_t, uint64_t) { return -EINVAL_; }
 int64_t OpenFile::write(GuestThread&, uint64_t, uint64_t) { return -EINVAL_; }
 int64_t OpenFile::pread(GuestThread&, uint64_t, uint64_t, int64_t) { return -EINVAL_; }
 int64_t OpenFile::pwrite(GuestThread&, uint64_t, uint64_t, int64_t) { return -EINVAL_; }
+int64_t OpenFile::readv(GuestThread&, const std::vector<kiovec>&) { return -EINVAL_; }
 int64_t OpenFile::writev(GuestThread&, const std::vector<kiovec>&) { return -EINVAL_; }
 int64_t OpenFile::lseek(int64_t, int) { return -EINVAL_; }
 int64_t OpenFile::stat(kstat&) { return -EINVAL_; }

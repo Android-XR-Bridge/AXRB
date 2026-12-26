@@ -1515,8 +1515,10 @@ Dynarmic::A64::UserConfig make_config(Env& env, Dynarmic::ExclusiveMonitor& moni
 #endif
 #ifdef JITFUZZ_HAS_FALLBACKS_ON_DEMAND
     if (const char* fallbacks = std::getenv("FUZZ_FALLBACKS"); fallbacks && fallbacks[0] == '1') config.memory_fallbacks_on_demand = true;
+#endif
 #ifdef JITFUZZ_HAS_INLINE_FORMS
     if (const char* forms = std::getenv("FUZZ_FORMS"); forms && forms[0] == '1') config.inline_slow_forms = true;
+#endif
 #ifdef JITFUZZ_HAS_STRUCTURES
     if (const char* structures = std::getenv("FUZZ_STRUCTURES"); structures && structures[0] == '1') config.whole_structure_accesses = true;
 #endif
