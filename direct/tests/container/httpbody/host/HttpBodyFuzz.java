@@ -226,14 +226,14 @@ public final class HttpBodyFuzz {
         final String[] path = first[1].split("/");
         String line, accepts = "-";
         int length = 0, step = Integer.parseInt(path[2]);
-        boolean chunked = false;
+        boolean chunked = false, login = false;
         while (!(line = line(in)).isEmpty()) {
             final String[] h = line.split(": *", 2);
             switch (h[0].toLowerCase()) {
                 case "accept-encoding" -> accepts = h[1];
                 case "content-length" -> length = Integer.parseInt(h[1]);
                 case "transfer-encoding" -> chunked = true;
-                case "authorization" -> ++step;
+                case "authorization" -> login = true;
             }
         }
         in.skipNBytes(length);
@@ -243,6 +243,9 @@ public final class HttpBodyFuzz {
             line(in);
             chunked = length != 0;
         }
+        // One that was not asked for changes nothing. The JDK sends what it knows along if it has to write a request a
+        // second time, as KeepAliveCache makes it do for all but GET and HEAD on a connection it has kept for longer.
+        if (login && new Answer("/" + path[1] + "/" + step, accepts.contains("gzip"), step >= 3).code == 401) ++step;
         final Answer a = new Answer("/" + path[1] + "/" + step, accepts.contains("gzip"), step >= 3);
         accepted.computeIfAbsent(path[1], k -> Collections.synchronizedList(new ArrayList<>())).add(accepts);
         answers.put(path[1], a);
