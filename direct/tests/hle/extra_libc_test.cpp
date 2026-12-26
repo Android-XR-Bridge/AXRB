@@ -354,6 +354,18 @@ void test_resident_size() {
     close(file);
 }
 
+void test_mincore() {
+    const size_t page = static_cast<size_t>(getpagesize());
+    auto* p = static_cast<char*>(mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    CHECK(p != MAP_FAILED);
+    p[page] = 1;
+    unsigned char present[3] = {7, 0, 7};
+    CHECK(mincore(p, 2 * page, present) == 0 && (present[1] & 1) && present[2] == 7);
+    present[0] = 7;
+    CHECK(mincore(p + page + 8, page - 8, present) == -1 && errno == EINVAL && present[0] == 7);
+    munmap(p, 2 * page);
+}
+
 void test_configuration() {
     AConfiguration *a = AConfiguration_new(), *b = AConfiguration_new();
     AConfiguration_setDensity(b, AConfiguration_getDensity(a) + 40);
@@ -451,6 +463,7 @@ extern "C" __attribute__((visibility("default"))) int axrb_extra_libc_test() {
     test_zlib();
     test_configuration();
     test_resident_size();
+    test_mincore();
     test_epoll_grows();
     test_timer_wakes();
     warnx("own");
