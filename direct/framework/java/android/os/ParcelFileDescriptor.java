@@ -129,7 +129,9 @@ public class ParcelFileDescriptor implements java.io.Closeable {
         if (mClosed) return;
         mClosed = true;
         final int fd = com.axrb.runtime.FileDescriptors.release(mFd);
-        if (fd >= 0) nativeClose(fd);
+        if (fd < 0) return;
+        com.axrb.runtime.OsHost.wake(fd, true);
+        nativeClose(fd);
     }
 
     /** Android closes one that was dropped, too. */

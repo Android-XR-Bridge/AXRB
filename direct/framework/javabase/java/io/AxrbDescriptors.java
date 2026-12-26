@@ -18,10 +18,14 @@ import sun.nio.ch.FileChannelImpl;
  */
 final class AxrbDescriptors {
     private static final JavaIOFileDescriptorAccess ACCESS = SharedSecrets.getJavaIOFileDescriptorAccess();
-    // The system calls, from com.axrb.runtime.FileDescriptors: (FileDescriptor, byte[], int, int)int, twice, and
-    // (FileDescriptor)int. Null until the framework has descriptors at all; `available` is set last.
+    /** Of readSome and writeSome: nothing happened, the caller may ask again. */
+    static final int INTERRUPTED = -2;
+    // The system calls, from com.axrb.runtime.FileDescriptors: (FileDescriptor, byte[], int, int)int, twice,
+    // (FileDescriptor)void and (FileDescriptor)int. Null until the framework has descriptors at all; `available` is
+    // set last.
     private static MethodHandle read;
     private static MethodHandle write;
+    private static MethodHandle wake;
     private static volatile MethodHandle available;
 
     private AxrbDescriptors() {}
@@ -64,6 +68,15 @@ final class AxrbDescriptors {
     static int read(FileDescriptor fd, byte[] b, int off, int len) throws IOException {
         Objects.checkFromIndexSize(off, len, b.length);
         if (len == 0) return 0;
+        int count;
+        do {
+            count = readSome(fd, b, off, len);
+        } while (count == INTERRUPTED);
+        return count;
+    }
+
+    /** One system call. As read, or INTERRUPTED. */
+    static int readSome(FileDescriptor fd, byte[] b, int off, int len) throws IOException {
         try {
             return (int) read.invokeExact(fd, b, off, len);
         } catch (Throwable e) {
@@ -91,13 +104,23 @@ final class AxrbDescriptors {
         Objects.checkFromIndexSize(off, len, b.length);
         while (len > 0) {
             final int count = writeSome(fd, b, off, len);
+            if (count == INTERRUPTED) continue;
             if (count == 0) throw new IOException("write failed: EAGAIN (Try again)");
             off += count;
             len -= count;
         }
     }
 
-    /** One system call. 0 if a descriptor that does not wait takes nothing. */
+    /** Interrupts the system calls that wait in the descriptor. */
+    static void wake(FileDescriptor fd) throws IOException {
+        try {
+            wake.invokeExact(fd);
+        } catch (Throwable e) {
+            throw thrown(e);
+        }
+    }
+
+    /** One system call. 0 if a descriptor that does not wait takes nothing, or INTERRUPTED. */
     static int writeSome(FileDescriptor fd, byte[] b, int off, int len) throws IOException {
         try {
             return (int) write.invokeExact(fd, b, off, len);

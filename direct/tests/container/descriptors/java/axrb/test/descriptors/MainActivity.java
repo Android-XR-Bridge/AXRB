@@ -811,6 +811,13 @@ public class MainActivity extends Activity {
             test("pipe", d -> Pipes.pipe(new File(d, "file")));
             test("pipe_not_waiting", d -> Pipes.notWaiting());
             test("pipe_through", d -> Pipes.through());
+            test("wake_channels", d -> Waking.channels());
+            test("wake_streams", d -> Waking.streams(() -> {
+                final ParcelFileDescriptor[] ends = ParcelFileDescriptor.createPipe();
+                return new Waking.Pipe(ends[0].getFileDescriptor(), ends[1].getFileDescriptor(), end -> ends[end].close());
+            }));
+            test("wake_not", d -> Waking.goesOn());
+            test("wake_any_moment", d -> Waking.anyMoment());
             test("devices", d -> Pipes.devices());
             test("closed", d -> Pipes.closed(new File(d, "file")));
             test("shared", d -> Pipes.shared(new File(d, "file")));
