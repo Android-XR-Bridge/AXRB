@@ -4,6 +4,7 @@ set(AXRB_HLE_SOURCES
   src/log.cpp
   src/memory.cpp
   src/cpu.cpp
+  src/code_areas.cpp
   src/cpu_engine.cpp
   src/jit_warm.cpp
   src/fallback.cpp

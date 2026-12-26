@@ -1054,6 +1054,35 @@ Working on the translator:
 `powershell -NoProfile -ExecutionPolicy Bypass -File tests/integration/test_direct_deps.ps1`
 tests these cases against a throwaway repository in the temp directory.
 
+### Code an app generates
+
+A JavaScript engine, LuaJIT or Mono makes its code area writable before every
+new function and executable again behind it. Every translation of the area was
+discarded each time, in every thread. `direct/src/code_areas.cpp` keeps the
+instruction words that translations of such an area were made from, compares
+them with the memory when the area becomes executable again, and discards only
+translations of words that changed. The comparison does not rely on the app's
+cache flushes.
+
+- On in the HLE runtime with Dynarmic. `AXRB_DIRECT_CODE_AREAS=0` discards
+  everything at every change of the protection, as Digitalis and the other two
+  runtimes do. The first area logs `the app generates code` once.
+- Only for private memory without a file that is writable or executable, not
+  both. An area that is mapped writable and executable needs the app's flushes
+  and is discarded as a whole when its protection changes; so is everything
+  that is unmapped, moved or mapped over.
+- Up to 1024 pages with translated code are compared at one change; with more,
+  the area is discarded as a whole. It keeps 4 KiB and a little for each such
+  page, 34 MiB at most.
+- While an area is not executable its old translations stay, so a program that
+  runs code there, which crashes on Android, may see old code.
+
+Tests: `code-areas` (`direct/tests/hle/code_areas_test.cpp`, the bookkeeping
+with simulated translators) and `generated-code`
+(`direct/tests/hle/generated_code_test.cpp`, ARM64 functions that are written,
+patched and removed while other threads call them, against an interpreter; also
+as `generated-code-off` and `generated-code-warm`).
+
 ### Translation ahead of execution (experimental, off)
 
 `direct/src/jit_warm.cpp` (described for the ART path in `direct_mode.md`) can

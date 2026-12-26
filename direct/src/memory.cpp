@@ -618,6 +618,21 @@ bool AddressSpace::any_exec(uint64_t addr, uint64_t len) const {
     return false;
 }
 
+bool AddressSpace::private_memory(uint64_t addr, uint64_t len) const {
+    std::shared_lock<std::shared_mutex> held(lock_);
+    const uint64_t end = addr + len;
+    for (uint64_t at = addr; at < end;) {
+        auto it = vmas_.upper_bound(at);
+        if (it == vmas_.begin()) return false;
+        const Vma& vma = std::prev(it)->second;
+        if (vma.end <= at || vma.file || !(vma.flags & MAP_PRIVATE_) || (vma.flags & MAP_STACK_)) return false;
+        // Libraries and the runtime's own mappings have other names.
+        if (!vma.name.empty() && vma.name.compare(0, 6, "[anon:") != 0) return false;
+        at = vma.end;
+    }
+    return true;
+}
+
 bool AddressSpace::populate(uint64_t addr, uint64_t len) {
     if (!len) return true;
     addr = untag(addr);

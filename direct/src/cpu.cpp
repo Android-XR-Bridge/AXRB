@@ -1,4 +1,5 @@
 #include "cpu.h"
+#include "code_areas.h"
 #include "cpu_engine.h"
 #include "kernel.h"
 
@@ -198,6 +199,12 @@ void set_top_byte_ignore(bool enabled) { g_top_byte_ignore.store(enabled); }
 void configure_hle_cpu(bool top_byte_ignore) {
     g_hle_cpu.store(true);
     g_top_byte_ignore.store(top_byte_ignore);
+    // Translations of an app's generated code that did not change are kept
+    // (code_areas.h). AXRB_DIRECT_CODE_AREAS=0: discard them at every mprotect.
+    // Digitalis does not read guest code through MemoryReadCode.
+    const char* keep = std::getenv("AXRB_DIRECT_CODE_AREAS");
+    const char* translator = std::getenv("AXRB_DIRECT_TRANSLATOR");
+    keep_code_areas(!(keep && keep[0] == '0') && (!translator || !*translator || !std::strcmp(translator, "dynarmic")));
 }
 bool host_call_in_jit() { return t_current && t_current->in_jit_call; }
 
@@ -451,7 +458,8 @@ public:
         uint32_t word = 0;
         // File-backed pages become committed before their contents have been
         // copied. Synchronize with the loader instead of decoding transient zeros.
-        if (!address_space().populate(vaddr, 4) || !guest_read(vaddr, &word, 4)) {
+        if (!address_space().populate(vaddr, 4) ||
+            !(code_areas_in_use() ? read_area_code(vaddr, word) : guest_read(vaddr, &word, 4))) {
             if (t_precompiling) t_unreadable = std::max(t_unreadable, vaddr);
             return std::nullopt;
         }
@@ -522,6 +530,9 @@ public:
 
     void InterpreterFallback(Dynarmic::A64::VAddr pc, size_t num_instructions) override {
         for (size_t i = 0; i < num_instructions; ++i) {
+            // Only the first one is part of the block's range (code_areas.h):
+            // one behind it may have changed. It gets a block of its own.
+            if (i && code_areas_in_use()) return;
             uint32_t instruction = 0;
             if (!guest_read(pc, &instruction, 4)) {
                 raise(SIGSEGV_, SEGV_MAPERR_, pc, pc);

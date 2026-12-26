@@ -1,5 +1,6 @@
 #include "kernel.h"
 
+#include "code_areas.h"
 #include "cpu.h"
 #include "files.h"
 #include "log.h"
@@ -75,6 +76,7 @@ int64_t sys_memory(GuestThread&, uint64_t nr, const uint64_t* a, bool& handled) 
                     return -EACCES_;
             }
             bool fixed = (flags & MAP_FIXED_) != 0;
+            if (fixed) forget_code_area(a[0], a[1]);
             if (fixed && space.any_exec(a[0], a[1])) invalidate_code(a[0], page_up(a[1]));
             int64_t r = space.mmap(a[0], a[1], prot, flags, std::move(file), a[5]);
             TRACE("mmap", "mmap(%llx, %llx, %x, %x, %d, %llx) = %llx", (unsigned long long)a[0],
@@ -83,6 +85,7 @@ int64_t sys_memory(GuestThread&, uint64_t nr, const uint64_t* a, bool& handled) 
             return r;
         }
         case 215: {  // munmap
+            forget_code_area(a[0], a[1]);
             bool exec = space.any_exec(a[0], a[1]);
             int64_t r = space.munmap(a[0], a[1]);
             if (exec && r == 0) invalidate_code(a[0], page_up(a[1]));
@@ -90,15 +93,22 @@ int64_t sys_memory(GuestThread&, uint64_t nr, const uint64_t* a, bool& handled) 
             return r;
         }
         case 226: {  // mprotect
-            bool exec_before = space.any_exec(a[0], a[1]);
-            int64_t r = space.mprotect(a[0], a[1], static_cast<uint32_t>(a[2]));
-            // Code that was writable may have been rewritten (JITs, relocations).
-            if (r == 0 && (exec_before || (a[2] & PROT_EXEC_))) invalidate_code(a[0], page_up(a[1]));
+            int64_t r;
+            if (code_areas_kept()) {
+                r = mprotect_code(a[0], a[1], static_cast<uint32_t>(a[2]));
+            } else {
+                bool exec_before = space.any_exec(a[0], a[1]);
+                r = space.mprotect(a[0], a[1], static_cast<uint32_t>(a[2]));
+                // Code that was writable may have been rewritten (JITs, relocations).
+                if (r == 0 && (exec_before || (a[2] & PROT_EXEC_))) invalidate_code(a[0], page_up(a[1]));
+            }
             TRACE("mmap", "mprotect(%llx, %llx, %llx) = %lld", (unsigned long long)a[0], (unsigned long long)a[1],
                   (unsigned long long)a[2], (long long)r);
             return r;
         }
         case 216: {  // mremap
+            forget_code_area(a[0], a[1]);
+            if (a[3] & MREMAP_FIXED_) forget_code_area(a[4], a[2]);
             bool exec = space.any_exec(a[0], a[1]);
             int64_t r = space.mremap(a[0], a[1], a[2], static_cast<uint32_t>(a[3]), a[4]);
             if (exec && r >= 0) invalidate_code(a[0], page_up(a[1]));
@@ -107,6 +117,9 @@ int64_t sys_memory(GuestThread&, uint64_t nr, const uint64_t* a, bool& handled) 
         case 233:  // madvise
             return space.madvise(a[0], a[1], static_cast<int>(a[2]));
         case 214:  // brk
+            if (code_areas_in_use())
+                if (const uint64_t end = static_cast<uint64_t>(space.brk(0)); a[0] && page_up(a[0]) < end)
+                    forget_code_area(page_up(a[0]), end - page_up(a[0]));
             return space.brk(a[0]);
         case 227:  // msync
             return space.msync(a[0], a[1], static_cast<int>(a[2]));

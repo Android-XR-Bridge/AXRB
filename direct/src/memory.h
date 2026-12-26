@@ -67,6 +67,9 @@ public:
     bool check(uint64_t addr, uint64_t len, uint32_t prot) const;
     // Whether any part of [addr, addr+len) is mapped executable.
     bool any_exec(uint64_t addr, uint64_t len) const;
+    // Whether all of [addr, addr+len) is private memory the guest mapped for
+    // itself: no file, no thread's stack, nothing of the runtime's.
+    bool private_memory(uint64_t addr, uint64_t len) const;
     // Makes sure the range is committed (host code about to touch it in bulk).
     bool populate(uint64_t addr, uint64_t len);
     // populate() and guest_read(), without the lock when the pages are
