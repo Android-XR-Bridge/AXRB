@@ -7,22 +7,52 @@ public class PathParser {
     private PathParser() {}
 
     public static Path createPathFromPathData(String pathData) {
-        Path path = new Path();
-        if (pathData != null) new Parser(pathData).parseInto(path);
-        return path;
+        return new PathData(pathData).toPath();
     }
 
-    public static boolean canMorph(String a, String b) {
-        return false;
+    /** Runtime-internal: the commands of a path and their numbers. Between two with the same commands there are others. */
+    public static final class PathData {
+        private final String mCommands;
+        private final float[] mNumbers;
+
+        public PathData(String text) {
+            final Reader reader = new Reader(text != null ? text : "");
+            reader.read();
+            mCommands = reader.commands.toString();
+            mNumbers = java.util.Arrays.copyOf(reader.numbers, reader.count);
+        }
+
+        private PathData(String commands, float[] numbers) {
+            mCommands = commands;
+            mNumbers = numbers;
+        }
+
+        public boolean canMorph(PathData to) {
+            return mCommands.equals(to.mCommands);
+        }
+
+        public PathData towards(PathData to, float t) {
+            final float[] numbers = new float[mNumbers.length];
+            for (int i = 0; i < numbers.length; i++) numbers[i] = mNumbers[i] + t * (to.mNumbers[i] - mNumbers[i]);
+            return new PathData(mCommands, numbers);
+        }
+
+        public Path toPath() {
+            final Path path = new Path();
+            final Pen pen = new Pen(mNumbers);
+            for (int i = 0; i < mCommands.length(); i++) pen.exec(path, mCommands.charAt(i));
+            return path;
+        }
     }
 
-    private static final class Parser {
+    private static final class Reader {
         private final String s;
         private int pos;
-        private float curX, curY, ctrlX, ctrlY, startX, startY;
-        private char prevCmd = ' ';
+        final StringBuilder commands = new StringBuilder();
+        float[] numbers = new float[32];
+        int count;
 
-        Parser(String s) {
+        Reader(String s) {
             this.s = s;
         }
 
@@ -64,13 +94,13 @@ public class PathParser {
             return Float.parseFloat(s.substring(start, pos));
         }
 
-        private boolean flag() {
+        private float flag() {
             skipSeparators();
-            if (pos < s.length() && (s.charAt(pos) == '0' || s.charAt(pos) == '1')) return s.charAt(pos++) == '1';
-            return number() != 0;
+            if (pos < s.length() && (s.charAt(pos) == '0' || s.charAt(pos) == '1')) return s.charAt(pos++) - '0';
+            return number();
         }
 
-        void parseInto(Path p) {
+        void read() {
             char cmd = ' ';
             while (true) {
                 skipSeparators();
@@ -86,14 +116,54 @@ public class PathParser {
                 } else if (cmd == 'm') {
                     cmd = 'l';
                 }
-                exec(p, cmd);
-                prevCmd = cmd;
-                if (cmd == 'z' || cmd == 'Z') continue;
-                // Repeated coordinates reuse the command (handled by the loop).
+                commands.append(cmd);
+                if (count + 7 > numbers.length) numbers = java.util.Arrays.copyOf(numbers, 2 * numbers.length);
+                final boolean arc = cmd == 'A' || cmd == 'a';
+                for (int i = 0, n = numbersOf(cmd); i < n; i++) numbers[count++] = arc && (i == 3 || i == 4) ? flag() : number();
+                // Repeated coordinates reuse the command (handled by the loop), but z takes none.
+                if (cmd == 'z' || cmd == 'Z') cmd = ' ';
             }
         }
 
-        private void exec(Path p, char cmd) {
+        private int numbersOf(char cmd) {
+            switch (cmd) {
+                case 'Z': case 'z':
+                    return 0;
+                case 'H': case 'h': case 'V': case 'v':
+                    return 1;
+                case 'M': case 'm': case 'L': case 'l': case 'T': case 't':
+                    return 2;
+                case 'S': case 's': case 'Q': case 'q':
+                    return 4;
+                case 'C': case 'c':
+                    return 6;
+                case 'A': case 'a':
+                    return 7;
+                default:
+                    throw new RuntimeException("error in parsing \"" + s + "\": unknown command " + cmd);
+            }
+        }
+    }
+
+    private static final class Pen {
+        private final float[] numbers;
+        private int next;
+        private float curX, curY, ctrlX, ctrlY, startX, startY;
+        private char prevCmd = ' ';
+
+        Pen(float[] numbers) {
+            this.numbers = numbers;
+        }
+
+        private float number() {
+            return numbers[next++];
+        }
+
+        private boolean flag() {
+            return number() != 0;
+        }
+
+        void exec(Path p, char cmd) {
             switch (cmd) {
                 case 'M': case 'm': {
                     float x = number(), y = number();
@@ -193,7 +263,8 @@ public class PathParser {
                     break;
                 }
                 case 'A': case 'a': {
-                    float rx = number(), ry = number(), rot = number();
+                    // An interpolator that overshoots can make them negative.
+                    float rx = Math.abs(number()), ry = Math.abs(number()), rot = number();
                     boolean large = flag(), sweep = flag();
                     float x = number(), y = number();
                     if (cmd == 'a') {
@@ -210,9 +281,8 @@ public class PathParser {
                     curX = ctrlX = startX;
                     curY = ctrlY = startY;
                     break;
-                default:
-                    throw new RuntimeException("error in parsing \"" + s + "\": unknown command " + cmd);
             }
+            prevCmd = cmd;
         }
 
         /** SVG elliptical arc as cubic Béziers (endpoint to center parameterization). */

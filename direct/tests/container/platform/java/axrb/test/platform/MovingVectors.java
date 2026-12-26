@@ -1,13 +1,17 @@
 package axrb.test.platform;
 
+import static axrb.test.platform.MainActivity.fails;
 import static axrb.test.platform.MainActivity.same;
 
+import android.animation.AnimatorInflater;
 import android.app.Activity;
 import android.graphics.Bitmap;
 import android.graphics.drawable.Animatable2;
 import android.graphics.drawable.AnimatedVectorDrawable;
 import android.graphics.drawable.Drawable;
+import android.view.InflateException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.FutureTask;
@@ -28,6 +32,7 @@ final class MovingVectors {
         once(activity, copy);
         stopAndReset(activity, vector);
         forEver(activity);
+        shapes(activity);
     }
 
     private static <T> T onMain(Activity activity, Callable<T> what) throws Exception {
@@ -140,6 +145,36 @@ final class MovingVectors {
             return null;
         });
         same(events.all.toString(), "[start, end, start, end]");
+    }
+
+    /** Where the green area is in the first column, and how wide it is at its bottom. */
+    private static int[] area(Activity activity, Drawable vector) throws Exception {
+        final Bitmap b = onMain(activity, () -> Trims.draw(vector));
+        int top = 0, right = 0;
+        while (top < 100 && b.getPixel(2, top) != 0xFF00FF00) top++;
+        while (right < 100 && b.getPixel(right, 98) == 0xFF00FF00) right++;
+        return new int[] {top, right};
+    }
+
+    private static void shapes(Activity activity) throws Exception {
+        final AnimatedVectorDrawable vector = (AnimatedVectorDrawable) activity.getDrawable(R.drawable.turning_animated);
+        same(Arrays.toString(area(activity, vector)), "[80, 100]");
+        onMain(activity, () -> {
+            vector.start();
+            return null;
+        });
+        boolean between = false;
+        while (onMain(activity, vector::isRunning)) {
+            final int[] now = area(activity, vector);
+            // Both edges are equally far on their way, give or take a pixel.
+            if (now[1] > 55 && now[1] < 95) {
+                same(Math.abs((80 - now[0]) / 20f - (100 - now[1]) / 50f) < 0.12f, true);
+                between = true;
+            }
+        }
+        same(between, true);
+        same(Arrays.toString(area(activity, vector)), "[70, 50]");
+        fails(InflateException.class, () -> AnimatorInflater.loadAnimator(activity, R.animator.turn_wrong));
     }
 
     private static void forEver(Activity activity) throws Exception {
