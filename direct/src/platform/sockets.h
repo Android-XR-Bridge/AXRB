@@ -42,6 +42,16 @@ int64_t socket_open(int host_family, int host_type, int protocol, Socket& out);
 int64_t socket_accept(Socket listener, Socket& out, sockaddr_storage& from, AddressLength& from_length);
 void socket_close(Socket socket);
 int64_t socket_connect(Socket socket, const sockaddr* to, AddressLength length);  // -EINPROGRESS: poll it
+// Where a connect's outcome is told: Windows sends it (SocketWatch's `changed`),
+// elsewhere the socket itself has it, as SO_ERROR.
+#ifdef _WIN32
+inline constexpr bool kSocketKeepsOutcome = false;
+#else
+inline constexpr bool kSocketKeepsOutcome = true;
+#endif
+// After a connect that failed later on and whose error was read: the next one is
+// a new attempt. (Linux itself answers it with ECONNABORTED, once.)
+void socket_connect_failed(Socket socket);
 // For the HLE runtime, before its first connect: SocketWatch::connect to any
 // loopback address behaves as on Linux, which refuses it at once when nobody
 // listens, and waits when the listener's queue is full. Without this, on

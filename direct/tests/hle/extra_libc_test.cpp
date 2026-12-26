@@ -424,6 +424,16 @@ void test_localhost() {
         close(client);
         freeaddrinfo(list);
     }
+    // Refused, twice, where nobody listens; then the same socket gets through.
+    const int silent = socket(AF_INET, SOCK_STREAM, 0), again = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in nobody = at;
+    nobody.sin_port = 0;
+    length = sizeof nobody;
+    CHECK(!bind(silent, reinterpret_cast<sockaddr*>(&nobody), sizeof nobody) && !getsockname(silent, reinterpret_cast<sockaddr*>(&nobody), &length));
+    for (int i = 0; i < 2; ++i) CHECK(connect(again, reinterpret_cast<sockaddr*>(&nobody), sizeof nobody) == -1 && errno == ECONNREFUSED);
+    CHECK(!connect(again, reinterpret_cast<sockaddr*>(&at), sizeof at));
+    close(again);
+    close(silent);
     // More clients than its queue holds: they wait until it has time for them.
     CHECK(!listen(server, 1));
     pollfd clients[8];

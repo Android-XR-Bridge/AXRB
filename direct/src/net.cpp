@@ -332,7 +332,11 @@ public:
             state_ = State::Connected;
             return 0;
         }
-        if (r != -EINPROGRESS_) return r;
+        if (r != -EINPROGRESS_) {
+            // The second connect() may be the one that is told of the failure.
+            if (os::kSocketKeepsOutcome && state_ == State::Connecting && r != -EALREADY_ && r != -EISCONN_) state_ = State::Fresh;
+            return r;
+        }
         state_ = State::Connecting;
         if (nonblocking() || type_ != SOCK_STREAM_) return type_ == SOCK_STREAM_ ? -EINPROGRESS_ : 0;
         const int64_t deadline =
@@ -342,7 +346,9 @@ public:
         waiters_.remove(&t);
         if (w == -EINTR_) return -EINTR_;
         if (w == -ETIMEDOUT_) return again ? -EALREADY_ : -EINPROGRESS_;
-        return take_error();
+        const int64_t error = take_error();
+        if (error) os::socket_connect_failed(socket_);
+        return error;
     }
 
     // shutdown() of a socket that waits at a full queue here: that ends it.
@@ -364,7 +370,8 @@ public:
             if (state_ == State::Connecting) state_ = State::Fresh;
             return os::socket_errno(value);
         }
-        if (state_ == State::Connecting) state_ = State::Connected;
+        // No error may also mean that it is not over yet.
+        if (state_ == State::Connecting && (!os::kSocketKeepsOutcome || os::socket_state(socket_).writable)) state_ = State::Connected;
         return 0;
     }
 

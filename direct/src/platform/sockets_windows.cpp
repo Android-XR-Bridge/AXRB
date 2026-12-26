@@ -80,6 +80,8 @@ static void refuse_at_once(Socket socket) {
     WSAIoctl(socket, SIO_TCP_INITIAL_RTO, &rto, sizeof rto, nullptr, 0, &unused, nullptr, nullptr);
 }
 
+void socket_connect_failed(Socket) {}
+
 int64_t socket_connect(Socket socket, const sockaddr* to, AddressLength length) {
     if (to->sa_family == AF_INET && reinterpret_cast<const sockaddr_in*>(to)->sin_addr.s_addr == htonl(INADDR_LOOPBACK)) refuse_at_once(socket);
     if (::connect(socket, to, length) == 0) return 0;
