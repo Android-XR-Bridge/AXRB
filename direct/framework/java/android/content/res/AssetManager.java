@@ -1,6 +1,7 @@
 package android.content.res;
 
 import android.util.TypedValue;
+import com.axrb.runtime.ResourceLocales;
 import com.axrb.runtime.NativeCleaner;
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -8,7 +9,9 @@ import java.io.InputStream;
 import java.lang.ref.Cleaner;
 import java.util.Objects;
 import java.lang.ref.WeakReference;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.WeakHashMap;
 
 /**
@@ -292,8 +295,26 @@ public final class AssetManager implements AutoCloseable {
         }
     }
 
+    /** The languages there are values for, as language tags. */
+    public String[] getLocales() {
+        return languages(nativeGetLocales(false));
+    }
+
+    /** Hidden: those of the app alone. */
+    public String[] getNonSystemLocales() {
+        return languages(nativeGetLocales(true));
+    }
+
+    private static String[] languages(String[] names) {
+        final ArrayList<String> languages = new ArrayList<String>();
+        for (String name : names) {
+            if (!name.isEmpty()) languages.add(name.equals("tl") || name.startsWith("tl-") ? "fil" + name.substring(2) : name);
+        }
+        return languages.toArray(new String[0]);
+    }
+
     /** The values of nativeSetConfiguration, in its order, without the locale. */
-    void setConfiguration(String locale, int... values) {
+    void setConfiguration(Locale locale, int... values) {
         final Config config = new Config(locale, values);
         synchronized (sTables) {
             final WeakReference<Config> same = sConfigs.get(config);
@@ -304,16 +325,18 @@ public final class AssetManager implements AutoCloseable {
     }
 
     private static final class Config {
-        private final String locale;
+        private final Locale locale;
         private final int[] v;
+        private int[] ranks;
 
-        Config(String locale, int[] values) {
+        Config(Locale locale, int[] values) {
             this.locale = locale;
             v = values;
         }
 
         void set() {
-            nativeSetConfiguration(v[0], v[1], locale, v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12],
+            if (ranks == null) ranks = ResourceLocales.rank(locale, nativeGetLocales(false));
+            nativeSetConfiguration(v[0], v[1], ranks, v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12],
                     v[13], v[14], v[15], v[16]);
         }
 
@@ -469,7 +492,11 @@ public final class AssetManager implements AutoCloseable {
     /** Of a file of the app's package outside assets/. */
     private static native long[] nativeOpenNonAssetFd(String name);
 
-    private static native void nativeSetConfiguration(int mcc, int mnc, String locale, int orientation,
+    /** The names of the languages, "" for values without one. app: those of the app alone, else all. */
+    private static native String[] nativeGetLocales(boolean app);
+
+    /** localeRanks: ResourceLocales.rank for all of nativeGetLocales. */
+    private static native void nativeSetConfiguration(int mcc, int mnc, int[] localeRanks, int orientation,
             int touchscreen, int density, int keyboard, int keyboardHidden, int navigation, int screenWidth,
             int screenHeight, int smallestScreenWidthDp, int screenWidthDp, int screenHeightDp, int screenLayout,
             int uiMode, int colorMode, int majorVersion);

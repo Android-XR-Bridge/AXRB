@@ -11,8 +11,8 @@ public final class Scripts {
     private static final String[] USED = {
         "Arab ar ckb fa ks lrc mzn ps sd ug ur az-IQ az-IR ha-CM ha-SD kk-AF kk-CN kk-IR kk-MN ku-LB ky-CN ms-CC pa-PK tg-PK uz-AF",
         "Armn hy", "Avst ae", "Beng as bn mni", "Cakm ccp", "Cans cr iu oj", "Cher chr",
-        "Cyrl ab av ba be bg ce cu cv kk kv ky mk mn os ru sah sr tg tt uk az-RU ug-KZ ug-MN uz-CN",
-        "Deva brx doi hi kok mai mr ne sa sd-IN", "Ethi am ti", "Geor ka", "Grek el", "Gujr gu", "Guru pa", "Hans zh yue-CN",
+        "Cyrl ab av ba be bg ce cu cv kk kv ky mdf mk mn os ru sah sr tg tt uk az-RU ug-KZ ug-MN uz-CN",
+        "Deva bgc bho brx doi hi kok mai mr ne raj sa sd-IN", "Ethi am ti", "Geor ka", "Grek el", "Gujr gu", "Guru pa", "Hans zh yue-CN",
         "Hant yue zh-AU zh-BN zh-GB zh-GF zh-HK zh-ID zh-MO zh-PA zh-PF zh-PH zh-SR zh-TH zh-TW zh-US zh-VN",
         "Hebr he iw ji yi", "Jpan ja", "Khmr km", "Knda kn", "Kore ko", "Laoo lo", "Latn ky-TR sr-ME sr-RO sr-RU sr-TR", "Mlym ml",
         "Mong mn-CN", "Mymr my", "Olck sat", "Orya or", "Sinh si", "Taml ta", "Telu te", "Tfng shi zgh", "Thaa dv", "Thai th",

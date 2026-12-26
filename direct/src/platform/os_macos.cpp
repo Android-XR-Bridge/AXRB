@@ -187,6 +187,8 @@ std::string locales() {
     return list;
 }
 
+std::string user_languages() { return locales(); }
+
 std::wstring library_file_name(const wchar_t* name) { return std::wstring(L"lib") + name + L".dylib"; }
 
 std::wstring application_data_directory() {

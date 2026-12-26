@@ -71,7 +71,8 @@ public final class LocaleList implements Parcelable {
         if (locales.isEmpty()) throw new IllegalArgumentException("locales is empty");
         synchronized (EMPTY) {
             sDefaultLocale = locales.get(index);
-            Locale.setDefault(sDefaultLocale);
+            // The PC may write numbers in another way than its language does; that stays while the language stays.
+            if (!sDefaultLocale.equals(Locale.getDefault())) Locale.setDefault(sDefaultLocale);
             sSet = sDefault = locales;
             sAdjusted = index == 0 ? locales : new LocaleList(sDefaultLocale, locales);
         }
