@@ -1412,7 +1412,10 @@ Dynarmic::A64::UserConfig make_config(Env& env, Dynarmic::ExclusiveMonitor& moni
     if (const char* sites = std::getenv("FUZZ_SITES"); sites && sites[0] == '1') config.indirect_branch_site_cache = true;
 #endif
 #ifdef JITFUZZ_HAS_COMPACT_TABLES
-    if (const char* tables = std::getenv("FUZZ_TABLES"); tables && tables[0] == '1') config.compact_tables = true;
+    if (const char* tables = std::getenv("FUZZ_TABLES"); tables && tables[0] != '0') {
+        config.compact_tables = true;
+        config.check_compact_tables = tables[0] == 'c';  // FUZZ_TABLES=check
+    }
 #endif
 #ifdef JITFUZZ_HAS_HOST_FEATURES
     if (const char* features = std::getenv("FUZZ_FEATURES")) config.host_features = std::strtoull(features, nullptr, 16);
