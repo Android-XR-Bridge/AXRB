@@ -98,6 +98,11 @@ for the graphics card each time. The runtime notices such buffers and gives ANGL
 own hint. `AXRB_DIRECT_GLES_STREAMS=0` turns this off. Integrated GPUs do not
 need it.
 
+ANGLE before 2.1.25992 does not survive textures on two threads whose contexts
+share nothing, such as two `GLSurfaceView`s. The SDK's emulator still has such a
+version. With it, the runtime lets all contexts of an app take turns, as those
+that share objects do anyway. `AXRB_DIRECT_GLES_TAKE_TURNS=0` turns this off.
+
 ## How it is divided
 
 ```

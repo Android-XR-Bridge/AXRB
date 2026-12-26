@@ -307,6 +307,20 @@ bool usage_matters(Handle display) {
     }
     return false;
 }
+// Until 2.1.25992, ANGLE with Vulkan keeps the samplers of all contexts in one
+// table and guards it only among contexts that share objects
+// (https://anglebug.com/440364873). Textures in two others, on two threads,
+// soon end the process.
+bool g_take_turns = false;  // set with the display
+bool must_take_turns(Handle display) {
+    const char* setting = std::getenv("AXRB_DIRECT_GLES_TAKE_TURNS");
+    if (setting && setting[0] == '0') return false;
+    EGL(eglQueryString, const char*, Handle, int);
+    const char *version = eglQueryString ? eglQueryString(display, 0x3054) : nullptr, *extensions = version ? eglQueryString(display, 0x3055) : nullptr;
+    int revision = 0;
+    if (const char* angle = version ? std::strstr(version, "ANGLE 2.1.") : nullptr) revision = std::atoi(angle + 10);
+    return revision < 25992 && extensions && std::strstr(extensions, "EGL_ANGLE_display_semaphore_share_group");
+}
 
 // The one display, initialized with the first ANGLE backend that works here.
 Handle open_display() {
@@ -332,6 +346,7 @@ Handle open_display() {
             if (!display || !(eglInitialize(display, &major, &minor) & 1)) continue;
             LOGI("gles", "EGL %d.%d on %s: %s", major, minor, name, eglQueryString ? eglQueryString(display, 0x3054) : "");
             g_change_usage = type == kVulkan && usage_matters(display);
+            g_take_turns = type == kVulkan && must_take_turns(display);
             return display;
         }
         LOGW("gles", "ANGLE has no display here");
@@ -779,7 +794,18 @@ uint64_t glMapBufferRangeEXT_(unsigned target, int64_t offset, int64_t length, u
 }
 Handle eglCreateContext_(Handle display, Handle config, Handle shared, const int* attributes) {
     EGL(eglCreateContext, Handle, Handle, Handle, Handle, const int*);
-    const Handle context = eglCreateContext ? eglCreateContext(display, config, shared, attributes) : 0;
+    if (!eglCreateContext) return 0;
+    Handle context = 0;
+    if (g_take_turns) {
+        // ANGLE has one lock per group of contexts that share something. This attribute makes it one for
+        // all, and nothing is shared but the names of semaphores (GL_EXT_semaphore).
+        constexpr int kDisplaySemaphoreShareGroup = 0x348D;
+        std::vector<int> all;
+        for (const int* a = attributes; a && *a != kNone; a += 2) all.insert(all.end(), {a[0], a[1]});
+        all.insert(all.end(), {kDisplaySemaphoreShareGroup, 1, kNone});
+        context = eglCreateContext(display, config, shared, all.data());
+    }
+    if (!context) context = eglCreateContext(display, config, shared, attributes);
     if (context && g_change_usage) g_streams.context_created(context, shared);
     return context;
 }

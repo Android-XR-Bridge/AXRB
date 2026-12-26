@@ -1051,6 +1051,14 @@ class ContainerTest(unittest.TestCase):
                 self.assertIn("static buffers that are mapped", run.log)
         self.assertEqual(*sums)
 
+    @needs_surfaces
+    def test_threads_in_opengl_es(self):
+        """Four threads whose contexts share nothing, which older versions of ANGLE do not survive by themselves."""
+        run = Run("glthreads", "wait 40000", limit=60)
+        self.finished(run)
+        r = run.results
+        self.assertEqual((r["wrong"], r["shared"], r["nonsense"]), (["0"], ["1 3000"], ["0 3004"]))
+
     def test_wrong_abi_is_refused(self):
         run = Run("x86", "close")
         self.assertEqual(run.code, 8)
