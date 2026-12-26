@@ -27,6 +27,44 @@ public final class Range<T extends Comparable<? super T>> {
         return value.compareTo(mLower) >= 0 && value.compareTo(mUpper) <= 0;
     }
 
+    public boolean contains(Range<T> range) {
+        return contains(range.mLower) && contains(range.mUpper);
+    }
+
+    /** What both have in common. @throws IllegalArgumentException if that is nothing */
+    public Range<T> intersect(Range<T> range) {
+        return range.contains(this) ? this : contains(range) ? range : between(greater(mLower, range.mLower), less(mUpper, range.mUpper));
+    }
+
+    public Range<T> intersect(T lower, T upper) {
+        return between(greater(mLower, lower), less(mUpper, upper));
+    }
+
+    /** The smallest range with both in it. */
+    public Range<T> extend(Range<T> range) {
+        return range.contains(this) ? range : extend(range.mLower, range.mUpper);
+    }
+
+    public Range<T> extend(T lower, T upper) {
+        return between(less(mLower, lower), greater(mUpper, upper));
+    }
+
+    public Range<T> extend(T value) {
+        return extend(value, value);
+    }
+
+    private Range<T> between(T lower, T upper) {
+        return lower == mLower && upper == mUpper ? this : new Range<T>(lower, upper);
+    }
+
+    private static <T extends Comparable<? super T>> T less(T a, T b) {
+        return a.compareTo(b) <= 0 ? a : b;
+    }
+
+    private static <T extends Comparable<? super T>> T greater(T a, T b) {
+        return a.compareTo(b) >= 0 ? a : b;
+    }
+
     public T clamp(T value) {
         if (value.compareTo(mLower) < 0) return mLower;
         if (value.compareTo(mUpper) > 0) return mUpper;
