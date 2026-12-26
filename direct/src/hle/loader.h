@@ -32,9 +32,9 @@ Library* load_library(GuestThread& thread, const std::string& name, int flags, s
 // The loader's (recursive) lock: held across a load and its JNI_OnLoad, so
 // another thread's dlopen of the same library waits for both, as on Android.
 std::recursive_mutex& loader_lock();
-// dlsym. `handle` null: the default (global) scope; `next_after`: RTLD_NEXT
-// from the library containing that address.
-uint64_t find_symbol(Library* handle, const std::string& name, uint64_t next_after = 0);
+// dlsym. `handle` null: RTLD_DEFAULT or, with `next`, RTLD_NEXT, from the library
+// that contains the address `caller`.
+uint64_t find_symbol(Library* handle, const std::string& name, uint64_t caller = 0, bool next = false);
 // The handle of the main program (dlopen(NULL)): non-zero, not RTLD_NEXT and
 // no library's. dlsym on it searches the global group (find_global_symbol).
 uint64_t global_scope_handle();
@@ -45,6 +45,9 @@ uint64_t find_global_symbol(const std::string& name);
 // and libz functions as guest code: guest/libc/extra.c). It never hides a
 // function of the app's, as it would in the global group.
 void set_last_resort(Library* library);
+// The library whose functions replace those of libc.so and libm.so, wherever these
+// stand in the search order (guest/libc/companion.c). Called once both are loaded.
+void set_companion(Library* library);
 // dlclose: libraries are never unmapped (bionic keeps most of them too).
 int close_library(Library* handle);
 bool is_library_handle(uint64_t handle);
