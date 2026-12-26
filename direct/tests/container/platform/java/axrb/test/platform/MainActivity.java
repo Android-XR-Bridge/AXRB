@@ -160,6 +160,7 @@ public class MainActivity extends Activity {
             test("date_format", () -> Dates.format(this));
             test("date_spans", () -> Dates.spans(this));
             test("file_sizes", () -> Dates.sizes(this));
+            test("bundle_streams", BundleStreams::run);
             test("sqlite", this::sqlite);
             test("sqlite_helper", this::helper);
             test("sqlite_threads", this::threads);
