@@ -21,7 +21,7 @@ public class MainActivity extends Activity {
     private SurfaceView drawn;
     private View bar;
     private TextView text;
-    private boolean small, onTop;
+    private boolean playing = true, small, onTop;
     private int step;
 
     /** A looping player with a view of its own. */
@@ -29,6 +29,12 @@ public class MainActivity extends Activity {
         final SurfaceView view = new SurfaceView(MainActivity.this);
         final MediaPlayer player = new MediaPlayer();
         private boolean prepared;
+        private final Runnable pause = new Runnable() {
+            @Override
+            public void run() {
+                if (!playing && player.isPlaying()) player.pause();
+            }
+        };
 
         Video() {
             view.getHolder().addCallback(this);
@@ -46,6 +52,7 @@ public class MainActivity extends Activity {
                 player.setLooping(true);
                 player.prepare();
                 player.start();
+                view.postDelayed(pause, 100);  // with a picture
             } catch (Exception e) {
                 Log.e("Test", "FATAL EXCEPTION", e);
             }
@@ -93,10 +100,11 @@ public class MainActivity extends Activity {
     public boolean onKeyDown(int code, KeyEvent event) {
         switch (code) {
             case KeyEvent.KEYCODE_P:  // pause and play
+                playing = !playing;
                 for (Video v : new Video[] {main, second}) {
                     if (v == null) continue;
-                    if (v.player.isPlaying()) v.player.pause();
-                    else v.player.start();
+                    if (playing) v.player.start();
+                    else v.player.pause();
                 }
                 break;
             case KeyEvent.KEYCODE_C:  // the controls
