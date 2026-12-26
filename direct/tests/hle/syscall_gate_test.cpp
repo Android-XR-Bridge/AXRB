@@ -390,6 +390,9 @@ extern "C" __attribute__((visibility("default"))) int axrb_crash_handler_test(in
 #ifdef __BIONIC__
 extern "C" void android_set_abort_message(const char*);
 extern "C" int __android_log_assert(const char*, const char*, const char*, ...) __attribute__((weak));
+extern "C" void __android_log_set_aborter(void (*)(const char*)) __attribute__((weak));
+extern "C" void __android_log_call_aborter(const char*) __attribute__((weak));
+extern "C" void __android_log_default_aborter(const char*) __attribute__((weak));
 extern "C" void __stack_chk_fail();
 extern "C" char* __getcwd_chk(char*, size_t, size_t);
 constexpr int kAbortCode = SI_QUEUE;  // Android 16 and versions before it
@@ -503,6 +506,54 @@ void abort_ways() {
 #endif
 }
 
+#ifdef __BIONIC__
+// An aborter of the app's own (__android_log_set_aborter): what it was called with.
+char aborter_text[64];
+volatile int aborters = 0;
+
+void keep_text(const char* text) {
+    aborters = aborters + 1;
+    snprintf(aborter_text, sizeof aborter_text, "%s", text);
+}
+
+void escape_with_text(const char* text) {
+    keep_text(text);
+    siglongjmp(escape, 1);
+}
+
+#define CHECK_ABORTER(count, text) CHECK(aborters == (count) && !strcmp(aborter_text, text))
+
+void aborter_ways() {
+    if (!__android_log_assert || !__android_log_set_aborter || !__android_log_call_aborter || !__android_log_default_aborter) {
+        printf("FAIL liblog has no aborters\n");
+        ++failures;
+        return;
+    }
+    const int before = aborts;
+    aborters = 0;
+    __android_log_set_aborter(escape_with_text);
+    if (!sigsetjmp(escape, 1)) __android_log_assert("condition", "tag", "text %d", 1);
+    CHECK_ABORTER(1, "text 1");
+    if (!sigsetjmp(escape, 1)) __android_log_assert("1 %d 2", "tag", nullptr);
+    CHECK_ABORTER(2, "Assertion failed: 1 %d 2");
+    if (!sigsetjmp(escape, 1)) __android_log_assert(nullptr, "tag", nullptr);
+    CHECK_ABORTER(3, "Unspecified assertion failed");
+    if (!sigsetjmp(escape, 1)) __android_log_call_aborter("called");
+    CHECK_ABORTER(4, "called");
+    // An aborter may return. Then the caller goes on, but __android_log_assert calls abort().
+    __android_log_set_aborter(keep_text);
+    __android_log_call_aborter("back");
+    CHECK_ABORTER(5, "back");
+    CHECK(aborts == before);
+    aborts_once("an aborter that returns", [] { __android_log_assert("condition", "tag", "text %d", 2); });
+    CHECK_ABORTER(6, "text 2");
+    __android_log_set_aborter(__android_log_default_aborter);
+    aborts_once("__android_log_assert, default aborter", [] { __android_log_assert("condition", "tag", "text %d", 3); });
+    aborts_once("__android_log_call_aborter, default aborter", [] { __android_log_call_aborter("called"); });
+    CHECK(aborters == 6);
+}
+#endif
+
 }  // namespace
 
 // abort() runs the app's own handler for SIGABRT (a crash reporter's), once and
@@ -521,6 +572,7 @@ extern "C" __attribute__((visibility("default"))) int axrb_abort_test(int argc, 
     block_abort(SIG_BLOCK);
     aborts_once("abort with SIGABRT blocked", [] { abort(); });
     block_abort(SIG_UNBLOCK);
+    aborter_ways();
 #endif
     for (int i = 0; i < 20; ++i) aborts_once("abort again", [] { abort(); });
     pthread_t t;
