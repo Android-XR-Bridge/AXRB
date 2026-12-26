@@ -319,7 +319,7 @@ beyond what the PC's runtime has.
 
 At a game's first start, and again after every update of the graphics driver,
 the driver has none of its shaders. Unreal then creates its pipelines on the
-render thread, one after the other: the game stands still for minutes where
+render thread, one after the other: the game crawls for a minute or more where
 all it needs is a few of them. `vk_pipelines.h` keeps that off the game's
 threads:
 
