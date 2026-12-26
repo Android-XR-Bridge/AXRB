@@ -64,6 +64,8 @@ public class Activity extends ContextThemeWrapper
     }
 
     final android.os.Binder mToken = new android.os.Binder();
+    /** android:configChanges of the manifest: changes that the activity handles itself. */
+    int mHandledChanges;
     private android.view.WindowManager mWindowManager;
 
     public android.view.WindowManager getWindowManager() {

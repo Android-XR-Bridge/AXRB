@@ -280,6 +280,18 @@ std::string locales() {
     return list;
 }
 
+std::string user_languages() {
+    // "Preferred languages" of the Windows settings.
+    std::wstring names(4096, L'\0');
+    DWORD size = static_cast<DWORD>((names.size() - 2) * sizeof(wchar_t));
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Control Panel\\International\\User Profile", L"Languages", RRF_RT_REG_MULTI_SZ, nullptr,
+                     names.data(), &size) != ERROR_SUCCESS || !names[0])
+        return locales();
+    std::string list;
+    for (const wchar_t* name = names.c_str(); *name; name += wcslen(name) + 1) list += (list.empty() ? "" : ",") + narrow(name);
+    return list;
+}
+
 std::wstring environment(const wchar_t* name) {
     std::wstring value(MAX_PATH * 4, L'\0');
     value.resize(GetEnvironmentVariableW(name, value.data(), static_cast<DWORD>(value.size())));

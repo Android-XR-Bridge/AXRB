@@ -3,8 +3,8 @@ package android.app;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
-import android.content.res.AssetManager;
 import android.content.res.Resources;
+import android.os.LocaleList;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -120,6 +120,7 @@ public final class ActivityThread {
         mClassLoader = dalvik.system.PathClassLoader.forApp(info.sourceDir, System.getProperty("axrb.appJar"),
                 info.nativeLibraryDir, ClassLoader.getSystemClassLoader());
         Thread.currentThread().setContextClassLoader(mClassLoader);
+        loadAppLocales();
         com.axrb.runtime.NativeLoader.setAppClassLoader(mClassLoader);
 
         ContextImpl appContext = createContext();
@@ -134,6 +135,97 @@ public final class ActivityThread {
         mApplication = app;
         installProviders(app);
         app.onCreate();
+    }
+
+    private final java.util.ArrayList<android.content.ContentProvider> mProviders = new java.util.ArrayList<>();
+
+    /**
+     * Main thread: tells the app what became another one, once the resources have it. changed: ActivityInfo.CONFIG_ flags.
+     * Android makes an activity anew when it does not handle one of them itself. Here that is so for another language only:
+     * a window on a desktop changes its size often, and the views follow without.
+     */
+    public void configurationChanged(int changed) {
+        if (changed == 0 || mApplication == null) return;
+        final android.content.res.Configuration config = new android.content.res.Configuration(
+                mApplication.getResources().getConfiguration());
+        mApplication.dispatchConfigurationChanged(config);
+        mComponents.configurationChanged(config);
+        for (android.content.ContentProvider p : mProviders) p.onConfigurationChanged(config);
+        final int language = android.content.pm.ActivityInfo.CONFIG_LOCALE | android.content.pm.ActivityInfo.CONFIG_LAYOUT_DIRECTION;
+        for (Record r : mStack.toArray(new Record[0])) {
+            final Activity a = r.activity;
+            if (a.mFinished || a.mDestroyed) continue;
+            if ((changed & ~a.mHandledChanges) == 0) {
+                a.onConfigurationChanged(new android.content.res.Configuration(a.getResources().getConfiguration()));
+            } else if ((changed & ~a.mHandledChanges & language) != 0) {
+                scheduleRecreate(a);
+            }
+        }
+        android.view.WindowManagerGlobal.getInstance().dispatchConfigurationChanged();
+    }
+
+    // --- the app's own languages ----------------------------------------------------------
+
+    private LocaleList mSystemLocales;
+    private LocaleList mAppLocales = LocaleList.getEmptyLocaleList();
+
+    private java.io.File localesFile() {
+        return new java.io.File(mInfo.dataDir, ".app-locales");
+    }
+
+    /** The languages chosen in an earlier session. Before anything asks for the default one. */
+    private void loadAppLocales() {
+        mSystemLocales = com.axrb.runtime.ResourceLocales.ofUser();
+        try {
+            mAppLocales = LocaleList.forLanguageTags(new String(java.nio.file.Files.readAllBytes(localesFile().toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8).trim());
+        } catch (java.io.IOException e) {
+            // none chosen
+        }
+        LocaleList.setDefault(effectiveLocales());
+    }
+
+    /** Java's default language becomes the one of all that the app's resources are in. */
+    private void setDefaultLocales(LocaleList all) {
+        LocaleList.setDefault(all, all.indexOf(mAppResources.getConfiguration().getLocales().get(0)));
+    }
+
+    /** The app's first, then the system's. */
+    private LocaleList effectiveLocales() {
+        if (mAppLocales.isEmpty()) return mSystemLocales;
+        return LocaleList.forLanguageTags(mAppLocales.toLanguageTags() + "," + mSystemLocales.toLanguageTags());
+    }
+
+    synchronized LocaleList systemLocales() {
+        return mSystemLocales;
+    }
+
+    synchronized LocaleList appLocales() {
+        return mAppLocales;
+    }
+
+    /** What the resources of the app get follows on the main thread. */
+    synchronized void setAppLocales(LocaleList locales) {
+        if (locales.equals(mAppLocales)) return;
+        mAppLocales = locales;
+        try {
+            if (locales.isEmpty()) {
+                java.nio.file.Files.deleteIfExists(localesFile().toPath());
+            } else {
+                java.nio.file.Files.write(localesFile().toPath(), locales.toLanguageTags().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+        } catch (java.io.IOException e) {
+            Log.w(TAG, "the app's languages are not kept", e);
+        }
+        final LocaleList all = effectiveLocales();
+        mH.post(new Runnable() {
+            public void run() {
+                LocaleList.setDefault(all);
+                final int changed = Resources.onLocalesChanged(all);
+                setDefaultLocales(all);
+                configurationChanged(changed);
+            }
+        });
     }
 
     private void installProviders(Application app) throws Exception {
@@ -151,14 +243,24 @@ public final class ActivityThread {
                 continue;
             }
             provider.attachInfo(app, info);
+            mProviders.add(provider);
         }
     }
 
+    /** Those of the application and its services, and those of its activities. A language that an app sets stays in them. */
+    private Resources mAppResources, mActivityResources;
+
+    /** For the application and its services. */
     ContextImpl createContext() {
-        Resources system = Resources.getSystem();
-        AssetManager assets = new AssetManager();
-        Resources res = new Resources(assets, system.getDisplayMetrics(), system.getConfiguration());
-        return new ContextImpl(this, mInfo, mClassLoader, assets, res);
+        if (mAppResources == null) {
+            mAppResources = Resources.forDisplay(null);
+            setDefaultLocales(LocaleList.getDefault());
+        }
+        return createContext(mAppResources);
+    }
+
+    ContextImpl createContext(Resources resources) {
+        return new ContextImpl(this, mInfo, mClassLoader, resources);
     }
 
     private void launchActivity(String className) throws Exception {
@@ -226,19 +328,22 @@ public final class ActivityThread {
     private Activity createActivity(Intent intent, ComponentName component) throws ReflectiveOperationException {
         Activity activity = (Activity) mClassLoader.loadClass(component.getClassName()).newInstance();
         CharSequence label = mLabel;
-        int theme = 0;
+        int theme = 0, handled = 0;
         try {
             final android.content.pm.PackageManager pm = mApplication.getPackageManager();
             final android.content.pm.ActivityInfo info = pm.getActivityInfo(component, 0);
             theme = info.getThemeResource();
+            handled = info.configChanges;
             final CharSequence own = info.loadLabel(pm);
             if (own != null && own.length() > 0) label = own;
         } catch (android.content.pm.PackageManager.NameNotFoundException e) {
             Log.w(TAG, "not in the manifest: " + component);
         }
         activity.setTheme(android.content.res.Resources.selectDefaultTheme(theme, mInfo.targetSdkVersion));
-        final ContextImpl base = createContext();
+        if (mActivityResources == null) mActivityResources = Resources.forDisplay(null);
+        final ContextImpl base = createContext(mActivityResources);
         base.mOuter = activity;
+        activity.mHandledChanges = handled;
         activity.attach(base, this, mApplication, intent, component, label);
         return activity;
     }

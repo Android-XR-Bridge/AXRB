@@ -55,6 +55,9 @@ struct Resources {
     std::unique_ptr<arun::res::ResourceTable> tables[kPackageCount];
     arun::res::AssetSet assets;
     PackageCookies cookies;  // the asset set's cookies are table indices, not package indices
+    std::vector<std::string> locales;  // of both tables, the app's first; NumberLocales
+    size_t app_locales = 0;
+    std::unique_ptr<std::vector<int32_t>> locale_ranks;  // the asset set's configuration points here
 };
 Resources* g_res = nullptr;
 
@@ -96,6 +99,9 @@ bool init_resources() {
         r->cookies.bind(*added, i);
         r->tables[i] = std::move(*table);
     }
+    if (r->tables[kAppPackage]) r->tables[kAppPackage]->NumberLocales(&r->locales);
+    r->app_locales = r->locales.size();
+    if (r->tables[kFrameworkPackage]) r->tables[kFrameworkPackage]->NumberLocales(&r->locales);
     g_res = r;
     return true;
 }
@@ -132,7 +138,27 @@ bool xml_attrs(JNIEnv* env, jintArray ids, jintArray types, jintArray data, std:
     return true;
 }
 
-void JNICALL am_setConfiguration(JNIEnv* env, jclass, jint mcc, jint mnc, jstring locale_text, jint orientation, jint touchscreen,
+// The languages of the tables ("es-MX", "" for none): the app's, or those of both in the order of nativeSetConfiguration's ranks.
+jobjectArray JNICALL am_getLocales(JNIEnv* env, jclass, jboolean app) {
+    const size_t n = !init_resources() ? 0 : app ? g_res->app_locales : g_res->locales.size();
+    jobjectArray names = env->NewObjectArray(static_cast<jsize>(n), env->FindClass("java/lang/String"), nullptr);
+    for (size_t i = 0; names && i < n; ++i) {
+        jstring name = env->NewStringUTF(g_res->locales[i].c_str());
+        env->SetObjectArrayElement(names, static_cast<jsize>(i), name);
+        env->DeleteLocalRef(name);
+    }
+    return names;
+}
+
+// The user's languages, the best known one first; --prop ro.axrb.host_locales=ca-ES,es-ES puts others in their place.
+jstring JNICALL rl_userLanguages(JNIEnv* env, jclass, jstring first) {
+    std::string list = libc::get_property("ro.axrb.host_locales");
+    if (list.empty()) list = utf8(env, first) + "," + os::user_languages();
+    return env->NewStringUTF(list.c_str());
+}
+
+// AssetManager.java holds a lock around it.
+void JNICALL am_setConfiguration(JNIEnv* env, jclass, jint mcc, jint mnc, jintArray locale_ranks, jint orientation, jint touchscreen,
                                  jint density, jint keyboard, jint keyboard_hidden, jint navigation, jint screen_width,
                                  jint screen_height, jint smallest_dp, jint width_dp, jint height_dp, jint layout, jint ui_mode,
                                  jint color_mode, jint major) {
@@ -140,13 +166,9 @@ void JNICALL am_setConfiguration(JNIEnv* env, jclass, jint mcc, jint mnc, jstrin
     arun::res::Config c;
     c.mcc = static_cast<uint16_t>(mcc);
     c.mnc = static_cast<uint16_t>(mnc);
-    const std::string locale = utf8(env, locale_text);
-    const size_t sep = locale.find_first_of("-_");
-    c.language = locale.substr(0, sep);
-    if (sep != std::string::npos) {
-        c.country = locale.substr(sep + 1);
-        if (const size_t more = c.country.find_first_of("-_"); more != std::string::npos) c.country.resize(more);
-    }
+    auto ranks = std::make_unique<std::vector<int32_t>>(static_cast<size_t>(env->GetArrayLength(locale_ranks)));
+    env->GetIntArrayRegion(locale_ranks, 0, static_cast<jsize>(ranks->size()), reinterpret_cast<jint*>(ranks->data()));
+    c.locale_ranks = ranks.get();
     c.orientation = static_cast<uint8_t>(orientation);
     c.touchscreen = static_cast<uint8_t>(touchscreen);
     c.density = static_cast<uint16_t>(density);
@@ -163,6 +185,7 @@ void JNICALL am_setConfiguration(JNIEnv* env, jclass, jint mcc, jint mnc, jstrin
     c.color_mode = static_cast<uint8_t>(color_mode);
     c.sdk_version = static_cast<uint16_t>(major);
     g_res->assets.SetConfig(c);
+    g_res->locale_ranks = std::move(ranks);  // no lookup reads the old ones any more
 }
 
 jboolean JNICALL am_getResourceValue(JNIEnv* env, jclass, jint resid, jint density, jboolean resolve, jintArray out) {
@@ -616,7 +639,8 @@ const AppEnvironment& app_environment() { return g_app; }
 
 bool register_framework_natives(JNIEnv* env) {
     const Native natives[] = {
-        {"android/content/res/AssetManager", "nativeSetConfiguration", "(IILjava/lang/String;IIIIIIIIIIIIIII)V", (void*)&am_setConfiguration},
+        {"android/content/res/AssetManager", "nativeGetLocales", "(Z)[Ljava/lang/String;", (void*)&am_getLocales},
+        {"android/content/res/AssetManager", "nativeSetConfiguration", "(II[IIIIIIIIIIIIIIII)V", (void*)&am_setConfiguration},
         {"android/content/res/AssetManager", "nativeGetResourceValue", "(IIZ[I)Z", (void*)&am_getResourceValue},
         {"android/content/res/AssetManager", "nativeGetBag", "(I)[I", (void*)&am_getBag},
         {"android/content/res/AssetManager", "nativeGetResourceName", "(I)Ljava/lang/String;", (void*)&am_getResourceName},
@@ -644,6 +668,7 @@ bool register_framework_natives(JNIEnv* env) {
         {"android/app/ActivityManager", "nativeAvailableMemory", "()J", (void*)&available_memory},
         {"android/app/ActivityThread", "nativeWaitForStopRequest", "()V", (void*)&wait_for_stop},
         {"android/content/res/ResourcesHost", "nativeDisplayInfo", "([I)V", (void*)&rh_displayInfo},
+        {"com/axrb/runtime/ResourceLocales", "nativeUserLanguages", "(Ljava/lang/String;)Ljava/lang/String;", (void*)&rl_userLanguages},
         {"android/os/ParcelFileDescriptor", "nativeOpen", "(Ljava/lang/String;I)I", (void*)&pfd_open},
         {"com/axrb/runtime/FileDescriptors", "nativeHostHandle", "(I)J", (void*)&fd_host_handle},
         {"android/os/ParcelFileDescriptor", "nativeStatSize", "(I)J", (void*)&pfd_stat_size},

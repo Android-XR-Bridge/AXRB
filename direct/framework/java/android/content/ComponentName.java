@@ -1,6 +1,9 @@
 package android.content;
 
-public final class ComponentName implements Cloneable, Comparable<ComponentName> {
+import android.os.Parcel;
+import android.os.Parcelable;
+
+public final class ComponentName implements Cloneable, Comparable<ComponentName>, Parcelable {
     private final String mPackage;
     private final String mClass;
 
@@ -17,6 +20,10 @@ public final class ComponentName implements Cloneable, Comparable<ComponentName>
 
     public ComponentName(Context pkg, Class<?> cls) {
         this(pkg.getPackageName(), cls.getName());
+    }
+
+    public ComponentName(Parcel in) {
+        this(in.readString(), in.readString());
     }
 
     public String getPackageName() {
@@ -82,5 +89,40 @@ public final class ComponentName implements Cloneable, Comparable<ComponentName>
     @Override
     public String toString() {
         return "ComponentInfo{" + mPackage + "/" + mClass + "}";
+    }
+
+    public static final Parcelable.Creator<ComponentName> CREATOR = new Parcelable.Creator<ComponentName>() {
+        @Override
+        public ComponentName createFromParcel(Parcel in) {
+            return new ComponentName(in);
+        }
+
+        @Override
+        public ComponentName[] newArray(int size) {
+            return new ComponentName[size];
+        }
+    };
+
+    @Override
+    public int describeContents() {
+        return 0;
+    }
+
+    @Override
+    public void writeToParcel(Parcel out, int flags) {
+        out.writeString(mPackage);
+        out.writeString(mClass);
+    }
+
+    /** For a name that may be null. */
+    public static void writeToParcel(ComponentName c, Parcel out) {
+        if (c != null) c.writeToParcel(out, 0);
+        else out.writeString(null);
+    }
+
+    /** What writeToParcel(ComponentName, Parcel) wrote. */
+    public static ComponentName readFromParcel(Parcel in) {
+        final String pkg = in.readString();
+        return pkg != null ? new ComponentName(pkg, in.readString()) : null;
     }
 }

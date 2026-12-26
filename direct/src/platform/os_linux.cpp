@@ -152,6 +152,14 @@ std::string locales() {
     return "";
 }
 
+std::string user_languages() {
+    // gettext's list, "ca:es:en_US"
+    const char* value = getenv("LANGUAGE");
+    std::string list = value ? value : "";
+    for (char& c : list) c = c == ':' ? ',' : c == '_' ? '-' : c;
+    return list.empty() ? locales() : list;
+}
+
 std::wstring library_file_name(const wchar_t* name) { return std::wstring(L"lib") + name + L".so"; }
 
 std::wstring application_data_directory() {

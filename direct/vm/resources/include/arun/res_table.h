@@ -76,6 +76,11 @@ struct Config {
   std::string locale_script, locale_variant;
   std::uint8_t screen_layout2 = 0, color_mode = 0;
 
+  // For a caller that ranks the languages itself. In a table: the locale's index, from NumberLocales. In a device's
+  // configuration: per index 0 if the locale does not suit, else more is better; null leaves it to the rules here. Borrowed.
+  std::uint16_t locale_index = 0;
+  const std::vector<std::int32_t>* locale_ranks = nullptr;
+
   // True if a resource in this configuration may be used on `device`.
   bool Match(const Config& device) const;
   // True if this (matching) configuration is a better choice for `requested`
@@ -123,6 +128,10 @@ class ResourceTable {
   std::optional<std::string> Name(std::uint32_t id) const;
   // Resource id for (package, type, entry) names, or 0.
   std::uint32_t Identifier(std::string_view package, std::string_view type, std::string_view entry) const;
+
+  // Gives every variant the index of its locale's name ("" none, "es-MX", "sr-Latn") in `names`, adding those that are
+  // missing. Not while the table is read.
+  void NumberLocales(std::vector<std::string>* names);
 
   // Every configuration the table has variants for (for diagnostics/tests).
   std::vector<std::string> Configurations() const;
