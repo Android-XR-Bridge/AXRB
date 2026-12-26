@@ -44,28 +44,42 @@ public final class Debug {
         }
 
         public String getMemoryStat(String statName) {
-            return null;
+            return getMemoryStats().get(statName);
         }
     }
 
-    public static void getMemoryInfo(MemoryInfo memoryInfo) {
-        memoryInfo.nativePss = (int) (Runtime.getRuntime().totalMemory() / 1024);
-    }
+    /** The process's physical memory in bytes: VmRSS in /proc/self/status. */
+    private static native long nativeResidentMemory();
 
-    public static long getNativeHeapSize() {
-        return Runtime.getRuntime().totalMemory();
-    }
-
-    public static long getNativeHeapAllocatedSize() {
+    private static long javaMemory() {
         return Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory();
     }
 
+    /** What is not the Java heap's. The native heap cannot be told apart from the rest of it. */
+    private static long nativeMemory() {
+        return Math.max(0, nativeResidentMemory() - javaMemory());
+    }
+
+    public static void getMemoryInfo(MemoryInfo memoryInfo) {
+        // The process shares no memory with others.
+        memoryInfo.dalvikPss = memoryInfo.dalvikPrivateDirty = (int) (javaMemory() / 1024);
+        memoryInfo.nativePss = memoryInfo.nativePrivateDirty = (int) (nativeMemory() / 1024);
+    }
+
+    public static long getNativeHeapSize() {
+        return nativeMemory();
+    }
+
+    public static long getNativeHeapAllocatedSize() {
+        return nativeMemory();
+    }
+
     public static long getNativeHeapFreeSize() {
-        return Runtime.getRuntime().freeMemory();
+        return 0;
     }
 
     public static long getPss() {
-        return Runtime.getRuntime().totalMemory() / 1024;
+        return nativeResidentMemory() / 1024;
     }
 
     public static boolean isDebuggerConnected() {

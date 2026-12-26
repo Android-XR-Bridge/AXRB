@@ -505,6 +505,7 @@ jint JNICALL log_println(JNIEnv* env, jclass, jint, jint priority, jstring tag, 
 }
 jlong JNICALL total_memory(JNIEnv*, jclass) { return static_cast<jlong>(guest_total_memory()); }
 jlong JNICALL available_memory(JNIEnv*, jclass) { return static_cast<jlong>(guest_free_memory()); }
+jlong JNICALL resident_memory(JNIEnv*, jclass) { return static_cast<jlong>(guest_memory().resident); }
 jobject JNICALL app_class_loader(JNIEnv* env, jclass) {
     jclass loader = env->FindClass("java/lang/ClassLoader");
     jmethodID system = env->GetStaticMethodID(loader, "getSystemClassLoader", "()Ljava/lang/ClassLoader;");
@@ -642,6 +643,7 @@ bool register_framework_natives(JNIEnv* env) {
         {"android/util/Log", "println_native", "(IILjava/lang/String;Ljava/lang/String;)I", (void*)&log_println},
         {"android/app/ActivityManager", "nativeTotalMemory", "()J", (void*)&total_memory},
         {"android/app/ActivityManager", "nativeAvailableMemory", "()J", (void*)&available_memory},
+        {"android/os/Debug", "nativeResidentMemory", "()J", (void*)&resident_memory},
         {"android/app/ActivityThread", "nativeWaitForStopRequest", "()V", (void*)&wait_for_stop},
         {"android/content/res/ResourcesHost", "nativeDisplayInfo", "([I)V", (void*)&rh_displayInfo},
         {"android/os/ParcelFileDescriptor", "nativeOpen", "(Ljava/lang/String;I)I", (void*)&pfd_open},

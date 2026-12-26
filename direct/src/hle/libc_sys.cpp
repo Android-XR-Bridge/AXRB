@@ -255,11 +255,9 @@ i64 sysconf_(int name) {
         case 0x004c: return 16384;                   // THREAD_STACK_MIN
         case 0x004e: return 32;                      // TTY_NAME_MAX
         case 0x0060: case 0x0061: return guest_cpu_count();  // NPROCESSORS_CONF/ONLN
-        case 0x0062: case 0x0063: {                  // PHYS_PAGES / AVPHYS_PAGES
-            const uint64_t total = guest_total_memory();
-            const uint64_t available = std::min<uint64_t>(os::memory_status().available, total * 3 / 4);
-            return static_cast<i64>((name == 0x0062 ? total : available) / 4096);
-        }
+        // PHYS_PAGES and AVPHYS_PAGES: sysinfo's total and free memory (bionic's sysinfo.cpp).
+        case 0x0062: return static_cast<i64>(guest_total_memory() / 4096);
+        case 0x0063: return static_cast<i64>(guest_memory().free / 4096);
         case 0x0064: return 200809;                  // MONOTONIC_CLOCK
         case 0x006f: return 255;                     // HOST_NAME_MAX
         case 0x0079: return 40;                      // SYMLOOP_MAX

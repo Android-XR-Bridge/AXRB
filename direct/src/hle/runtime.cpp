@@ -229,6 +229,7 @@ int hle_main(const HleOptions& input) {
             return 2;
         }
     }
+    process().measured_memory = true;
     if (!o.apk.empty()) {
         // The app's file system: /data/app/<pkg>/{base.apk,lib/arm64},
         // /data/data/<pkg>, and the OBB folder on shared storage.
