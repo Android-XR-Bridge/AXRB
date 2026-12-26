@@ -137,6 +137,10 @@ struct Process {
     uint32_t umask = 022;
     std::string cmdline;  // argv joined with NULs
     std::string exe_path;
+    // /proc/self/status tells of no more resident memory than an app on a
+    // device can have (the HLE runtime). The process has more than that: the
+    // translators, HotSpot and the graphics driver live in it.
+    bool cap_resident = false;
     uint64_t start_stack = 0;  // Initial SP, Linux /proc/<pid>/stat field 28.
     std::vector<uint64_t> auxv;
     std::string package;
