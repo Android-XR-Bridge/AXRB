@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 import pathlib
+import random
 import re
 import shutil
 import struct
@@ -110,9 +111,9 @@ def convert(name):
 
 
 class Run:
-    """One session of an app."""
+    """One session of an app. `watch` is called with the process and its log's path while it runs."""
 
-    def __init__(self, app, script, label=None, options=(), env=None, fresh=True, limit=20, size="800x600"):
+    def __init__(self, app, script, label=None, options=(), env=None, fresh=True, limit=20, size="800x600", display=None, watch=None):
         apk, jar, jdk = convert(app)
         self.dir = OPTIONS.work / "runs" / (label or app)
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -124,7 +125,7 @@ class Run:
         (self.dir / "script.txt").write_text(script, encoding="utf-8")
         command = [program("axrb-direct"), "--data", data, "--hle-apk", apk, "--app-jar", jar, "--jdk", jdk,
                    "--framework", OPTIONS.build / "framework", "--hle-companion", OPTIONS.build / "guest" / "lib64" / "libaxrb_libc.so",
-                   "--display", OPTIONS.display, "--audio", "none", "--input-script", self.dir / "script.txt", "--time-limit", limit]
+                   "--display", display or OPTIONS.display, "--audio", "none", "--input-script", self.dir / "script.txt", "--time-limit", limit]
         if size:
             command += ["--size", size]
         command += options
@@ -133,11 +134,14 @@ class Run:
         with open(self.dir / "log.txt", "wb") as log:
             process = subprocess.Popen([str(c) for c in command], stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=environment)
             try:
+                if watch:
+                    watch(process, self.dir / "log.txt")
                 self.code = process.wait(limit + 40)
             except subprocess.TimeoutExpired:
+                self.code = "timeout"
+            finally:
                 process.kill()
                 process.wait()
-                self.code = "timeout"
         self.log = (self.dir / "log.txt").read_text(encoding="utf-8", errors="replace")
         self.results = {}
         for name, value in re.findall(r"RESULT ([^=\s]+)=([^\r\n]*)", self.log):
@@ -365,6 +369,72 @@ class ContainerTest(unittest.TestCase):
         width, height = image[:2]
         for x, y, colour in ((1, 1, rgb[0]), (3, 1, rgb[2][0]), (1, 3, rgb[2][1]), (3, 3, rgb[2][2])):
             self.near(image, width * x // 4, height * y // 4, colour, f"the player's picture, {x}/{y}")
+
+    def video(self, script, setting, watch, limit=30):
+        """A run of the video app in a window, whatever --display says."""
+        run = Run("video", script, label=f"video-{setting or 'on'}".translate({58: "-", 42: "x"}), limit=limit, size="400x300", display="window",
+                  env={"AXRB_DIRECT_VIDEO_WINDOW": setting} if setting else {}, watch=watch)
+        self.finished(run)
+        if setting == "0":
+            self.assertNotIn("window for its video", run.log)
+        elif not re.search("window for its video|through the CPU:", run.log):
+            self.skipTest("no GPU that decodes, or the monitor belongs to another one")
+        return run
+
+    @needs_codecs
+    def test_video_window(self):
+        """The window equals the screenshot, whose video the CPU draws, after all that can happen to a video."""
+        import window_pictures
+
+        for setting in (None, "fail:13*", "0"):
+            for seed in range(1 if setting else 2):
+                with self.subTest(setting=setting, seed=seed):
+                    choose = random.Random(f"{setting} {seed}")
+                    changes = [f"key {k}" for k in "CSMMVGTDN"] + [f"resize {choose.randrange(200, 640)} {choose.randrange(200, 480)}" for _ in range(2)]
+                    script, pictures = ["wait 1000"], {}
+                    for step in range(0, 16, 2):  # P: pause and play
+                        script += [choose.choice(changes), "wait 250", "key P", "wait 250", f"screenshot {step:02}.png", "wait 250"]
+                        script += [choose.choice(changes), "wait 250", f"screenshot {step + 1:02}.png", "wait 250", "key P", "wait 150"]
+
+                    def watch(process, log):
+                        while process.poll() is None and len(pictures) < 16:
+                            for name in re.findall(r"screenshot \S*?(\d\d)\.png\r?\n", log.read_text(encoding="utf-8", errors="replace")):
+                                if name not in pictures:
+                                    time.sleep(0.1)
+                                    pictures[name] = window_pictures.picture_of(window_pictures.window_of(process.pid))
+                            time.sleep(0.02)
+
+                    run = self.video("\n".join(script + ["close"]), setting, watch, limit=60)
+                    self.assertEqual(len(pictures), 16)
+                    for name, picture in pictures.items():
+                        count, first = window_pictures.pixels_that_differ(picture, run.image(f"{name}.png"))
+                        self.assertLess(count, 10, f"{setting} {seed}, {name}: {first}, see {run.dir}")
+                    if setting == "fail:13*":
+                        self.assertIn("video goes through the CPU", run.log)
+
+    @needs_codecs
+    def test_video_goes_on_after_failures(self):
+        """While calls of Direct3D fail, the video never leaves a hole (black, which nothing of the app is)."""
+        import window_pictures
+
+        for setting in ("fail:9", "fail:60+", "fail:37*"):
+            with self.subTest(setting=setting):
+                seen = []
+
+                def watch(process, log):
+                    while process.poll() is None:
+                        window = window_pictures.window_of(process.pid)
+                        width, height, rows = window_pictures.picture_of(window) if window else (0, 0, [])
+                        # The clip's lower right quarter is white from the first picture to the last.
+                        if rows and (seen or rows[height * 3 // 4][width * 3 // 4 * 4:][:3] == b"\xff\xff\xff"):
+                            seen.append(sum(row[x:x + 3] == bytes(3) for row in rows[::8] for x in range(0, width * 4, 32)))
+                        time.sleep(0.005)
+
+                run = self.video("wait 3500\nclose", setting, watch)
+                holes = [i for i, count in enumerate(seen[:-20]) if count]
+                self.assertGreater(len(seen), 50)
+                self.assertFalse(holes, f"{setting}: of {len(seen)} pictures, see {run.dir}")
+                self.assertEqual(run.log.count("video goes through the CPU") > 1, setting == "fail:37*")
 
     def test_platform(self):
         run = Run("platform", "wait 20000", limit=40)

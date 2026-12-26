@@ -63,6 +63,7 @@ inline PicturePtr picture_in_memory(PicturePtr p) {
 template <class T>
 class Pool : public std::enable_shared_from_this<Pool<T>> {
 public:
+    explicit Pool(size_t kept) : kept_(kept) {}  // how many wait for their next use
     // A new one, or one as it was left.
     std::shared_ptr<T> take() {
         std::unique_ptr<T> object;
@@ -77,10 +78,10 @@ public:
 private:
     void give_back(std::unique_ptr<T> object) {
         std::lock_guard<std::mutex> held(lock_);
-        if (free_.size() < kKept) free_.push_back(std::move(object));
+        if (free_.size() < kept_) free_.push_back(std::move(object));
     }
 
-    static constexpr size_t kKept = 3;
+    const size_t kept_;
     std::mutex lock_;
     std::vector<std::unique_ptr<T>> free_;
 };

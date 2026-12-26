@@ -233,9 +233,9 @@ add_executable(axrb-direct
   src/profiler.cpp
   src/hle/angle_vulkan.cpp
   src/hle/display_windows.cpp
-  src/hle/video_layer_windows.cpp
   src/hle/question.cpp
   src/hle/native_entry.asm
+  src/hle/video_layer_windows.cpp
   # The ART mode's.
   src/exec.cpp
   src/app.cpp

@@ -12,8 +12,13 @@
 
 namespace axrb::hle {
 
-// Whether pictures can be shown like that; false for good once it failed.
+// Whether pictures can be shown like that; false for good once anything failed.
 bool video_layers_work();
+// And in this window, whose monitor may have another GPU.
+bool video_layers_work_at(HWND window);
+void video_layers_monitors_changed();
+// `ok`, and without it no more pictures are shown like that: for the windows they need.
+bool video_layers_need(const char* what, bool ok);
 // Draws the picture `width` x `height` pixels large into `window`, which nobody
 // else draws in. False: not possible (any more). Not on the window's own thread.
 bool video_layer_show(HWND window, const media::Picture& picture, int width, int height);

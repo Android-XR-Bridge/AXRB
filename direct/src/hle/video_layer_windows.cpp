@@ -1,12 +1,13 @@
 #include "video_layer_windows.h"
 
+#include "video_layer_shaders.h"
+
 #include "../log.h"
 #include "../media_engine.h"
 
-#include <d3dcompiler.h>
 #include <dxgi1_3.h>
 
-#include <atomic>
+#include <cstdlib>
 #include <map>
 #include <mutex>
 
@@ -16,29 +17,7 @@ namespace {
 
 using media::Com;
 
-// media::picture_to_rgba's integers, for the pixel a picture has at the place.
-constexpr char kShaders[] = R"(
-Texture2D<float> luma : register(t0);
-Texture2D<float2> chroma : register(t1);
-cbuffer Parameters : register(b0) {
-    int2 origin, size;    // what is to be shown of the picture; the first column is even
-    int2 target;          // how large
-    int scale, shift;     // of a sample to 8 bits
-    int ky, krv, kgu, kgv, kbu, black;
-};
-float4 vertex(uint id : SV_VertexID) : SV_Position {
-    return float4(id == 1 ? 3 : -1, id == 2 ? -3 : 1, 0, 1);
-}
-float4 pixel(float4 at : SV_Position) : SV_Target {
-    const int2 p = origin + int2(at.xy) * size / target;
-    const int y = int(luma.Load(int3(p, 0)) * scale + 0.5) >> shift;
-    const int2 uv = ((int2(chroma.Load(int3(p >> 1, 0)) * scale + 0.5) >> shift) - 128) * 128;
-    const int light = ((y - black) * 128 * ky) >> 16;
-    const int3 rgb = int3(light + ((uv.y * krv) >> 16), light - ((uv.x * kgu) >> 16) - ((uv.y * kgv) >> 16), light + ((uv.x * kbu) >> 16));
-    return float4(clamp((rgb + 8) >> 4, 0, 255) / 255.0, 1);
-}
-)";
-
+// The shaders' `Parameters`.
 struct Parameters {
     int32_t origin[2], size[2], target[2], scale, shift, ky, krv, kgu, kgv, kbu, black, unused[2];
 };
@@ -50,7 +29,6 @@ struct Window {
 
 struct Renderer {
     std::mutex lock;  // everything below, and the order of the context's calls
-    bool tried = false;
     Com<ID3D11VertexShader> vertex;
     Com<ID3D11PixelShader> pixel;
     Com<ID3D11Buffer> parameters;
@@ -61,35 +39,68 @@ Renderer& renderer() {
     static Renderer& r = *new Renderer();
     return r;
 }
-std::atomic<bool> g_works{true};
 
 ID3D11Device* device() { return media::decoder_gpu().device; }
 ID3D11DeviceContext* context() { return media::decoder_gpu().context; }
+HRESULT called(HRESULT hr) { return media::gpu_pictures().called(hr); }
+bool failed(const char* what, HRESULT hr) { return media::gpu_pictures().failed(what, hr); }
 
-bool failed(const char* what, HRESULT hr) {
-    if (g_works.exchange(false)) LOGW("display", "video goes through the CPU: %s (0x%08lx)", what, static_cast<unsigned long>(hr));
+// For tests: with AXRB_DIRECT_VIDEO_WINDOW=fail:N the N-th call of Direct3D
+// fails, with fail:N+ all of them from there on, and with fail:N* every N-th,
+// after each of which the GPU is used again soon.
+void read_setting(media::GpuPictures& g) {
+    const char* const text = std::getenv("AXRB_DIRECT_VIDEO_WINDOW");
+    if (!text || std::strncmp(text, "fail:", 5) != 0) return;
+    char* end = nullptr;
+    const long n = std::strtol(text + 5, &end, 10);
+    g.how = *end == '*' ? g.kEvery : *end == '+' ? g.kFromThere : g.kOnce;
+    g.fail = static_cast<int>(n);
+}
+
+// Whether the monitor is one of the GPU that decodes. To another one's Windows
+// would copy every picture, and opening a swapchain takes long.
+bool monitor_is_ours(HMONITOR monitor) {
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof info;
+    if (!GetMonitorInfoW(monitor, &info)) return false;
+    UINT32 paths = 0, modes = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &paths, &modes)) return false;
+    std::vector<DISPLAYCONFIG_PATH_INFO> path(paths);
+    std::vector<DISPLAYCONFIG_MODE_INFO> mode(modes);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &paths, path.data(), &modes, mode.data(), nullptr)) return false;
+    Com<IDXGIDevice> dxgi;
+    Com<IDXGIAdapter> adapter;
+    DXGI_ADAPTER_DESC desc{};
+    if (FAILED(device()->QueryInterface(IID_PPV_ARGS(dxgi.put()))) || FAILED(dxgi->GetAdapter(adapter.put())) || FAILED(adapter->GetDesc(&desc))) return false;
+    for (UINT32 i = 0; i < paths; ++i) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME name{};
+        name.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof name, path[i].sourceInfo.adapterId, path[i].sourceInfo.id};
+        if (!DisplayConfigGetDeviceInfo(&name.header) && !std::wcscmp(name.viewGdiDeviceName, info.szDevice))
+            return !std::memcmp(&path[i].sourceInfo.adapterId, &desc.AdapterLuid, sizeof(LUID));
+    }
     return false;
+}
+
+struct Monitors {
+    std::mutex lock;
+    std::map<HMONITOR, bool> ours;
+};
+Monitors& monitors() {
+    static Monitors& m = *new Monitors();
+    return m;
 }
 
 // renderer().lock held for these.
 bool prepare(Renderer& r) {
-    if (r.tried) return r.parameters.p != nullptr;
-    r.tried = true;
-    // Part of Windows; loaded by those who play a video only.
-    const HMODULE library = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    const auto compile = library ? reinterpret_cast<pD3DCompile>(GetProcAddress(library, "D3DCompile")) : nullptr;
-    if (!compile) return failed("no shader compiler", HRESULT_FROM_WIN32(GetLastError()));
-    Com<ID3DBlob> vertex, pixel, errors;
-    HRESULT hr = compile(kShaders, sizeof kShaders - 1, nullptr, nullptr, nullptr, "vertex", "vs_4_0", 0, 0, vertex.put(), errors.put());
-    if (SUCCEEDED(hr)) hr = compile(kShaders, sizeof kShaders - 1, nullptr, nullptr, nullptr, "pixel", "ps_4_0", 0, 0, pixel.put(), errors.put());
-    if (FAILED(hr)) return failed(errors ? static_cast<const char*>(errors->GetBufferPointer()) : "the shaders", hr);
-    if (FAILED(hr = device()->CreateVertexShader(vertex->GetBufferPointer(), vertex->GetBufferSize(), nullptr, r.vertex.put())) ||
-        FAILED(hr = device()->CreatePixelShader(pixel->GetBufferPointer(), pixel->GetBufferSize(), nullptr, r.pixel.put())) ||
-        FAILED(hr = context()->QueryInterface(IID_PPV_ARGS(r.context_lock.put()))))
-        return failed("the shaders", hr);
+    if (r.parameters) return true;
+    HRESULT hr = called(device()->CreateVertexShader(kVertexShader, sizeof kVertexShader, nullptr, r.vertex.put()));
+    if (SUCCEEDED(hr)) hr = called(device()->CreatePixelShader(kPixelShader, sizeof kPixelShader, nullptr, r.pixel.put()));
+    if (SUCCEEDED(hr)) hr = called(context()->QueryInterface(IID_PPV_ARGS(r.context_lock.put())));
     const D3D11_BUFFER_DESC desc{sizeof(Parameters), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
-    if (FAILED(hr = device()->CreateBuffer(&desc, nullptr, r.parameters.put()))) return failed("a buffer", hr);
-    return true;
+    if (SUCCEEDED(hr)) hr = called(device()->CreateBuffer(&desc, nullptr, r.parameters.put()));
+    if (SUCCEEDED(hr)) return true;
+    r.parameters.reset();
+    return failed("the shaders", hr);
 }
 
 bool draw(Renderer& r, const media::Picture& picture, ID3D11Texture2D* target, int width, int height) {
@@ -99,7 +110,7 @@ bool draw(Renderer& r, const media::Picture& picture, ID3D11Texture2D* target, i
                             {static_cast<int32_t>(picture.crop_width), static_cast<int32_t>(picture.crop_height)},
                             {width, height}, gpu.ten_bit ? 65535 : 255, gpu.ten_bit ? 8 : 0, m.y, m.rv, m.gu, m.gv, m.bu, m.offset, {}};
     Com<ID3D11RenderTargetView> view;
-    if (const HRESULT hr = device()->CreateRenderTargetView(target, nullptr, view.put()); FAILED(hr)) return failed("a picture's target", hr);
+    if (const HRESULT hr = called(device()->CreateRenderTargetView(target, nullptr, view.put())); FAILED(hr)) return failed("a picture's target", hr);
     ID3D11DeviceContext* const c = context();
     r.context_lock->Enter();  // decoders use the context too
     c->UpdateSubresource(r.parameters.p, 0, nullptr, &values, 0, 0);
@@ -126,7 +137,7 @@ HRESULT open_chain(HWND window, Window& w, int width, int height) {
     Com<IDXGIFactory2> factory;
     HRESULT hr = device()->QueryInterface(IID_PPV_ARGS(dxgi.put()));
     if (SUCCEEDED(hr)) hr = dxgi->GetAdapter(adapter.put());
-    if (SUCCEEDED(hr)) hr = adapter->GetParent(IID_PPV_ARGS(factory.put()));
+    if (SUCCEEDED(hr)) hr = called(adapter->GetParent(IID_PPV_ARGS(factory.put())));
     if (FAILED(hr)) return hr;
     DXGI_SWAP_CHAIN_DESC1 desc{};
     desc.Width = static_cast<UINT>(width);
@@ -138,14 +149,46 @@ HRESULT open_chain(HWND window, Window& w, int width, int height) {
     desc.Scaling = DXGI_SCALING_STRETCH;  // until the picture is drawn in the window's new size
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-    hr = factory->CreateSwapChainForHwnd(device(), window, &desc, nullptr, nullptr, w.chain.put());
+    hr = called(factory->CreateSwapChainForHwnd(device(), window, &desc, nullptr, nullptr, w.chain.put()));
     if (SUCCEEDED(hr)) factory->MakeWindowAssociation(window, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
     return hr;
 }
 
 }  // namespace
 
-bool video_layers_work() { return g_works && media::decoder_gpu().manager; }
+bool video_layers_work() {
+    media::GpuPictures& g = media::gpu_pictures();
+    static const bool read = (read_setting(g), true);
+    if (!g.work && read && g.fail && g.how == g.kEvery) {
+        static std::atomic<ULONGLONG> since{0};
+        const ULONGLONG now = GetTickCount64(), before = since;
+        if (!before) since = now;
+        else if (now - before > 100) since = 0, g.work = true;
+    }
+    return g.work && media::decoder_gpu().manager;
+}
+
+bool video_layers_work_at(HWND window) {
+    if (!video_layers_work()) return false;
+    const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+    Monitors& m = monitors();
+    std::lock_guard<std::mutex> held(m.lock);
+    const auto [known, fresh] = m.ours.emplace(monitor, false);
+    if (fresh && !(known->second = monitor_is_ours(monitor))) LOGI("display", "video goes through the CPU on this monitor, which another GPU has");
+    return known->second;
+}
+
+void video_layers_monitors_changed() {
+    Monitors& m = monitors();
+    std::lock_guard<std::mutex> held(m.lock);
+    m.ours.clear();
+}
+
+bool video_layers_need(const char* what, bool ok) {
+    const DWORD error = ok ? 0 : GetLastError();
+    const HRESULT hr = called(ok ? S_OK : error ? HRESULT_FROM_WIN32(error) : E_FAIL);
+    return hr == S_OK || failed(what, hr);
+}
 
 bool video_layer_show(HWND window, const media::Picture& picture, int width, int height) {
     if (!video_layers_work() || !picture.gpu || width <= 0 || height <= 0) return false;
@@ -155,9 +198,9 @@ bool video_layer_show(HWND window, const media::Picture& picture, int width, int
     Window& w = r.windows[window];
     HRESULT hr = S_OK;
     if (!w.chain) hr = open_chain(window, w, width, height);
-    else if (w.width != width || w.height != height) hr = w.chain->ResizeBuffers(0, static_cast<UINT>(width), static_cast<UINT>(height), DXGI_FORMAT_UNKNOWN, 0);
+    else if (w.width != width || w.height != height) hr = called(w.chain->ResizeBuffers(0, static_cast<UINT>(width), static_cast<UINT>(height), DXGI_FORMAT_UNKNOWN, 0));
     Com<ID3D11Texture2D> target;
-    if (SUCCEEDED(hr)) hr = w.chain->GetBuffer(0, IID_PPV_ARGS(target.put()));
+    if (SUCCEEDED(hr)) hr = called(w.chain->GetBuffer(0, IID_PPV_ARGS(target.put())));
     if (FAILED(hr)) {
         r.windows.erase(window);
         return IsWindow(window) ? failed("a swapchain", hr) : false;  // closed meanwhile
@@ -165,15 +208,15 @@ bool video_layer_show(HWND window, const media::Picture& picture, int width, int
     w.width = width;
     w.height = height;
     if (!draw(r, picture, target.p, width, height)) return false;
-    hr = w.chain->Present(0, 0);
+    hr = called(w.chain->Present(0, 0));
     return SUCCEEDED(hr) || (IsWindow(window) ? failed("Present", hr) : false);
 }
 
 void video_layer_close(HWND window) {
     Renderer& r = renderer();
     std::lock_guard<std::mutex> held(r.lock);
-    if (window) r.windows.erase(window);
-    else r.windows.clear();
+    if (!(window ? r.windows.erase(window) : std::exchange(r.windows, {}).size())) return;
+    context()->Flush();  // only then their memory is free
 }
 
 bool video_layer_render(const media::Picture& picture, int width, int height, std::vector<uint32_t>& pixels) {

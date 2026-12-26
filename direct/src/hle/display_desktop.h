@@ -83,6 +83,13 @@ void desktop_layer_place(void* layer, const Rect& rect, bool visible, bool on_to
 void desktop_layer_close(void* layer);
 // The picture of a layer, or with null of the app's window and what is in it.
 bool desktop_capture(void* layer, std::vector<uint32_t>& pixels, int& width, int& height);
+struct LayerPlace {
+    void* layer;
+    Rect rect;
+    bool visible, on_top;
+    void* beneath;  // a layer that is above this one; null: this one is above all others
+    bool operator==(const LayerPlace&) const = default;
+};
 // Draws a picture that is on the GPU (media::Picture::gpu) into a layer that no
 // swapchain of the app's uses, `width` x `height` pixels large, as display.cpp
 // would from its pixels. False: not possible; desktop_shows_pictures says
@@ -90,7 +97,10 @@ bool desktop_capture(void* layer, std::vector<uint32_t>& pixels, int& width, int
 #ifdef _WIN32
 bool desktop_shows_pictures();
 bool desktop_layer_show(void* layer, const media::Picture& picture, int width, int height);
+// desktop_update_overlay, and in the same step these layers get their places.
+void desktop_place_with_overlay(const std::vector<LayerPlace>& layers);
 #else
+inline void desktop_place_with_overlay(const std::vector<LayerPlace>&) {}
 inline bool desktop_shows_pictures() { return false; }
 inline bool desktop_layer_show(void*, const media::Picture&, int, int) { return false; }
 #endif

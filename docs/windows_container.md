@@ -128,13 +128,6 @@ A picture has layers: the views of all windows, and the surfaces beneath them
 Every producer of frames is held to the display's refresh rate with two frames
 ahead (`display_frame_turn`), as Android's queue of buffers does.
 
-On Windows, a layer whose video the GPU decoded has a window of its own, as a
-swapchain's has, and the pixels stay on the GPU (`video_layer_windows.h`). The
-CPU gets them for screenshots, `SurfaceTexture` and `ImageReader`, where a
-drawn surface covers a part of the video, and always when the GPU cannot do
-it: without a decoder for the format, or after an error, which the log names
-("video goes through the CPU").
-
 Java's message loop also serves the descriptors native code gives its thread's
 `ALooper`, and `AChoreographer` (`looper_watch`).
 
@@ -143,6 +136,16 @@ then to the views (`ViewRootImpl`) or to native code (`AInputQueue`). Keys
 native code leaves unhandled go back to the views.
 
 Audio is WASAPI, or silent with the same timing.
+
+On Windows, a layer whose video the GPU decoded has a window of its own, as a
+swapchain's has, and the pixels stay on the GPU (`video_layer_windows.h`). The
+CPU gets them for screenshots, `SurfaceTexture` and `ImageReader`, where a
+drawn surface covers a part of the video, and always when the GPU cannot do
+it: without a decoder for the format, on a monitor another GPU has, or after an
+error, which the log names ("video goes through the CPU").
+`AXRB_DIRECT_VIDEO_WINDOW=0` turns this off: each picture is then converted by
+the CPU at once. With `fail:N`, `fail:N+` or `fail:N*` the N-th call of Direct3D
+fails, all from there on or every N-th, which the tests use.
 
 ### Scripts
 

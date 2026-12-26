@@ -33,7 +33,6 @@ struct Desktop {
     HWND runner = nullptr;   // message-only: runs functions on the thread
     HWND window = nullptr;
     HWND overlay = nullptr;  // the UI above swapchain windows
-    std::atomic<bool> no_overlay{false};  // there is none on this Windows
     HDC overlay_dc = nullptr;  // with its bitmap, while the overlay shows
     HBITMAP overlay_bitmap = nullptr;
     uint32_t* overlay_pixels = nullptr;
@@ -127,9 +126,16 @@ void drop_overlay_bitmap(Desktop& d) {
     d.overlay_size = {};
 }
 
+void place_layer(Desktop& d, HWND window, const Rect& r, bool visible, bool on_top, HWND beneath = nullptr);
+
 // Shows the UI above the swapchain windows, or hides the overlay when there are none.
-void update_overlay(Desktop& d) {
-    if (!d.window) return;
+// `layers` get their places right before it: in this order, and with nothing between,
+// the desktop compositor nearly always shows both in the same frame.
+void update_overlay(Desktop& d, const std::vector<LayerPlace>& layers = {}) {
+    const auto place_layers = [&] {
+        for (const LayerPlace& l : layers) place_layer(d, static_cast<HWND>(l.layer), l.rect, l.visible, l.on_top, static_cast<HWND>(l.beneath));
+    };
+    if (!d.window) return place_layers();
     const bool wanted = display_paint_overlay([&](const uint32_t* pixels, int width, int height) {
         if (d.overlay_size.cx != width || d.overlay_size.cy != height) {
             drop_overlay_bitmap(d);
@@ -137,7 +143,7 @@ void update_overlay(Desktop& d) {
             void* bits = nullptr;
             d.overlay_dc = CreateCompatibleDC(nullptr);
             d.overlay_bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-            if (!d.overlay_dc || !d.overlay_bitmap) return drop_overlay_bitmap(d);
+            if (!video_layers_need("no bitmap for the views above it", d.overlay_dc && d.overlay_bitmap)) return drop_overlay_bitmap(d);
             SelectObject(d.overlay_dc, d.overlay_bitmap);
             d.overlay_pixels = static_cast<uint32_t*>(bits);
             d.overlay_size = {width, height};
@@ -152,19 +158,18 @@ void update_overlay(Desktop& d) {
             ShowWindow(d.overlay, SW_HIDE);
         }
         drop_overlay_bitmap(d);
-        return;
+        return place_layers();
     }
-    if (!d.overlay_dc) return;
+    if (!d.overlay_dc) return place_layers();
     SIZE size = d.overlay_size;
     const bool created = !d.overlay;
     if (created) {
         d.overlay = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, kLayerClass, L"", WS_CHILD | WS_DISABLED, 0, 0,
                                     size.cx, size.cy, d.window, nullptr, GetModuleHandleW(nullptr), nullptr);
-        if (!d.overlay) {
+        if (!video_layers_need("no window for the views above it", d.overlay != nullptr) && !d.overlay) {
             static std::once_flag once;
             std::call_once(once, [] { LOGW("display", "no overlay window (%lu): views over native surfaces are hidden", GetLastError()); });
-            d.no_overlay = true;
-            return;
+            return place_layers();
         }
     }
     HDC screen = GetDC(nullptr);
@@ -172,7 +177,8 @@ void update_overlay(Desktop& d) {
     BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
     // Above the layers so far; place_layer puts the others beneath it, or above.
     SetWindowPos(d.overlay, HWND_TOP, 0, 0, size.cx, size.cy, SWP_NOACTIVATE | SWP_SHOWWINDOW | (created ? 0 : SWP_NOZORDER));
-    UpdateLayeredWindow(d.overlay, screen, &target, &size, d.overlay_dc, &source, 0, &blend, ULW_ALPHA);
+    place_layers();
+    video_layers_need("the views above it cannot be shown", UpdateLayeredWindow(d.overlay, screen, &target, &size, d.overlay_dc, &source, 0, &blend, ULW_ALPHA));
     ReleaseDC(nullptr, screen);
 }
 
@@ -276,6 +282,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             LOGI("display", "window closed");
             request_session_end("window closed");
             return 0;
+        case WM_DISPLAYCHANGE: video_layers_monitors_changed(); break;
         case WM_DPICHANGED: {
             const RECT* r = reinterpret_cast<const RECT*>(lp);
             SetWindowPos(window, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -397,14 +404,14 @@ void on_window_thread(const std::function<void()>& f) {
 }
 
 // Places and shows (or hides) a layer's window. Window thread.
-void place_layer(Desktop& d, HWND window, const Rect& r, bool visible, bool on_top) {
+void place_layer(Desktop& d, HWND window, const Rect& r, bool visible, bool on_top, HWND beneath) {
     if (!d.window) {
         // Off every monitor, but shown: the desktop compositor keeps its picture.
         SetWindowPos(window, nullptr, -30000, -30000, std::max(1, r.width()), std::max(1, r.height()),
                      SWP_NOZORDER | SWP_NOACTIVATE | (visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
         return;
     }
-    SetWindowPos(window, on_top || !d.overlay ? HWND_TOP : d.overlay, r.left, r.top, std::max(1, r.width()),
+    SetWindowPos(window, beneath ? beneath : on_top || !d.overlay ? HWND_TOP : d.overlay, r.left, r.top, std::max(1, r.width()),
                  std::max(1, r.height()), SWP_NOACTIVATE | (visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
 }
 
@@ -528,6 +535,10 @@ void desktop_update_overlay() {
     on_window_thread([] { update_overlay(desktop()); });
 }
 
+void desktop_place_with_overlay(const std::vector<LayerPlace>& layers) {
+    on_window_thread([&] { update_overlay(desktop(), layers); });
+}
+
 void desktop_close() {
     Desktop& d = desktop();
     video_layer_close(nullptr);
@@ -573,7 +584,7 @@ void desktop_layer_close(void* layer) {
     });
 }
 
-bool desktop_shows_pictures() { return video_layers_work() && !desktop().no_overlay; }
+bool desktop_shows_pictures() { return video_layers_work_at(desktop().window); }
 
 bool desktop_layer_show(void* layer, const media::Picture& picture, int width, int height) {
     return video_layer_show(static_cast<HWND>(layer), picture, width, height);

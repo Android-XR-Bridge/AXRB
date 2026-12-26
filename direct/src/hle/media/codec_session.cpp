@@ -58,7 +58,7 @@ bool CodecSession::configure(const CodecSettings& settings) {
     error_told_ = false;
     if (!is_pcm(*mime_)) {
         codec_ = std::make_unique<Codec>(mime_);
-        codec_->reuse_pictures();
+        if (surfaces_keep_pictures()) codec_->reuse_pictures();
         CodecConfig config{settings.width, settings.height, settings.sample_rate, settings.channels, settings.adts ? 1 : 0};
         std::vector<uint8_t> joined[2];
         // The engine takes two; what follows belongs to neither Opus nor the
