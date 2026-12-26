@@ -2,9 +2,12 @@
 
 #include "surface_queue.h"
 
+#include "../../files.h"
+#include "../../linux_sockets.h"
 #include "../hle.h"
 #include "../jni_bridge.h"
 #include "../jni_util.h"
+#include "../libc.h"
 
 #include <set>
 
@@ -204,7 +207,58 @@ int AHardwareBuffer_getId_(uint64_t buffer, uint64_t* out) {
     *out = b->id();
     return 0;
 }
-int unsupported() { return -38; }  // between processes: there is one
+
+// A descriptor of a buffer, like those in a gralloc handle, which the functions
+// below send through a local socket. It keeps the buffer until it is closed.
+class BufferFile final : public OpenFile {
+public:
+    explicit BufferFile(HardwareBufferHle& b) : buffer(b) { buffer.acquire(); }
+    ~BufferFile() override { buffer.release(); }
+    HardwareBufferHle& buffer;
+};
+// For sendmsg() and recvmsg(). (Android sends the buffer's sizes and format as well.)
+struct BufferMessage {
+    char text[16] = "AHardwareBuffer";
+    linux_abi::kiovec part{reinterpret_cast<uint64_t>(text), sizeof text};
+    struct {
+        linux_abi::kcmsghdr head{sizeof(linux_abi::kcmsghdr) + sizeof(int32_t), linux_abi::SOL_SOCKET_, linux_abi::SCM_RIGHTS_};
+        int32_t fd = -1, pad = 0;
+    } control;
+    linux_abi::kmsghdr msg{0, 0, 0, reinterpret_cast<uint64_t>(&part), 1, reinterpret_cast<uint64_t>(&control), sizeof control, 0, 0};
+    int64_t call(uint64_t number, int socket, int flags) {
+        for (;;) {
+            const int64_t r = libc::sys_raw(number, static_cast<uint64_t>(socket), reinterpret_cast<uint64_t>(&msg), static_cast<uint64_t>(flags));
+            if (r != -linux_abi::EINTR_) return r;
+        }
+    }
+};
+int AHardwareBuffer_sendHandleToUnixSocket_(uint64_t buffer, int socket) {
+    auto* b = HardwareBufferHle::at(buffer);
+    if (!b) return kInvalid;
+    if (!linux_sockets) return -38;  // -ENOSYS: descriptors are not passed on
+    if (!fds().get(socket)) return -linux_abi::EBADF_;
+    BufferMessage m;
+    m.control.fd = fds().install(std::make_shared<BufferFile>(*b), true);
+    if (m.control.fd < 0) return m.control.fd;
+    const int64_t r = m.call(211, socket, 0);
+    fds().close(m.control.fd);
+    return r < 0 ? static_cast<int>(r) : 0;
+}
+int AHardwareBuffer_recvHandleFromUnixSocket_(int socket, uint64_t* out) {
+    if (!out) return kInvalid;
+    if (!linux_sockets) return -38;
+    BufferMessage m;
+    const int64_t r = m.call(212, socket, linux_abi::MSG_CMSG_CLOEXEC_);
+    if (r < 0) return static_cast<int>(r);
+    if (!m.msg.msg_controllen) return kInvalid;
+    const auto file = fds().get(m.control.fd);
+    fds().close(m.control.fd);
+    auto* received = dynamic_cast<BufferFile*>(file.get());
+    if (!received) return kInvalid;
+    received->buffer.acquire();
+    *out = reinterpret_cast<uint64_t>(&received->buffer);
+    return 0;
+}
 
 uint64_t AHardwareBuffer_fromHardwareBuffer_(uint64_t, jobject object) {
     JNIEnv* env = jni::host_env();
@@ -301,8 +355,8 @@ void register_hardware_buffers(HostLibrary& android, HostLibrary& windows) {
         lib->fn<&AHardwareBuffer_unlock_>("AHardwareBuffer_unlock");
         lib->fn<&AHardwareBuffer_isSupported_>("AHardwareBuffer_isSupported");
         lib->fn<&AHardwareBuffer_getId_>("AHardwareBuffer_getId");
-        lib->fn<&unsupported>("AHardwareBuffer_sendHandleToUnixSocket");
-        lib->fn<&unsupported>("AHardwareBuffer_recvHandleFromUnixSocket");
+        lib->fn<&AHardwareBuffer_sendHandleToUnixSocket_>("AHardwareBuffer_sendHandleToUnixSocket");
+        lib->fn<&AHardwareBuffer_recvHandleFromUnixSocket_>("AHardwareBuffer_recvHandleFromUnixSocket");
     }
     android.fn<&AHardwareBuffer_fromHardwareBuffer_>("AHardwareBuffer_fromHardwareBuffer");
     android.fn<&AHardwareBuffer_toHardwareBuffer_>("AHardwareBuffer_toHardwareBuffer");
