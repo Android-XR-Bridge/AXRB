@@ -769,7 +769,8 @@ size_t PipeFile::room() {
 void PipeFile::shutdown(int how) {
     if (socket_ && linux_shutdown()) {
         // Both directions first, then the wakes: a thread that waits for
-        // POLLHUP looks once.
+        // POLLHUP looks once. Each end watches both queues, so one of them
+        // counts for edges(): Linux's unix_shutdown() tells each end once.
         if (how != SHUT_RD_) {
             std::lock_guard<std::mutex> held(out_->lock);
             out_->writer_closed = out_->writer_shut = true;
@@ -779,7 +780,7 @@ void PipeFile::shutdown(int how) {
             in_->reader_closed = in_->reader_shut = true;
         }
         out_->waiters.wake_all();
-        in_->waiters.wake_all();
+        in_->waiters.wake_all(0);
         return;
     }
     if ((how == SHUT_WR_ || how == SHUT_RDWR_) && out_) {
