@@ -326,3 +326,4 @@ if(TEST epoll-random)  # and with every signal of the host's sockets lost
   set_tests_properties(epoll-random-lost PROPERTIES TIMEOUT 300 ENVIRONMENT "AXRB_TEST_LOSE_SOCKET_SIGNALS=1"
     PASS_REGULAR_EXPRESSION "signals are missing.*epoll random test: 0 failure")
 endif()
+axrb_guest_test(dual-stack dual_stack 29 -std=c++20)
