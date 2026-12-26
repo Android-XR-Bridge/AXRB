@@ -208,7 +208,10 @@ jint JNICALL poll(JNIEnv* env, jclass cls, jobject descriptor, jint events, jlon
 void JNICALL shutdown(JNIEnv* env, jclass cls, jobject descriptor, jint how) {
     static const auto next = original<void JNICALL(JNIEnv*, jclass, jobject, jint)>("Java_sun_nio_ch_Net_shutdown");
     next(env, cls, descriptor, how);
-    if (!env->ExceptionCheck()) wake(socket_of(env, descriptor), how != SD_SEND, how != SD_RECEIVE);
+    if (env->ExceptionCheck()) return;
+    const SOCKET socket = socket_of(env, descriptor);
+    wake(socket, how != SD_SEND, how != SD_RECEIVE);
+    tell_selectors(env, static_cast<jlong>(socket), how != SD_SEND, how != SD_RECEIVE);
 }
 
 }  // namespace
