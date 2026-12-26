@@ -135,6 +135,7 @@ public class MainActivity extends Activity {
             test("system_colors", () -> SystemColors.run(this));
             test("locations", Places::run);
             test("services", this::services);
+            test("messengers", () -> Speaking.run(this));
             test("broadcasts", this::broadcasts);
             test("content_observers", () -> Observers.run(this));
             test("typed_getters", TypedGetters::run);
@@ -542,7 +543,7 @@ public class MainActivity extends Activity {
         final PackageManager pm = getPackageManager();
         final PackageInfo info = pm.getPackageInfo(getPackageName(),
                 PackageManager.GET_SERVICES | PackageManager.GET_RECEIVERS | PackageManager.GET_SIGNING_CERTIFICATES);
-        same(info.services.length + " " + info.receivers.length, "2 1");
+        same(info.services.length + " " + info.receivers.length, "3 1");
         same(info.signingInfo.getApkContentsSigners().length, 0);  // The test's APK is not signed.
         same(pm.getServiceInfo(new ComponentName(this, Counter.class), 0).name, Counter.class.getName());
         fails(PackageManager.NameNotFoundException.class, () -> pm.getServiceInfo(new ComponentName(this, "No"), 0));
