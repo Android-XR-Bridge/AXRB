@@ -5,6 +5,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -70,6 +71,59 @@ void blend_mode(int mode, Each each) {
         default: return;                                                                                                   // DST
     }
 }
+
+// The modes that only BlendMode has, 19 to 28: https://www.w3.org/TR/compositing-1/#blending, as in Skia. Where there is a source and
+// something below it, each decides the colour. The rest and the alpha are those of SRC_OVER.
+constexpr int kFirstMix = 19;
+using Rgb = std::array<float, 3>;  // blue, green, red, not multiplied by their alpha
+
+inline float light(const Rgb& c) { return 0.11f * c[0] + 0.59f * c[1] + 0.3f * c[2]; }
+inline float least(const Rgb& c) { return std::min(c[0], std::min(c[1], c[2])); }
+inline float range(const Rgb& c) { return std::max(c[0], std::max(c[1], c[2])) - least(c); }
+inline Rgb with_range(const Rgb& c, float wanted) {
+    const float low = least(c), before = range(c), by = before > 0 ? wanted / before : 0;
+    return {(c[0] - low) * by, (c[1] - low) * by, (c[2] - low) * by};
+}
+inline Rgb with_light(Rgb c, float wanted) {
+    const float more = wanted - light(c);
+    for (float& v : c) v += more;
+    const float low = least(c), high = low + range(c);
+    const float up = low < 0 ? wanted / (wanted - low) : 1, down = high > 1 ? (1 - wanted) / (high - wanted) : 1;
+    for (float& v : c) v = wanted + (v - wanted) * up * down;  // back between 0 and 1
+    return c;
+}
+
+inline void mix_colours(int mode, const ColourBlock& s, ColourBlock& d, int n) {
+    const auto mix = [&](auto f) {
+        for (int i = 0; i < n; ++i) {
+            const float sa = s[3][i], da = d[3][i], both = sa * da;
+            Rgb mixed{};
+            if (both > 0) mixed = f(Rgb{s[0][i] / sa, s[1][i] / sa, s[2][i] / sa}, Rgb{d[0][i] / da, d[1][i] / da, d[2][i] / da});
+            for (int k = 0; k < 3; ++k) d[k][i] = s[k][i] * (1 - da) + d[k][i] * (1 - sa) + both * mixed[k];
+            d[3][i] = sa + da - both;
+        }
+    };
+    const auto each = [&](auto f) {
+        mix([&](const Rgb& s, const Rgb& d) { return Rgb{f(s[0], d[0]), f(s[1], d[1]), f(s[2], d[2])}; });
+    };
+    switch (mode) {
+        case 19: return each([](float s, float d) { return d == 0 ? 0 : s == 1 ? 1 : std::min(1.0f, d / (1 - s)); });       // COLOR_DODGE
+        case 20: return each([](float s, float d) { return d == 1 ? 1 : s == 0 ? 0 : 1 - std::min(1.0f, (1 - d) / s); });   // COLOR_BURN
+        case 21: return each([](float s, float d) { return s <= 0.5f ? 2 * s * d : 1 - 2 * (1 - s) * (1 - d); });           // HARD_LIGHT
+        case 22:                                                                                                            // SOFT_LIGHT
+            return each([](float s, float d) {
+                if (s <= 0.5f) return d - (1 - 2 * s) * d * (1 - d);
+                return d + (2 * s - 1) * ((d <= 0.25f ? ((16 * d - 12) * d + 4) * d : std::sqrt(d)) - d);
+            });
+        case 23: return each([](float s, float d) { return std::abs(s - d); });                                             // DIFFERENCE
+        case 24: return each([](float s, float d) { return s + d - 2 * s * d; });                                           // EXCLUSION
+        case 25: return mix([](const Rgb& s, const Rgb& d) { return with_light(with_range(s, range(d)), light(d)); });      // HUE
+        case 26: return mix([](const Rgb& s, const Rgb& d) { return with_light(with_range(d, range(s)), light(d)); });      // SATURATION
+        case 27: return mix([](const Rgb& s, const Rgb& d) { return with_light(s, light(d)); });                            // COLOR
+        case 28: return mix([](const Rgb& s, const Rgb& d) { return with_light(d, light(s)); });                            // LUMINOSITY
+    }
+}
+
 // CLEAR, SRC, SRC_IN, DST_IN, SRC_OUT, DST_ATOP and MULTIPLY change what is there also where the source is empty.
 constexpr bool blends_empty(int mode) { return 0b100'0100'1110'0011 >> mode & 1; }
 
@@ -89,6 +143,7 @@ inline void blend_words(int mode, const uint32_t* from, const uint32_t* covered,
         std::copy_n(d[3], n, alpha);
         if (covered)
             for (int i = 0; i < n; ++i) kept[i] = static_cast<float>(255 - static_cast<int32_t>(covered[at + i] >> 24)) * (1 / 255.0f);
+        if (mode >= kFirstMix) mix_colours(mode, s, d, n);
         blend_mode(mode, [&](auto f) {
             const int pixels = n;  // with variables of its own the compiler vectorises the loops
             for (int k = 0; k < 4; ++k) {
@@ -148,9 +203,14 @@ private:
 
     void apply(ColourBlock& c, int n) const {
         if (mode_ == kMatrix) return multiply(c, n);
+        // The filter's colour is the source and the pixel what is there.
+        if (mode_ >= kFirstMix) {
+            ColourBlock source;
+            for (int k = 0; k < 4; ++k) std::fill_n(source[k], n, color_[k]);
+            return mix_colours(mode_, source, c, n);
+        }
         float alpha[kColourBlock];
         std::copy_n(c[3], n, alpha);
-        // The filter's colour is the source and the pixel what is there.
         blend_mode(mode_, [&](auto f) {
             const int pixels = n;
             for (int k = 0; k < 4; ++k) {

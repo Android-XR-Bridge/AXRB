@@ -2,6 +2,7 @@ package axrb.test.views;
 
 import android.content.Context;
 import android.graphics.Bitmap;
+import android.graphics.BlendMode;
 import android.graphics.Canvas;
 import android.graphics.LinearGradient;
 import android.graphics.Matrix;
@@ -15,10 +16,13 @@ import android.graphics.RectF;
 import android.graphics.Shader;
 import android.view.View;
 import android.widget.FrameLayout;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 
 /**
  * What is drawn with a transfer mode, and in layers. The expected colours are computed here with the formulas in the documentation of
- * PorterDuff.Mode. A pixel that a shape covers only in part keeps as much of what was there, as in Skia, and all others stay as they are.
+ * PorterDuff.Mode and BlendMode. A pixel that a shape covers only in part keeps as much of what was there, as in Skia, and all others stay as they are.
  */
 final class Xfermodes extends Checks {
     private static final int SIZE = 24, BACK = 0xff2060c0;
@@ -44,14 +48,24 @@ final class Xfermodes extends Checks {
         x.report("xfermodes");
     }
 
-    private static String name(PorterDuff.Mode mode) {
-        return mode == PorterDuff.Mode.MULTIPLY ? "MODULATE" : mode == PorterDuff.Mode.ADD ? "PLUS" : mode.name();
+    /** All of PorterDuff.Mode, and what BlendMode has besides. */
+    private static List<Object> modes() {
+        final List<Object> modes = new ArrayList<>(Arrays.asList(PorterDuff.Mode.values()));
+        modes.add(BlendMode.MULTIPLY);
+        for (String mode : ColorFilters.MORE_MODES) modes.add(BlendMode.valueOf(mode));
+        return modes;
     }
 
-    private static Paint paint(int color, PorterDuff.Mode mode) {
+    /** In BlendMode. */
+    private static String name(Object mode) {
+        return mode == PorterDuff.Mode.MULTIPLY ? "MODULATE" : mode == PorterDuff.Mode.ADD ? "PLUS" : mode.toString();
+    }
+
+    private static Paint paint(int color, Object mode) {
         final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         paint.setColor(color);
-        if (mode != null) paint.setXfermode(new PorterDuffXfermode(mode));
+        if (mode instanceof BlendMode) paint.setBlendMode((BlendMode) mode);
+        else if (mode != null) paint.setXfermode(new PorterDuffXfermode((PorterDuff.Mode) mode));
         return paint;
     }
 
@@ -76,11 +90,11 @@ final class Xfermodes extends Checks {
     }
 
     /** `color` with the mode on `there`, of which 1 - `coverage` stays. All of it multiplied by its alpha. */
-    private static double[] blended(PorterDuff.Mode mode, int color, int there, double coverage) {
-        final double[] s = ColorFilters.premultiplied(color), d = ColorFilters.premultiplied(there), out = new double[4];
+    private static double[] blended(Object mode, int color, int there, double coverage) {
+        final double[] s = ColorFilters.premultiplied(color), d = ColorFilters.premultiplied(there), out = ColorFilters.blend(name(mode), s, d);
         for (int k = 0; k < 4; k++) {
             if (mode == PorterDuff.Mode.ADD) out[k] = Math.min(1, coverage * s[k] + d[k]);  // the only one that Skia limits afterwards
-            else out[k] = d[k] + coverage * (ColorFilters.blend(name(mode), s[k], s[3], d[k], d[3]) - d[k]);
+            else out[k] = d[k] + coverage * (out[k] - d[k]);
         }
         return out;
     }
@@ -108,7 +122,7 @@ final class Xfermodes extends Checks {
                 int partly = 0;
                 for (int c : covered) partly += c >>> 24 != 0 && c >>> 24 != 255 ? 1 : 0;
                 same("has soft edges", true, partly > 0);
-                for (PorterDuff.Mode mode : PorterDuff.Mode.values()) {
+                for (Object mode : modes()) {
                     final Bitmap to = striped();
                     draw.on(new Canvas(to), paint(color, mode));
                     final int[] got = pixels(to);
@@ -126,7 +140,7 @@ final class Xfermodes extends Checks {
     private void off(Context context) {
         final int red = 0xffff0000, green = 0xff00ff00;
         part("without modes", () -> {
-            for (PorterDuff.Mode mode : PorterDuff.Mode.values()) {
+            for (Object mode : modes()) {
                 final Bitmap to = filled(5, 1, BACK);
                 final Canvas canvas = new Canvas(to);
                 canvas.drawRect(0, 0, 1, 1, paint(red, mode));
@@ -134,10 +148,15 @@ final class Xfermodes extends Checks {
                 canvas.saveLayer(2, 0, 3, 1, paint(0xff000000, mode));
                 canvas.drawRect(2, 0, 4, 1, paint(red, null));
                 canvas.restore();
-                canvas.clipRect(4, 0, 5, 1);
-                canvas.drawColor(0x80ffffff, mode);
                 final int[] got = pixels(to), expected = {red, green, red, red};
                 for (int i = 0; i < 4; i++) colour(mode + " at " + i, expected[i], got[i]);
+            }
+            for (PorterDuff.Mode mode : PorterDuff.Mode.values()) {
+                final Bitmap to = filled(5, 1, BACK);
+                final Canvas canvas = new Canvas(to);
+                canvas.clipRect(4, 0, 5, 1);
+                canvas.drawColor(0x80ffffff, mode);
+                final int[] got = pixels(to);
                 near(mode + " of drawColor", mode == PorterDuff.Mode.CLEAR ? 0 : mode == PorterDuff.Mode.SRC ? 0x80ffffff : 0xff90b0e0, got[4]);
             }
         });
@@ -245,13 +264,14 @@ final class Xfermodes extends Checks {
             final int call = how;
             part(call == 0 ? "drawColor" : call == 1 ? "drawPaint" : "drawPaint with a shader", () -> {
                 for (int color : new int[] {0xff30c060, 0x9920e0a0}) {
-                    for (PorterDuff.Mode mode : PorterDuff.Mode.values()) {
+                    for (Object mode : modes()) {
+                        if (call == 0 && mode instanceof BlendMode) continue;
                         final Bitmap to = striped();
                         final Canvas canvas = new Canvas(to);
                         canvas.clipRect(2, 5, 22, 20);
                         final Paint paint = paint(call == 2 ? 0xff000000 : color, mode);
                         if (call == 2) paint.setShader(new LinearGradient(0, 0, SIZE, 0, color, color, Shader.TileMode.CLAMP));
-                        if (call == 0) canvas.drawColor(color, mode);
+                        if (call == 0) canvas.drawColor(color, (PorterDuff.Mode) mode);
                         else canvas.drawPaint(paint);
                         final int[] there = pixels(striped()), got = pixels(to);
                         for (int i = 0; i < got.length; i++) {
@@ -310,6 +330,24 @@ final class Xfermodes extends Checks {
             copy.set(paint);
             new Canvas(to).drawRect(0, 0, 1, 1, copy);
             colour("as set", 0, to.getPixel(0, 0));
+        });
+        part("BlendMode of a paint", () -> {
+            final Paint paint = new Paint();
+            same("at first", true, paint.getBlendMode() == null);
+            for (BlendMode mode : BlendMode.values()) {
+                paint.setBlendMode(mode);
+                same("set", mode, paint.getBlendMode());
+                same("of a copy", mode, new Paint(paint).getBlendMode());
+                same("has an Xfermode", true, paint.getXfermode() != null);
+            }
+            paint.setBlendMode(null);
+            same("none", true, paint.getBlendMode() == null && paint.getXfermode() == null);
+            for (PorterDuff.Mode mode : PorterDuff.Mode.values()) {
+                paint.setXfermode(new PorterDuffXfermode(mode));
+                same("of a PorterDuffXfermode", BlendMode.valueOf(name(mode)), paint.getBlendMode());
+            }
+            paint.reset();
+            same("after reset()", true, paint.getBlendMode() == null);
         });
         part("a bitmap without alpha", () -> {
             final Bitmap to = Bitmap.createBitmap(2, 1, Bitmap.Config.RGB_565);
@@ -415,7 +453,7 @@ final class Xfermodes extends Checks {
             colour("empty", BACK, to.getPixel(1, 0));
         });
         part("every mode", () -> {
-            for (PorterDuff.Mode mode : PorterDuff.Mode.values()) {
+            for (Object mode : modes()) {
                 final Bitmap to = striped();
                 final Canvas canvas = new Canvas(to);
                 canvas.clipRect(0, 2, SIZE, 20);

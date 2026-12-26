@@ -287,6 +287,18 @@ public class Paint {
         return xfermode;
     }
 
+    public BlendMode getBlendMode() {
+        for (BlendMode mode : BlendMode.values()) {
+            if (xfermode != null && mode.host == xfermode.mode) return mode;
+        }
+        return null;
+    }
+
+    public void setBlendMode(BlendMode blendmode) {
+        xfermode = blendmode != null ? new Xfermode() : null;
+        if (blendmode != null) xfermode.mode = blendmode.host;
+    }
+
     public Object setPathEffect(Object effect) {
         return effect;
     }
@@ -400,7 +412,7 @@ public class Paint {
         return f;
     }
 
-    /** The ordinal of a PorterDuff.Mode. */
+    /** The number of a mode in src/hle/color_filter.h. */
     final int hostMode() {
         return xfermode != null ? xfermode.mode : PorterDuff.Mode.SRC_OVER.ordinal();
     }
