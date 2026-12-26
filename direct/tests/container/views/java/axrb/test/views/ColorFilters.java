@@ -3,8 +3,12 @@ package axrb.test.views;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
+import android.graphics.BlendMode;
+import android.graphics.BlendModeColorFilter;
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
+import android.graphics.ColorMatrix;
+import android.graphics.ColorMatrixColorFilter;
 import android.graphics.LightingColorFilter;
 import android.graphics.Paint;
 import android.graphics.PorterDuff;
@@ -18,7 +22,7 @@ import java.util.function.UnaryOperator;
 
 /**
  * Colour filters on bitmaps, and the tints that views and drawables make of them. The expected colours are computed here with the
- * formulas in the documentation of PorterDuff.Mode, ColorMatrix and LightingColorFilter.
+ * formulas in the documentation of PorterDuff.Mode, BlendMode, ColorMatrix and LightingColorFilter.
  */
 final class ColorFilters extends Checks {
     private static final int[] PIXELS = {0xffff0000, 0xff20c040, 0xff102080, 0xffffffff, 0xff000000, 0x80ff8000, 0x8040ff80, 0x40c0c0ff, 0,
@@ -59,6 +63,7 @@ final class ColorFilters extends Checks {
             case "SCREEN": return s + d - s * d;
             case "PLUS": return Math.min(1, s + d);
             case "OVERLAY": return (1 - da) * s + (1 - sa) * d + (2 * d < da ? 2 * s * d : sa * da - 2 * (da - d) * (sa - s));
+            case "MULTIPLY": return s * d + s * (1 - da) + d * (1 - sa);
             default: throw new AssertionError(mode);
         }
     }
@@ -144,11 +149,42 @@ final class ColorFilters extends Checks {
             for (PorterDuff.Mode mode : PorterDuff.Mode.values()) {
                 final String name = mode == PorterDuff.Mode.MULTIPLY ? "MODULATE" : mode == PorterDuff.Mode.ADD ? "PLUS" : mode.name();
                 part("PorterDuff " + mode, () -> filtered(Integer.toHexString(color), new PorterDuffColorFilter(color, mode), blending(name, color)));
+                part("BlendMode " + name, () -> filtered(Integer.toHexString(color),
+                        new BlendModeColorFilter(color, BlendMode.valueOf(name)), blending(name, color)));
             }
+            part("BlendMode MULTIPLY", () -> filtered(Integer.toHexString(color),
+                    new BlendModeColorFilter(color, BlendMode.MULTIPLY), blending("MULTIPLY", color)));
         }
     }
 
     private void matrices() {
+        part("saturation", () -> {
+            final ColorMatrix grey = new ColorMatrix();
+            grey.setSaturation(0);
+            filtered("0", new ColorMatrixColorFilter(grey), matrix(new float[] {
+                    .213f, .715f, .072f, 0, 0, .213f, .715f, .072f, 0, 0, .213f, .715f, .072f, 0, 0, 0, 0, 0, 1, 0}));
+            final ColorMatrix more = new ColorMatrix();
+            more.setSaturation(1.5f);
+            filtered("1.5", new ColorMatrixColorFilter(more), matrix(new float[] {
+                    1.3935f, -.3575f, -.036f, 0, 0, -.1065f, 1.1425f, -.036f, 0, 0, -.1065f, -.3575f, 1.464f, 0, 0, 0, 0, 0, 1, 0}));
+        });
+        part("ColorMatrix", () -> {
+            final float[] negative = {-1, 0, 0, 0, 255, 0, -1, 0, 0, 255, 0, 0, -1, 0, 255, 0, 0, 0, 1, 0};
+            filtered("negative", new ColorMatrixColorFilter(negative), matrix(negative));
+            final float[] alpha = {0, 0, 0, 0, 40, 0, 0, 0, 0, 80, 0, 0, 0, 0, 120, .5f, .25f, 0, 0, 30};
+            filtered("alpha of the colours", new ColorMatrixColorFilter(new ColorMatrix(alpha)), matrix(alpha));
+            final ColorMatrix a = new ColorMatrix(), b = new ColorMatrix(), both = new ColorMatrix();
+            a.setRotate(0, 90);  // green becomes blue's share and so on
+            same("rotated", true, Math.abs(a.getArray()[7] - 1) < 1e-6 && Math.abs(a.getArray()[11] + 1) < 1e-6 && a.getArray()[0] == 1);
+            b.set(new float[] {.5f, 0, 0, 0, 10, 0, .25f, 0, 0, 20, 0, 0, 1, 0, 30, 0, 0, 0, 1, 0});
+            both.setConcat(a, b);
+            final float[] expected = {.5f, 0, 0, 0, 10, 0, 0, 1, 0, 30, 0, -.25f, 0, 0, -20, 0, 0, 0, 1, 0};
+            for (int i = 0; i < 20; i++) same("concat " + i, true, Math.abs(both.getArray()[i] - expected[i]) < 1e-4);
+            final ColorMatrix pre = new ColorMatrix(a), post = new ColorMatrix(b);
+            pre.preConcat(b);
+            post.postConcat(a);
+            same("pre, post", true, pre.equals(both) && post.equals(both));
+        });
         part("LightingColorFilter", () -> {
             final float[] m = {128 / 255f, 0, 0, 0, 16, 0, 1, 0, 0, 0, 0, 0, 64 / 255f, 0, 200, 0, 0, 0, 1, 0};
             filtered("", new LightingColorFilter(0x80ff40, 0x1000c8), matrix(m));

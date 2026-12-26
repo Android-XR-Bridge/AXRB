@@ -107,7 +107,7 @@ inline void blend_words(int mode, const uint32_t* from, const uint32_t* covered,
 
 class ColorFilter {
 public:
-    // ColorFilter.spec(): the ordinal of a PorterDuff.Mode and a colour,
+    // ColorFilter.spec(): the ordinal of a PorterDuff.Mode (18 is BlendMode.MULTIPLY) and a colour,
     // or the 20 floats of a ColorMatrix. Anything else changes nothing.
     explicit ColorFilter(const std::vector<int32_t>& spec) {
         if (spec.size() == 2) {
