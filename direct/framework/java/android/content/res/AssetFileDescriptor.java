@@ -43,7 +43,7 @@ public class AssetFileDescriptor implements java.io.Closeable {
     }
 
     public FileInputStream createInputStream() throws IOException {
-        FileInputStream in = new FileInputStream(mFd.getFileDescriptor());
+        FileInputStream in = new ParcelFileDescriptor.AutoCloseInputStream(mFd);
         in.skip(mStartOffset);
         return in;
     }

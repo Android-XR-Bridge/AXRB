@@ -14,7 +14,7 @@ public class ParcelFileDescriptor implements java.io.Closeable {
     public static final int MODE_APPEND = 0x02000000;
 
     private final FileDescriptor mFd;
-    private boolean mClosed;
+    private volatile boolean mClosed;
 
     public ParcelFileDescriptor(FileDescriptor fd) {
         mFd = fd;
@@ -102,8 +102,8 @@ public class ParcelFileDescriptor implements java.io.Closeable {
     }
 
     public int detachFd() {
-        int fd = getFd();
-        com.axrb.runtime.FileDescriptors.set(mFd, -1);
+        if (mClosed) throw new IllegalStateException("Already closed");
+        final int fd = com.axrb.runtime.FileDescriptors.release(mFd);
         mClosed = true;
         return fd;
     }
@@ -113,10 +113,24 @@ public class ParcelFileDescriptor implements java.io.Closeable {
     }
 
     public void close() throws IOException {
+        release();
+    }
+
+    private void release() {
         if (mClosed) return;
         mClosed = true;
-        nativeClose(com.axrb.runtime.FileDescriptors.get(mFd));
-        com.axrb.runtime.FileDescriptors.set(mFd, -1);
+        final int fd = com.axrb.runtime.FileDescriptors.release(mFd);
+        if (fd >= 0) nativeClose(fd);
+    }
+
+    /** Android closes one that was dropped, too. */
+    @Override
+    protected void finalize() throws Throwable {
+        try {
+            release();
+        } finally {
+            super.finalize();
+        }
     }
 
     public String toString() {

@@ -6,6 +6,7 @@
   software NativeActivity (native_app_glue) drawing with ANativeWindow_lock
   looper   Java only: descriptors that a MessageQueue watches
   gles     the same drawing with EGL and OpenGL ES 3
+  descriptors  Java only: how it gets file descriptors and lets go of them
   vulkan   the same drawing with a Vulkan swapchain
   glview   Java only: GLSurfaceView with OpenGL ES 2 and 1, EGL14 offscreen
   keepalive  Java only: HttpURLConnection's idle connections, with servers of its own
@@ -50,6 +51,7 @@ APPS = {
     "software": {"dir": "native", "define": "SOFTWARE", "flags": []},
     "looper": {"dir": "looper", "native": {}, "flags": []},
     "gles": {"dir": "native", "define": "GLES", "flags": ["-lEGL", "-lGLESv3"]},
+    "descriptors": {"dir": "descriptors", "native": {}, "flags": []},
     "vulkan": {"dir": "native", "define": "VULKAN", "flags": ["-lvulkan"]},
     "video": {"dir": "video", "native": {}, "assets": "media/assets", "flags": []},
     "glview": {"dir": "glview", "native": {}, "flags": []},
