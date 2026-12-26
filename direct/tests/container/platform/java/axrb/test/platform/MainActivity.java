@@ -29,6 +29,7 @@ import android.os.ConditionVariable;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
 import android.os.storage.StorageManager;
 import android.system.ErrnoException;
 import android.system.Os;
@@ -50,8 +51,11 @@ import android.webkit.WebViewClient;
 import java.io.File;
 import java.io.FileDescriptor;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -407,6 +411,21 @@ public class MainActivity extends Activity {
         same(got[2], (byte) 3);
         for (FileDescriptor fd : new FileDescriptor[] {client, accepted, server}) Os.close(fd);
         same(Os.inet_pton(OsConstants.AF_INET, "example.com"), null);
+        // A shutdown wakes who reads.
+        try (ServerSocket listener = new ServerSocket(0, 1, local); Socket reader = new Socket(local, listener.getLocalPort())) {
+            reader.setSoTimeout(5000);
+            final Thread other = new Thread(() -> {
+                SystemClock.sleep(100);
+                try {
+                    reader.shutdownInput();
+                } catch (IOException e) {
+                    Log.e("Test", "shutdownInput", e);
+                }
+            });
+            other.start();
+            same(reader.getInputStream().read(), -1);
+            other.join();
+        }
     }
 
     private void text() throws Exception {

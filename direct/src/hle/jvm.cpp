@@ -1,6 +1,7 @@
 // HotSpot in the HLE runtime: creation, guest library loading for Java
 // (com.axrb.runtime.NativeLoader) and the app's main thread.
 
+#include "java_sockets.h"
 #include "jni_bridge.h"
 #include "jni_util.h"
 #include "../crash.h"
@@ -9,6 +10,7 @@
 #include "loader.h"
 
 #include "../cpu.h"
+#include "../linux_sockets.h"
 #include "../log.h"
 #include "../platform/host_fs.h"
 #include "../platform/os.h"
@@ -385,6 +387,10 @@ bool start_jvm(const JvmOptions& o) {
     const JNINativeMethod file_methods[] = {
         {const_cast<char*>("nativeHostPath"), const_cast<char*>("(Ljava/lang/String;)Ljava/lang/String;"), (void*)&native_host_path}};
     if (!files || env->RegisterNatives(files, file_methods, 1) != JNI_OK) env->ExceptionDescribe();
+#ifdef _WIN32
+    if (linux_sockets && !register_socket_natives(env)) LOGW("jvm", "Socket.shutdownInput() and shutdownOutput() wake no thread with this JDK");
+    if (linux_sockets && !register_selector_natives(env)) LOGW("jvm", "SocketChannel.shutdownInput() and shutdownOutput() wake no Selector with this JDK");
+#endif
     if (!register_framework_natives(env)) LOGW("jvm", "some framework natives are missing");
     LOGI("jvm", "HotSpot started (%s)", classpath.c_str());
     return true;
