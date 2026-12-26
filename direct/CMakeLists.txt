@@ -162,6 +162,11 @@ target_compile_options(axrb-jit-dead-links-test PRIVATE /W3 /utf-8 /EHa)
 target_link_libraries(axrb-jit-dead-links-test PRIVATE dynarmic)
 add_test(NAME jit-dead-links COMMAND axrb-jit-dead-links-test)
 set_tests_properties(jit-dead-links PROPERTIES TIMEOUT 600 PASS_REGULAR_EXPRESSION "JIT_DEAD_LINKS_PASS")
+# The queue of flushed code a thread has still to discard (src/code_ranges.h).
+add_executable(axrb-code-ranges-test tests/hle/code_ranges_test.cpp)
+target_include_directories(axrb-code-ranges-test PRIVATE src)
+target_compile_options(axrb-code-ranges-test PRIVATE /W3 /utf-8 /EHsc)
+add_test(NAME code-ranges COMMAND axrb-code-ranges-test)
 # Blocks that continue behind an unconditional B (block_follow_jumps,
 # AXRB_DIRECT_BLOCK_JUMPS): the translator alone, then programs run with the
 # option off and on in child processes of the test (tests/jit_block_jumps.cpp).

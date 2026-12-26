@@ -1,5 +1,6 @@
 #include "cpu.h"
 #include "code_areas.h"
+#include "code_ranges.h"
 #include "cpu_engine.h"
 #include "kernel.h"
 
@@ -208,6 +209,7 @@ static std::atomic<bool> g_top_byte_ignore{true};
 // The HLE runtime's defaults for the settings below that differ from the
 // ART-based mode's (configure_hle_cpu). Independent of Top Byte Ignore.
 static std::atomic<bool> g_hle_cpu{false};
+static std::atomic<bool> g_join_flushes{false};  // code_ranges.h
 void set_top_byte_ignore(bool enabled) { g_top_byte_ignore.store(enabled); }
 void configure_hle_cpu(bool top_byte_ignore) {
     g_hle_cpu.store(true);
@@ -218,6 +220,9 @@ void configure_hle_cpu(bool top_byte_ignore) {
     const char* keep = std::getenv("AXRB_DIRECT_CODE_AREAS");
     const char* translator = std::getenv("AXRB_DIRECT_TRANSLATOR");
     keep_code_areas(!(keep && keep[0] == '0') && (!translator || !*translator || !std::strcmp(translator, "dynarmic")));
+    // AXRB_DIRECT_JOIN_FLUSHES=0: every flushed line stays an entry of its own.
+    const char* join = std::getenv("AXRB_DIRECT_JOIN_FLUSHES");
+    g_join_flushes.store(!(join && join[0] == '0'));
 }
 bool host_call_in_jit() { return t_current && t_current->in_jit_call; }
 
@@ -526,7 +531,7 @@ public:
 
     void queue_invalidation(uint64_t addr, uint64_t len) {
         std::lock_guard<std::mutex> held(invalidate_lock_);
-        invalidations_.push_back({addr, len});
+        invalidations_.add(addr, len, g_join_flushes.load(std::memory_order_relaxed));
         jit_->HaltExecution(kHaltInvalidate);
     }
 
@@ -538,23 +543,10 @@ public:
     bool can_be_kept() const { return keep_ && jit_->Recyclable() && code_size() <= kMaxKeptCode; }
     // Of the guest code it translated, without what every translator starts with.
     size_t code_size() const { return jit_->CodeCacheUsed() - std::min(jit_->CodeCacheUsed(), empty_); }
-    // While nobody takes the ranges they must not pile up: many become one
-    // around all of them.
-    void queue_invalidation_kept(uint64_t addr, uint64_t len) {
-        std::lock_guard<std::mutex> held(invalidate_lock_);
-        invalidations_.push_back({addr, len});
-        if (invalidations_.size() < 64) return;
-        uint64_t from = ~0ull, to = 0;
-        for (auto& [start, length] : invalidations_) {
-            from = std::min(from, start);
-            to = std::max(to, start + length);
-        }
-        invalidations_.assign(1, {from, to - from});
-    }
     void recycle() {
         std::lock_guard<std::mutex> held(invalidate_lock_);
         jit_->Recycle();
-        if (!invalidations_.empty()) jit_->HaltExecution(kHaltInvalidate);
+        if (!invalidations_.ranges.empty()) jit_->HaltExecution(kHaltInvalidate);
         svc_imm = 0;
         exception = {};
         tpidrro_ = 0;
@@ -562,12 +554,12 @@ public:
     void lock_visit() { visit_lock_.lock(); }
 
     void apply_invalidations() {
-        std::vector<std::pair<uint64_t, uint64_t>> ranges;
+        std::vector<CodeRanges::Range> ranges;
         {
             std::lock_guard<std::mutex> held(invalidate_lock_);
-            ranges.swap(invalidations_);
+            ranges.swap(invalidations_.ranges);
         }
-        for (auto& [addr, len] : ranges) jit_->InvalidateCacheRange(addr, len);
+        for (const auto& range : ranges) jit_->InvalidateCacheRange(range.first, range.length());
     }
 
     // --- Dynarmic callbacks ---------------------------------------------------
@@ -847,7 +839,7 @@ private:
     uint64_t tpidrro_ = 0;
     HostCall::Registers registers_{};  // jit_'s
     std::mutex invalidate_lock_;
-    std::vector<std::pair<uint64_t, uint64_t>> invalidations_;
+    CodeRanges invalidations_;
     os::SharedLock visit_lock_;
     bool keep_ = true;
     size_t empty_ = 0;  // CodeCacheUsed of a new translator
@@ -1281,7 +1273,7 @@ void invalidate_code(uint64_t addr, uint64_t len) {
     g_syscall_counts[504].fetch_add((len + 4095) >> 12, std::memory_order_relaxed);
     std::lock_guard<std::mutex> held(g_cpus_lock);
     for (GuestCpu* cpu : g_cpus) cpu->queue_invalidation(addr, len);
-    for (const KeptCpu& kept : g_kept) kept.cpu->queue_invalidation_kept(addr, len);
+    for (const KeptCpu& kept : g_kept) kept.cpu->queue_invalidation(addr, len);
 }
 
 // ---------------------------------------------------------------------------

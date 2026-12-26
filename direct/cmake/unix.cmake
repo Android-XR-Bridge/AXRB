@@ -229,6 +229,7 @@ axrb_test(vk-cache SOURCES tests/vk_cache.cpp)
 axrb_test(mapped-copy SOURCES tests/mapped_copy.cpp INCLUDES "${AXRB_ROOT}/runtime/vulkan")
 axrb_test(jit-warm SOURCES tests/jit_warm.cpp)
 axrb_test(jit-fallbacks SOURCES tests/jit_fallbacks.cpp LIBRARIES dynarmic)
+axrb_test(code-ranges SOURCES tests/hle/code_ranges_test.cpp)
 axrb_test(profiler-support SOURCES tests/profiler_support.cpp)
 axrb_test(ifunc-arg SOURCES tests/hle/ifunc_arg_test.cpp)
 axrb_test(gpu-etc2 SOURCES tests/gpu_etc2.cpp src/bc7_portable.cpp LIBRARIES ${CMAKE_DL_LIBS}
