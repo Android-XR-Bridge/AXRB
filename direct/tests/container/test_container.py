@@ -367,11 +367,28 @@ class ContainerTest(unittest.TestCase):
             self.near(image, width * x // 4, height * y // 4, colour, f"the player's picture, {x}/{y}")
 
     def test_platform(self):
-        run = Run("platform", "wait 20000", limit=40)
+        run = Run("platform", "wait 80000", limit=90)
         self.finished(run)
-        areas = ("json sqlite sqlite_helper sqlite_threads sqlite_errors os_files os_sockets text services broadcasts managers package web plugin").split()
+        areas = ("json sqlite sqlite_helper sqlite_threads sqlite_errors sqlite_wal sqlite_wal_own sqlite_wal_one_connection "
+                 "sqlite_wal_statistics sqlite_wal_schema sqlite_wal_cancel sqlite_wal_modes sqlite_wal_stress sqlite_wal_log "
+                 "sqlite_wal_failures os_files os_sockets text services broadcasts managers package web plugin").split()
         self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
         self.assertEqual((run.results["recreated"], run.results["retained"]), (["yes"], ["object"]))
+        # Once for each database that has to do with one connection.
+        self.assertEqual(sorted(re.findall(r"One connection for all threads that use \S*/databases/(\S+):", run.log)),
+                         ["empty.db", "empty.db/none"] + [f"one{i}.db" for i in range(8)])
+
+    def test_database_programs(self):
+        """Random programs of several threads, and the same with one connection. AXRB_TEST_PROGRAMS=from:to runs others."""
+        programs = {"AXRB_TEST_PROGRAMS": os.environ.get("AXRB_TEST_PROGRAMS", "0:300")}
+        digests = []
+        for label, env in (("programs", {}), ("programs-one", {"AXRB_DIRECT_SQLITE_READERS": "0"})):
+            run = Run("platform", "wait 600000", label=label, env={**programs, **env}, limit=600)
+            self.finished(run)
+            self.assertEqual(run.results.get("programs"), ["ok"])
+            self.assertEqual("One connection" in run.log, not env)
+            digests.append(run.results["digest"])
+        self.assertEqual(digests[0], digests[1])
 
     def test_hardware_buffers_in_vulkan(self):
         run = Run("buffers", "wait 15000", limit=20)

@@ -1,8 +1,8 @@
 // com.axrb.runtime.SQLiteHost: the database behind android.database.sqlite,
 // the SQLite library that is part of the system (winsqlite3.dll on Windows).
 //
-// Java serialises the calls of one database (SQLiteDatabase's lock), so a
-// statement is never used by two threads. A failed call throws the exception
+// Java serialises the calls of one connection (SQLiteDatabase), so a statement
+// is never used by two threads. A failed call throws the exception
 // Android's reference lists for SQLite's result code.
 
 #include "jni_util.h"
