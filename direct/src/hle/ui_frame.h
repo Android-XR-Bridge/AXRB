@@ -8,6 +8,12 @@
 // pixels, outside of which it draws nothing. So the pixels that no differing call of
 // either frame may touch are those of the frame before.
 //
+// Only at the edges of clip paths more matters: calls that follow one another within
+// the same path are mixed with what is below as one (render.h, DrawState::paths). So a
+// call also knows how much of its paths it shares with the one before it. If that
+// changes, all the path may reach is drawn again, and a call that is left out ends
+// what is mixed as one just as if it were drawn.
+//
 // AXRB_DIRECT_REDRAW=0 draws the calls at once, all of them; "check" also draws every
 // frame a second time as a whole and logs pixels that differ.
 
@@ -40,10 +46,13 @@ struct DrawCall {
     int alpha = 255;
     std::vector<float> path, shader;
     std::u16string text;
+    size_t continued = 0;  // UiFrame: of its clip paths, as many numbers as the call before it has as well
 
-    void draw(arun::fw::Graphics& g, arun::fw::NativeBitmap* target, const State& s) const;
+    void draw(arun::fw::Graphics& g, arun::fw::NativeBitmap* target, State s) const;
     // Where it may draw.
     Rect bounds() const;
+    // And where the first of its clip paths may change something.
+    Rect clip_path_bounds() const;
 };
 bool operator==(const DrawCall& a, const DrawCall& b);
 
@@ -71,6 +80,7 @@ public:
 
 private:
     void draw_calls(arun::fw::NativeBitmap* target, const Rect& part);
+    void draw_next(arun::fw::NativeBitmap* target, const DrawCall& call, const Rect* part);
     Rect difference() const;
     void check(const Rect& all, const Rect& part);
 
@@ -83,6 +93,8 @@ private:
     bool immediate_ = false;  // this frame's calls are drawn as they come
     bool off_ = false;        // and those of all frames: a bitmap changed without before_change
     std::atomic<bool> has_sources_{false};  // some of `calls_` draw bitmaps, and wait
+    size_t open_ = 0;  // draw_next: of the clip paths of the last call drawn, the numbers that all calls since then have as well
+    std::vector<float> drawn_paths_;  // and those paths
     // Checks:
     arun::fw::NativeBitmap* second_ = nullptr;
     int frames_ = 0, parts_ = 0;

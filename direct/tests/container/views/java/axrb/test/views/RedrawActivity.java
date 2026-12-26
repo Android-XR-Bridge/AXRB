@@ -7,15 +7,19 @@ import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.LightingColorFilter;
+import android.graphics.Outline;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.PorterDuff;
 import android.graphics.PorterDuffXfermode;
+import android.graphics.RectF;
 import android.graphics.Shader;
 import android.os.Bundle;
 import android.view.Choreographer;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewOutlineProvider;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import java.io.ByteArrayOutputStream;
@@ -24,7 +28,7 @@ import java.nio.IntBuffer;
 import java.util.Arrays;
 
 /**
- * Views of which some change from frame to frame, with transfer modes, layers and bitmaps that are drawn into between two frames
+ * Views of which some change from frame to frame, with transfer modes, layers, clip paths and bitmaps that are drawn into between two frames
  * and within one. The runtime checks each frame against one that is drawn as a whole (AXRB_DIRECT_REDRAW=check).
  */
 public class RedrawActivity extends Activity implements Choreographer.FrameCallback {
@@ -136,6 +140,40 @@ public class RedrawActivity extends Activity implements Choreographer.FrameCallb
             b.recycle();
             canvas.drawCircle(25, 70, 10, with(PorterDuff.Mode.DST_OUT, 0xff000000));
         });
+        // Something that moves in a card with round corners, and a circle that grows.
+        final Path card = new Path(), circle = new Path();
+        card.addRoundRect(5, 5, 115, 95, 18, 18, Path.Direction.CW);
+        add(root, 140, 120, canvas -> {
+            canvas.clipPath(card);
+            canvas.drawColor(0xff406080);
+            canvas.drawRect(mFrame, 0, mFrame + 9, 100, with(null, 0xffffc000));
+        });
+        add(root, 400, 120, canvas -> {
+            circle.reset();
+            circle.addCircle(60, 50, 20 + mFrame / 8, Path.Direction.CW);
+            canvas.clipOutPath(circle);
+            canvas.drawColor(0xffa04060);
+        });
+        // The same path twice in a row, and every fifth frame with something between that lies elsewhere.
+        add(root, 270, 120, canvas -> {
+            for (int i = 0; i < 2; i++) {
+                canvas.save();
+                canvas.clipPath(card);
+                canvas.drawColor(i == 0 ? 0xffff0000 : 0xff0000ff);
+                canvas.drawRect(50, 40, 60, 50, with(null, 0xff000000 | mFrame / 9 * 0x1050));
+                canvas.restore();
+                if (i == 0 && mFrame % 10 < 5) canvas.drawRect(0, 0, 3, 3, with(null, 0xff00ff00));
+            }
+        });
+        // A view with an outline, in which the bitmap from above is drawn.
+        final View outlined = add(root, 530, 120, canvas -> canvas.drawBitmap(mPicture, null, new RectF(0, 0, 120, 100), null));
+        outlined.setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View v, Outline outline) {
+                outline.setRoundRect(0, 0, v.getWidth(), v.getHeight(), 25);
+            }
+        });
+        outlined.setClipToOutline(true);
         // The second half of the time: a layer whose paint changes, and one of its own with a hole.
         mLayered = add(root, 10, 200, canvas -> {
             canvas.drawColor(0xffc0c0c0);

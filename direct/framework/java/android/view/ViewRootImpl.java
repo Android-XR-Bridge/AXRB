@@ -554,6 +554,7 @@ public final class ViewRootImpl implements ViewParent {
         mAttachInfo.mDrawingTime = drawingTime;
         final int save = canvas.save();
         canvas.clipRect(0, 0, mWinFrame.width(), mWinFrame.height());
+        host.clipToOutline(canvas);
         canvas.translate(-host.getScrollX(), -host.getScrollY());
         host.draw(canvas, lpAlpha(), over);
         canvas.restoreToCount(save);

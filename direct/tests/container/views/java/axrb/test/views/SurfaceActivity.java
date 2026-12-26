@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.PorterDuff;
@@ -13,10 +14,11 @@ import android.view.Gravity;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
+import android.view.ViewOutlineProvider;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 
-/** A SurfaceView drawn by a thread of its own, with a view above it, and a small window with a hole. */
+/** A SurfaceView drawn by a thread of its own, with a view above it, and a small window with a hole and round corners. */
 public class SurfaceActivity extends Activity implements SurfaceHolder.Callback, Runnable {
     private SurfaceHolder mHolder;
     private Thread mThread;
@@ -60,6 +62,13 @@ public class SurfaceActivity extends Activity implements SurfaceHolder.Callback,
                 canvas.drawRect(20, 20, 60, 60, paint);
             }
         };
+        mWindow.setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View v, Outline outline) {
+                outline.setRoundRect(0, 0, 80, 80, 20);
+            }
+        });
+        mWindow.setClipToOutline(true);
         final WindowManager.LayoutParams p = new WindowManager.LayoutParams(80, 80, WindowManager.LayoutParams.TYPE_APPLICATION,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE, PixelFormat.TRANSLUCENT);
         p.gravity = Gravity.TOP | Gravity.LEFT;

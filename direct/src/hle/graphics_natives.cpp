@@ -24,6 +24,8 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace axrb::hle {
@@ -55,14 +57,20 @@ std::u16string text16(JNIEnv* env, jstring s) {
     return out;
 }
 
-// The 12 floats of Canvas.state().
+// The floats of Canvas.state(): 14, and the clip paths.
 bool draw_state(JNIEnv* env, jfloatArray array, State& s) {
-    float f[12];
-    if (!array || env->GetArrayLength(array) < 12) {
+    float f[14];
+    const jsize count = array ? env->GetArrayLength(array) : 0;
+    if (count < 14) {
         throw_new(env, "java/lang/IllegalArgumentException", "canvas state");
         return false;
     }
-    env->GetFloatArrayRegion(array, 0, 12, f);
+    env->GetFloatArrayRegion(array, 0, 14, f);
+    if (count > 14) {
+        s.clip_paths.resize(static_cast<size_t>(count) - 14);
+        env->GetFloatArrayRegion(array, 14, count - 14, s.clip_paths.data());
+        s.paths_at[0] = f[12], s.paths_at[1] = f[13];
+    }
     for (int i = 0; i < 6; ++i) s.m[i] = f[i];
     for (int i = 0; i < 4; ++i) s.clip[i] = std::isfinite(f[6 + i]) ? static_cast<int>(std::clamp(f[6 + i], -1e6f, 1e6f)) : 0;
     s.alpha = std::clamp(f[10], 0.0f, 1.0f);
@@ -115,6 +123,7 @@ jboolean JNICALL canvas_blends(JNIEnv*, jclass) {
     const char* setting = std::getenv("AXRB_DIRECT_BLEND");
     return setting && setting[0] == '0' ? JNI_FALSE : JNI_TRUE;
 }
+jboolean JNICALL canvas_clips_paths(JNIEnv*, jclass) { return clip_paths() != ClipPaths::kOff; }
 void JNICALL canvas_clear(JNIEnv* env, jclass, jlong target, jfloatArray state, jint color) {
     CANVAS(kClear);
     c.paint.color = static_cast<uint32_t>(color);
@@ -629,6 +638,7 @@ bool register_graphics_natives(JNIEnv* env) {
                       kColorFilter[] = "android/graphics/ColorFilter";
     const Native natives[] = {
         {kCanvas, "nativeBlends", "()Z", (void*)&canvas_blends},
+        {kCanvas, "nativeClipsPaths", "()Z", (void*)&canvas_clips_paths},
         {kCanvas, "nativeClear", "(J[FI)V", (void*)&canvas_clear},
         {kCanvas, "nativeDrawRect", "(J[FFFFFFFIIFF[F)V", (void*)&canvas_rect},
         {kCanvas, "nativeDrawOval", "(J[FFFFFIIFF[F)V", (void*)&canvas_oval},

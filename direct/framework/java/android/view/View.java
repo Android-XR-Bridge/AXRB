@@ -8,6 +8,7 @@ import android.content.res.TypedArray;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Matrix;
+import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.PorterDuff;
 import android.graphics.Rect;
@@ -602,6 +603,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     private boolean mMatrixDirty = true;
     private ViewOutlineProvider mOutlineProvider = ViewOutlineProvider.BACKGROUND;
     private boolean mClipToOutline;
+    private Outline mOutline;  // of mClipToOutline; null: the provider has to be asked again
     private Rect mClipBounds;
 
     private boolean mVerticalScrollBarEnabled;
@@ -2220,7 +2222,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
     @Override
     public void invalidateDrawable(Drawable drawable) {
-        if (verifyDrawable(drawable)) invalidate();
+        if (!verifyDrawable(drawable)) return;
+        invalidate();
+        mOutline = null;
     }
 
     @Override
@@ -2979,7 +2983,23 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         invalidateOutline();
     }
 
-    public void invalidateOutline() {}
+    public void invalidateOutline() {
+        mOutline = null;
+        if (mClipToOutline) invalidate();
+    }
+
+    /** Runtime-internal: for this view's parent or window, before the scroll position is in the canvas. */
+    final void clipToOutline(Canvas canvas) {
+        if (!mClipToOutline || mOutlineProvider == null || !Canvas.clipsPaths()) return;
+        setBackgroundBounds();
+        if (mOutline == null) {
+            final Outline outline = new Outline();
+            outline.setAlpha(1f);
+            mOutlineProvider.getOutline(this, outline);
+            mOutline = outline;
+        }
+        canvas.clipOutline(mOutline);
+    }
 
     public final boolean getClipToOutline() {
         return mClipToOutline;
@@ -3645,13 +3665,17 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         return mWillNotDraw && mBackground == null && mForeground == null;
     }
 
+    private void setBackgroundBounds() {
+        if (!mBackgroundSizeChanged || mBackground == null) return;
+        mBackground.setBounds(0, 0, mRight - mLeft, mBottom - mTop);
+        mBackgroundSizeChanged = false;
+        mOutline = null;
+    }
+
     private void drawBackground(Canvas canvas) {
         final Drawable background = mBackground;
         if (background == null) return;
-        if (mBackgroundSizeChanged) {
-            background.setBounds(0, 0, mRight - mLeft, mBottom - mTop);
-            mBackgroundSizeChanged = false;
-        }
+        setBackgroundBounds();
         final int scrollX = mScrollX;
         final int scrollY = mScrollY;
         if ((scrollX | scrollY) == 0) {

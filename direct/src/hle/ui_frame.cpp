@@ -30,7 +30,7 @@ Rect around(const Rect& a, const Rect& b) {
 
 // A new member has to be compared too. If it is a bitmap, its generation as well, and
 // before_change has to look for it.
-static_assert(sizeof(PaintSpec) == 40 && sizeof(DrawState) == 44 && sizeof(arun::fw::FontSpec) == 16);
+static_assert(sizeof(PaintSpec) == 40 && sizeof(DrawState) == 72 && sizeof(arun::fw::FontSpec) == 16);
 bool same(const PaintSpec& a, const PaintSpec& b) {
     return a.color == b.color && a.flags == b.flags && a.stroke_width == b.stroke_width && a.miter == b.miter;
 }
@@ -40,7 +40,26 @@ bool covers_all(const DrawCall& c, int width, int height) {
     const int* clip = c.state.clip;
     const int mode = c.state.mode;
     return c.kind == DrawCall::kClear && (mode == kClear || mode == kSrc || (mode == kSrcOver && c.paint.color >> 24 == 0xff && c.state.alpha == 1)) && clip[0] <= 0 && clip[1] <= 0 &&
-           clip[2] >= width && clip[3] >= height;
+           clip[2] >= width && clip[3] >= height && c.state.clip_paths.empty();
+}
+
+// How many numbers of the clip paths of `a` are also the first ones of `b`, in whole paths.
+size_t common_paths(const State& a, const State& b) {
+    const std::vector<float>&x = a.clip_paths, &y = b.clip_paths;
+    size_t same = 0;
+    if (!std::equal(a.paths_at, a.paths_at + 2, b.paths_at)) return 0;
+    while (same + 6 <= x.size()) {
+        const size_t end = same + 6 + static_cast<size_t>(x[same + 5]);
+        if (end > x.size() || end > y.size() || !std::equal(x.begin() + same, x.begin() + end, y.begin() + same)) break;
+        same = end;
+    }
+    return same;
+}
+
+// Whether two calls are at the same place among those that are mixed as one.
+bool same_place(const DrawCall& a, const DrawCall& b) {
+    return a.continued == b.continued && (a.state.mode == kSrcOver) == (b.state.mode == kSrcOver) && a.state.clip_paths == b.state.clip_paths &&
+           std::equal(a.state.paths_at, a.state.paths_at + 2, b.state.paths_at);
 }
 
 }  // namespace
@@ -52,11 +71,13 @@ bool operator==(const DrawCall& a, const DrawCall& b) {
            std::equal(a.numbers, a.numbers + 8, b.numbers) && same(a.paint, b.paint) && a.font.size == b.font.size &&
            a.font.weight == b.font.weight && a.font.family == b.font.family && a.font.italic == b.font.italic && a.has_source == b.has_source && a.source == b.source &&
            a.generation == b.generation && a.source_alpha == b.source_alpha && a.alpha == b.alpha && a.path == b.path &&
-           a.shader == b.shader && a.text == b.text;
+           a.shader == b.shader && a.text == b.text && a.continued == b.continued && a.state.clip_paths == b.state.clip_paths &&
+           std::equal(a.state.paths_at, a.state.paths_at + 2, b.state.paths_at);
 }
 
-void DrawCall::draw(Graphics& g, NativeBitmap* target, const State& s) const {
+void DrawCall::draw(Graphics& g, NativeBitmap* target, State s) const {
     using namespace modes;
+    if (clip_paths() == ClipPaths::kCanvas) s.paths = s.clip_paths;
     const float* const n = numbers;
     PaintSpec p = paint;
     p.shader = shader;
@@ -64,17 +85,8 @@ void DrawCall::draw(Graphics& g, NativeBitmap* target, const State& s) const {
     // Within the rectangle, and `more` on each side.
     const auto within = [&](double l, double top, double r, double b, double more) { return [=, &g, &s] { return area(g, target, s, l, top, r, b, more); }; };
     switch (kind) {
-        case kClear: {
-            const uint32_t c = paint.color;
-            if (s.mode == hle::kSrcOver || s.mode == kSrc || s.mode == hle::kClear)
-                return g.Clear(target, s, s.mode == hle::kClear ? 0 : c, s.mode != hle::kSrcOver);
-            const Area a = clip(g, target, s);
-            const auto of = static_cast<uint32_t>(std::lround(static_cast<float>(c >> 24) * s.alpha));
-            uint32_t colour = of << 24;
-            for (const int shift : {0, 8, 16}) colour |= ((c >> shift & 255) * of + 127) / 255 << shift;
-            if (s.mode != kDst) blend(g, target, s.mode, a, std::vector<uint32_t>(static_cast<size_t>(a.r - a.l), colour).data(), nullptr, 0);
-            return;
-        }
+        case kClear:
+            return clear(g, target, s, paint.color);
         case kRect:
             return drawn(g, target, s, p, within(n[0], n[1], n[2], n[3], around(p)),
                          [&](NativeBitmap* on, const DrawState& s, const PaintSpec& p) { g.DrawRect(on, s, n[0], n[1], n[2], n[3], n[4], n[5], p); });
@@ -109,7 +121,7 @@ void DrawCall::draw(Graphics& g, NativeBitmap* target, const State& s) const {
             const float sl = n[0], st = n[1], sr = n[2], sb = n[3], dl = n[4], dt = n[5], dr = n[6], db = n[7];
             const float x = s.m[4] + dl, y = s.m[5] + dt;
             const auto whole = [](float v) { return v == std::floor(v) && std::abs(v) < 1e6f; };
-            if (s.mode != kSrcOver && s.m[0] == 1 && s.m[1] == 0 && s.m[2] == 0 && s.m[3] == 1 && dr - dl == sr - sl && db - dt == sb - st && whole(x) &&
+            if (s.mode != kSrcOver && s.clip_paths.empty() && s.m[0] == 1 && s.m[1] == 0 && s.m[2] == 0 && s.m[3] == 1 && dr - dl == sr - sl && db - dt == sb - st && whole(x) &&
                 whole(y) && whole(sl) && whole(st) && sl >= 0 && st >= 0 && sr <= g.Width(source) && sb <= g.Height(source)) {
                 // Pixel for pixel, as layers are.
                 const Area c = clip(g, target, s);
@@ -158,6 +170,13 @@ Rect DrawCall::bounds() const {
                        static_cast<int>(std::ceil(bottom)) + 1});
 }
 
+Rect DrawCall::clip_path_bounds() const {
+    const std::vector<float>& p = state.clip_paths;
+    if (p.size() < 6) return {};
+    const auto at = [&](int i) { return static_cast<int>(std::lround(std::clamp(p[i] + state.paths_at[i & 1 ? 0 : 1], -1e6f, 1e6f))); };
+    return {at(1), at(2), at(3), at(4)};
+}
+
 UiFrame::Mode UiFrame::mode_of_environment() {
 #ifdef _WIN32
     const char* const setting = std::getenv("AXRB_DIRECT_REDRAW");
@@ -199,9 +218,38 @@ void UiFrame::draw(Graphics& g, NativeBitmap* target, DrawCall&& call) {
         return call.draw(g, target, call.state);
     }
     std::lock_guard<std::mutex> held(lock_);
-    if (immediate_) call.draw(g, target, call.state);
-    else if (call.has_source) has_sources_ = true;
+    // A mode ends the batch of the canvas, and with it what is mixed as one.
+    call.continued = calls_.empty() || calls_.back().state.mode != kSrcOver ? 0 : common_paths(call.state, calls_.back().state);
+    if (calls_.empty()) open_ = 0;
     calls_.push_back(std::move(call));
+    if (immediate_) draw_next(target, calls_.back(), nullptr);
+    else if (calls_.back().has_source) has_sources_ = true;
+}
+
+// The next one of the calls: draws it, or only the part of it, or nothing.
+void UiFrame::draw_next(NativeBitmap* target, const DrawCall& c, const Rect* part) {
+    open_ = std::min(open_, c.continued);
+    if (part && both(c.bounds(), *part).width() <= 0) return;
+    if (c.has_source) {
+        if (!graphics_->Validate(Graphics::Handle(c.source))) return;
+        if (graphics_->Generation(c.source) != c.generation && !std::exchange(off_, true))
+            LOGW("display", "views are drawn as a whole from now on: a bitmap changed while it waited to be drawn");
+    }
+    State s = c.state;
+    if (part) {
+        const Rect clip = both({s.clip[0], s.clip[1], s.clip[2], s.clip[3]}, *part);
+        s.clip[0] = clip.left, s.clip[1] = clip.top, s.clip[2] = clip.right, s.clip[3] = clip.bottom;
+    }
+    if (open_ < drawn_paths_.size() && clip_paths() == ClipPaths::kCanvas) {
+        // The canvas may still have more of them open: something without pixels closes these.
+        DrawState nothing;
+        nothing.paths = {drawn_paths_.data(), open_};
+        std::copy(s.paths_at, s.paths_at + 2, nothing.paths_at);
+        graphics_->Clear(target, nothing, 0, false);
+    }
+    c.draw(*graphics_, target, s);
+    drawn_paths_ = c.state.clip_paths;
+    open_ = drawn_paths_.size();
 }
 
 void UiFrame::before_change(NativeBitmap* bitmap, bool freed) {
@@ -221,22 +269,14 @@ void UiFrame::before_change(NativeBitmap* bitmap, bool freed) {
 }
 
 void UiFrame::draw_calls(NativeBitmap* target, const Rect& part) {
-    for (const DrawCall& c : calls_) {
-        if (both(c.bounds(), part).width() <= 0) continue;
-        if (c.has_source) {
-            if (!graphics_->Validate(Graphics::Handle(c.source))) continue;
-            if (graphics_->Generation(c.source) != c.generation && !std::exchange(off_, true))
-                LOGW("display", "views are drawn as a whole from now on: a bitmap changed while it waited to be drawn");
-        }
-        State s = c.state;
-        const Rect clip = both({s.clip[0], s.clip[1], s.clip[2], s.clip[3]}, part);
-        s.clip[0] = clip.left, s.clip[1] = clip.top, s.clip[2] = clip.right, s.clip[3] = clip.bottom;
-        c.draw(*graphics_, target, s);
-    }
+    open_ = 0;
+    drawn_paths_.clear();
+    for (const DrawCall& c : calls_) draw_next(target, c, &part);
 }
 
 // A pixel is what the calls make of it that touch it. Outside of this rectangle
-// those are equal calls in the same order.
+// those are equal calls in the same order, and those within the same clip paths are
+// mixed as one there in both frames.
 Rect UiFrame::difference() const {
     const size_t least = std::min(calls_.size(), before_.size());
     size_t first = 0, last = 0;
@@ -244,10 +284,14 @@ Rect UiFrame::difference() const {
     while (last < least - first && calls_[calls_.size() - 1 - last] == before_[before_.size() - 1 - last]) ++last;
     Rect part;
     const bool pairs = calls_.size() == before_.size();
-    for (size_t i = first; i < calls_.size() - last; ++i)
-        if (!pairs || !(calls_[i] == before_[i])) part = around(part, calls_[i].bounds());
-    for (size_t i = first; i < before_.size() - last; ++i)
-        if (!pairs || !(calls_[i] == before_[i])) part = around(part, before_[i].bounds());
+    for (const std::vector<DrawCall>* list : {&calls_, &before_}) {
+        for (size_t i = first; i < list->size() - last; ++i) {
+            if (pairs && calls_[i] == before_[i]) continue;
+            const DrawCall& c = (*list)[i];
+            part = around(part, c.bounds());
+            if (!pairs || !same_place(calls_[i], before_[i])) part = around(part, c.clip_path_bounds());
+        }
+    }
     return part;
 }
 

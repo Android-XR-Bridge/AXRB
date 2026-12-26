@@ -71,6 +71,11 @@ public class RippleDrawable extends LayerDrawable {
     }
 
     @Override
+    boolean hasOutline(Layer layer) {
+        return layer.id != android.R.id.mask;
+    }
+
+    @Override
     public void draw(Canvas canvas) {
         for (Layer l : mLayers) {
             if (l.drawable != null && l.id != android.R.id.mask) l.drawable.draw(canvas);

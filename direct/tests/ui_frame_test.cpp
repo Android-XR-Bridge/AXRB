@@ -53,7 +53,8 @@ static void fill(NativeBitmap* b) {
     g->SetPixels(b, 0, 0, width, height, pixels.data(), width);
 }
 
-static int width, height;
+static int width, height, modes_in = 3;
+static bool edges;  // in this run: small shapes, most of them where the clip paths end
 static std::vector<NativeBitmap*> images;
 
 static DrawCall clear(uint32_t color, bool replaces) {
@@ -69,6 +70,32 @@ static void take_source(DrawCall& c) {
     c.source = images[static_cast<size_t>(number(0, static_cast<int>(images.size()) - 1))];
     c.generation = g->Generation(c.source);
     c.source_alpha = g->HasAlpha(c.source);
+}
+
+// Clips to one path or two, of this run. Many calls have the same, and some begin with that of others.
+static std::vector<std::vector<float>> clips;
+static void add_path(std::vector<float>& to, const float* outer) {
+    const float l = static_cast<float>(number(static_cast<int>(outer[0]), static_cast<int>(outer[2]) - 1)), t = static_cast<float>(number(static_cast<int>(outer[1]), static_cast<int>(outer[3]) - 1));
+    const float r = static_cast<float>(number(static_cast<int>(l) + 1, static_cast<int>(outer[2]))), b = static_cast<float>(number(static_cast<int>(t) + 1, static_cast<int>(outer[3])));
+    const float x = (l + r) / 2, y = (t + b) / 2;
+    std::vector<float> path = {0, x, t};
+    if (one_in(2)) path.insert(path.end(), {2, r, t, r, y, 2, r, b, x, b, 2, l, b, l, y, 2, l, t, x, t, 4});
+    else path.insert(path.end(), {1, r, b, 1, l, y - 3.3f, 1, r, y + 2.6f, 1, l, b, 4});
+    to.insert(to.end(), {static_cast<float>(number(0, 7)), l, t, r, b, static_cast<float>(path.size())});
+    to.insert(to.end(), path.begin(), path.end());
+}
+static void make_clips() {
+    const float all[4] = {0, 0, static_cast<float>(width), static_cast<float>(height)};
+    clips.assign(4, {});
+    for (std::vector<float>& c : clips) {
+        if (&c == &clips[3]) c = clips[2];  // the same, and one more
+        add_path(c, &c == &clips[3] ? c.data() + 1 : all);
+    }
+}
+static void clip_to(axrb::hle::State& s, const std::vector<float>& paths) {
+    s.clip_paths = paths;
+    for (size_t at = 0; at < paths.size(); at += 6 + static_cast<size_t>(paths[at + 5]))
+        for (int i = 0; i < 4; ++i) s.clip[i] = i < 2 ? std::max(s.clip[i], static_cast<int>(paths[at + 1 + i])) : std::min(s.clip[i], static_cast<int>(paths[at + 1 + i]));
 }
 
 static DrawCall any_call() {
@@ -88,7 +115,18 @@ static DrawCall any_call() {
         s.m[0] = std::cos(angle) * size, s.m[1] = std::sin(angle) * size, s.m[2] = -s.m[1], s.m[3] = s.m[0] * (one_in(3) ? -1 : 1);
     }
     if (one_in(4)) s.alpha = place(0, 1) / 2;
-    if (one_in(3)) c.state.mode = number(0, 17);
+    if (one_in(modes_in)) c.state.mode = number(0, 17);
+    static size_t last;
+    if (one_in(3)) last = static_cast<size_t>(number(0, 7));
+    if (edges) {
+        const uint32_t mode = c.state.mode;
+        c = DrawCall{.kind = DrawCall::kRect, .numbers = {static_cast<float>(number(0, width)), static_cast<float>(number(0, height))}};
+        c.state.mode = mode, c.state.clip[2] = width, c.state.clip[3] = height;
+        c.numbers[2] = c.numbers[0] + static_cast<float>(number(5, 40)), c.numbers[3] = c.numbers[1] + static_cast<float>(number(5, 40));
+        c.paint.color = random_bits() | 0xff000000u;
+    }
+    if (last < clips.size()) clip_to(c.state, clips[last]);
+    if (edges) return c;
     for (int i = 0; i < 4; ++i) c.numbers[i] = place(-10, i & 1 ? height / 2 : width / 2);
     c.numbers[4] = place(0, 20), c.numbers[5] = place(0, 20);
     c.paint.color = random_bits() | (one_in(2) ? 0xff000000u : 0);
@@ -162,23 +200,26 @@ static std::vector<uint32_t> pixels_of(NativeBitmap* b) {
 
 static void test_random(unsigned seed, int frames) {
     random_bits.seed(seed);
-    layers = seed % 4 == 0;
-    width = number(50, 400), height = number(50, 300);
+    edges = seed > 200;
+    layers = seed % 4 == 0 && !edges;
+    width = edges ? 90 : number(50, 400), height = edges ? 70 : number(50, 300);
     NativeBitmap *const target = bitmap(width, height), *const whole = bitmap(width, height);
     g->SetHasAlpha(target, true), g->SetHasAlpha(whole, true);
     for (int i = 0; i < 4; ++i) images.push_back(bitmap(number(1, 40), number(1, 40))), fill(images.back());
     UiFrame frame(UiFrame::Mode::kOn);
     frame.open(g, target);
+    if (seed % 3 || edges) make_clips(); else clips.clear();
+    modes_in = seed % 2 ? 3 : 12;  // each of them ends what clip paths mix as one
     std::vector<Step> scene;
-    for (int i = number(0, 30); i > 0; --i) scene.push_back(any_step());
+    for (int i = edges ? 40 : number(0, 30); i > 0; --i) scene.push_back(any_step());
     std::vector<uint32_t> before;
     double drawn = 0;
     int same = 0;
     for (int n = 0; n < frames; ++n) {
         // What an app does between two frames.
-        for (int changes = one_in(4) ? 0 : number(1, 3); changes > 0; --changes) {
+        for (int changes = one_in(4) ? 0 : edges ? 1 : number(1, 3); changes > 0; --changes) {
             const size_t at = static_cast<size_t>(number(0, static_cast<int>(scene.size())));
-            switch (number(0, 5)) {
+            switch (number(0, 6)) {
                 case 0: scene.insert(scene.begin() + static_cast<ptrdiff_t>(at), any_step()); break;
                 case 1: if (at < scene.size()) scene.erase(scene.begin() + static_cast<ptrdiff_t>(at)); break;
                 case 2: if (at < scene.size()) scene[at] = any_step(); break;
@@ -188,7 +229,9 @@ static void test_random(unsigned seed, int frames) {
                     NativeBitmap* const b = images[static_cast<size_t>(number(0, 3))];
                     frame.before_change(b);
                     fill(b);
+                    break;
                 }
+                case 6: if (at < scene.size() && !clips.empty()) clip_to(scene[at].call.state, one_in(3) ? std::vector<float>() : clips[static_cast<size_t>(number(0, 3))]); break;
             }
         }
         if (one_in(40)) frame.restart();
@@ -221,6 +264,8 @@ static void test_random(unsigned seed, int frames) {
             }
             // The one at a time is what the canvas gets without any of this.
             c.draw(*g, whole, c.state);
+            // One with a mode ends what is mixed as one, also if it draws nothing.
+            if (uint32_t pixel; c.state.mode != axrb::hle::kSrcOver) g->GetPixels(whole, 0, 0, 1, 1, &pixel, 1);
             frame.draw(*g, target, DrawCall(c));
             if (layer) {
                 frame.before_change(layer, true);
@@ -310,6 +355,20 @@ static void test_part() {
     CHECK((show({box, label}) == Rect{104, 99, 116, 111}));
     frame.restart();
     CHECK((show({box, label}) == Rect{0, 0, width, height}));
+    // Within a clip path only what changes is new. All of the path is if a call comes between two within it, or goes.
+    DrawCall small = box, large = box, other = box;
+    std::vector<float> path = {0, 80, 60, 200, 160, 16, 0, 140, 60, 1, 200, 110, 1, 140, 160, 1, 80, 110, 1, 140, 60, 4};
+    clip_to(small.state, path), clip_to(large.state, path);
+    large.numbers[0] = 80, large.numbers[1] = 60, large.numbers[2] = 200, large.numbers[3] = 160;
+    other.numbers[0] = 5, other.numbers[1] = 5, other.numbers[2] = 10, other.numbers[3] = 10;
+    show({large, small});
+    CHECK((show({large, small}) == Rect{}));
+    small.paint.color = 0xff00ff00u;
+    CHECK((show({large, small}) == Rect{104, 99, 116, 111}));
+    CHECK((show({large, other, small}) == Rect{4, 4, 200, 160}));
+    other.paint.color = 0xff00ff00u;
+    CHECK((show({large, other, small}) == Rect{4, 4, 11, 11}));
+    CHECK((show({large, small}) == Rect{4, 4, 200, 160}));
     frame.close();
     g->Free(target);
 }
@@ -349,7 +408,7 @@ int main(int argc, char** argv) {
     test_unannounced();
     if (argc > 1) test_random(static_cast<unsigned>(std::atoi(argv[1])), argc > 2 ? std::atoi(argv[2]) : 40);
     else
-        for (unsigned seed = 1; seed <= 200 && failures < 5; ++seed) test_random(seed, 40);
+        for (unsigned seed = 1; seed <= 250 && failures < 5; ++seed) test_random(seed, seed > 200 ? 100 : 40);
     std::printf("%d failures\n", failures);
     return failures != 0;
 }
