@@ -350,6 +350,7 @@
     <attr name="indeterminate" />
     <attr name="indeterminateOnly" />
     <attr name="indeterminateDrawable" />
+    <attr name="indeterminateDuration" />
     <attr name="indeterminateTint" />
     <attr name="progressDrawable" />
     <attr name="progressTint" />
