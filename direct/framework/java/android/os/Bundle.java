@@ -17,9 +17,16 @@ import java.util.Set;
 public final class Bundle extends BaseBundle implements Cloneable, Parcelable {
     public static final Bundle EMPTY = new Bundle();
 
-    public static final Parcelable.Creator<Bundle> CREATOR = new Parcelable.Creator<Bundle>() {
+    public static final Parcelable.Creator<Bundle> CREATOR = new Parcelable.ClassLoaderCreator<Bundle>() {
         public Bundle createFromParcel(Parcel in) {
-            return in.readBundle();
+            return createFromParcel(in, null);
+        }
+
+        /** Reads what writeToParcel wrote; Parcel.readBundle expects a mark of Parcel.writeBundle before that. */
+        public Bundle createFromParcel(Parcel in, ClassLoader loader) {
+            final Bundle b = new Bundle(loader);
+            b.readFromParcel(in);
+            return b;
         }
 
         public Bundle[] newArray(int size) {
@@ -65,12 +72,8 @@ public final class Bundle extends BaseBundle implements Cloneable, Parcelable {
     }
 
     public Bundle deepCopy() {
-        Parcel p = Parcel.obtain();
-        writeToParcel(p, 0);
-        p.setDataPosition(0);
-        Bundle b = new Bundle(classLoader);
-        b.readFromParcel(p);
-        p.recycle();
+        final Bundle b = new Bundle(classLoader);
+        for (Map.Entry<String, Object> e : map.entrySet()) b.map.put(e.getKey(), deepCopyValue(e.getValue()));
         return b;
     }
 
