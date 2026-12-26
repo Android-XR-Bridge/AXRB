@@ -65,6 +65,9 @@ void display_wait_for_thread(os::Thread thread);
 // the bitmap views are drawn into (an arun::fw::Graphics handle), or 0 where
 // nothing is drawn (kind none; `error` stays empty).
 int64_t display_open(const std::string& title, int size[2], std::string& error);
+// For a bitmap that is drawn into for every frame: drawing does not copy all of it
+// whatever its size is (Graphics::KeepEven). Not with AXRB_DIRECT_EVEN_CANVAS=0.
+void display_prepare_canvas(int64_t bitmap);
 void display_set_title(const std::string& title);
 // Premultiplied 0xAARRGGBB, top-down.
 void display_set_icon(const std::vector<uint32_t>& pixels, int width, int height);

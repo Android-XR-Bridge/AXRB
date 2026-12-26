@@ -123,6 +123,11 @@ OpenXR headers and `openxr_loader.dll`.
 - `none`: views are laid out but not drawn, for apps that show themselves
   elsewhere. The XR module uses it.
 
+Direct2D draws into a bitmap in place only if its width and height are even.
+All others it copies out and back for every frame. So the bitmap of the views,
+and that of a `SurfaceView`'s canvas, get an unused column or row if theirs are
+odd (`Graphics::KeepEven`). `AXRB_DIRECT_EVEN_CANVAS=0` turns this off.
+
 A picture has layers: the views of all windows, and the surfaces beneath them
 (`SurfaceView`, `NativeActivity`) that software, Vulkan or OpenGL ES fill.
 Every producer of frames is held to the display's refresh rate with two frames

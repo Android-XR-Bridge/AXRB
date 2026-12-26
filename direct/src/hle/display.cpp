@@ -545,6 +545,7 @@ int64_t display_open(const std::string& title, int size[2], std::string& error) 
     d.ui = d.graphics->CreateBitmap(size[0], size[1], false, &error);
     if (!d.ui) return 0;
     d.graphics->Pin(d.ui);
+    display_prepare_canvas(Graphics::Handle(d.ui));
     d.graphics->EraseColor(d.ui, kBackground);
     d.open = true;
     {
@@ -557,6 +558,18 @@ int64_t display_open(const std::string& title, int size[2], std::string& error) 
     // A script needs no keyboard: it leaves the focus with whoever works at the desktop.
     if (desktop_is_open()) desktop_show(d.script.empty());
     return Graphics::Handle(d.ui);
+}
+
+void display_prepare_canvas(int64_t bitmap) {
+#ifdef _WIN32
+    static const char* const setting = std::getenv("AXRB_DIRECT_EVEN_CANVAS");
+    if (setting && !std::strcmp(setting, "0")) return;
+    std::string error;
+    Graphics* const graphics = Graphics::Get(&error);
+    if (NativeBitmap* const b = graphics ? graphics->Validate(bitmap) : nullptr) graphics->KeepEven(b);
+#else
+    static_cast<void>(bitmap);
+#endif
 }
 
 void display_set_title(const std::string& title) {

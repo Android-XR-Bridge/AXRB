@@ -12,6 +12,7 @@
 #include <cstring>
 #include <format>
 #include <numbers>
+#include <utility>
 
 namespace arun::fw {
 namespace {
@@ -96,6 +97,7 @@ struct NativeBitmap {
   Com<ID2D1RenderTarget> target;
   Com<ID2D1SolidColorBrush> brush;
   bool drawing = false;
+  bool even = false;  // KeepEven
   std::uint64_t generation = 1;
   std::vector<Upload> uploads;  // this bitmap uploaded to other targets
 };
@@ -573,6 +575,13 @@ bool Graphics::Pinned(NativeBitmap* b) {
   return b->pinned;
 }
 
+void Graphics::KeepEven(NativeBitmap* b) {
+  if (std::exchange(b->even, true) || !((b->width | b->height) & 1)) return;
+  std::vector<std::uint32_t> pixels;
+  std::string error;
+  if (CopyPixels(b, &pixels) && Resize(b, b->width, b->height, 0, &error)) StorePixels(b, pixels.data(), b->width);
+}
+
 bool Graphics::Resize(NativeBitmap* b, int width, int height, std::uint32_t argb, std::string* error) {
   EnsureCom();
   if (width <= 0 || height <= 0 || width > 16384 || height > 16384) {
@@ -587,7 +596,8 @@ bool Graphics::Resize(NativeBitmap* b, int width, int height, std::uint32_t argb
     b->brush.reset();
     b->uploads.clear();
     Com<IWICBitmap> fresh;
-    const HRESULT hr = impl_->wic->CreateBitmap(static_cast<UINT>(width), static_cast<UINT>(height),
+    const int more = b->even ? 1 : 0;
+    const HRESULT hr = impl_->wic->CreateBitmap(static_cast<UINT>(width + (width & more)), static_cast<UINT>(height + (height & more)),
                                                 GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, fresh.put());
     if (FAILED(hr)) {
       *error = Hr("IWICImagingFactory::CreateBitmap", hr);

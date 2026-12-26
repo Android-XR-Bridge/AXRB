@@ -101,6 +101,11 @@ class Graphics {
   bool Pinned(NativeBitmap* b);
   // Resizes (contents are lost; filled with `argb`).
   bool Resize(NativeBitmap* b, int width, int height, std::uint32_t argb, std::string* error);
+  // For a bitmap that is drawn into for every frame and into no other (render.cc only).
+  // Direct2D draws into it in place if its width and height are even; of all others it
+  // copies every pixel out and back for each batch. So an odd one gets an unused column
+  // or row, now and when it is resized.
+  void KeepEven(NativeBitmap* b);
 
   // Unpremultiplied ARGB access.
   bool GetPixels(NativeBitmap* b, int x, int y, int w, int h, std::uint32_t* out, int stride);
