@@ -270,6 +270,7 @@ class ContainerTest(unittest.TestCase):
             self.assertRegex(run.log, r"frames checked, [1-9]\d* drawn in part, 0 wrong")
         self.assertEqual(r["application"], ["true"])
         self.assertEqual(r["title"], ["Container test"])
+        self.assertEqual(r["clipped_children"], ["ok"])
         self.assertEqual(r["model"], ["AXRB/AXRB Container"])
         self.assertEqual(r["xr_feature"], ["false"])
         self.assertEqual(r["touch_feature"], ["true"])
