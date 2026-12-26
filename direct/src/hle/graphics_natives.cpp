@@ -81,6 +81,11 @@ struct Paint {
             shader.resize(static_cast<size_t>(env->GetArrayLength(shader_array)));
             env->GetFloatArrayRegion(shader_array, 0, static_cast<jsize>(shader.size()), shader.data());
             spec.shader = shader;
+            if (shader.size() == 14 && shader[0] == 3) {  // BitmapShader.spec()
+                uint64_t handle = 0;
+                for (size_t i = 10; i < 14; ++i) handle = handle << 16 | static_cast<uint16_t>(shader[i]);
+                spec.bitmap = graphics()->Validate(static_cast<int64_t>(handle));
+            }
         }
     }
 };

@@ -53,6 +53,10 @@ struct PaintSpec {
   float stroke_width = 0;
   float miter = 4;
   std::span<const float> shader;  // empty: solid color
+  // With the shader [3, tile x, tile y, m0..m5, filter]: the colours are those
+  // of this bitmap. Only on Windows; elsewhere, and if the bitmap is gone or
+  // the one that is drawn into, it is `color`.
+  NativeBitmap* bitmap = nullptr;
 };
 constexpr int kPaintAntiAlias = 0x1;
 constexpr int kPaintStyleShift = 8;   // 0 fill, 1 stroke, 2 fill and stroke
