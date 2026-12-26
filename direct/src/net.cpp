@@ -3,6 +3,7 @@
 #include "net.h"
 
 #include "cpu.h"
+#include "linux_sockets.h"
 #include "log.h"
 #include "memory.h"
 
@@ -903,6 +904,7 @@ int64_t get_option(SocketFile& s, int level, int name, uint64_t value_addr, uint
         }
     }
     if (level == IPPROTO_TCP_ && name == TCP_NODELAY_) return host_int(IPPROTO_TCP, TCP_NODELAY);
+    if (linux_sockets && level == IPPROTO_IPV6_ && name == 26 && s.family() == AF_INET6_) return host_int(IPPROTO_IPV6, IPV6_V6ONLY);
     int32_t zero = 0;
     return put(&zero, 4);
 }
@@ -1028,6 +1030,10 @@ int64_t sys_net(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) {
                 if (int64_t e = os::socket_open(domain == AF_INET6_ ? AF_INET6 : AF_INET, type == SOCK_STREAM_ ? SOCK_STREAM : SOCK_DGRAM,
                                                 protocol, s))
                     return e;
+                // Linux' IPv6 sockets speak IPv4, too (::ffff:a.b.c.d), until
+                // they are told not to. Windows' have to be asked to.
+                const int only = 0;
+                if (linux_sockets && domain == AF_INET6_) setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&only), sizeof only);
                 file = std::make_shared<SocketFile>(s, domain, type, protocol);
             } else {
                 TRACE("net", "socket(%d, %d) unsupported", domain, type);
