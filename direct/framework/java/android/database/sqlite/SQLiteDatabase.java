@@ -193,7 +193,6 @@ public final class SQLiteDatabase extends SQLiteClosable {
     private boolean mStatisticsChanged;
     private long mLogChecked;
     private long mLogLimit = LOG_STEP;
-    private int mLogBeginnings;
 
     private SQLiteDatabase(String path, OpenParams params) {
         mPath = path;
@@ -594,14 +593,7 @@ public final class SQLiteDatabase extends SQLiteClosable {
         if (now - mLogChecked < 100_000_000 || !SQLiteHost.autocommit(mMain.handle)) return;
         mLogChecked = now;
         final long length = new File(mPath + "-wal").length();
-        if (length < LOG_STEP) {
-            mLogLimit = LOG_STEP;
-            return;
-        }
-        // One that began anew and is long again already was not in vain.
-        final int beginnings = beginningsOfLog();
-        if (beginnings != mLogBeginnings) mLogLimit = LOG_STEP;
-        mLogBeginnings = beginnings;
+        if (length < LOG_STEP) mLogLimit = LOG_STEP;
         if (length < mLogLimit) return;
         mLogLimit = length + LOG_STEP;
         try {
@@ -611,16 +603,6 @@ public final class SQLiteDatabase extends SQLiteClosable {
             onMain(DatabaseUtils.STATEMENT_PRAGMA, "PRAGMA wal_checkpoint(PASSIVE)", null, null, SQLiteHost::step);
         } catch (SQLiteException e) {
             Log.w(TAG, "The log of " + mPath + " stays at " + length + " bytes", e);
-        }
-    }
-
-    /** The number in the log's header that SQLite changes whenever it begins the log anew. */
-    private int beginningsOfLog() {
-        try (java.io.RandomAccessFile log = new java.io.RandomAccessFile(mPath + "-wal", "r")) {
-            log.seek(12);
-            return log.readInt();
-        } catch (java.io.IOException e) {
-            return mLogBeginnings;
         }
     }
 
