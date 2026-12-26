@@ -1158,13 +1158,21 @@ static bool pending_signal_delivers(int signal) {
 
 // The signal mask argument of ppoll, pselect6 and epoll_pwait: installs the
 // set at `address` (none: the mask stays) for the wait `temporary` covers.
-static int64_t install_wait_sigmask(TemporarySigmask<GuestThread>& temporary, uint64_t address, uint64_t size) {
+static int64_t install_wait_sigmask(GuestThread& t, TemporarySigmask<GuestThread>& temporary, uint64_t address, uint64_t size) {
     if (!address) return 0;
     if (size != kSigsetBytes) return -EINVAL_;
     uint64_t mask;
     if (!guest_read(address, &mask, sizeof mask)) return -EFAULT_;
     temporary.install(mask);
+    take_process_signals(t);
     return 0;
+}
+
+// The end of that wait, which returned `result`.
+static int64_t end_wait(GuestThread& t, TemporarySigmask<GuestThread>& temporary, int64_t result) {
+    result = temporary.finish(result, -EINTR_, pending_signal_delivers);
+    take_process_signals(t);
+    return result;
 }
 
 // The relative timespec timeout at `address` (none: wait forever) as a
@@ -1436,16 +1444,16 @@ int64_t sys_files(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled)
             uint64_t sigset[2] = {0, 0};
             if (a[5] && !guest_read(a[5], sigset, sizeof sigset)) return -EFAULT_;
             TemporarySigmask<GuestThread> temporary(t);
-            if (int64_t e = install_wait_sigmask(temporary, sigset[0], sigset[1])) return e;
+            if (int64_t e = install_wait_sigmask(t, temporary, sigset[0], sigset[1])) return e;
             const uint64_t sets[3] = {a[1], a[2], a[3]};
-            return temporary.finish(select_files(t, fd_arg(0), sets, deadline), -EINTR_, pending_signal_delivers);
+            return end_wait(t, temporary, select_files(t, fd_arg(0), sets, deadline));
         }
         case 73: {  // ppoll
             int64_t deadline;
             if (int64_t e = wait_deadline(a[2], deadline)) return e;
             TemporarySigmask<GuestThread> temporary(t);
-            if (int64_t e = install_wait_sigmask(temporary, a[3], a[4])) return e;
-            return temporary.finish(poll_files(t, a[0], a[1], deadline), -EINTR_, pending_signal_delivers);
+            if (int64_t e = install_wait_sigmask(t, temporary, a[3], a[4])) return e;
+            return end_wait(t, temporary, poll_files(t, a[0], a[1], deadline));
         }
         case 78: {  // readlinkat
             std::string path;
@@ -1532,13 +1540,13 @@ int64_t sys_files(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled)
         case 22: {  // epoll_pwait
             // Like Linux, the mask is checked (and installed) before the descriptor.
             TemporarySigmask<GuestThread> temporary(t);
-            if (int64_t e = install_wait_sigmask(temporary, a[4], a[5])) return e;
+            if (int64_t e = install_wait_sigmask(t, temporary, a[4], a[5])) return e;
             auto file = fds().get(fd_arg(0));
             auto ep = std::dynamic_pointer_cast<EpollFile>(file);
-            if (!ep) return temporary.finish(file ? -EINVAL_ : -EBADF_, -EINTR_, pending_signal_delivers);
+            if (!ep) return end_wait(t, temporary, file ? -EINVAL_ : -EBADF_);
             int timeout = static_cast<int>(a[3]);
             int64_t deadline = timeout < 0 ? 0 : timeout == 0 ? -1 : ticks_now() + static_cast<int64_t>(timeout) * ticks_per_second() / 1000;
-            return temporary.finish(ep->wait(t, a[1], static_cast<int>(a[2]), deadline), -EINTR_, pending_signal_delivers);
+            return end_wait(t, temporary, ep->wait(t, a[1], static_cast<int>(a[2]), deadline));
         }
         case 291: {  // statx
             std::string path;

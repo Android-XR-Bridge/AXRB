@@ -27,9 +27,11 @@
 #include <sys/select.h>
 #include <sys/syscall.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <functional>
 #include <initializer_list>
 
 namespace {
@@ -530,8 +532,10 @@ void test_sigwait() {
 // thread that takes it in sigwaitinfo(), whichever that is and whenever it asks.
 siginfo_t got_info;
 std::atomic<int> got{0};
+std::atomic<pthread_t> got_by{};
 void on_info(int, siginfo_t* info, void*) {
     got_info = *info;
+    got_by.store(pthread_self());
     got.fetch_add(1);
 }
 bool is_from_us(const siginfo_t& info, int code, int value) {
@@ -612,6 +616,191 @@ void test_process_signals() {
     sigaction(SIGUSR2, &old, nullptr);
 }
 
+// A system call made without libc, as Go programs do.
+long raw(long nr, long a = 0, long b = 0, long c = 0, long d = 0) {
+#ifdef __aarch64__
+    register long x8 asm("x8") = nr;
+    register long x0 asm("x0") = a;
+    register long x1 asm("x1") = b;
+    register long x2 asm("x2") = c;
+    register long x3 asm("x3") = d;
+    asm volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory", "cc");
+    return x0;
+#else
+    const long r = syscall(nr, a, b, c, d);
+    return r < 0 ? -errno : r;
+#endif
+}
+long raw_sigprocmask(int how, uint64_t set) { return raw(SYS_rt_sigprocmask, how, reinterpret_cast<long>(&set), 0, 8); }
+constexpr uint64_t kUsr2 = 1ull << (SIGUSR2 - 1);
+
+// What lets a signal through that every thread blocks. The thread starts with
+// SIGUSR2 blocked.
+struct Unblock {
+    const char* name;
+    void (*let)();
+};
+int epoll_for_masks = -1;
+const Unblock kUnblocks[] = {
+    {"pthread_sigmask", [] {
+        const sigset_t usr2 = set_of({SIGUSR2});
+        pthread_sigmask(SIG_UNBLOCK, &usr2, nullptr);
+    }},
+    {"rt_sigprocmask without libc", [] { CHECK(raw_sigprocmask(SIG_UNBLOCK, kUsr2) == 0); }},
+    {"sigsuspend", [] {
+        const sigset_t none = set_of({});
+        CHECK(sigsuspend(&none) == -1 && errno == EINTR);
+    }},
+    {"ppoll", [] {
+        const sigset_t none = set_of({});
+        const timespec limit{2, 0};
+        CHECK(ppoll(nullptr, 0, &limit, &none) == -1 && errno == EINTR);
+    }},
+    {"pselect", [] {
+        const sigset_t none = set_of({});
+        const timespec limit{2, 0};
+        CHECK(pselect(0, nullptr, nullptr, nullptr, &limit, &none) == -1 && errno == EINTR);
+    }},
+    {"epoll_pwait", [] {
+        const sigset_t none = set_of({});
+        epoll_event event;
+        CHECK(epoll_pwait(epoll_for_masks, &event, 1, 2000, &none) == -1 && errno == EINTR);
+    }},
+    {"the end of a handler", [] {
+        // The mask it goes back to lets SIGUSR2 through.
+        struct sigaction sa {}, old {};
+        sa.sa_sigaction = [](int, siginfo_t*, void* context) { sigdelset(&static_cast<ucontext_t*>(context)->uc_sigmask, SIGUSR2); };
+        sa.sa_flags = SA_SIGINFO;
+        sigaction(SIGUSR1, &sa, &old);
+        pthread_kill(pthread_self(), SIGUSR1);
+        sigaction(SIGUSR1, &old, nullptr);
+    }},
+    {"sigtimedwait", [] {
+        const sigset_t usr2 = set_of({SIGUSR2});
+        const timespec now{0, 0};
+        siginfo_t info;
+        CHECK(sigtimedwait(&usr2, &info, &now) == SIGUSR2);
+        on_info(SIGUSR2, &info, nullptr);
+    }},
+    {"rt_sigtimedwait without libc", [] {
+        const uint64_t usr2 = kUsr2;
+        const timespec now{0, 0};
+        siginfo_t info;
+        CHECK(raw(SYS_rt_sigtimedwait, reinterpret_cast<long>(&usr2), reinterpret_cast<long>(&info), reinterpret_cast<long>(&now), 8) == SIGUSR2);
+        on_info(SIGUSR2, &info, nullptr);
+    }},
+};
+struct UnblockContext {
+    const Unblock* way;
+    sem_t started, go, stopped;
+};
+void* unblocks_later(void* arg) {
+    auto* c = static_cast<UnblockContext*>(arg);
+    sem_post(&c->started);
+    while (sem_wait(&c->go)) {}
+    sigset_t pending;
+    CHECK(sigpending(&pending) == 0 && sigismember(&pending, SIGUSR2));  // the same for every thread
+    c->way->let();
+    sem_post(&c->stopped);
+    return nullptr;
+}
+void test_blocked_by_all() {
+    struct sigaction sa {}, old {};
+    sa.sa_sigaction = on_info;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGUSR2, &sa, &old);
+    const sigset_t usr2 = set_of({SIGUSR2});
+    pthread_sigmask(SIG_BLOCK, &usr2, nullptr);
+    epoll_for_masks = epoll_create1(0);
+    siginfo_t info{};
+    info.si_code = SI_QUEUE;
+    info.si_pid = getpid();
+    info.si_uid = getuid();
+    info.si_value.sival_int = 77;
+    struct {
+        const char* name;
+        int code;
+        std::function<long()> send;
+    } const sends[] = {
+        {"kill", SI_USER, [] { return kill(getpid(), SIGUSR2); }},
+        {"sigqueue", SI_QUEUE, [&] { return sigqueue(getpid(), SIGUSR2, info.si_value); }},
+        {"kill without libc", SI_USER, [] { return raw(SYS_kill, getpid(), SIGUSR2); }},
+        {"rt_sigqueueinfo without libc", SI_QUEUE, [&] { return raw(SYS_rt_sigqueueinfo, getpid(), SIGUSR2, reinterpret_cast<long>(&info)); }},
+    };
+    for (const auto& s : sends)
+        for (const Unblock& way : kUnblocks) {
+            UnblockContext c{&way, {}, {}, {}};
+            for (sem_t* sem : {&c.started, &c.go, &c.stopped}) sem_init(sem, 0, 0);
+            pthread_t t;
+            pthread_create(&t, nullptr, unblocks_later, &c);
+            while (sem_wait(&c.started)) {}
+            const int before = got.load();
+            CHECK(s.send() == 0 && s.send() == 0 && got.load() == before);  // the second is one too many
+            sigset_t pending;
+            CHECK(sigpending(&pending) == 0 && sigismember(&pending, SIGUSR2));
+            sem_post(&c.go);
+            timespec limit;
+            clock_gettime(CLOCK_REALTIME, &limit);
+            limit.tv_sec += 3;
+            int stopped;
+            while ((stopped = sem_timedwait(&c.stopped, &limit)) && errno == EINTR) {}
+            if (stopped) pthread_kill(t, SIGUSR2);  // sigsuspend waits without end
+            if (got.load() != before + 1 || !pthread_equal(got_by.load(), t) || !is_from_us(got_info, s.code, 77)) {
+                ++failures;
+                printf("FAIL %s, then %s: handled %d times, code %d\n", s.name, way.name, got.load() - before, got_info.si_code);
+            }
+            pthread_join(t, nullptr);
+            CHECK(sigpending(&pending) == 0 && !sigismember(&pending, SIGUSR2));
+            const timespec now{0, 0};
+            sigtimedwait(&usr2, nullptr, &now);  // what a failed check left
+            for (sem_t* sem : {&c.started, &c.go, &c.stopped}) sem_destroy(sem);
+        }
+    // To one thread it stays with that thread.
+    const int before = got.load();
+    CHECK(raw(SYS_tgkill, getpid(), gettid(), SIGUSR2) == 0);
+    pthread_t t;
+    pthread_create(&t, nullptr, [](void*) -> void* {
+        sigset_t pending;
+        CHECK(sigpending(&pending) == 0 && !sigismember(&pending, SIGUSR2));
+        raw_sigprocmask(SIG_UNBLOCK, kUsr2);
+        return nullptr;
+    }, nullptr);
+    pthread_join(t, nullptr);
+    CHECK(got.load() == before);
+    CHECK(raw_sigprocmask(SIG_UNBLOCK, kUsr2) == 0 && got.load() == before + 1 && got_info.si_code == SI_TKILL);
+    CHECK(raw(SYS_rt_tgsigqueueinfo, getpid(), gettid(), SIGUSR2, reinterpret_cast<long>(&info)) == 0 && got.load() == before + 2 && is_from_us(got_info, SI_QUEUE, 77));
+    CHECK(raw(SYS_rt_sigqueueinfo, getpid(), SIGUSR2, reinterpret_cast<long>(&info)) == 0 && got.load() == before + 3 && is_from_us(got_info, SI_QUEUE, 77));
+    CHECK(raw(SYS_kill, getpid(), 0) == 0 && raw(SYS_kill, getpid(), 65) == -EINVAL && got.load() == before + 3);
+    CHECK(raw(SYS_rt_sigqueueinfo, getpid(), 0, reinterpret_cast<long>(&info)) == 0 && raw(SYS_rt_sigqueueinfo, getpid(), 65, reinterpret_cast<long>(&info)) == -EINVAL && got.load() == before + 3);
+    close(epoll_for_masks);
+    sigaction(SIGUSR2, &old, nullptr);
+}
+
+// Two threads wait and two signals come: one for each.
+void test_two_wait() {
+    const int signal = SIGRTMIN + 5;
+    const sigset_t set = set_of({signal});
+    pthread_sigmask(SIG_BLOCK, &set, nullptr);
+    pthread_t threads[2];
+    for (pthread_t& t : threads)
+        pthread_create(&t, nullptr, [](void*) -> void* {
+            const sigset_t set = set_of({SIGRTMIN + 5});
+            const timespec limit{3, 0};
+            siginfo_t info;
+            return reinterpret_cast<void*>(static_cast<long>(sigtimedwait(&set, &info, &limit) > 0 ? info.si_value.sival_int : -1));
+        }, nullptr);
+    usleep(100000);
+    for (int i = 1; i <= 2; ++i) CHECK(sigqueue(getpid(), signal, sigval{i}) == 0);
+    void* results[2];
+    for (int i = 0; i < 2; ++i) pthread_join(threads[i], &results[i]);
+    const long a = reinterpret_cast<long>(results[0]), b = reinterpret_cast<long>(results[1]);
+    if (a + b != 3 || a * b != 2) {
+        ++failures;
+        printf("FAIL two waits: signals %ld and %ld\n", a, b);
+    }
+    pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
+}
+
 // The way collectors of garbage stop the world (Boehm's, which Unity's IL2CPP
 // has): a signal whose handler reports and then waits in sigsuspend for a second
 // signal, everything else blocked. A thread that returns from sigsuspend before
@@ -688,6 +877,8 @@ extern "C" __attribute__((visibility("default"))) int axrb_syscall_gate_test(int
     test_unblocking_calls();
     test_sigwait();
     test_process_signals();
+    test_blocked_by_all();
+    test_two_wait();
     test_stop_the_world();
     printf("syscall gate test: %d failure(s), %ld syscall() calls\n", failures, calls.load());
     fflush(stdout);

@@ -152,6 +152,56 @@ int64_t send_signal_to(GuestThread& self, int tid, int signal, const ksiginfo& i
     return send_signal(*it->second, signal, info);
 }
 
+// The signals that belong to the process (signal_process). Lock order:
+// threads_lock, then this one, then a thread's signal_lock.
+struct ProcessSignals {
+    std::atomic<bool> used{false};
+    std::mutex lock;
+    std::deque<ksiginfo> info;
+    std::atomic<uint64_t> pending{0};
+    std::map<int, uint64_t> waited;  // what each thread in rt_sigtimedwait waits for
+} g_process_signals;
+
+// Gives each of them to the first thread that can take it.
+void hand_out_process_signals() {
+    ProcessSignals& p = g_process_signals;
+    std::lock_guard<std::mutex> threads(process().threads_lock);  // until the targets have been kicked
+    std::lock_guard<std::mutex> held(p.lock);
+    uint64_t left = 0;
+    for (auto it = p.info.begin(); it != p.info.end();) {
+        const uint64_t signal = bit(it->si_signo);
+        GuestThread* target = nullptr;
+        for (auto& [tid, thread] : process().threads) {
+            const auto waits = p.waited.find(tid);
+            const bool waited = waits != p.waited.end() && (waits->second & signal);
+            if (!waited && (thread->sigmask & signal)) continue;
+            if (waited) p.waited.erase(waits);  // one signal ends its wait
+            target = thread;
+            break;
+        }
+        if (!target) {
+            left |= signal;
+            ++it;
+        } else {
+            send_signal(*target, it->si_signo, *it);
+            it = p.info.erase(it);
+        }
+    }
+    p.pending = left;
+}
+
+// The caller of rt_sigtimedwait waits for `set` (0: not any more).
+void wait_for_process_signals(GuestThread& thread, uint64_t set) {
+    ProcessSignals& p = g_process_signals;
+    if (!p.used) return;
+    {
+        std::lock_guard<std::mutex> held(p.lock);
+        if (set) p.waited[thread.tid] = set;
+        else p.waited.erase(thread.tid);
+    }
+    if (p.pending & set) hand_out_process_signals();
+}
+
 }  // namespace
 
 bool deliver_signals(GuestThread& thread) {
@@ -215,6 +265,30 @@ int64_t send_signal(GuestThread& target, int signal, const ksiginfo& info) {
     }
     kick_thread(target);
     return 0;
+}
+
+void use_process_signals() { g_process_signals.used = true; }
+
+int64_t signal_process(const ksiginfo& info) {
+    ProcessSignals& p = g_process_signals;
+    {
+        std::lock_guard<std::mutex> held(p.lock);
+        if (info.si_signo < SIGRTMIN_ && (p.pending & bit(info.si_signo))) return 0;
+        p.info.push_back(info);
+        p.pending |= bit(info.si_signo);
+    }
+    // Either this sees a mask that a thread has just changed, or the thread
+    // sees the signal (take_process_signals).
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    hand_out_process_signals();
+    return 0;
+}
+
+void take_process_signals(GuestThread& thread) {
+    ProcessSignals& p = g_process_signals;
+    if (!p.used.load(std::memory_order_relaxed)) return;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (p.pending.load(std::memory_order_relaxed) & ~thread.sigmask) hand_out_process_signals();
 }
 
 void raise_fault(GuestThread& thread, int signal, int code, uint64_t address) {
@@ -295,6 +369,7 @@ static int64_t sigreturn(GuestThread& thread) {
     uint64_t mask;
     std::memcpy(&mask, uc + kUcSigmask, 8);
     thread.sigmask = mask & ~kUnblockable;
+    take_process_signals(thread);
     kstack_t stack;
     std::memcpy(&stack, uc + kUcStack, sizeof stack);
     load_context(thread, c);
@@ -335,12 +410,13 @@ int64_t sys_signals(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handle
                     default: return -EINVAL_;
                 }
                 t.sigmask &= ~kUnblockable;
+                take_process_signals(t);
             }
             if (a[2] && !guest_write(a[2], &old, 8)) return -EFAULT_;
             return 0;
         }
         case 136: {  // rt_sigpending
-            uint64_t pending = t.pending.load() & t.sigmask;
+            uint64_t pending = (t.pending.load() | g_process_signals.pending.load()) & t.sigmask;
             return guest_write(a[0], &pending, 8) ? 0 : -EFAULT_;
         }
         case 133: {  // rt_sigsuspend(mask)
@@ -355,6 +431,7 @@ int64_t sys_signals(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handle
             // under; its frame records the caller's, which sigreturn installs.
             const uint64_t old = t.sigmask;
             t.sigmask = mask & ~kUnblockable;
+            take_process_signals(t);
             do {
                 block_until(t, [] { return false; }, 0, "sigsuspend");
             } while (!discard_ignored_signals(t));
@@ -398,8 +475,12 @@ int64_t sys_signals(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handle
             // Signals in `set` are blocked by the caller; only others interrupt.
             uint64_t saved = t.sigmask;
             t.sigmask |= set;
+            wait_for_process_signals(t, set);
             int64_t r = block_until(t, take, deadline, "sigtimedwait");
+            wait_for_process_signals(t, 0);
+            if (r && g_process_signals.used && take()) r = 0;  // given to this thread at the last moment
             t.sigmask = saved;
+            take_process_signals(t);
             if (r == -ETIMEDOUT_) return -EAGAIN_;
             if (r) return r;
             if (a[1]) guest_write(a[1], &info, sizeof info);
@@ -435,6 +516,7 @@ int64_t sys_signals(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handle
             info.fields.kill.pid = process().pid;
             info.fields.kill.uid = process().uid;
             if (signal < 0 || signal > NSIG_) return -EINVAL_;
+            if (g_process_signals.used) return signal_process(info);
             // Process-directed: the first thread not blocking it. The table
             // stays locked until the target has been kicked (send_signal_to).
             GuestThread* target = nullptr;
@@ -466,6 +548,11 @@ int64_t sys_signals(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handle
             ksiginfo info{};
             if (!guest_read(nr == 138 ? a[2] : a[3], &info, sizeof info)) return -EFAULT_;
             info.si_signo = signal;
+            if (nr == 138 && g_process_signals.used) {
+                if (static_cast<int>(a[0]) != process().pid) return -ESRCH_;
+                if (signal < 0 || signal > NSIG_) return -EINVAL_;
+                return signal ? signal_process(info) : 0;
+            }
             return send_signal_to(t, nr == 240 ? static_cast<int>(a[1]) : t.tid, signal, info, false);
         }
         case 102: case 103: return -ENOSYS_;  // getitimer, setitimer

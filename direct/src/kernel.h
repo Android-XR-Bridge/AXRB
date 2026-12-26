@@ -228,6 +228,17 @@ const char* syscall_name(uint64_t nr);
 bool deliver_signals(GuestThread& thread);
 // Queues a signal for one thread and wakes it.
 int64_t send_signal(GuestThread& target, int signal, const linux_abi::ksiginfo& info);
+// Sends the signal `info` tells of to the process, as the kernel does: to a
+// thread that does not block it or waits for it in rt_sigtimedwait, the first
+// thread before others. While there is none it belongs to the process, until
+// a thread unblocks it or waits for it.
+int64_t signal_process(const linux_abi::ksiginfo& info);
+// After `thread`'s signal mask changed: what belongs to the process and the
+// mask lets through now.
+void take_process_signals(GuestThread& thread);
+// Makes the system calls (kill, rt_sigqueueinfo) use signal_process: the HLE
+// runtime only. Without it such a signal stays with the first thread.
+void use_process_signals();
 // A synchronous fault in guest code (bad memory, undefined instruction).
 void raise_fault(GuestThread& thread, int signal, int code, uint64_t address);
 
