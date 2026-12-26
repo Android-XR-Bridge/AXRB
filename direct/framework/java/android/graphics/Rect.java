@@ -1,6 +1,9 @@
 package android.graphics;
 
-public final class Rect {
+import android.os.Parcel;
+import android.os.Parcelable;
+
+public final class Rect implements Parcelable {
     public int left;
     public int top;
     public int right;
@@ -185,5 +188,39 @@ public final class Rect {
 
     public String toShortString() {
         return "[" + left + "," + top + "][" + right + "," + bottom + "]";
+    }
+
+    public static final Parcelable.Creator<Rect> CREATOR = new Parcelable.Creator<Rect>() {
+        @Override
+        public Rect createFromParcel(Parcel in) {
+            final Rect r = new Rect();
+            r.readFromParcel(in);
+            return r;
+        }
+
+        @Override
+        public Rect[] newArray(int size) {
+            return new Rect[size];
+        }
+    };
+
+    @Override
+    public int describeContents() {
+        return 0;
+    }
+
+    @Override
+    public void writeToParcel(Parcel out, int flags) {
+        out.writeInt(left);
+        out.writeInt(top);
+        out.writeInt(right);
+        out.writeInt(bottom);
+    }
+
+    public void readFromParcel(Parcel in) {
+        left = in.readInt();
+        top = in.readInt();
+        right = in.readInt();
+        bottom = in.readInt();
     }
 }
