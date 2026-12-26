@@ -40,6 +40,16 @@ public final class Os {
         return result;
     }
 
+    /** A read or write, which may wait until another thread closes the descriptor. */
+    private static int waiting(FileDescriptor fd, String name, int number, byte[] bytes) throws ErrnoException, InterruptedIOException {
+        try {
+            return (int) moving(fd, name, number, number(fd), bytes, (long) bytes.length);
+        } catch (ErrnoException e) {
+            if (e.errno != OsConstants.ECANCELED) throw e;
+            throw new InterruptedIOException(name + " interrupted by close() on another thread");
+        }
+    }
+
     private static long number(FileDescriptor fd) {
         return FileDescriptors.get(fd);
     }
@@ -94,7 +104,7 @@ public final class Os {
     public static int read(FileDescriptor fd, byte[] bytes, int byteOffset, int byteCount) throws ErrnoException, InterruptedIOException {
         java.util.Objects.checkFromIndexSize(byteOffset, byteCount, bytes.length);
         final byte[] part = new byte[byteCount];
-        final int count = (int) moving(fd, "read", 63, number(fd), part, (long) byteCount);
+        final int count = waiting(fd, "read", 63, part);
         System.arraycopy(part, 0, bytes, byteOffset, count);
         return count;
     }
@@ -142,7 +152,7 @@ public final class Os {
 
     public static int write(FileDescriptor fd, byte[] bytes, int byteOffset, int byteCount) throws ErrnoException, InterruptedIOException {
         java.util.Objects.checkFromIndexSize(byteOffset, byteCount, bytes.length);
-        return (int) moving(fd, "write", 64, number(fd), Arrays.copyOfRange(bytes, byteOffset, byteOffset + byteCount), (long) byteCount);
+        return waiting(fd, "write", 64, Arrays.copyOfRange(bytes, byteOffset, byteOffset + byteCount));
     }
 
     public static int write(FileDescriptor fd, ByteBuffer buffer) throws ErrnoException, InterruptedIOException {

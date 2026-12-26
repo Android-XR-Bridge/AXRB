@@ -76,6 +76,7 @@ public final class FileDescriptors {
             final MethodType some = MethodType.methodType(int.class, FileDescriptor.class, byte[].class, int.class, int.class);
             setStatic(patched, "read", own.findStatic(FileDescriptors.class, "read", some));
             setStatic(patched, "write", own.findStatic(FileDescriptors.class, "write", some));
+            setStatic(patched, "wake", own.findStatic(FileDescriptors.class, "wake", MethodType.methodType(void.class, FileDescriptor.class)));
             setStatic(patched, "available", own.findStatic(FileDescriptors.class, "available", MethodType.methodType(int.class, FileDescriptor.class)));
         } catch (ReflectiveOperationException | RuntimeException e) {
             // Java's streams work with files only
@@ -90,29 +91,34 @@ public final class FileDescriptors {
 
     // What java.io's streams do with a descriptor that is no file (java.io.AxrbDescriptors).
 
-    /** -1 at the end, 0 if nothing is there and the descriptor does not wait. */
+    /** -1 at the end, 0 if nothing is there and the descriptor does not wait, -2 if something interrupted it. */
     private static int read(FileDescriptor fd, byte[] b, int off, int len) throws IOException {
-        while (true) {
-            try {
-                final int count = Os.read(fd, b, off, len);
-                return count == 0 ? -1 : count;
-            } catch (ErrnoException e) {
-                if (e.errno == OsConstants.EAGAIN) return 0;
-                if (e.errno != OsConstants.EINTR) throw e.rethrowAsIOException();
-            }
+        try {
+            final int count = Os.read(fd, b, off, len);
+            return count == 0 ? -1 : count;
+        } catch (ErrnoException e) {
+            return nothing(e);
         }
     }
 
-    /** 0 if there is no room and the descriptor does not wait. */
+    /** 0 if there is no room and the descriptor does not wait, -2 if something interrupted it. */
     private static int write(FileDescriptor fd, byte[] b, int off, int len) throws IOException {
-        while (true) {
-            try {
-                return Os.write(fd, b, off, len);
-            } catch (ErrnoException e) {
-                if (e.errno == OsConstants.EAGAIN) return 0;
-                if (e.errno != OsConstants.EINTR) throw e.rethrowAsIOException();
-            }
+        try {
+            return Os.write(fd, b, off, len);
+        } catch (ErrnoException e) {
+            return nothing(e);
         }
+    }
+
+    private static int nothing(ErrnoException e) throws IOException {
+        if (e.errno == OsConstants.EAGAIN) return 0;
+        if (e.errno == OsConstants.EINTR) return -2;
+        throw e.rethrowAsIOException();
+    }
+
+    /** Interrupts the reads and writes that wait in the descriptor. */
+    private static void wake(FileDescriptor fd) {
+        OsHost.wake(get(fd), false);
     }
 
     private static int available(FileDescriptor fd) {
