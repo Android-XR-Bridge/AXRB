@@ -8,6 +8,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/futex.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -261,6 +262,85 @@ void sizes(int fd) {
     unmap(a, 4), unmap(b, 4);
 }
 
+long futex(Words word, int op, uint32_t value, const void* timeout_or_count = nullptr, Words other = nullptr, uint32_t last = 0) {
+    return syscall(SYS_futex, word, op, value, timeout_or_count, other, last);
+}
+
+// A thread that sleeps on a futex until somebody wakes it, 3 s at most.
+struct Sleeper {
+    Words word;
+    int op;
+    std::atomic<int> tid{0}, result{-1000};
+    pthread_t thread;
+    Sleeper(Words word, int op) : word(word), op(op) {
+        pthread_create(&thread, nullptr, [](void* self) -> void* {
+            auto& s = *static_cast<Sleeper*>(self);
+            timespec limit{3, 0};
+            s.tid = static_cast<int>(syscall(SYS_gettid));
+            const long r = futex(s.word, s.op, *s.word, &limit);
+            s.result = r == 0 ? 0 : errno;
+            return nullptr;
+        }, this);
+    }
+    // Tries until it wakes somebody, or gives up after a second.
+    template <class F>
+    bool wake(F&& call) {
+        for (int i = 0; i < 1000; ++i) {
+            if (call() > 0) return true;
+            usleep(1000);
+        }
+        return false;
+    }
+    int end() {
+        pthread_join(thread, nullptr);
+        return result;
+    }
+};
+
+// Futexes without FUTEX_PRIVATE_FLAG go by the place in the file.
+void futexes(int fd) {
+    Words a = map(fd, 2), b = map(fd, 2), c = map(fd, 1, 1), n = map(-1, 1, 0, RW, MAP_PRIVATE | MAP_ANONYMOUS);
+    if (!a || !b || !c || !n) return;
+    const void* const one = reinterpret_cast<void*>(1);
+    const Words word = a + W + 40, same = b + W + 40, also = c + 40;
+    for (const Words from : {same, also, word}) {
+        Sleeper s(word, FUTEX_WAIT);
+        CHECK(s.wake([&] { return futex(from, FUTEX_WAKE, 1); }) && s.end() == 0);
+    }
+    {
+        // Moved to another word, there woken through a third mapping.
+        Sleeper s(word, FUTEX_WAIT);
+        CHECK(s.wake([&] { return futex(same, FUTEX_CMP_REQUEUE, 0, one, b + 50, *same); }));
+        CHECK(futex(word, FUTEX_WAKE, 1) == 0);
+        CHECK(futex(a + 50, FUTEX_WAKE, 1) == 1 && s.end() == 0);
+    }
+    {
+        Sleeper s(word, FUTEX_WAIT);
+        a[60] = 0;
+        CHECK(s.wake([&] { return futex(b + 60, FUTEX_WAKE_OP, 0, one, also, FUTEX_OP(FUTEX_OP_ADD, 0, FUTEX_OP_CMP_GE, 0)); }) && s.end() == 0);
+    }
+    {
+        // Private ones go by the address, and so do those in private memory.
+        Sleeper s(word, FUTEX_WAIT_PRIVATE), t(n + 40, FUTEX_WAIT);
+        usleep(50000);
+        CHECK(futex(same, FUTEX_WAKE, 1) == 0 && futex(same, FUTEX_WAKE_PRIVATE, 1) == 0 && futex(a + 40, FUTEX_WAKE, 1) == 0);
+        CHECK(s.wake([&] { return futex(word, FUTEX_WAKE_PRIVATE, 1); }) && s.end() == 0);
+        CHECK(t.wake([&] { return futex(n + 40, FUTEX_WAKE, 1); }) && t.end() == 0);
+    }
+    unmap(a, 2), unmap(b, 2), unmap(c, 1), unmap(n, 1);
+}
+
+// The same place in another file is another futex.
+void futexes_of(int fd, int other) {
+    Words a = map(fd, 1), b = map(other, 1);
+    if (!a || !b) return;
+    Sleeper s(a + 44, FUTEX_WAIT);
+    usleep(50000);
+    CHECK(futex(b + 44, FUTEX_WAKE, 1) == 0);
+    CHECK(s.wake([&] { return futex(a + 44, FUTEX_WAKE, 1); }) && s.end() == 0);
+    unmap(a, 1), unmap(b, 1);
+}
+
 // A ring buffer that is mapped twice in a row.
 void ring(int fd) {
     char* p = static_cast<char*>(mmap(nullptr, 8 * kPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
@@ -313,6 +393,8 @@ extern "C" int axrb_shared_memory_test(int, char**) {
         // The runtime does not pass descriptors through sockets (yet).
         if (const int sent = send_descriptor(fd); sent >= 0) kind = name + ": SCM_RIGHTS", through(fd, sent);
         kind = name + ": ring", ring(fd);
+        kind = name + ": futex", futexes(fd);
+        if (const int second = memfd("second"); second >= 0 && ftruncate(second, kPage) == 0) futexes_of(fd, second), close(second);
 #ifdef __aarch64__
         kind = name + ": code", code(fd);
 #endif

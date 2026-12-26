@@ -209,9 +209,12 @@ view of the same bytes: `CTR_EL0` tells the guest that the instruction cache is
 physically tagged and indexed, and there one address is enough.
 
 What is not there: `mremap` with an old size of 0 on memory without a file gives
-new memory; a futex in shared memory wakes only waiters at the same address;
-descriptors do not go through sockets (`SCM_RIGHTS`); and where the host's pages
-are larger than 4 KiB (Apple Silicon) shared mappings remain copies.
+new memory; descriptors do not go through sockets (`SCM_RIGHTS`); a
+process-shared mutex, condition or semaphore of `pthread.h` that is used through
+two mappings of the same bytes wakes only waiters at the same address (the
+`futex` system call goes by the place in the file, `AddressSpace::futex_key`);
+and where the host's pages are larger than 4 KiB (Apple Silicon) shared mappings
+remain copies.
 `AXRB_DIRECT_SHARED_FILES=0` makes them copies everywhere, and a page can then be
 seen before its content.
 

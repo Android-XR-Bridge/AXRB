@@ -200,6 +200,8 @@ int64_t sys_misc(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled);
 // Wakes up to `count` guest threads waiting on the futex word at `address`.
 int64_t wake_futex(uint64_t address, int count);
 int64_t wake_futex_bitset(uint64_t address, int count, uint32_t bitset);
+// What the waiters of futex operation `op` on `address` are found by.
+uint64_t futex_key(uint64_t address, int op);
 // Completes a non-blocking syscall (clock reads, futex wakes) for x[8] with
 // arguments in x[0..5] directly from translated code. Returns false, without
 // side effects, for anything that needs the regular syscall path.
