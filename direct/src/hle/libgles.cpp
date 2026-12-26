@@ -17,6 +17,7 @@
 
 #include "display.h"
 #include "gles_buffers.h"
+#include "gles_streams.h"
 #include "hle.h"
 #include "jni_util.h"
 #include "libandroid.h"
@@ -34,6 +35,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -286,6 +288,26 @@ int eglGetError_() {
     return eglGetError ? eglGetError() : kNotInitialized;
 }
 
+StreamBuffers g_streams;
+bool g_change_usage = false;  // set with the display
+
+// Whether this ANGLE has static buffers where the processor cannot write
+// (gles_streams.h). With Vulkan, unless its own switch for it says otherwise,
+// which is on for integrated GPUs.
+bool usage_matters(Handle display) {
+    const char* setting = std::getenv("AXRB_DIRECT_GLES_STREAMS");
+    if (setting && setting[0] == '0') return false;
+    EGL(eglQueryDisplayAttribANGLE, unsigned, Handle, int, int64_t*);
+    EGL(eglQueryStringiANGLE, const char*, Handle, int, int);
+    int64_t count = 0;
+    if (!eglQueryDisplayAttribANGLE || !eglQueryStringiANGLE || !(eglQueryDisplayAttribANGLE(display, 0x3465, &count) & 1)) return false;
+    for (int i = 0; i < count; ++i) {
+        const char *name = eglQueryStringiANGLE(display, 0x3460, i), *status = eglQueryStringiANGLE(display, 0x3464, i);
+        if (name && status && !std::strcmp(name, "preferDeviceLocalMemoryHostVisible")) return !std::strcmp(status, "disabled");
+    }
+    return false;
+}
+
 // The one display, initialized with the first ANGLE backend that works here.
 Handle open_display() {
     static const Handle opened = [] {
@@ -309,6 +331,7 @@ Handle open_display() {
             int major = 0, minor = 0;
             if (!display || !(eglInitialize(display, &major, &minor) & 1)) continue;
             LOGI("gles", "EGL %d.%d on %s: %s", major, minor, name, eglQueryString ? eglQueryString(display, 0x3054) : "");
+            g_change_usage = type == kVulkan && usage_matters(display);
             return display;
         }
         LOGW("gles", "ANGLE has no display here");
@@ -525,6 +548,105 @@ uint64_t eglGetProcAddress_(const char* name) {
     return command && angle().find(name) ? library->lookup(name) : 0;
 }
 
+// --- buffers written anew for every batch (gles_streams.h) ------------------------------------
+
+constexpr unsigned kStaticDraw = 0x88E4, kDynamicDraw = 0x88E8, kBufferUsage = 0x8765;
+
+Handle current_context() {
+    EGL(eglGetCurrentContext, Handle, void);
+    return eglGetCurrentContext ? eglGetCurrentContext() : 0;
+}
+// 0 for a target that is not known here.
+int bound_buffer(unsigned target) {
+    static constexpr unsigned kBindings[][2] = {
+        {0x8892, 0x8894}, {0x8893, 0x8895},  // GL_ARRAY_BUFFER, GL_ELEMENT_ARRAY_BUFFER
+        {0x88EB, 0x88ED}, {0x88EC, 0x88EF},  // GL_PIXEL_PACK_BUFFER, GL_PIXEL_UNPACK_BUFFER
+        {0x8A11, 0x8A28}, {0x8C2A, 0x8C2A},  // GL_UNIFORM_BUFFER, GL_TEXTURE_BUFFER
+        {0x8C8E, 0x8C8F}, {0x8F36, 0x8F36},  // GL_TRANSFORM_FEEDBACK_BUFFER, GL_COPY_READ_BUFFER
+        {0x8F37, 0x8F37}, {0x8F3F, 0x8F43},  // GL_COPY_WRITE_BUFFER, GL_DRAW_INDIRECT_BUFFER
+        {0x90D2, 0x90D3}, {0x90EE, 0x90EF},  // GL_SHADER_STORAGE_BUFFER, GL_DISPATCH_INDIRECT_BUFFER
+        {0x92C0, 0x92C1},                    // GL_ATOMIC_COUNTER_BUFFER
+    };
+    EGL(glGetIntegerv, void, unsigned, int*);
+    int name = 0;
+    for (const auto& [of, binding] : kBindings)
+        if (of == target && glGetIntegerv) glGetIntegerv(binding, &name);
+    return name;
+}
+bool for_vertices(unsigned target) { return target == 0x8892 || target == 0x8893; }
+
+void glBufferData_(unsigned target, int64_t size, const void* data, unsigned usage) {
+    EGL(glBufferData, void, unsigned, int64_t, const void*, unsigned);
+    if (!glBufferData) return;
+    if (g_change_usage && size >= 0) {
+        if (data || usage != kStaticDraw || !for_vertices(target)) {
+            if (g_streams.any()) g_streams.replaced(current_context(), bound_buffer(target));
+        } else if (g_streams.filled(current_context(), bound_buffer(target), size, monotonic_ns())) {
+            usage = kDynamicDraw;
+            static std::once_flag once;
+            std::call_once(once, [] { LOGI("gles", "static buffers that are mapped for every batch are kept where the processor can write"); });
+        }
+    }
+    glBufferData(target, size, data, usage);
+}
+void glBufferStorageEXT_(unsigned target, int64_t size, const void* data, unsigned flags) {
+    EGL(glBufferStorageEXT, void, unsigned, int64_t, const void*, unsigned);
+    if (g_streams.any()) g_streams.replaced(current_context(), bound_buffer(target));
+    if (glBufferStorageEXT) glBufferStorageEXT(target, size, data, flags);
+}
+void glDeleteBuffers_(int count, const int* names) {
+    EGL(glDeleteBuffers, void, int, const int*);
+    if (g_streams.any() && names)
+        for (int i = 0; i < count; ++i) g_streams.deleted(current_context(), names[i]);
+    if (glDeleteBuffers) glDeleteBuffers(count, names);
+}
+
+template <typename T>
+void app_usage(unsigned target, unsigned name, T* value) {
+    if (name == kBufferUsage && value && *value == T{kDynamicDraw} && g_streams.any() && g_streams.changed(current_context(), bound_buffer(target)))
+        *value = kStaticDraw;
+}
+void glGetBufferParameteriv_(unsigned target, unsigned name, int* value) {
+    EGL(glGetBufferParameteriv, void, unsigned, unsigned, int*);
+    if (!glGetBufferParameteriv) return;
+    glGetBufferParameteriv(target, name, value);
+    app_usage(target, name, value);
+}
+void glGetBufferParameteri64v_(unsigned target, unsigned name, int64_t* value) {
+    EGL(glGetBufferParameteri64v, void, unsigned, unsigned, int64_t*);
+    if (!glGetBufferParameteri64v) return;
+    glGetBufferParameteri64v(target, name, value);
+    app_usage(target, name, value);
+}
+
+void buffer_mapped(unsigned target, int64_t offset, int64_t length, unsigned access) {
+    if (g_streams.any()) g_streams.mapped(current_context(), bound_buffer(target), offset, length, access);
+}
+uint64_t glMapBufferOES_(unsigned target, unsigned access) {
+    EGL(glMapBufferOES, uint64_t, unsigned, unsigned);
+    const uint64_t at = glMapBufferOES ? glMapBufferOES(target, access) : 0;
+    if (at) buffer_mapped(target, 0, -1, StreamBuffers::kWrite);  // the only access there is
+    return at;
+}
+uint64_t glMapBufferRange_(unsigned target, int64_t offset, int64_t length, unsigned access) {
+    EGL(glMapBufferRange, uint64_t, unsigned, int64_t, int64_t, unsigned);
+    const uint64_t at = glMapBufferRange ? glMapBufferRange(target, offset, length, access) : 0;
+    if (at) buffer_mapped(target, offset, length, access);
+    return at;
+}
+uint64_t glMapBufferRangeEXT_(unsigned target, int64_t offset, int64_t length, unsigned access) {
+    EGL(glMapBufferRangeEXT, uint64_t, unsigned, int64_t, int64_t, unsigned);
+    const uint64_t at = glMapBufferRangeEXT ? glMapBufferRangeEXT(target, offset, length, access) : 0;
+    if (at) buffer_mapped(target, offset, length, access);
+    return at;
+}
+Handle eglCreateContext_(Handle display, Handle config, Handle shared, const int* attributes) {
+    EGL(eglCreateContext, Handle, Handle, Handle, Handle, const int*);
+    const Handle context = eglCreateContext ? eglCreateContext(display, config, shared, attributes) : 0;
+    if (context && g_change_usage) g_streams.context_created(context, shared);
+    return context;
+}
+
 // Commands done here, by name. The first kGlesOwn are in the GLES libraries,
 // the others in libEGL.so.
 struct Own {
@@ -586,6 +708,14 @@ const Own kOwn[] = {
     own<&glGetString_>("glGetString"),
     own<&glShaderSource_>("glShaderSource"),
 #endif
+    own<&glBufferData_>("glBufferData"),
+    own<&glBufferStorageEXT_>("glBufferStorageEXT"),
+    own<&glDeleteBuffers_>("glDeleteBuffers"),
+    own<&glGetBufferParameteriv_>("glGetBufferParameteriv"),
+    own<&glGetBufferParameteri64v_>("glGetBufferParameteri64v"),
+    own<&glMapBufferOES_>("glMapBufferOES"),
+    own<&glMapBufferRange_>("glMapBufferRange"),
+    own<&glMapBufferRangeEXT_>("glMapBufferRangeEXT"),
     own<&eglGetError_>("eglGetError"),
     own<&eglQueryString_>("eglQueryString"),
     own<&eglGetNativeClientBufferANDROID_>("eglGetNativeClientBufferANDROID"),
@@ -598,6 +728,7 @@ const Own kOwn[] = {
     own<&eglGetPlatformDisplay_>("eglGetPlatformDisplayEXT"),
     own<&eglChooseConfig_>("eglChooseConfig"),
     own<&eglGetConfigAttrib_>("eglGetConfigAttrib"),
+    own<&eglCreateContext_>("eglCreateContext"),
     own<&eglCreateWindowSurface_>("eglCreateWindowSurface"),
     own<&eglCreatePlatformWindowSurface_>("eglCreatePlatformWindowSurface"),
     own<&eglCreateWindowSurface_>("eglCreatePlatformWindowSurfaceEXT"),
@@ -613,7 +744,7 @@ const Own kOwn[] = {
     own<&eglDebugMessageControlKHR_>("eglDebugMessageControlKHR"),
     own<&eglGetProcAddress_>("eglGetProcAddress"),
 };
-constexpr size_t kGlesOwn = AXRB_GLES_EXTERNAL_AS_2D ? 8 : 4;
+constexpr size_t kGlesOwn = AXRB_GLES_EXTERNAL_AS_2D ? 16 : 12;
 
 void* own_function(size_t index) {
     static const std::vector<void*> own = [] {

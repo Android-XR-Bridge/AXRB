@@ -68,6 +68,13 @@ program, and in the Android SDK's emulator (`emulator\lib64\gles_angle`). It
 does not ship them. Without them apps get no EGL display; Vulkan and Android's
 own drawing work.
 
+ANGLE keeps `GL_STATIC_DRAW` buffers where the processor cannot write, so an app
+that maps one for every batch it draws (cocos2d-x 3.11 to 3.17 does) would wait
+for the graphics card each time. The runtime notices such buffers and gives ANGLE
+`GL_DYNAMIC_DRAW` for them (`hle/gles_streams.h`); the app still reads back its
+own hint. `AXRB_DIRECT_GLES_STREAMS=0` turns this off. Integrated GPUs do not
+need it.
+
 ## How it is divided
 
 ```

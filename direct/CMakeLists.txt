@@ -177,6 +177,10 @@ add_test(NAME canvas COMMAND axrb-canvas-test)
 add_executable(axrb-ifunc-arg-test tests/hle/ifunc_arg_test.cpp)
 target_include_directories(axrb-ifunc-arg-test PRIVATE src)
 add_test(NAME ifunc-arg COMMAND axrb-ifunc-arg-test)
+# Which buffers of OpenGL ES apps count as written anew for every batch (src/hle/gles_streams.h).
+add_executable(axrb-gles-streams-test tests/hle/gles_streams_test.cpp)
+target_include_directories(axrb-gles-streams-test PRIVATE src)
+add_test(NAME gles-streams COMMAND axrb-gles-streams-test)
 # dlopen, dlsym, dlclose and dlerror over a fake loader (src/hle/dl_api.h): the
 # handle of dlopen(NULL), the pseudo handles and what dlerror reports.
 add_executable(axrb-dl-api-test tests/hle/dl_api_test.cpp)
