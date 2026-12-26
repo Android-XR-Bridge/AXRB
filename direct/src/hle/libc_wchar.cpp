@@ -364,18 +364,14 @@ template <class F>
 auto parse_wide(const wc* s, wc** end, F parse) {
     const std::string text = narrow32(s);
     char* text_end = nullptr;
+    errno = 0;
     auto value = parse(text.c_str(), &text_end);
+    if (errno == ERANGE) set_errno(ERANGE_);
     if (end) {
         // Each parsed character is ASCII, so byte count == character count.
         *end = const_cast<wc*>(s + (text_end - text.c_str()));
     }
     return value;
-}
-int64_t wcstol_(const wc* s, wc** end, int base) {
-    return parse_wide(s, end, [&](const char* t, char** e) { return static_cast<int64_t>(std::strtoll(t, e, base)); });
-}
-uint64_t wcstoul_(const wc* s, wc** end, int base) {
-    return parse_wide(s, end, [&](const char* t, char** e) { return static_cast<uint64_t>(std::strtoull(t, e, base)); });
 }
 double wcstod_(const wc* s, wc** end) { return parse_wide(s, end, [](const char* t, char** e) { return std::strtod(t, e); }); }
 float wcstof_(const wc* s, wc** end) { return parse_wide(s, end, [](const char* t, char** e) { return std::strtof(t, e); }); }
@@ -448,17 +444,20 @@ int wcwidth_(wc c) {
 
 // --- wide stdio (formatting into wide buffers) -----------------------------------
 
+// The characters of `text`, of which `out` gets as many as it has room for; SIZE_MAX
+// if one is none, as the halves of a UTF-16 pair are.
 size_t widen_into(wc* out, size_t size, const std::string& text) {
     size_t count = 0;
     const auto* s = reinterpret_cast<const uint8_t*>(text.data());
     size_t i = 0;
     while (i < text.size()) {
         wc c;
-        int64_t r = decode(s + i, text.size() - i, c, true);  // what encode() made of anything
+        int64_t r = decode(s + i, text.size() - i, c, true);
         if (r <= 0) {
             c = s[i];
             r = 1;
         }
+        if ((c >= 0xd800 && c <= 0xdfff) || c > 0x10ffff) return SIZE_MAX;
         if (count + 1 < size) out[count] = c;
         ++count;
         i += static_cast<size_t>(r);
@@ -466,18 +465,24 @@ size_t widen_into(wc* out, size_t size, const std::string& text) {
     if (size) out[count < size ? count : size - 1] = 0;
     return count;
 }
-int swprintf_(wc* out, size_t size, const wc* fmt, VarArgs& args) {
-    const std::string format_text = narrow32(fmt, 4096);
-    const std::string text = format(format_text.c_str(), args);
-    const size_t n = widen_into(out, size, text);
-    return n >= size ? -1 : static_cast<int>(n);
+int print_wide(wc* out, size_t size, const wc* fmt, ArgSource& args) {
+    if (!size) {
+        set_errno(EINVAL_);
+        return -1;
+    }
+    const size_t length = wcsrtombs_(nullptr, &fmt, 0, 0);
+    if (length == SIZE_MAX) return -1;
+    std::string format_text(length, '\0');
+    wcsrtombs_(format_text.data(), &fmt, length, 0);
+    const size_t n = widen_into(out, size, format(format_text.c_str(), args));
+    if (n < size) return static_cast<int>(n);
+    set_errno(n == SIZE_MAX ? EILSEQ_ : EOVERFLOW_);
+    return -1;
 }
+int swprintf_(wc* out, size_t size, const wc* fmt, VarArgs& args) { return print_wide(out, size, fmt, args); }
 int vswprintf_(wc* out, size_t size, const wc* fmt, va_list_arg list) {
     GuestVaList args(list.address);
-    const std::string format_text = narrow32(fmt, 4096);
-    const std::string text = format(format_text.c_str(), args);
-    const size_t n = widen_into(out, size, text);
-    return n >= size ? -1 : static_cast<int>(n);
+    return print_wide(out, size, fmt, args);
 }
 size_t wcsftime_(wc* out, size_t max, const wc* fmt, u64 tm) {
     // strftime through the narrow implementation.

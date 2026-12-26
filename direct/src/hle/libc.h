@@ -108,6 +108,10 @@ u64 getauxval_hwcap2();
 // strftime for wcsftime (tm is a guest struct tm).
 size_t strftime_for_wide(char* out, size_t max, const char* fmt, u64 tm);
 
+// strtol() and strtoul() for wide text (libc_string.cpp).
+int64_t wcstol_(const uint32_t* s, uint32_t** end, int base);
+uint64_t wcstoul_(const uint32_t* s, uint32_t** end, int base);
+
 // strerror's text.
 std::string error_string(int e);
 

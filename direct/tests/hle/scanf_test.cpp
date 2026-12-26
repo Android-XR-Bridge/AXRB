@@ -2,13 +2,15 @@
 // against Android's own: this arm64 library carries bionic's stdio from the
 // NDK's static libc and reads the same made-up texts, files and streams with
 // both. What they return and store, the position in the stream, its end and its
-// error must be the same after every call.
+// error must be the same after every call. strtol and its family are compared the
+// same way.
 //
 // Long doubles are compared as doubles, which is all the runtime reads of them.
 
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <malloc.h>
 #include <math.h>
 #include <pthread.h>
@@ -370,6 +372,90 @@ void test_characters(uint64_t cases) {
     }
 }
 
+// strtol and its family (libc_string.cpp) against Android's, on made-up numbers in every
+// base: also without digits, too large, and in bases that there are none of.
+template <class T, class Char>
+void compare_parsers(const char* name, T (*android)(const Char*, Char**, int), uint64_t cases) {
+    T (*runtimes)(const Char*, Char**, int);
+    find(runtimes, name);
+    const char* const starts[] = {"", "", "", " ", "\t\n\v\f\r ", "\x1f", "\xa0"};
+    const char* const signs[] = {"", "", "-", "+", "--", "- "};
+    const char* const prefixes[] = {"", "", "0", "0x", "0X", "0b", "0B", "0b0b", "0x0b", "0b0x"};
+    const char* const numbers[] = {"9223372036854775807", "9223372036854775808", "9223372036854775809", "18446744073709551615", "18446744073709551616",
+                                   "7fffffffffffffff", "8000000000000000", "ffffffffffffffff", "10000000000000000", "777777777777777777777",
+                                   "1777777777777777777777", "2000000000000000000000"};
+    const int bases[] = {0, 0, 0, 2, 2, 8, 10, 16, 16, 36};
+    for (uint64_t seed = 1; seed <= cases; ++seed) {
+        Random random(seed * 77);
+        std::string text = std::string(random.of(starts)) + random.of(signs) + random.of(prefixes);
+        const uint32_t kind = random.next(8);
+        if (!kind) text += random.of(numbers);
+        else if (kind == 1) text += std::string(random.next(3) ? 60 + random.next(8) : 600, '1');
+        else
+            for (uint32_t n = random.next(12), most = kind < 4 ? 2 : kind < 6 ? 10 : 36; n; --n) text += "0123456789abcdefghijklmnopqrstuvwxyz"[random.next(most)];
+        const char* const ends[] = {"", " ", "2", "g", "/", ":", "@", "[", "`", "{", "\xb1"};
+        text += random.of(ends);
+        const int base = random.next(8) ? bases[random.next(10)] : static_cast<int>(random.next(41)) - 2;
+        std::basic_string<Char> s;
+        // Wide digits are none, whatever their last seven bits say.
+        for (const char c : text) s += sizeof(Char) == 1 || !(c & 0x80) ? static_cast<Char>(c) : static_cast<Char>(0xff00 + (c & 0x7f));
+        struct {
+            T value;
+            Char* end;
+            int error;
+        } got[2];
+        for (int side = 0; side < 2; ++side) {
+            errno = 0;
+            got[side].value = (side ? android : runtimes)(s.c_str(), &got[side].end, base);
+            got[side].error = errno;
+        }
+        if (got[0].value == got[1].value && got[0].end == got[1].end && got[0].error == got[1].error) continue;
+        if (++failures <= 20)
+            say("FAILED %s \"%s\" base %d: %lld at %zd errno %d, Android %lld at %zd errno %d\n", name, shown(text).c_str(), base,
+                static_cast<long long>(got[0].value), got[0].end - s.c_str(), got[0].error, static_cast<long long>(got[1].value),
+                got[1].end - s.c_str(), got[1].error);
+    }
+}
+void test_parsers(uint64_t cases) {
+    compare_parsers("strtol", strtol, cases), compare_parsers("strtoll", strtoll, cases), compare_parsers("strtoimax", strtoimax, cases);
+    compare_parsers("strtoul", strtoul, cases), compare_parsers("strtoull", strtoull, cases), compare_parsers("strtoumax", strtoumax, cases);
+    compare_parsers("wcstol", wcstol, cases), compare_parsers("wcstoll", wcstoll, cases);
+    compare_parsers("wcstoul", wcstoul, cases), compare_parsers("wcstoull", wcstoull, cases);
+    double (*to_double)(const wchar_t*, wchar_t**);
+    find(to_double, "wcstod");
+    errno = 0;
+    CHECK(to_double(L"1e999", nullptr) == HUGE_VAL && errno == ERANGE);
+}
+
+// swprintf gives -1 for what is no character, for no room and for too little. What is
+// expected here is what Android 16 gives.
+void test_wide_printing() {
+    int (*print)(wchar_t*, size_t, const wchar_t*, ...);
+    find(print, "swprintf");
+    wchar_t out[8];
+    const wchar_t pair[] = {0xd83d, 0xde00, 0}, too_high[] = {0x110000, 0}, last[] = {0xd7ff, 0xe000, 0x10ffff, 0};
+    const auto fails = [&](int error, size_t size, const wchar_t* format, auto value) {
+        errno = 0;
+        return print(out, size, format, value) == -1 && errno == error;
+    };
+    CHECK(fails(EILSEQ, 8, L"%ls", pair));
+    CHECK(fails(EILSEQ, 8, L"%ls", too_high));
+    CHECK(fails(EILSEQ, 8, L"%lc", 0xdfff));
+    CHECK(fails(EILSEQ, 8, pair, 0));
+    CHECK(fails(EILSEQ, 8, too_high, 0));
+    CHECK(fails(EINVAL, 0, L"%d", 1));
+    CHECK(fails(EOVERFLOW, 1, L"%d", 1));
+    CHECK(fails(EOVERFLOW, 3, L"%d", 123));
+    CHECK(print(out, 4, L"%d", 123) == 3 && !wcscmp(out, L"123"));
+    CHECK(print(out, 1, L"%s", "") == 0 && !out[0]);
+    CHECK(print(out, 8, L"%ls%d", last, 5) == 4 && !wcsncmp(out, last, 3) && !wcscmp(out + 3, L"5"));
+    CHECK(print(out, 8, L"%lc\u00e9%s", 0x1f600, "\xc3\xa4") == 3 && !wcscmp(out, L"\U0001f600\u00e9\u00e4"));
+    // A format of any length.
+    const std::wstring text(10000, L'x');
+    std::wstring copy(10001, L'?');
+    CHECK(print(copy.data(), copy.size(), text.c_str()) == 10000 && copy.compare(0, 10000, text) == 0);
+}
+
 // Numbers over many lines and many on one line.
 void test_numbers() {
     for (const int per_line : {1, 8, 1000, 16000}) {
@@ -468,6 +554,8 @@ extern "C" __attribute__((visibility("default"))) int axrb_scanf_test(int argc, 
     test_streams(cases ? cases / 4 : 4000);
     test_allocated_characters();
     test_characters(cases ? cases : 100000);
+    test_parsers(cases ? cases : 25000);
+    test_wide_printing();
     test_numbers();
     test_pipe();
     test_threads();

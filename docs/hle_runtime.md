@@ -172,7 +172,11 @@ app there, `%md` and `%w24d`, does not here.
 The same test compares `mbrtowc`, `mbrlen`, `mbsnrtowcs`, `mbsrtowcs` and `mbstowcs`
 (`hle/libc_wchar.cpp`). As on Android they refuse UTF-8 that is longer than it needs
 to be, surrogates and what is above U+10FFFF, so also the emojis and zero characters
-in the text of JNI's `GetStringUTFChars`.
+in the text of JNI's `GetStringUTFChars`. `swprintf` returns -1 for those that its
+format or `%ls` holds.
+
+It compares `strtol`, `wcstol` and their relatives as well, which are one parser
+(`hle/libc_string.cpp`): since Android 16 the bases 0 and 2 take the prefix `0b`.
 
 ## Loader: `dlopen(NULL)`
 
