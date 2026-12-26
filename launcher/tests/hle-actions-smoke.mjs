@@ -26,7 +26,7 @@ export async function libraryActionsSmoke(window, { state, runtime, dialog, pers
   const press = text => js(`Array.from(document.querySelectorAll('#details button')).find(b => b.textContent === ${JSON.stringify(text)}).click()`);
   const work = await fs.mkdtemp(path.join(state.directory, 'hle-smoke-'));
   const original = { cli: runtime.hle, message: dialog.showMessageBox, open: dialog.showOpenDialog, inspect: runtime.inspect, downloads: state.data.settings.downloadDir, openXr: process.env.XR_RUNTIME_JSON };
-  const identity = { package: 'com.axrb.hleprobe', label: 'HLE probe', version: '1', activity: 'com.axrb.hleprobe.Main' };
+  const identity = { package: 'com.axrb.hleprobe', label: 'HLE probe', version: '1', activity: 'com.axrb.hleprobe.Main', textures: 'exact', codeCache: 'off' };
   const id = `local:${identity.package}`, zipPackage = 'com.axrb.zipprobe';
   const calls = async () => (await fs.readFile(path.join(work, 'calls.log'), 'utf8').catch(() => '')).split('\n').filter(Boolean).map(line => JSON.parse(line).args);
   try {
@@ -53,6 +53,12 @@ export async function libraryActionsSmoke(window, { state, runtime, dialog, pers
     await shows(`${buttons}.includes('Play')`);
     assert.ok((await calls()).some(args => args.includes('install') && args.includes(originalApk)), 'The original APK is installed, not the patched one');
 
+    // The settings the runtime keeps for this game.
+    await shows(`document.querySelector('#game-code-cache')?.checked === false`);
+    await js(`document.querySelector('#game-code-cache').click()`);
+    await shows(`document.querySelector('#game-code-cache').checked && !document.querySelector('#game-code-cache').disabled`);
+    assert.ok((await calls()).some(args => args.join(' ').endsWith(`set ${identity.package} --code-cache on`)));
+    for (const values of [`'codeCache', 'yes'`, `'density', '300'`]) assert.match((await js(`window.axrb.gameSettings('${id}', ${values})`)).error, /Unknown game setting/);
     process.env.XR_RUNTIME_JSON = path.join(work, 'no-runtime.json');
     let result = await js(`window.axrb.play('${id}')`);
     assert.equal(result.ok, false);
@@ -65,6 +71,8 @@ export async function libraryActionsSmoke(window, { state, runtime, dialog, pers
     await shows(`!document.querySelector('#details')`);
     await js(`document.querySelector('[data-game="${id}"]').click()`);
     await shows(`${buttons}.includes('Stop')`);
+    await shows(`document.querySelector('#game-code-cache')?.disabled`);
+    assert.match((await js(`window.axrb.gameSettings('${id}', 'codeCache', 'off')`)).error, /Close the running game/);
     await press('Stop');
     await until(() => !runtime.child, 'the game ended');
     assert.ok((await calls()).some(args => args.includes('stop')));
@@ -99,5 +107,5 @@ export async function libraryActionsSmoke(window, { state, runtime, dialog, pers
     await persist();
     await fs.rm(work, { recursive: true, force: true, maxRetries: 5 });
   }
-  console.log('HLE actions smoke passed: install, VR check, play, stop, uninstall and ZIP import through axrb-container, and the older backends refused.');
+  console.log('HLE actions smoke passed: install, settings, VR check, play, stop, uninstall and ZIP import through axrb-container, and the older backends refused.');
 }

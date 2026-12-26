@@ -148,6 +148,14 @@ export async function rincastListening(socket) {
   try { return (await fs.stat(socket)).isSocket(); } catch { return false; }
 }
 
+// Settings that axrb-container keeps for each app and the launcher offers on
+// Windows: the name in `info --json`, the option of `set` and its values, the
+// default first (docs/windows_container.md).
+export const GAME_SETTINGS = {
+  textures: { option: '--textures', values: ['exact', 'small', 'off'] },
+  codeCache: { option: '--code-cache', values: ['off', 'on'] },
+};
+
 // A value that must never be read as an option of the tool.
 function checkedPath(value, label) {
   const text = String(value ?? '');
@@ -180,6 +188,12 @@ export class HleCli {
     const args = ['install', checkedPath(apk, 'APK path')];
     if (obbDir) args.push('--move-obb', checkedPath(obbDir, 'OBB folder'));
     return this.call(args, { timeout: INSTALL_TIMEOUT, ...options });
+  }
+  // The default is stored as "", so that it follows the runtime's.
+  set(name, setting, value, options) {
+    const known = GAME_SETTINGS[setting];
+    if (!known?.values.includes(value)) throw new Error('Unknown game setting.');
+    return this.call(['set', validPackage(name), known.option, value === known.values[0] ? '' : value], options);
   }
   uninstall(name, options) { return this.call(['uninstall', validPackage(name)], options); }
   stop(name, options = {}) { return this.call(['stop', validPackage(name)], { timeout: STOP_TIMEOUT, ...options }); }
@@ -279,6 +293,16 @@ export class HleRuntime extends Runtime {
     if (this.child) throw new Error('Close the running game before uninstalling.');
     update('Removing its container');
     await this.hle.uninstall(game.package, { onOutput: (text, metadata) => this.onOutput(text, { tag: 'uninstall', ...metadata }) });
+  }
+  // The settings of an installed game, without those that this runtime does not have.
+  async gameSettings(game) {
+    const info = await this.hle.info(validPackage(game.package));
+    return Object.fromEntries(Object.keys(GAME_SETTINGS).filter(name => GAME_SETTINGS[name].values.includes(info[name])).map(name => [name, info[name]]));
+  }
+  async changeGameSetting(game, name, value) {
+    if (this.child) throw new Error('Close the running game before changing its settings.');
+    await this.hle.set(game.package, name, value, { onOutput: (text, metadata) => this.onOutput(text, { tag: 'settings', ...metadata }) });
+    return this.gameSettings(game);
   }
   // Runs `axrb-container run`. onExit(code, detail) follows Runtime.launch:
   // code 0 is a clean end, anything else carries the tail of the log.

@@ -2,6 +2,7 @@
 // tests/hle.test.mjs. It keeps its containers as <root>/<name>/container.json,
 // records each call in FAKE_LOG ({ args, obb, env }) and answers like the tool:
 // list/info --json print JSON, failures go to stderr with exit code 1.
+// An app with textures and codeCache has these settings, which `set` changes.
 // FAKE_EXIT: the exit code of `run` (default 0)
 // FAKE_RUN_MS: how long `run` lasts without a `stop` (default 30000)
 // FAKE_STUCK: `run` starts a second process, as the tool starts the game, writes
@@ -38,7 +39,7 @@ const read = name => { try { return JSON.parse(fs.readFileSync(file(name), 'utf8
 // An APK here is a JSON file: { package, label, version, activity }.
 const apk = p => JSON.parse(fs.readFileSync(p, 'utf8'));
 const describe = (c, installed) => ({ ...(installed ? { name: c.package, directory: path.join(root, c.package), running: false } : {}),
-  package: c.package, label: c.label, version: c.version, versionCode: 1, activity: c.activity, supported: true, profile: 'quest3', modules: ['xr'] });
+  package: c.package, label: c.label, version: c.version, versionCode: 1, activity: c.activity, supported: true, profile: 'quest3', modules: ['xr'], textures: c.textures, codeCache: c.codeCache });
 
 if (command === 'list') {
   const all = fs.existsSync(root) ? fs.readdirSync(root).map(read).filter(Boolean) : [];
@@ -57,6 +58,12 @@ if (command === 'list') {
   if (!read(what)) fail(`no container ${what}`);
   fs.rmSync(path.join(root, what), { recursive: true, force: true });
   console.log(`uninstalled ${what}`);
+} else if (command === 'set') {
+  const c = read(what);
+  if (!c) fail(`no container ${what}`);
+  if ('textures' in options) c.textures = options.textures || 'exact';
+  if ('code-cache' in options) c.codeCache = options['code-cache'] || 'off';
+  fs.writeFileSync(file(what), JSON.stringify(c));
 } else if (command === 'stop') {
   if (!read(what)) fail(`no container ${what}`);
   fs.writeFileSync(path.join(root, what, 'stop'), '');

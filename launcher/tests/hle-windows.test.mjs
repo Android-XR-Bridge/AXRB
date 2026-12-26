@@ -251,6 +251,31 @@ test('the downloads are pinned Windows x64 archives', () => {
   assert.ok(TEMURIN_21.windows.x64.url.includes(encodeURIComponent(TEMURIN_21.version)));
 });
 
+test('settings of a game are kept by axrb-container, and only those it knows are offered', async t => {
+  const dir = await temporary(t), containers = path.join(dir, 'containers'), log = path.join(dir, 'calls.log');
+  const env = { ...process.env, FAKE_LOG: log };
+  const runtime = new HleRuntime(dir, {}, () => {}, { cli: new HleCli({ container: process.execPath, prefix: [fixture], containers, env }), resources: {}, env });
+  const install = async (name, settings) => {
+    const game = { package: name, apk: await touch(path.join(dir, name, 'base.apk'), JSON.stringify({ package: name, activity: `${name}.Main`, ...settings })) };
+    await runtime.install(game);
+    return game;
+  };
+  // A runtime without these settings, with one of them, and with both.
+  assert.deepEqual(await runtime.gameSettings(await install('com.example.none', {})), {});
+  assert.deepEqual(await runtime.gameSettings(await install('com.example.one', { textures: 'small' })), { textures: 'small' });
+  const game = await install('com.example.both', { textures: 'exact', codeCache: 'off' });
+  assert.deepEqual(await runtime.changeGameSetting(game, 'textures', 'small'), { textures: 'small', codeCache: 'off' });
+  assert.deepEqual(await runtime.changeGameSetting(game, 'codeCache', 'on'), { textures: 'small', codeCache: 'on' });
+  assert.deepEqual(await runtime.changeGameSetting(game, 'textures', 'exact'), { textures: 'exact', codeCache: 'on' });
+  const sets = (await fs.readFile(log, 'utf8')).trim().split('\n').map(line => JSON.parse(line).args.slice(2)).filter(args => args[0] === 'set');
+  // The default goes back as "", and so stays the runtime's.
+  assert.deepEqual(sets, [['--textures', 'small'], ['--code-cache', 'on'], ['--textures', '']].map(args => ['set', game.package, ...args]));
+  await assert.rejects(async () => runtime.changeGameSetting(game, 'textures', 'best'), /Unknown game setting/);
+  await assert.rejects(async () => runtime.changeGameSetting(game, 'density', '300'), /Unknown game setting/);
+  runtime.child = {};
+  await assert.rejects(runtime.changeGameSetting(game, 'textures', 'off'), /Close the running game/);
+});
+
 test('stopping a game that does not answer ends its process too', { skip: process.platform !== 'win32' }, async t => {
   const dir = await temporary(t), containers = path.join(dir, 'containers'), pidFile = path.join(dir, 'game.pid');
   const env = { ...process.env, FAKE_LOG: path.join(dir, 'calls.log'), FAKE_STUCK: pidFile };
