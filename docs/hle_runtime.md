@@ -209,6 +209,22 @@ characters. Streams used to be read a line at a time, so numbers on the next
 line were not found. `AXRB_DIRECT_SCANF=0` brings that back, together with
 copying the rest of the text for each number.
 
+`%lc`, `%ls` and `%l[` read UTF-8 and store `wchar_t`; `%mc`, `%ms` and `%m[` give
+the app new memory with the text, to be freed by the app. Where a set matches
+nothing, bionic's `%m[` stores the address of memory without a text in it, here
+the app's pointer stays as it was. `%b`, `%w32d` and Android's names of old (`%D`
+is `%ld`, `%O` is `%lo`, any other letter `%d`) work as there; only what ends the
+app there, `%md` and `%w24d`, does not here.
+
+The same test compares `mbrtowc`, `mbrlen`, `mbsnrtowcs`, `mbsrtowcs` and `mbstowcs`
+(`hle/libc_wchar.cpp`). As on Android they refuse UTF-8 that is longer than it needs
+to be, surrogates and what is above U+10FFFF, so also the emojis and zero characters
+in the text of JNI's `GetStringUTFChars`. `swprintf` returns -1 for those that its
+format or `%ls` holds.
+
+It compares `strtol`, `wcstol` and their relatives as well, which are one parser
+(`hle/libc_string.cpp`): since Android 16 the bases 0 and 2 take the prefix `0b`.
+
 ## Loader: `dlopen(NULL)`
 
 `dlopen(NULL)` returns the handle of the main program (`hle/dl_api.h`): not

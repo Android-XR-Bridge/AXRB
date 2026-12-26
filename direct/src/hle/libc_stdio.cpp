@@ -617,6 +617,7 @@ public:
         for (size_t i = text.size(); i; --i) s_.unread.push_back(static_cast<uint8_t>(text[i - 1]));
         s_.eof = false;  // as ungetc
     }
+    void fail() override { s_.error = true; }
 
 private:
     bool more() override {

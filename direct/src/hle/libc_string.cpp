@@ -245,46 +245,49 @@ char* strsignal_(int sig) {
 
 // --- conversions -----------------------------------------------------------
 
-int64_t parse_signed(const char* s, char** end, int base, int64_t lo, int64_t hi);
-
-uint64_t parse_unsigned(const char* s, char** end, int base, uint64_t limit, bool& negative, bool& overflow) {
-    const char* p = s;
-    while (std::isspace(static_cast<unsigned char>(*p))) ++p;
+// Text of char or of Android's wchar_t; both have the same rules (bionic's strtol.cpp).
+template <class Char>
+uint64_t parse_unsigned(const Char* s, Char** end, int base, uint64_t limit, bool& negative, bool& overflow) {
+    const Char* p = s;
+    while (*p == ' ' || (*p >= '\t' && *p <= '\r')) ++p;
     negative = false;
     overflow = false;
     if (*p == '+' || *p == '-') negative = *p++ == '-';
-    if ((base == 0 || base == 16) && p[0] == '0' && (p[1] == 'x' || p[1] == 'X') && std::isxdigit(static_cast<unsigned char>(p[2]))) {
+    const auto hex_digit = [](Char c) { return c < 0x80 && std::isxdigit(static_cast<unsigned char>(c)); };
+    if ((base == 0 || base == 16) && p[0] == '0' && (p[1] == 'x' || p[1] == 'X') && hex_digit(p[2])) {
         p += 2;
         base = 16;
-    } else if (base == 0 && p[0] == '0' && (p[1] == 'b' || p[1] == 'B') && (p[2] == '0' || p[2] == '1')) {
+    } else if ((base == 0 || base == 2) && p[0] == '0' && (p[1] == 'b' || p[1] == 'B') && p[2] >= '0' && p[2] <= '9') {
         p += 2;
         base = 2;
     } else if (base == 0) {
         base = p[0] == '0' ? 8 : 10;
     }
     if (base < 2 || base > 36) {
-        if (end) *end = const_cast<char*>(s);
+        if (end) *end = const_cast<Char*>(s);
         set_errno(EINVAL_);
         return 0;
     }
     uint64_t value = 0;
-    const char* digits = p;
+    const Char* digits = p;
     for (;; ++p) {
         int d;
-        const char c = *p;
-        if (c >= '0' && c <= '9') d = c - '0';
-        else if (c >= 'a' && c <= 'z') d = c - 'a' + 10;
-        else if (c >= 'A' && c <= 'Z') d = c - 'A' + 10;
+        const Char c = *p;
+        if (c >= '0' && c <= '9') d = static_cast<int>(c - '0');
+        else if (c >= 'a' && c <= 'z') d = static_cast<int>(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'Z') d = static_cast<int>(c - 'A' + 10);
         else break;
         if (d >= base) break;
         if (value > (limit - static_cast<uint64_t>(d)) / static_cast<uint64_t>(base)) overflow = true;
         else value = value * static_cast<uint64_t>(base) + static_cast<uint64_t>(d);
     }
-    if (end) *end = const_cast<char*>(p == digits ? s : p);
+    if (end) *end = const_cast<Char*>(p == digits ? s : p);
     return value;
 }
 
-int64_t parse_signed(const char* s, char** end, int base, int64_t lo, int64_t hi) {
+template <class Char>
+int64_t parse_signed(const Char* s, Char** end, int base) {
+    constexpr int64_t lo = INT64_MIN, hi = INT64_MAX;
     bool negative, overflow;
     const uint64_t limit = static_cast<uint64_t>(hi) + 1;  // magnitude of lo
     uint64_t value = parse_unsigned(s, end, base, limit, negative, overflow);
@@ -296,9 +299,8 @@ int64_t parse_signed(const char* s, char** end, int base, int64_t lo, int64_t hi
     return negative ? static_cast<int64_t>(0 - value) : static_cast<int64_t>(value);
 }
 
-int64_t strtol_(const char* s, char** end, int base) { return parse_signed(s, end, base, INT64_MIN, INT64_MAX); }
-int64_t strtol_l_(const char* s, char** end, int base, u64) { return strtol_(s, end, base); }
-uint64_t strtoul_(const char* s, char** end, int base) {
+template <class Char>
+uint64_t parse_unsigned(const Char* s, Char** end, int base) {
     bool negative, overflow;
     uint64_t value = parse_unsigned(s, end, base, UINT64_MAX, negative, overflow);
     if (overflow) {
@@ -307,6 +309,10 @@ uint64_t strtoul_(const char* s, char** end, int base) {
     }
     return negative ? 0 - value : value;
 }
+
+int64_t strtol_(const char* s, char** end, int base) { return parse_signed(s, end, base); }
+int64_t strtol_l_(const char* s, char** end, int base, u64) { return strtol_(s, end, base); }
+uint64_t strtoul_(const char* s, char** end, int base) { return parse_unsigned(s, end, base); }
 uint64_t strtoul_l_(const char* s, char** end, int base, u64) { return strtoul_(s, end, base); }
 int64_t strtoimax_(const char* s, char** end, int base) { return strtol_(s, end, base); }
 uint64_t strtoumax_(const char* s, char** end, int base) { return strtoul_(s, end, base); }
@@ -566,6 +572,9 @@ uint32_t arc4random_uniform_(uint32_t bound) {
 }
 
 }  // namespace
+
+int64_t wcstol_(const uint32_t* s, uint32_t** end, int base) { return parse_signed(s, end, base); }
+uint64_t wcstoul_(const uint32_t* s, uint32_t** end, int base) { return parse_unsigned(s, end, base); }
 
 void register_libc_string(HostLibrary& lib) {
     lib.fn<&memcpy_>("memcpy");
