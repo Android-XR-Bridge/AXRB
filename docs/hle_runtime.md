@@ -735,6 +735,13 @@ sections below.
   every offset around protected pages; `axrb-jit-structures-test.exe time`
   measures), `structure-faults` (guest code with a `SIGSEGV` handler) and
   jitfuzz's class `structures` with `--new-env FUZZ_STRUCTURES=1`.
+- Every instruction of ARMv8.0 that user space may execute is translated.
+  Upstream Dynarmic lacks `SQDMLAL`, `SQDMLSL`, `SQRSHL` and `UQRSHL`, and
+  `SQDMULL`, `SQRSHRN`, `SQRSHRUN` and `UQRSHRN` of scalars, which ended an app
+  with an illegal instruction; compilers emit them for NEON intrinsics of audio
+  and video code. They are translated with `all_saturating_instructions`, which
+  the ART-based mode does not set. Tests: `jit-saturating` and, in guest code,
+  `saturating-instructions` (both `direct/tests/jit_saturating.cpp`).
 - Fused multiply-adds take the fast path with host NaNs too
   (`AXRB_DIRECT_FAST_FP`, above): the sign and payload of a NaN result can
   differ from ARM's, as for the other operations.

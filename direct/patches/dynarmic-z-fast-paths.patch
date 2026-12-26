@@ -1,5 +1,5 @@
 diff --git a/src/dynarmic/CMakeLists.txt b/src/dynarmic/CMakeLists.txt
-index 6f0813ca..8594219a 100644
+index 6f0813ca..5d1cda0c 100644
 --- a/src/dynarmic/CMakeLists.txt
 +++ b/src/dynarmic/CMakeLists.txt
 @@ -190,6 +190,8 @@ if ("A64" IN_LIST DYNARMIC_FRONTENDS)
@@ -11,7 +11,15 @@ index 6f0813ca..8594219a 100644
          frontend/A64/decoder/a64.h
          frontend/A64/decoder/a64.inc
          frontend/A64/translate/a64_translate.cpp
-@@ -275,6 +277,7 @@ if ("x86_64" IN_LIST ARCHITECTURE)
+@@ -234,6 +236,7 @@ if ("A64" IN_LIST DYNARMIC_FRONTENDS)
+         frontend/A64/translate/impl/simd_extract.cpp
+         frontend/A64/translate/impl/simd_modified_immediate.cpp
+         frontend/A64/translate/impl/simd_permute.cpp
++        frontend/A64/translate/impl/simd_saturating.cpp
+         frontend/A64/translate/impl/simd_scalar_pairwise.cpp
+         frontend/A64/translate/impl/simd_scalar_shift_by_immediate.cpp
+         frontend/A64/translate/impl/simd_scalar_three_same.cpp
+@@ -275,6 +278,7 @@ if ("x86_64" IN_LIST ARCHITECTURE)
          backend/x64/block_of_code.h
          backend/x64/callback.cpp
          backend/x64/callback.h
@@ -19,7 +27,7 @@ index 6f0813ca..8594219a 100644
          backend/x64/constant_pool.cpp
          backend/x64/constant_pool.h
          backend/x64/constants.h
-@@ -305,7 +308,10 @@ if ("x86_64" IN_LIST ARCHITECTURE)
+@@ -305,7 +309,10 @@ if ("x86_64" IN_LIST ARCHITECTURE)
          backend/x64/perf_map.h
          backend/x64/reg_alloc.cpp
          backend/x64/reg_alloc.h
@@ -30,7 +38,7 @@ index 6f0813ca..8594219a 100644
          backend/x64/verbose_debugging_output.cpp
          backend/x64/verbose_debugging_output.h
          common/spin_lock_x64.cpp
-@@ -330,6 +336,7 @@ if ("x86_64" IN_LIST ARCHITECTURE)
+@@ -330,6 +337,7 @@ if ("x86_64" IN_LIST ARCHITECTURE)
              backend/x64/a64_emit_x64.cpp
              backend/x64/a64_emit_x64.h
              backend/x64/a64_emit_x64_memory.cpp
@@ -3164,10 +3172,10 @@ index 450b16d0..a7ab25c4 100644
  }
 diff --git a/src/dynarmic/backend/x64/a64_emit_x64_stored.cpp b/src/dynarmic/backend/x64/a64_emit_x64_stored.cpp
 new file mode 100644
-index 00000000..61378a04
+index 00000000..31d133d1
 --- /dev/null
 +++ b/src/dynarmic/backend/x64/a64_emit_x64_stored.cpp
-@@ -0,0 +1,690 @@
+@@ -0,0 +1,692 @@
 +/* This file is part of the dynarmic project.
 + * Copyright (c) 2026 MerryMage
 + * SPDX-License-Identifier: 0BSD
@@ -3794,8 +3802,9 @@ index 00000000..61378a04
 +    // compile until it is added, here and below or to those that do not matter.
 +    const auto& [callbacks, processor_id, global_monitor, optimizations, unsafe_optimizations, hook_data_cache_operations, hook_isb,
 +                 hook_hint_instructions, guest_call_stack, indirect_branch_site_cache, omit_dead_flags, compact_tables, check_compact_tables,
-+                 exclusive_loops_as_atomics, memory_fallbacks_on_demand, block_store, check_stored_blocks, host_features, block_side_exits, block_instruction_limit,
-+                 top_byte_ignore, cntfrq_el0, ctr_el0, dczid_el0, tpidrro_el0, tpidr_el0, page_table, page_table_address_space_bits,
++                 forget_dead_links, exclusive_loops_as_atomics, memory_fallbacks_on_demand, block_store, check_stored_blocks, host_features,
++                 inline_slow_forms, whole_structure_accesses, all_saturating_instructions, block_side_exits, block_instruction_limit,
++                 top_byte_ignore, keep_unused_loads, cntfrq_el0, ctr_el0, dczid_el0, tpidrro_el0, tpidr_el0, page_table, page_table_address_space_bits,
 +                 page_table_pointer_mask_bits, silently_mirror_page_table, absolute_offset_page_table, detect_misaligned_access_via_page_table,
 +                 only_detect_misalignment_via_page_table_on_page_boundary, fastmem_pointer, recompile_on_fastmem_failure,
 +                 fastmem_address_space_bits, silently_mirror_fastmem, fastmem_exclusive_access, recompile_on_exclusive_fastmem_failure,
@@ -3842,7 +3851,8 @@ index 00000000..61378a04
 +    }
 +    add(static_cast<u64>(optimizations));
 +    for (const bool option : {unsafe_optimizations, hook_data_cache_operations, hook_isb, hook_hint_instructions, guest_call_stack,
-+                              indirect_branch_site_cache, omit_dead_flags, exclusive_loops_as_atomics, top_byte_ignore, silently_mirror_page_table,
++                              indirect_branch_site_cache, omit_dead_flags, forget_dead_links, exclusive_loops_as_atomics, inline_slow_forms,
++                              whole_structure_accesses, all_saturating_instructions, top_byte_ignore, keep_unused_loads, silently_mirror_page_table,
 +                              absolute_offset_page_table, only_detect_misalignment_via_page_table_on_page_boundary, recompile_on_fastmem_failure,
 +                              silently_mirror_fastmem, fastmem_exclusive_access, recompile_on_exclusive_fastmem_failure, define_unpredictable_behaviour,
 +                              wall_clock_cntpct, check_halt_on_memory_access, enable_cycle_counting, global_monitor != nullptr, tpidr_el0 != nullptr,
@@ -3859,7 +3869,7 @@ index 00000000..61378a04
 +
 +}  // namespace Dynarmic::Backend::X64
 diff --git a/src/dynarmic/backend/x64/a64_interface.cpp b/src/dynarmic/backend/x64/a64_interface.cpp
-index db6af199..c137da18 100644
+index db6af199..4c90c4f8 100644
 --- a/src/dynarmic/backend/x64/a64_interface.cpp
 +++ b/src/dynarmic/backend/x64/a64_interface.cpp
 @@ -3,10 +3,13 @@
@@ -4020,7 +4030,7 @@ index db6af199..c137da18 100644
      // On the thread running this JIT.
      CodePtr GetBlock(IR::LocationDescriptor current_location) {
          // Links blocks compiled by other threads when the compiler is free. A
-@@ -332,50 +388,150 @@ private:
+@@ -332,50 +388,151 @@ private:
          if (auto block = emitter.GetBasicBlock(current_location))
              return block->entrypoint;
  
@@ -4124,6 +4134,7 @@ index db6af199..c137da18 100644
 +        translation.exclusive_loops_as_atomics = conf.exclusive_loops_as_atomics;
 +        translation.inline_slow_forms = conf.inline_slow_forms;
 +        translation.whole_structure_accesses = conf.whole_structure_accesses && !conf.page_table && !conf.check_halt_on_memory_access;
++        translation.all_saturating_instructions = conf.all_saturating_instructions;
 +        IR::Block ir_block = A64::Translate(A64::LocationDescriptor{current_location}, get_code, translation);
          Optimization::PolyfillPass(ir_block, polyfill_options);
          Optimization::A64CallbackConfigPass(ir_block, conf);
@@ -4184,7 +4195,7 @@ index db6af199..c137da18 100644
      }
  
      void PerformRequestedCacheInvalidation(HaltReason hr) {
-@@ -398,6 +554,7 @@ private:
+@@ -398,6 +555,7 @@ private:
          if (invalidate_entire_cache) {
              block_of_code.ClearCache();
              emitter.ClearCache();
@@ -4192,7 +4203,7 @@ index db6af199..c137da18 100644
          } else {
              emitter.InvalidateCacheRanges(invalid_cache_ranges);
          }
-@@ -405,8 +562,12 @@ private:
+@@ -405,8 +563,12 @@ private:
          invalidate_entire_cache = false;
      }
  
@@ -4205,7 +4216,7 @@ index db6af199..c137da18 100644
  
      const UserConfig conf;
      A64JitState jit_state;
-@@ -424,6 +585,70 @@ Jit::Jit(UserConfig conf)
+@@ -424,6 +586,70 @@ Jit::Jit(UserConfig conf)
  
  Jit::~Jit() = default;
  
@@ -4276,7 +4287,7 @@ index db6af199..c137da18 100644
  Jit::PrecompileResult Jit::Precompile(u64 pc, u32 fpcr, size_t min_free) {
      return impl->Precompile(pc, fpcr, min_free);
  }
-@@ -492,6 +717,14 @@ void Jit::SetRegister(size_t index, u64 value) {
+@@ -492,6 +718,14 @@ void Jit::SetRegister(size_t index, u64 value) {
      impl->SetRegister(index, value);
  }
  
@@ -9888,7 +9899,7 @@ index d6f447e5..812f8733 100644
      const auto matches_instruction = [instruction](const auto& matcher) { return matcher.Matches(instruction); };
  
 diff --git a/src/dynarmic/frontend/A64/decoder/a64.inc b/src/dynarmic/frontend/A64/decoder/a64.inc
-index 23f8b719..d471c85a 100644
+index 23f8b719..bd75b8a4 100644
 --- a/src/dynarmic/frontend/A64/decoder/a64.inc
 +++ b/src/dynarmic/frontend/A64/decoder/a64.inc
 @@ -183,6 +183,7 @@ INST(STLR,                   "STLRB, STLRH, STLR",                        "zz001
@@ -9908,6 +9919,107 @@ index 23f8b719..d471c85a 100644
  //INST(LDADDB,                 "LDADDB, LDADDAB, LDADDALB, LDADDLB",        "00111000AR1sssss000000nnnnnttttt")
  //INST(LDCLRB,                 "LDCLRB, LDCLRAB, LDCLRALB, LDCLRLB",        "00111000AR1sssss000100nnnnnttttt")
  //INST(LDEORB,                 "LDEORB, LDEORAB, LDEORALB, LDEORLB",        "00111000AR1sssss001000nnnnnttttt")
+@@ -497,9 +500,9 @@ INST(FMINNMP_pair_2,         "FMINNMP (scalar)",                          "01111
+ INST(FMINP_pair_2,           "FMINP (scalar)",                            "011111101z110000111110nnnnnddddd")
+ 
+ // Data Processing - FP and SIMD - SIMD Scalar three different
+-//INST(SQDMLAL_vec_1,          "SQDMLAL, SQDMLAL2 (vector)",                "01011110zz1mmmmm100100nnnnnddddd")
+-//INST(SQDMLSL_vec_1,          "SQDMLSL, SQDMLSL2 (vector)",                "01011110zz1mmmmm101100nnnnnddddd")
+-//INST(SQDMULL_vec_1,          "SQDMULL, SQDMULL2 (vector)",                "01011110zz1mmmmm110100nnnnnddddd")
++INST(SQDMLAL_vec_1,          "SQDMLAL, SQDMLAL2 (vector)",                "01011110zz1mmmmm100100nnnnnddddd")
++INST(SQDMLSL_vec_1,          "SQDMLSL, SQDMLSL2 (vector)",                "01011110zz1mmmmm101100nnnnnddddd")
++INST(SQDMULL_vec_1,          "SQDMULL, SQDMULL2 (vector)",                "01011110zz1mmmmm110100nnnnnddddd")
+ 
+ // Data Processing - FP and SIMD - SIMD Scalar three same
+ INST(SQADD_1,                "SQADD",                                     "01011110zz1mmmmm000011nnnnnddddd")
+@@ -509,7 +512,7 @@ INST(CMGE_reg_1,             "CMGE (register)",                           "01011
+ INST(SSHL_1,                 "SSHL",                                      "01011110zz1mmmmm010001nnnnnddddd")
+ INST(SQSHL_reg_1,            "SQSHL (register)",                          "01011110zz1mmmmm010011nnnnnddddd")
+ INST(SRSHL_1,                "SRSHL",                                     "01011110zz1mmmmm010101nnnnnddddd")
+-//INST(SQRSHL_1,               "SQRSHL",                                    "01011110zz1mmmmm010111nnnnnddddd")
++INST(SQRSHL_1,               "SQRSHL",                                    "01011110zz1mmmmm010111nnnnnddddd")
+ INST(ADD_1,                  "ADD (vector)",                              "01011110zz1mmmmm100001nnnnnddddd")
+ INST(CMTST_1,                "CMTST",                                     "01011110zz1mmmmm100011nnnnnddddd")
+ INST(SQDMULH_vec_1,          "SQDMULH (vector)",                          "01011110zz1mmmmm101101nnnnnddddd")
+@@ -520,7 +523,7 @@ INST(CMHS_1,                 "CMHS (register)",                           "01111
+ INST(USHL_1,                 "USHL",                                      "01111110zz1mmmmm010001nnnnnddddd")
+ INST(UQSHL_reg_1,            "UQSHL (register)",                          "01111110zz1mmmmm010011nnnnnddddd")
+ INST(URSHL_1,                "URSHL",                                     "01111110zz1mmmmm010101nnnnnddddd")
+-//INST(UQRSHL_1,               "UQRSHL",                                    "01111110zz1mmmmm010111nnnnnddddd")
++INST(UQRSHL_1,               "UQRSHL",                                    "01111110zz1mmmmm010111nnnnnddddd")
+ INST(SUB_1,                  "SUB (vector)",                              "01111110zz1mmmmm100001nnnnnddddd")
+ INST(CMEQ_reg_1,             "CMEQ (register)",                           "01111110zz1mmmmm100011nnnnnddddd")
+ INST(SQRDMULH_vec_1,         "SQRDMULH (vector)",                         "01111110zz1mmmmm101101nnnnnddddd")
+@@ -533,7 +536,7 @@ INST(SRSRA_1,                "SRSRA",                                     "01011
+ INST(SHL_1,                  "SHL",                                       "010111110IIIIiii010101nnnnnddddd")
+ INST(SQSHL_imm_1,            "SQSHL (immediate)",                         "010111110IIIIiii011101nnnnnddddd")
+ INST(SQSHRN_1,               "SQSHRN, SQSHRN2",                           "010111110IIIIiii100101nnnnnddddd")
+-//INST(SQRSHRN_1,              "SQRSHRN, SQRSHRN2",                         "010111110IIIIiii100111nnnnnddddd")
++INST(SQRSHRN_1,              "SQRSHRN, SQRSHRN2",                         "010111110IIIIiii100111nnnnnddddd")
+ INST(SCVTF_fix_1,            "SCVTF (vector, fixed-point)",               "010111110IIIIiii111001nnnnnddddd")
+ INST(FCVTZS_fix_1,           "FCVTZS (vector, fixed-point)",              "010111110IIIIiii111111nnnnnddddd")
+ INST(USHR_1,                 "USHR",                                      "011111110IIIIiii000001nnnnnddddd")
+@@ -545,15 +548,15 @@ INST(SLI_1,                  "SLI",                                       "01111
+ INST(SQSHLU_1,               "SQSHLU",                                    "011111110IIIIiii011001nnnnnddddd")
+ INST(UQSHL_imm_1,            "UQSHL (immediate)",                         "011111110IIIIiii011101nnnnnddddd")
+ INST(SQSHRUN_1,              "SQSHRUN, SQSHRUN2",                         "011111110IIIIiii100001nnnnnddddd")
+-//INST(SQRSHRUN_1,             "SQRSHRUN, SQRSHRUN2",                       "011111110IIIIiii100011nnnnnddddd")
++INST(SQRSHRUN_1,             "SQRSHRUN, SQRSHRUN2",                       "011111110IIIIiii100011nnnnnddddd")
+ INST(UQSHRN_1,               "UQSHRN, UQSHRN2",                           "011111110IIIIiii100101nnnnnddddd")
+-//INST(UQRSHRN_1,              "UQRSHRN, UQRSHRN2",                         "011111110IIIIiii100111nnnnnddddd")
++INST(UQRSHRN_1,              "UQRSHRN, UQRSHRN2",                         "011111110IIIIiii100111nnnnnddddd")
+ INST(UCVTF_fix_1,            "UCVTF (vector, fixed-point)",               "011111110IIIIiii111001nnnnnddddd")
+ INST(FCVTZU_fix_1,           "FCVTZU (vector, fixed-point)",              "011111110IIIIiii111111nnnnnddddd")
+ 
+ // Data Processing - FP and SIMD - SIMD Scalar x indexed element
+-//INST(SQDMLAL_elt_1,          "SQDMLAL, SQDMLAL2 (by element)",            "01011111zzLMmmmm0011H0nnnnnddddd")
+-//INST(SQDMLSL_elt_1,          "SQDMLSL, SQDMLSL2 (by element)",            "01011111zzLMmmmm0111H0nnnnnddddd")
++INST(SQDMLAL_elt_1,          "SQDMLAL, SQDMLAL2 (by element)",            "01011111zzLMmmmm0011H0nnnnnddddd")
++INST(SQDMLSL_elt_1,          "SQDMLSL, SQDMLSL2 (by element)",            "01011111zzLMmmmm0111H0nnnnnddddd")
+ INST(SQDMULL_elt_1,          "SQDMULL, SQDMULL2 (by element)",            "01011111zzLMmmmm1011H0nnnnnddddd")
+ INST(SQDMULH_elt_1,          "SQDMULH (by element)",                      "01011111zzLMmmmm1100H0nnnnnddddd")
+ INST(SQRDMULH_elt_1,         "SQRDMULH (by element)",                     "01011111zzLMmmmm1101H0nnnnnddddd")
+@@ -767,8 +770,8 @@ INST(UABDL,                  "UABDL, UABDL2",                             "0Q101
+ INST(UMLAL_vec,              "UMLAL, UMLAL2 (vector)",                    "0Q101110zz1mmmmm100000nnnnnddddd")
+ INST(UMLSL_vec,              "UMLSL, UMLSL2 (vector)",                    "0Q101110zz1mmmmm101000nnnnnddddd")
+ INST(UMULL_vec,              "UMULL, UMULL2 (vector)",                    "0Q101110zz1mmmmm110000nnnnnddddd")
+-//INST(SQDMLAL_vec_2,          "SQDMLAL, SQDMLAL2 (vector)",                "0Q001110zz1mmmmm100100nnnnnddddd")
+-//INST(SQDMLSL_vec_2,          "SQDMLSL, SQDMLSL2 (vector)",                "0Q001110zz1mmmmm101100nnnnnddddd")
++INST(SQDMLAL_vec_2,          "SQDMLAL, SQDMLAL2 (vector)",                "0Q001110zz1mmmmm100100nnnnnddddd")
++INST(SQDMLSL_vec_2,          "SQDMLSL, SQDMLSL2 (vector)",                "0Q001110zz1mmmmm101100nnnnnddddd")
+ INST(SQDMULL_vec_2,          "SQDMULL, SQDMULL2 (vector)",                "0Q001110zz1mmmmm110100nnnnnddddd")
+ 
+ // Data Processing - FP and SIMD - SIMD three same
+@@ -782,7 +785,7 @@ INST(CMGE_reg_2,             "CMGE (register)",                           "0Q001
+ INST(SSHL_2,                 "SSHL",                                      "0Q001110zz1mmmmm010001nnnnnddddd")
+ INST(SQSHL_reg_2,            "SQSHL (register)",                          "0Q001110zz1mmmmm010011nnnnnddddd")
+ INST(SRSHL_2,                "SRSHL",                                     "0Q001110zz1mmmmm010101nnnnnddddd")
+-//INST(SQRSHL_2,               "SQRSHL",                                    "0Q001110zz1mmmmm010111nnnnnddddd")
++INST(SQRSHL_2,               "SQRSHL",                                    "0Q001110zz1mmmmm010111nnnnnddddd")
+ INST(SMAX,                   "SMAX",                                      "0Q001110zz1mmmmm011001nnnnnddddd")
+ INST(SMIN,                   "SMIN",                                      "0Q001110zz1mmmmm011011nnnnnddddd")
+ INST(SABD,                   "SABD",                                      "0Q001110zz1mmmmm011101nnnnnddddd")
+@@ -823,7 +826,7 @@ INST(CMHS_2,                 "CMHS (register)",                           "0Q101
+ INST(USHL_2,                 "USHL",                                      "0Q101110zz1mmmmm010001nnnnnddddd")
+ INST(UQSHL_reg_2,            "UQSHL (register)",                          "0Q101110zz1mmmmm010011nnnnnddddd")
+ INST(URSHL_2,                "URSHL",                                     "0Q101110zz1mmmmm010101nnnnnddddd")
+-//INST(UQRSHL_2,               "UQRSHL",                                    "0Q101110zz1mmmmm010111nnnnnddddd")
++INST(UQRSHL_2,               "UQRSHL",                                    "0Q101110zz1mmmmm010111nnnnnddddd")
+ INST(UMAX,                   "UMAX",                                      "0Q101110zz1mmmmm011001nnnnnddddd")
+ INST(UMIN,                   "UMIN",                                      "0Q101110zz1mmmmm011011nnnnnddddd")
+ INST(UABD,                   "UABD",                                      "0Q101110zz1mmmmm011101nnnnnddddd")
+@@ -892,9 +895,9 @@ INST(FCVTZU_fix_2,           "FCVTZU (vector, fixed-point)",              "0Q101
+ 
+ // Data Processing - FP and SIMD - SIMD vector x indexed element
+ INST(SMLAL_elt,              "SMLAL, SMLAL2 (by element)",                "0Q001111zzLMmmmm0010H0nnnnnddddd")
+-//INST(SQDMLAL_elt_2,          "SQDMLAL, SQDMLAL2 (by element)",            "0Q001111zzLMmmmm0011H0nnnnnddddd")
++INST(SQDMLAL_elt_2,          "SQDMLAL, SQDMLAL2 (by element)",            "0Q001111zzLMmmmm0011H0nnnnnddddd")
+ INST(SMLSL_elt,              "SMLSL, SMLSL2 (by element)",                "0Q001111zzLMmmmm0110H0nnnnnddddd")
+-//INST(SQDMLSL_elt_2,          "SQDMLSL, SQDMLSL2 (by element)",            "0Q001111zzLMmmmm0111H0nnnnnddddd")
++INST(SQDMLSL_elt_2,          "SQDMLSL, SQDMLSL2 (by element)",            "0Q001111zzLMmmmm0111H0nnnnnddddd")
+ INST(MUL_elt,                "MUL (by element)",                          "0Q001111zzLMmmmm1000H0nnnnnddddd")
+ INST(SMULL_elt,              "SMULL, SMULL2 (by element)",                "0Q001111zzLMmmmm1010H0nnnnnddddd")
+ INST(SQDMULL_elt_2,          "SQDMULL, SQDMULL2 (by element)",            "0Q001111zzLMmmmm1011H0nnnnnddddd")
 diff --git a/src/dynarmic/frontend/A64/nzcv_liveness.cpp b/src/dynarmic/frontend/A64/nzcv_liveness.cpp
 new file mode 100644
 index 00000000..2ab7fb85
@@ -10166,10 +10278,10 @@ index 05996aeb..4c4da57e 100644
      } while (should_continue && !single_step);
  
 diff --git a/src/dynarmic/frontend/A64/translate/a64_translate.h b/src/dynarmic/frontend/A64/translate/a64_translate.h
-index 2f62ac6e..13a1e740 100644
+index 2f62ac6e..79933d75 100644
 --- a/src/dynarmic/frontend/A64/translate/a64_translate.h
 +++ b/src/dynarmic/frontend/A64/translate/a64_translate.h
-@@ -35,6 +35,39 @@ struct TranslationOptions {
+@@ -35,6 +35,41 @@ struct TranslationOptions {
      /// If this is false, we treat the instruction as a NOP.
      /// If this is true, we emit an ExceptionRaised instruction.
      bool hook_hint_instructions = true;
@@ -10206,10 +10318,12 @@ index 2f62ac6e..13a1e740 100644
 +    /// UserConfig::whole_structure_accesses. The backend has to know
 +    /// IR::AccType::VEC8 to VEC64.
 +    bool whole_structure_accesses = false;
++    /// UserConfig::all_saturating_instructions.
++    bool all_saturating_instructions = false;
  };
  
  /**
-@@ -46,6 +79,9 @@ struct TranslationOptions {
+@@ -46,6 +81,9 @@ struct TranslationOptions {
   */
  IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory_read_code, TranslationOptions options);
  
@@ -10317,7 +10431,7 @@ index 01cc1390..c3dbb6be 100644
      const auto cond_0 = IR::Term::LinkBlock{ir.current_location->AdvancePC(4)};
      ir.SetTerm(IR::Term::CheckBit{cond_1, cond_0});
 diff --git a/src/dynarmic/frontend/A64/translate/impl/impl.h b/src/dynarmic/frontend/A64/translate/impl/impl.h
-index 86bc534d..578c314e 100644
+index 86bc534d..702e8419 100644
 --- a/src/dynarmic/frontend/A64/translate/impl/impl.h
 +++ b/src/dynarmic/frontend/A64/translate/impl/impl.h
 @@ -19,11 +19,49 @@ struct TranslatorVisitor final {
@@ -10394,6 +10508,19 @@ index 86bc534d..578c314e 100644
      bool CASP(bool sz, bool L, Reg Rs, bool o0, Reg Rn, Reg Rt);
      bool CASB(bool L, Reg Rs, bool o0, Reg Rn, Reg Rt);
      bool CASH(bool L, Reg Rs, bool o0, Reg Rn, Reg Rt);
+@@ -591,9 +638,9 @@ struct TranslatorVisitor final {
+     bool FMINP_pair_2(bool sz, Vec Vn, Vec Vd);
+ 
+     // Data Processing - FP and SIMD - SIMD Scalar three different
+-    bool SQDMLAL_vec_1(Imm<2> size, Reg Rm, Reg Rn, Vec Vd);
+-    bool SQDMLSL_vec_1(Imm<2> size, Reg Rm, Reg Rn, Vec Vd);
+-    bool SQDMULL_vec_1(Imm<2> size, Reg Rm, Reg Rn, Vec Vd);
++    bool SQDMLAL_vec_1(Imm<2> size, Vec Vm, Vec Vn, Vec Vd);
++    bool SQDMLSL_vec_1(Imm<2> size, Vec Vm, Vec Vn, Vec Vd);
++    bool SQDMULL_vec_1(Imm<2> size, Vec Vm, Vec Vn, Vec Vd);
+ 
+     // Data Processing - FP and SIMD - SIMD Scalar three same
+     bool SQADD_1(Imm<2> size, Vec Vm, Vec Vn, Vec Vd);
 diff --git a/src/dynarmic/frontend/A64/translate/impl/load_store_exclusive.cpp b/src/dynarmic/frontend/A64/translate/impl/load_store_exclusive.cpp
 index 0e67e11b..b95fa719 100644
 --- a/src/dynarmic/frontend/A64/translate/impl/load_store_exclusive.cpp
@@ -10739,6 +10866,250 @@ index 6147a54a..6d906ae4 100644
      }
  
      if (size == 0b00) {
+diff --git a/src/dynarmic/frontend/A64/translate/impl/simd_saturating.cpp b/src/dynarmic/frontend/A64/translate/impl/simd_saturating.cpp
+new file mode 100644
+index 00000000..3de9116a
+--- /dev/null
++++ b/src/dynarmic/frontend/A64/translate/impl/simd_saturating.cpp
+@@ -0,0 +1,238 @@
++/* This file is part of the dynarmic project.
++ * Copyright (c) 2026 MerryMage
++ * SPDX-License-Identifier: 0BSD
++ */
++
++#include <utility>
++
++#include <mcl/bit/bit_count.hpp>
++
++#include "dynarmic/frontend/A64/translate/impl/impl.h"
++
++// The saturating instructions of ARMv8.0 that are translated only with
++// UserConfig::all_saturating_instructions. Without it, they go to the
++// interpreter, like an encoding that is not in the decoder's table.
++namespace Dynarmic::A64 {
++namespace {
++enum class Signedness {
++    Signed,
++    Unsigned,
++};
++
++enum class Accumulation {
++    None,
++    Add,
++    Subtract,
++};
++
++IR::U128 Scalar(TranslatorVisitor& v, size_t esize, Vec vec) {
++    return v.ir.ZeroExtendToQuad(v.ir.VectorGetElement(esize, v.V(128, vec), 0));
++}
++
++std::pair<size_t, Vec> ElementOf(Imm<2> size, Imm<1> H, Imm<1> L, Imm<1> M, Imm<4> Vmlo) {
++    if (size == 0b01) {
++        return {concatenate(H, L, M).ZeroExtend(), Vmlo.ZeroExtend<Vec>()};
++    }
++    return {concatenate(H, L).ZeroExtend(), concatenate(M, Vmlo).ZeroExtend<Vec>()};
++}
++
++// SQDMLAL, SQDMLSL, SQDMULL. The product and the sum saturate one after the
++// other, each of them sets FPSR.QC. `addend` is Vd, or its lowest element: the
++// elements above that one are then zeroes in all operands and in the result.
++void DoublingMultiplyLong(TranslatorVisitor& v, size_t esize, const IR::U128& operand1, const IR::U128& operand2, bool scalar, Vec Vd, Accumulation accumulation) {
++    IR::U128 result = v.ir.VectorSignedSaturatedDoublingMultiplyLong(esize, operand1, operand2);
++    if (accumulation != Accumulation::None) {
++        const IR::U128 addend = scalar ? Scalar(v, 2 * esize, Vd) : v.V(128, Vd);
++        result = accumulation == Accumulation::Add ? v.ir.VectorSignedSaturatedAdd(2 * esize, addend, result)
++                                                   : v.ir.VectorSignedSaturatedSub(2 * esize, addend, result);
++    }
++    v.V(128, Vd, result);
++}
++
++bool ScalarMultiply(TranslatorVisitor& v, Imm<2> size, Vec Vm, Vec Vn, Vec Vd, Accumulation accumulation) {
++    if (!v.options.all_saturating_instructions) {
++        return v.InterpretThisInstruction();
++    }
++    if (size == 0b00 || size == 0b11) {
++        return v.ReservedValue();
++    }
++
++    const size_t esize = 8 << size.ZeroExtend();
++    DoublingMultiplyLong(v, esize, Scalar(v, esize, Vn), Scalar(v, esize, Vm), true, Vd, accumulation);
++    return true;
++}
++
++bool ScalarMultiplyByElement(TranslatorVisitor& v, Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd, Accumulation accumulation) {
++    if (!v.options.all_saturating_instructions) {
++        return v.InterpretThisInstruction();
++    }
++    if (size == 0b00 || size == 0b11) {
++        return v.ReservedValue();
++    }
++
++    const size_t esize = 8 << size.ZeroExtend();
++    const auto [index, Vm] = ElementOf(size, H, L, M, Vmlo);
++    const IR::U128 element = v.ir.ZeroExtendToQuad(v.ir.VectorGetElement(esize, v.V(128, Vm), index));
++    DoublingMultiplyLong(v, esize, Scalar(v, esize, Vn), element, true, Vd, accumulation);
++    return true;
++}
++
++bool VectorMultiply(TranslatorVisitor& v, bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd, Accumulation accumulation) {
++    if (!v.options.all_saturating_instructions) {
++        return v.InterpretThisInstruction();
++    }
++    if (size == 0b00 || size == 0b11) {
++        return v.ReservedValue();
++    }
++
++    const size_t esize = 8 << size.ZeroExtend();
++    DoublingMultiplyLong(v, esize, v.Vpart(64, Vn, Q), v.Vpart(64, Vm, Q), false, Vd, accumulation);
++    return true;
++}
++
++bool VectorMultiplyByElement(TranslatorVisitor& v, bool Q, Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd, Accumulation accumulation) {
++    if (!v.options.all_saturating_instructions) {
++        return v.InterpretThisInstruction();
++    }
++    if (size == 0b00 || size == 0b11) {
++        return v.ReservedValue();
++    }
++
++    const size_t esize = 8 << size.ZeroExtend();
++    const auto [index, Vm] = ElementOf(size, H, L, M, Vmlo);
++    const IR::U128 element = v.ir.VectorBroadcastElement(esize, v.V(128, Vm), index);
++    DoublingMultiplyLong(v, esize, v.Vpart(64, Vn, Q), element, false, Vd, accumulation);
++    return true;
++}
++
++// SQRSHL, UQRSHL: the lowest byte of an element of `shift` is signed. To the
++// left (or not at all), SQSHL and UQSHL are the same, and to the right SRSHL and
++// URSHL: nothing saturates there, not even in SQSHL and UQSHL.
++IR::U128 SaturatingRoundingShiftLeft(TranslatorVisitor& v, size_t esize, const IR::U128& operand, const IR::U128& shift, Signedness sign) {
++    const bool is_signed = sign == Signedness::Signed;
++    const IR::U128 left = is_signed ? v.ir.VectorSignedSaturatedShiftLeft(esize, operand, shift)
++                                    : v.ir.VectorUnsignedSaturatedShiftLeft(esize, operand, shift);
++    const IR::U128 right = is_signed ? v.ir.VectorRoundingShiftLeftSigned(esize, operand, shift)
++                                     : v.ir.VectorRoundingShiftLeftUnsigned(esize, operand, shift);
++    const IR::U128 sign_on_top = esize == 8 ? shift : v.ir.VectorLogicalShiftLeft(esize, shift, static_cast<u8>(esize - 8));
++    const IR::U128 to_the_right = v.ir.VectorLessSigned(esize, sign_on_top, v.ir.ZeroVector());
++    return v.ir.VectorOr(v.ir.VectorAnd(right, to_the_right), v.ir.VectorAndNot(left, to_the_right));
++}
++
++bool ScalarShiftLeft(TranslatorVisitor& v, Imm<2> size, Vec Vm, Vec Vn, Vec Vd, Signedness sign) {
++    if (!v.options.all_saturating_instructions) {
++        return v.InterpretThisInstruction();
++    }
++
++    const size_t esize = 8 << size.ZeroExtend();
++    v.V(128, Vd, SaturatingRoundingShiftLeft(v, esize, Scalar(v, esize, Vn), Scalar(v, esize, Vm), sign));
++    return true;
++}
++
++bool VectorShiftLeft(TranslatorVisitor& v, bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd, Signedness sign) {
++    if (!v.options.all_saturating_instructions) {
++        return v.InterpretThisInstruction();
++    }
++    if (size == 0b11 && !Q) {
++        return v.ReservedValue();
++    }
++
++    const size_t esize = 8 << size.ZeroExtend();
++    const size_t datasize = Q ? 128 : 64;
++    v.V(datasize, Vd, SaturatingRoundingShiftLeft(v, esize, v.V(datasize, Vn), v.V(datasize, Vm), sign));
++    return true;
++}
++
++// SQRSHRN, SQRSHRUN, UQRSHRN of one number.
++bool ScalarShiftRightNarrow(TranslatorVisitor& v, Imm<4> immh, Imm<3> immb, Vec Vn, Vec Vd, Signedness from, Signedness to) {
++    if (!v.options.all_saturating_instructions) {
++        return v.InterpretThisInstruction();
++    }
++    if (immh == 0b0000 || immh.Bit<3>()) {
++        return v.ReservedValue();
++    }
++
++    const size_t esize = 8 << mcl::bit::highest_set_bit(immh.ZeroExtend());
++    const size_t source_esize = 2 * esize;
++    const size_t shift_amount = source_esize - concatenate(immh, immb).ZeroExtend();
++
++    const IR::U128 operand = Scalar(v, source_esize, Vn);
++    const IR::U128 shift = v.ir.ZeroExtendToQuad(v.I(source_esize, 0x100 - shift_amount));  // to the right, in the lowest byte
++    IR::U128 result;
++    if (from == Signedness::Unsigned) {
++        result = v.ir.VectorUnsignedSaturatedNarrow(source_esize, v.ir.VectorRoundingShiftLeftUnsigned(source_esize, operand, shift));
++    } else {
++        const IR::U128 rounded = v.ir.VectorRoundingShiftLeftSigned(source_esize, operand, shift);
++        result = to == Signedness::Signed ? v.ir.VectorSignedSaturatedNarrowToSigned(source_esize, rounded)
++                                          : v.ir.VectorSignedSaturatedNarrowToUnsigned(source_esize, rounded);
++    }
++    v.V(128, Vd, result);
++    return true;
++}
++}  // Anonymous namespace
++
++bool TranslatorVisitor::SQDMULL_vec_1(Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
++    return ScalarMultiply(*this, size, Vm, Vn, Vd, Accumulation::None);
++}
++
++bool TranslatorVisitor::SQDMLAL_vec_1(Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
++    return ScalarMultiply(*this, size, Vm, Vn, Vd, Accumulation::Add);
++}
++
++bool TranslatorVisitor::SQDMLSL_vec_1(Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
++    return ScalarMultiply(*this, size, Vm, Vn, Vd, Accumulation::Subtract);
++}
++
++bool TranslatorVisitor::SQDMLAL_elt_1(Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
++    return ScalarMultiplyByElement(*this, size, L, M, Vmlo, H, Vn, Vd, Accumulation::Add);
++}
++
++bool TranslatorVisitor::SQDMLSL_elt_1(Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
++    return ScalarMultiplyByElement(*this, size, L, M, Vmlo, H, Vn, Vd, Accumulation::Subtract);
++}
++
++bool TranslatorVisitor::SQDMLAL_vec_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
++    return VectorMultiply(*this, Q, size, Vm, Vn, Vd, Accumulation::Add);
++}
++
++bool TranslatorVisitor::SQDMLSL_vec_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
++    return VectorMultiply(*this, Q, size, Vm, Vn, Vd, Accumulation::Subtract);
++}
++
++bool TranslatorVisitor::SQDMLAL_elt_2(bool Q, Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
++    return VectorMultiplyByElement(*this, Q, size, L, M, Vmlo, H, Vn, Vd, Accumulation::Add);
++}
++
++bool TranslatorVisitor::SQDMLSL_elt_2(bool Q, Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
++    return VectorMultiplyByElement(*this, Q, size, L, M, Vmlo, H, Vn, Vd, Accumulation::Subtract);
++}
++
++bool TranslatorVisitor::SQRSHL_1(Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
++    return ScalarShiftLeft(*this, size, Vm, Vn, Vd, Signedness::Signed);
++}
++
++bool TranslatorVisitor::UQRSHL_1(Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
++    return ScalarShiftLeft(*this, size, Vm, Vn, Vd, Signedness::Unsigned);
++}
++
++bool TranslatorVisitor::SQRSHL_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
++    return VectorShiftLeft(*this, Q, size, Vm, Vn, Vd, Signedness::Signed);
++}
++
++bool TranslatorVisitor::UQRSHL_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
++    return VectorShiftLeft(*this, Q, size, Vm, Vn, Vd, Signedness::Unsigned);
++}
++
++bool TranslatorVisitor::SQRSHRN_1(Imm<4> immh, Imm<3> immb, Vec Vn, Vec Vd) {
++    return ScalarShiftRightNarrow(*this, immh, immb, Vn, Vd, Signedness::Signed, Signedness::Signed);
++}
++
++bool TranslatorVisitor::SQRSHRUN_1(Imm<4> immh, Imm<3> immb, Vec Vn, Vec Vd) {
++    return ScalarShiftRightNarrow(*this, immh, immb, Vn, Vd, Signedness::Signed, Signedness::Unsigned);
++}
++
++bool TranslatorVisitor::UQRSHRN_1(Imm<4> immh, Imm<3> immb, Vec Vn, Vec Vd) {
++    return ScalarShiftRightNarrow(*this, immh, immb, Vn, Vd, Signedness::Unsigned, Signedness::Unsigned);
++}
++
++}  // namespace Dynarmic::A64
 diff --git a/src/dynarmic/frontend/A64/translate/impl/simd_three_same.cpp b/src/dynarmic/frontend/A64/translate/impl/simd_three_same.cpp
 index 5c8bf13a..fe44dbb6 100644
 --- a/src/dynarmic/frontend/A64/translate/impl/simd_three_same.cpp
@@ -10905,7 +11276,7 @@ index b455857b..bc2850d6 100644
  }  // namespace A64
  }  // namespace Dynarmic
 diff --git a/src/dynarmic/interface/A64/config.h b/src/dynarmic/interface/A64/config.h
-index f1b813ca..546ffc4b 100644
+index f1b813ca..a992d8f2 100644
 --- a/src/dynarmic/interface/A64/config.h
 +++ b/src/dynarmic/interface/A64/config.h
 @@ -10,6 +10,7 @@
@@ -11095,7 +11466,7 @@ index f1b813ca..546ffc4b 100644
  struct UserConfig {
      UserCallbacks* callbacks;
  
-@@ -185,6 +330,120 @@ struct UserConfig {
+@@ -185,6 +330,125 @@ struct UserConfig {
      /// instruction is executed.
      bool hook_hint_instructions = false;
  
@@ -11193,6 +11564,11 @@ index f1b813ca..546ffc4b 100644
 +    /// Such a load also faults if nothing reads what it loads.
 +    /// The x64 backend's; not with page_table or check_halt_on_memory_access.
 +    bool whole_structure_accesses = false;
++
++    /// SQDMLAL, SQDMLSL, SQRSHL and UQRSHL, and SQDMULL, SQRSHRN, SQRSHRUN and
++    /// UQRSHRN of scalars are translated. Otherwise InterpreterFallback is
++    /// called for them, as for an encoding that does not exist.
++    bool all_saturating_instructions = false;
 +
 +    /// A block normally ends at every branch. With these set, a conditional
 +    /// branch forwards becomes a side exit of the block and translation goes
