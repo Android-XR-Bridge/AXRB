@@ -1075,7 +1075,12 @@ static void handle_host_call(GuestThread& thread, uint32_t id) {
         return;
     }
     HostCall call(thread, thread.cpu->registers(), id);
-    (*fn)(call);
+    try {
+        (*fn)(call);
+    } catch (const RetryInRunLoop&) {
+        // No register was written: the supervisor call again.
+        set_pc(thread, get_pc(thread) - 4);
+    }
 }
 
 #ifdef AXRB_ARM_SERVICE_EMBEDDED
@@ -1120,6 +1125,11 @@ void run_guest(GuestThread& thread, bool nested) {
                 }
                 int64_t result = do_syscall(thread, nr, jit.GetRegister(0), jit.GetRegister(1), jit.GetRegister(2),
                                             jit.GetRegister(3), jit.GetRegister(4), jit.GetRegister(5));
+                if (result == -EINTR_ && g_hle_cpu.load(std::memory_order_relaxed) &&
+                    restarts_after_signal(thread, nr, jit.GetRegister(0), jit.GetRegister(1), jit.GetRegister(3))) {
+                    jit.SetPC(jit.GetPC() - 4);
+                    continue;
+                }
                 // rt_sigreturn replaced the whole state; everything else returns in x0.
                 if (nr != 139) jit.SetRegister(0, static_cast<uint64_t>(result));
             } else if (imm == kSvcHostCall) {
@@ -1174,7 +1184,6 @@ bool deliver_signals_now(GuestThread& thread) {
     CpuContext saved;
     save_context(thread, saved);
     // The handler's frame returns to the trap, ending the nested run.
-    thread.restart_pc = 0;
     thread.cpu->jit().SetPC(return_trap_address());
     if (!deliver_signals(thread)) {
         load_context(thread, saved);

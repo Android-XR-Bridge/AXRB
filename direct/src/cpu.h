@@ -81,6 +81,8 @@ enum class HostCallMode : uint8_t { RunLoop, InJit };
 // Thrown by an InJit host function that finds it must block uninterruptibly
 // (a contended mutex with a signal pending): the call is undone (no register
 // written) and runs again from the run loop, where signals can be delivered.
+// Also thrown, from either kind, for an interrupted system call that is made
+// again (restarts_after_signal): the signal's handler runs before that.
 struct RetryInRunLoop {};
 // Whether the calling host function runs InJit.
 bool host_call_in_jit();
