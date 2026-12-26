@@ -146,7 +146,7 @@ void AddressSpace::join_locked(uint64_t start, uint64_t end) {
         if (next == vmas_.end() || next->first > end) return;
         Vma& a = it->second;
         const Vma& b = next->second;
-        if (a.end == b.start && a.prot == b.prot && a.flags == b.flags && a.file == b.file && a.shared == b.shared && a.written == b.written &&
+        if (a.end == b.start && a.prot == b.prot && a.flags == b.flags && a.file == b.file && a.view == b.view && a.id == b.id &&
             (a.file ? a.offset + (a.end - a.start) : a.offset) == b.offset && a.name == b.name) {
             a.end = b.end;
             vmas_.erase(next);
@@ -204,6 +204,16 @@ bool AddressSpace::view_locked(Vma& vma, uint64_t page) {
         LOGW("memory", "no view of %s (%lld): its mappings are copies", vma.name.c_str(), (long long)os::last_errno());
     vma.view = false;
     return false;
+}
+
+uint64_t AddressSpace::place_in_file(uint64_t addr) const {
+    std::shared_lock<std::shared_mutex> held(lock_);
+    const auto it = vmas_.upper_bound(addr);
+    if (it == vmas_.begin()) return addr;
+    const Vma& vma = std::prev(it)->second;
+    const uint64_t offset = vma.offset + (addr - vma.start);
+    if (addr >= vma.end || !vma.view || offset >> 40 || vma.number >> 23) return addr;
+    return 1ull << 63 | uint64_t{vma.number} << 40 | offset;
 }
 
 int64_t AddressSpace::resize_file(os::File file, const os::FileId& id, uint64_t bytes) {
@@ -496,6 +506,8 @@ int64_t AddressSpace::mmap(uint64_t addr, uint64_t length, uint32_t prot, uint32
         Vma& vma = vmas_.at(static_cast<uint64_t>(result));
         vma.view = true;
         vma.id = id;
+        vma.number = numbers_.try_emplace(id, static_cast<uint32_t>(numbers_.size() + 1)).first->second;
+        shared_numbers_.store(static_cast<uint32_t>(numbers_.size()), std::memory_order_release);
         if (prot & PROT_EXEC_) has_executable_views_.store(true, std::memory_order_relaxed);
     }
     held.unlock();
@@ -543,7 +555,7 @@ int64_t AddressSpace::mprotect(uint64_t addr, uint64_t length, uint32_t prot) {
 #ifdef _WIN32
         // A refusal costs a look at the range as well: not for a large one, and
         // not where memory is made usable for the first time.
-        if (join_mappings_ && !was_none && !vma.views() && vma.end - vma.start <= kProtectAtOnce &&
+        if (join_mappings_ && !was_none && !vma.view && vma.end - vma.start <= kProtectAtOnce &&
             pages::protect_if_present(vma.start, vma.end, host_access(prot)))
             continue;
 #endif
@@ -626,7 +638,10 @@ int64_t AddressSpace::mremap(uint64_t old_addr, uint64_t old_size, uint64_t new_
     pages::for_each_run(old_addr, old_addr + std::min(old_size, new_size), [&](uint64_t a, uint64_t b, bool present) {
         if (!present) return;
         const uint64_t to = target + (a - old_addr);
+        // Not readable (PROT_NONE): the content moves with the mapping.
+        const bool open = original.prot == PROT_NONE_;
 #ifdef _WIN32
+        if (open && linux_ranges_) pages::protect(a, b, pages::Access::Read);
         if (known) {  // as in fill_file()
             pages::Content ready(b - a);
             if (ready.data()) {
@@ -641,14 +656,11 @@ int64_t AddressSpace::mremap(uint64_t old_addr, uint64_t old_size, uint64_t new_
             }
         }
         pages::commit(to, to + (b - a));
-        const bool open = linux_ranges_;
 #else
         (void)known;  // publish() does it in one step
         fill_locked(placed, to, to + (b - a));
-        const bool open = true;
+        if (open) pages::protect(a, b, pages::Access::Read);
 #endif
-        // Not readable (PROT_NONE): the content moves with the mapping.
-        if (open && original.prot == PROT_NONE_) pages::protect(a, b, pages::Access::Read);
         std::memcpy(reinterpret_cast<void*>(to), reinterpret_cast<void*>(a), b - a);
     });
     placed.prot = moved.prot;
@@ -676,7 +688,7 @@ int64_t AddressSpace::madvise(uint64_t addr, uint64_t length, int advice) {
             const uint64_t a = std::max(vma.start, addr), b = std::min(vma.end, end);
             if (a == mapped) mapped = b;
             if (vma.flags & MAP_SHARED_) continue;
-            pages::release(a, b);
+            pages::release(a, b, pages::Which::Own);  // a view shows the file as it is
             settle_locked(vma, a, b);
         }
         return mapped < end ? -ENOMEM_ : 0;
