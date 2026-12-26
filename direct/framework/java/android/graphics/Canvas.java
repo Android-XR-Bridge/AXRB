@@ -546,6 +546,17 @@ public class Canvas {
         int alpha = paint != null ? paint.getAlpha() : 255;
         boolean filter = paint == null || paint.isFilterBitmap() || !mMatrix.isIdentity() || (sr - sl) != (dr - dl)
                 || (sb - st) != (db - dt);
+        if (bitmap.getConfig() == Bitmap.Config.ALPHA_8) {
+            final Rect part = new Rect((int) sl, (int) st, (int) sr, (int) sb);  // they are whole numbers
+            if (!part.intersect(0, 0, bitmap.getWidth(), bitmap.getHeight())) return;
+            final int color = paint != null ? paint.hostColor() : Color.BLACK;
+            synchronized (bitmap) {
+                final long tinted = bitmap.tinted(color | 0xff000000, part);  // the same one while a mask fades
+                nativeDrawBitmap(mTarget, state(), tinted, sl - part.left, st - part.top, sr - part.left, sb - part.top, dl, dt, dr, db,
+                        color >>> 24, filter);
+            }
+            return;
+        }
         nativeDrawBitmap(mTarget, state(), bitmap.mNativePtr, sl, st, sr, sb, dl, dt, dr, db, alpha, filter);
     }
 

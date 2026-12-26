@@ -5,8 +5,9 @@ import java.io.IOException;
 import java.io.OutputStream;
 
 /**
- * A pixel buffer held by the host (32-bit premultiplied; every Config is
- * stored as ARGB_8888). The collector frees the pixels once the Bitmap is
+ * A pixel buffer held by the host. It has 32 premultiplied bits per pixel
+ * whatever the Config; apps see the sizes, the bytes and the colours that the
+ * Config has on Android. The collector frees the pixels once the Bitmap is
  * unreachable, or at once on recycle().
  */
 public final class Bitmap {
@@ -22,6 +23,8 @@ public final class Bitmap {
 
     /** Read by libjnigraphics.so. */
     final long mNativePtr;
+    /** The same. What the Config has in memory: 1 the alpha, 2 a 5-6-5 word, 4 bytes R, G, B, A, 8 the same as floats. */
+    private final int mPixelBytes;
     private final java.lang.ref.Cleaner.Cleanable mCleanable;
     private final int mWidth;
     private final int mHeight;
@@ -31,6 +34,10 @@ public final class Bitmap {
     private boolean mPremultiplied = true;
     int mDensity = sDefaultDensity();
     byte[] mNinePatchChunk;
+    private Bitmap mTinted;
+    private int mTint;
+    private long mTintedGeneration;
+    private final Rect mTintedPart = new Rect();
 
     private static int sDefaultDensity() {
         return DisplayMetrics.DENSITY_DEVICE_STABLE;
@@ -41,7 +48,9 @@ public final class Bitmap {
         mNativePtr = nativePtr;
         mWidth = width;
         mHeight = height;
-        mConfig = config != null ? config : Config.ARGB_8888;
+        // "Any bitmap created with [ARGB_4444] will be created using ARGB_8888 instead", says its documentation.
+        mConfig = config != null && config != Config.ARGB_4444 ? config : Config.ARGB_8888;
+        mPixelBytes = mConfig == Config.ALPHA_8 ? 1 : mConfig == Config.RGB_565 ? 2 : mConfig == Config.RGBA_F16 ? 8 : 4;
         mMutable = mutable;
         mCleanable = com.axrb.runtime.NativeCleaner.register(this, nativePtr, (long) width * height * 4,
                 Bitmap::nativeFree);
@@ -58,7 +67,7 @@ public final class Bitmap {
         if (config == Config.HARDWARE) throw new IllegalArgumentException("can't create mutable bitmap with Config.HARDWARE");
         boolean alpha = hasAlpha && config != Config.RGB_565;
         Bitmap b = new Bitmap(nativeCreate(width, height, alpha), width, height, config, true);
-        if (alpha) b.eraseColor(0);
+        b.eraseColor(alpha ? Color.TRANSPARENT : Color.BLACK);
         return b;
     }
 
@@ -115,7 +124,9 @@ public final class Bitmap {
         m.mapRect(dst);
         int dw = Math.max(1, Math.round(dst.width()));
         int dh = Math.max(1, Math.round(dst.height()));
-        Bitmap b = createBitmap(dw, dh, source.mConfig, true);
+        // As on Android: of the others, none has both colours and transparent corners.
+        boolean turned = !m.rectStaysRect() && source.mConfig != Config.RGBA_F16;
+        Bitmap b = createBitmap(dw, dh, turned ? Config.ARGB_8888 : source.mConfig, true);
         Canvas c = new Canvas(b);
         c.translate(-dst.left, -dst.top);
         c.concat(m);
@@ -138,14 +149,45 @@ public final class Bitmap {
 
     public Bitmap copy(Config config, boolean isMutable) {
         checkRecycled("Can't copy a recycled bitmap");
-        Bitmap b = new Bitmap(nativeCopy(mNativePtr, 0, 0, mWidth, mHeight, mWidth, mHeight, false), mWidth, mHeight,
-                config, isMutable);
+        Bitmap b;
+        if (config == Config.RGB_565 && mConfig != Config.RGB_565) {
+            b = createBitmap(mWidth, mHeight, config);  // black, which is what is left where this one is transparent
+            b.mDensity = mDensity;
+            new Canvas(b).drawBitmap(this, 0, 0, null);
+            b.mMutable = isMutable;
+            return b;
+        }
+        if (mConfig == Config.ALPHA_8 && config != Config.ALPHA_8) {
+            b = new Bitmap(nativeTinted(mNativePtr, Color.BLACK, 0, 0, mWidth, mHeight), mWidth, mHeight, config, isMutable);
+            b.setHasAlpha(hasAlpha());
+        } else {
+            b = new Bitmap(nativeCopy(mNativePtr, 0, 0, mWidth, mHeight, mWidth, mHeight, false), mWidth, mHeight, config,
+                    isMutable);
+        }
         b.mDensity = mDensity;
         return b;
     }
 
     public Bitmap extractAlpha() {
         return copy(Config.ALPHA_8, true);
+    }
+
+    /**
+     * What Canvas.drawBitmap draws of a part of an ALPHA_8 bitmap: its alpha in the paint's colour. The last one is kept, as
+     * masks are often drawn again. The caller holds this object's lock until it is drawn.
+     */
+    long tinted(int color, Rect part) {
+        final long generation = nativeGeneration(mNativePtr);
+        if (mTinted == null || mTint != color || mTintedGeneration != generation || !mTintedPart.equals(part)) {
+            if (mTinted != null) mTinted.recycle();
+            mTinted = null;
+            mTinted = new Bitmap(nativeTinted(mNativePtr, color, part.left, part.top, part.width(), part.height()), part.width(),
+                    part.height(), Config.ARGB_8888, false);
+            mTint = color;
+            mTintedGeneration = generation;
+            mTintedPart.set(part);
+        }
+        return mTinted.mNativePtr;
     }
 
     // --- properties --------------------------------------------------------------------
@@ -159,7 +201,7 @@ public final class Bitmap {
         int shift = buffer instanceof java.nio.ByteBuffer ? 0 : buffer instanceof java.nio.ShortBuffer ? 1
                 : buffer instanceof java.nio.IntBuffer ? 2 : -1;
         if (shift < 0) throw new RuntimeException("unsupported Buffer subclass");
-        int bytes = mWidth * mHeight * 4;
+        int bytes = getByteCount();
         if ((long) buffer.remaining() << shift < bytes) throw new RuntimeException("Buffer not large enough for pixels");
         return bytes;
     }
@@ -183,45 +225,55 @@ public final class Bitmap {
             return false;
         }
         long start = ((long) buffer.position() + (array ? buffer.arrayOffset() : 0)) << shift;
-        if (!nativeCopyPixels(mNativePtr, mWidth, mHeight, array ? buffer.array() : buffer, array, start, toBitmap)) return false;
+        if (!nativeCopyPixels(mNativePtr, mWidth, mHeight, mPixelBytes, array ? buffer.array() : buffer, array, start, toBitmap)) {
+            return false;
+        }
         buffer.position(buffer.position() + (bytes >> shift));
         return true;
     }
 
-    /** Pixels are premultiplied RGBA in memory whatever the Config: every bitmap here is ARGB_8888. */
     public void copyPixelsToBuffer(java.nio.Buffer dst) {
         int bytes = pixelBytes(dst, "copyPixelsToBuffer");
         if (copyPixels(dst, bytes, false)) return;
-        byte[] pixels = new byte[bytes];
-        nativeReadRgba(mNativePtr, pixels);
-        if (dst instanceof java.nio.ByteBuffer) {
-            ((java.nio.ByteBuffer) dst).put(pixels);
-            return;
-        }
-        java.nio.ByteBuffer from = java.nio.ByteBuffer.wrap(pixels).order(java.nio.ByteOrder.nativeOrder());
-        if (dst instanceof java.nio.ShortBuffer) ((java.nio.ShortBuffer) dst).put(from.asShortBuffer());
-        else ((java.nio.IntBuffer) dst).put(from.asIntBuffer());
+        final int start = dst.position(), unit = unit(dst);
+        final java.nio.ByteBuffer pixels = bytesOf(dst, bytes, unit);
+        nativeReadPixels(mNativePtr, pixels.array(), mPixelBytes);
+        if (dst instanceof java.nio.ByteBuffer) ((java.nio.ByteBuffer) dst).put(pixels);
+        else if (dst instanceof java.nio.ShortBuffer) ((java.nio.ShortBuffer) dst).put(pixels.asShortBuffer());
+        else ((java.nio.IntBuffer) dst).put(pixels.asIntBuffer());
+        dst.position(start + bytes / unit);
     }
 
     public void copyPixelsFromBuffer(java.nio.Buffer src) {
         int bytes = pixelBytes(src, "copyPixelsFromBuffer");
         if (copyPixels(src, bytes, true)) return;
-        byte[] pixels = new byte[bytes];
-        if (src instanceof java.nio.ByteBuffer) {
-            ((java.nio.ByteBuffer) src).get(pixels);
+        final int unit = unit(src);
+        nativeWritePixels(mNativePtr, bytesOf(src, bytes, unit).array(), mPixelBytes);
+        src.position(src.position() + bytes / unit);
+    }
+
+    /** The bytes of an element of the buffer. */
+    private static int unit(java.nio.Buffer buffer) {
+        return buffer instanceof java.nio.ByteBuffer ? 1 : buffer instanceof java.nio.ShortBuffer ? 2 : 4;
+    }
+
+    /** What is in the buffer, in whole elements: the pixels may end within one. The buffer's position stays. */
+    private static java.nio.ByteBuffer bytesOf(java.nio.Buffer buffer, int bytes, int unit) {
+        final int start = buffer.position(), count = (bytes + unit - 1) / unit;
+        final java.nio.ByteBuffer all = java.nio.ByteBuffer.allocate(count * unit).order(java.nio.ByteOrder.nativeOrder());
+        if (unit == 1) {
+            ((java.nio.ByteBuffer) buffer).get(all.array());
+        } else if (unit == 2) {
+            final short[] units = new short[count];
+            ((java.nio.ShortBuffer) buffer).get(units);
+            all.asShortBuffer().put(units);
         } else {
-            java.nio.ByteBuffer to = java.nio.ByteBuffer.wrap(pixels).order(java.nio.ByteOrder.nativeOrder());
-            if (src instanceof java.nio.ShortBuffer) {
-                short[] units = new short[pixels.length / 2];
-                ((java.nio.ShortBuffer) src).get(units);
-                to.asShortBuffer().put(units);
-            } else {
-                int[] units = new int[pixels.length / 4];
-                ((java.nio.IntBuffer) src).get(units);
-                to.asIntBuffer().put(units);
-            }
+            final int[] units = new int[count];
+            ((java.nio.IntBuffer) buffer).get(units);
+            all.asIntBuffer().put(units);
         }
-        nativeWriteRgba(mNativePtr, pixels);
+        buffer.position(start);
+        return all;
     }
 
     public final int getWidth() {
@@ -247,6 +299,10 @@ public final class Bitmap {
     public void recycle() {
         mRecycled = true;
         mCleanable.clean();
+        synchronized (this) {
+            if (mTinted != null) mTinted.recycle();
+            mTinted = null;
+        }
     }
 
     public final boolean isPremultiplied() {
@@ -262,7 +318,7 @@ public final class Bitmap {
     }
 
     public void setHasAlpha(boolean hasAlpha) {
-        nativeSetHasAlpha(mNativePtr, hasAlpha);
+        if (mConfig != Config.RGB_565) nativeSetHasAlpha(mNativePtr, hasAlpha);  // that one never has
     }
 
     public final boolean hasMipMap() {
@@ -309,7 +365,7 @@ public final class Bitmap {
     }
 
     public final int getRowBytes() {
-        return mWidth * 4;
+        return mWidth * mPixelBytes;
     }
 
     public final int getByteCount() {
@@ -332,7 +388,7 @@ public final class Bitmap {
 
     public boolean sameAs(Bitmap other) {
         if (this == other) return true;
-        if (other == null || mWidth != other.mWidth || mHeight != other.mHeight) return false;
+        if (other == null || mWidth != other.mWidth || mHeight != other.mHeight || mConfig != other.mConfig) return false;
         int[] a = new int[mWidth * mHeight];
         int[] b = new int[mWidth * mHeight];
         getPixels(a, 0, mWidth, 0, 0, mWidth, mHeight);
@@ -364,7 +420,20 @@ public final class Bitmap {
         checkPixelAccess(x, y);
         int[] out = new int[1];
         nativeGetPixels(mNativePtr, out, 0, 1, x, y, 1, 1);
+        asConfig(out, 0, 1, 1, 1);
         return out[0];
+    }
+
+    /** Leaves of the host's colours what the Config can hold: ALPHA_8 has none, RGB_565 fewer. */
+    private void asConfig(int[] pixels, int offset, int stride, int width, int height) {
+        if (mConfig != Config.ALPHA_8 && mConfig != Config.RGB_565) return;
+        for (int y = 0; y < height; y++) {
+            for (int i = offset + y * stride, end = i + width; i < end; i++) {
+                final int p = pixels[i];
+                pixels[i] = mConfig == Config.ALPHA_8 ? p & 0xff000000
+                        : 0xff000000 | p & 0xf8fcf8 | p >> 5 & 0x070007 | p >> 6 & 0x000300;
+            }
+        }
     }
 
     public void getPixels(int[] pixels, int offset, int stride, int x, int y, int width, int height) {
@@ -372,6 +441,7 @@ public final class Bitmap {
         if (width == 0 || height == 0) return;
         checkPixelsAccess(x, y, width, height, offset, stride, pixels);
         nativeGetPixels(mNativePtr, pixels, offset, stride, x, y, width, height);
+        asConfig(pixels, offset, stride, width, height);
     }
 
     public void setPixel(int x, int y, int color) {
@@ -399,6 +469,7 @@ public final class Bitmap {
         checkRecycled("Can't compress a recycled bitmap");
         if (stream == null) throw new NullPointerException();
         if (quality < 0 || quality > 100) throw new IllegalArgumentException("quality must be 0..100");
+        if (mConfig == Config.ALPHA_8) return false;  // as on Android: no format has only an alpha
         // WebP encoding is not available from WIC: PNG keeps the data lossless.
         int host = format == CompressFormat.JPEG ? 0 : 1;
         byte[] data = nativeCompress(mNativePtr, host, quality);
@@ -423,14 +494,17 @@ public final class Bitmap {
 
     static native void nativeFree(long nativePtr);
 
-    /** premultiplied R, G, B, A bytes, row by row without padding */
-    static native void nativeReadRgba(long ptr, byte[] out);
+    /** The bytes that Android has in memory, row by row without padding; pixelBytes as in mPixelBytes. */
+    static native void nativeReadPixels(long ptr, byte[] out, int pixelBytes);
 
-    static native void nativeWriteRgba(long ptr, byte[] in);
+    static native void nativeWritePixels(long ptr, byte[] in, int pixelBytes);
 
     /** The same in one pass with a direct buffer or an array, from byte `start` of it; false if it was not done. */
-    static native boolean nativeCopyPixels(long ptr, int width, int height, Object memory, boolean array, long start,
-            boolean toBitmap);
+    static native boolean nativeCopyPixels(long ptr, int width, int height, int pixelBytes, Object memory, boolean array,
+            long start, boolean toBitmap);
+
+    /** A new ARGB_8888 bitmap with the alpha of a part of this one, in one colour. */
+    static native long nativeTinted(long ptr, int color, int x, int y, int width, int height);
 
     /** Hidden: the host's handle, for Surface.unlockCanvasAndPost. */
     public long getNativeInstance() {

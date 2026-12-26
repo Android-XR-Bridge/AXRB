@@ -289,31 +289,31 @@ bool quick_read(NativeBitmap* b, int width, int height, uint8_t* to, int size = 
         read_row(row, width, has_alpha, colours, to + static_cast<size_t>(y) * width * size, size);
     });
 }
-bool quick_write(NativeBitmap* b, int width, int height, const uint8_t* from) {
+bool quick_write(NativeBitmap* b, int width, int height, const uint8_t* from, int size = 4) {
     return done_in_one_pass(b, width, height, true, [&](int y, uint32_t* row, bool has_alpha) {
-        write_row(from + static_cast<size_t>(y) * width * 4, width, has_alpha, row);
+        write_row(from + static_cast<size_t>(y) * width * size, width, has_alpha, row, size);
     });
 }
 
-// `memory` is a direct buffer or an array of numbers.
-jboolean JNICALL bitmap_copy_pixels(JNIEnv* env, jclass, jlong handle, jint width, jint height, jobject memory, jboolean array, jlong start,
-                                    jboolean to_bitmap) {
+// `memory` is a direct buffer or an array of numbers, `pixel` the bytes of a pixel there.
+jboolean JNICALL bitmap_copy_pixels(JNIEnv* env, jclass, jlong handle, jint width, jint height, jint pixel, jobject memory, jboolean array,
+                                    jlong start, jboolean to_bitmap) {
     NativeBitmap* b = graphics() ? graphics()->Validate(handle) : nullptr;
     if (!b || !quick_pixels()) return JNI_FALSE;
     if (!array) {
         auto* at = static_cast<uint8_t*>(env->GetDirectBufferAddress(memory));
-        return at && (to_bitmap ? quick_write(b, width, height, at + start) : quick_read(b, width, height, at + start));
+        return at && (to_bitmap ? quick_write(b, width, height, at + start, pixel) : quick_read(b, width, height, at + start, pixel));
     }
     // The collector may have to wait while the array is held, so nothing here waits for the canvas then.
-    const size_t size = static_cast<size_t>(width) * height * 4;
+    const size_t size = static_cast<size_t>(width) * height * pixel;
     const PixelCopy copy(PixelMemory::take(size));
-    if (!copy || (!to_bitmap && !quick_read(b, width, height, copy.get()))) return JNI_FALSE;
+    if (!copy || (!to_bitmap && !quick_read(b, width, height, copy.get(), pixel))) return JNI_FALSE;
     auto* at = static_cast<uint8_t*>(env->GetPrimitiveArrayCritical(static_cast<jarray>(memory), nullptr));
     if (!at) return JNI_FALSE;
     if (to_bitmap) std::memcpy(copy.get(), at + start, size);
     else std::memcpy(at + start, copy.get(), size);
     env->ReleasePrimitiveArrayCritical(static_cast<jarray>(memory), at, to_bitmap ? JNI_ABORT : 0);
-    return !to_bitmap || quick_write(b, width, height, copy.get());
+    return !to_bitmap || quick_write(b, width, height, copy.get(), pixel);
 }
 
 jobject JNICALL glutils_pixels(JNIEnv* env, jclass, jlong handle, jint width, jint height, jint size, jboolean premultiplied) {
@@ -330,35 +330,62 @@ jobject JNICALL glutils_pixels(JNIEnv* env, jclass, jlong handle, jint width, ji
 }
 void JNICALL glutils_done(JNIEnv* env, jclass, jobject buffer) { PixelMemory::give(env->GetDirectBufferAddress(buffer)); }
 
-// Bitmap.copyPixelsTo/FromBuffer: premultiplied R, G, B, A bytes, as ARGB_8888 is in memory.
-void read_rgba(NativeBitmap* b, uint32_t* out) {
+// Bitmap.copyPixelsTo/FromBuffer: the bytes that Android has in memory, of which each pixel has
+// `size`: premultiplied R, G, B, A bytes for ARGB_8888.
+void read_pixels(NativeBitmap* b, uint8_t* out, int size) {
     std::vector<uint32_t> argb;
     graphics()->CopyPixels(b, &argb);
-    for (size_t i = 0; i < argb.size(); ++i) out[i] = swap_red_blue(argb[i]);
+    if (size != 4) return read_row(argb.data(), static_cast<int>(argb.size()), true, Colours::kStored, out, size);
+    for (size_t i = 0; i < argb.size(); ++i) argb[i] = swap_red_blue(argb[i]);
+    std::memcpy(out, argb.data(), argb.size() * 4);
 }
-void write_rgba(NativeBitmap* b, const uint32_t* in) {
-    const int width = graphics()->Width(b), height = graphics()->Height(b);
-    std::vector<uint32_t> argb(static_cast<size_t>(width) * height);
-    for (size_t i = 0; i < argb.size(); ++i) argb[i] = swap_red_blue(in[i]);
-    graphics()->StorePixels(b, argb.data(), width);
+void write_pixels(NativeBitmap* b, const uint8_t* in, int size) {
+    std::vector<uint32_t> argb;
+    graphics()->CopyPixels(b, &argb);
+    write_row(in, static_cast<int>(argb.size()), true, argb.data(), size);
+    graphics()->StorePixels(b, argb.data(), graphics()->Width(b));
 }
-void JNICALL bitmap_read_rgba(JNIEnv* env, jclass, jlong handle, jbyteArray out) {
+void JNICALL bitmap_read_pixels(JNIEnv* env, jclass, jlong handle, jbyteArray out, jint size) {
     NativeBitmap* b = bitmap(env, handle);
     if (!b) return;
-    std::vector<uint32_t> rgba(static_cast<size_t>(graphics()->Width(b)) * graphics()->Height(b));
-    const jsize bytes = static_cast<jsize>(rgba.size() * 4);
+    std::vector<uint8_t> pixels(static_cast<size_t>(graphics()->Width(b)) * graphics()->Height(b) * size);
+    const jsize bytes = static_cast<jsize>(pixels.size());
     if (!out || env->GetArrayLength(out) < bytes) return throw_new(env, "java/lang/ArrayIndexOutOfBoundsException", "pixels");
-    read_rgba(b, rgba.data());
-    env->SetByteArrayRegion(out, 0, bytes, reinterpret_cast<const jbyte*>(rgba.data()));
+    read_pixels(b, pixels.data(), size);
+    env->SetByteArrayRegion(out, 0, bytes, reinterpret_cast<const jbyte*>(pixels.data()));
 }
-void JNICALL bitmap_write_rgba(JNIEnv* env, jclass, jlong handle, jbyteArray in) {
+void JNICALL bitmap_write_pixels(JNIEnv* env, jclass, jlong handle, jbyteArray in, jint size) {
     NativeBitmap* b = bitmap(env, handle);
     if (!b) return;
-    std::vector<uint32_t> rgba(static_cast<size_t>(graphics()->Width(b)) * graphics()->Height(b));
-    const jsize bytes = static_cast<jsize>(rgba.size() * 4);
+    std::vector<uint8_t> pixels(static_cast<size_t>(graphics()->Width(b)) * graphics()->Height(b) * size);
+    const jsize bytes = static_cast<jsize>(pixels.size());
     if (!in || env->GetArrayLength(in) < bytes) return throw_new(env, "java/lang/ArrayIndexOutOfBoundsException", "pixels");
-    env->GetByteArrayRegion(in, 0, bytes, reinterpret_cast<jbyte*>(rgba.data()));
-    write_rgba(b, rgba.data());
+    env->GetByteArrayRegion(in, 0, bytes, reinterpret_cast<jbyte*>(pixels.data()));
+    write_pixels(b, pixels.data(), size);
+}
+// An ARGB_8888 bitmap with the alpha of a part of this one, all in `color`.
+jlong JNICALL bitmap_tinted(JNIEnv* env, jclass, jlong handle, jint color, jint x, jint y, jint w, jint h) {
+    NativeBitmap* b = bitmap(env, handle);
+    if (!b) return 0;
+    const int width = graphics()->Width(b), height = graphics()->Height(b);
+    if (x < 0 || y < 0 || w <= 0 || h <= 0 || x > width - w || y > height - h) return created(env, nullptr, "bitmap region out of range");
+    uint32_t of_alpha[256];
+    const auto c = static_cast<uint32_t>(color);
+    for (uint32_t a = 0; a < 256; ++a) {
+        const uint32_t alpha = (a * (c >> 24) + 127) / 255;
+        auto channel = [&](int shift) { return ((c >> shift & 255) * alpha + 127) / 255 << shift; };
+        of_alpha[a] = alpha << 24 | channel(16) | channel(8) | channel(0);
+    }
+    std::vector<uint32_t> pixels(static_cast<size_t>(w) * h);
+    graphics()->ForEachRow(b, width, height, false, [&](int row, uint32_t* p, bool has_alpha) {
+        if (row < y || row >= y + h) return;
+        uint32_t* to = pixels.data() + static_cast<size_t>(row - y) * w;
+        for (int i = 0; i < w; ++i) to[i] = of_alpha[has_alpha ? p[x + i] >> 24 : 255];
+    });
+    std::string error;
+    NativeBitmap* tinted = graphics()->CreateBitmap(w, h, true, &error);
+    if (tinted) graphics()->StorePixels(tinted, pixels.data(), w);
+    return created(env, tinted, error);
 }
 void JNICALL bitmap_erase(JNIEnv* env, jclass, jlong handle, jint color) {
     if (NativeBitmap* b = bitmap(env, handle)) graphics()->EraseColor(b, static_cast<uint32_t>(color));
@@ -412,12 +439,12 @@ jlong JNICALL factory_decode(JNIEnv* env, jclass, jbyteArray data, jint offset, 
 }
 
 // --- libjnigraphics.so ----------------------------------------------------------------------
-// Bitmaps are kept as BGRA and handed to native code as RGBA in a copy,
-// written back when it unlocks them.
+// Bitmaps are kept as BGRA and handed to native code in a copy, with the bytes
+// that Android has for their Config, written back when it unlocks them.
 
 struct BitmapInfo {
     uint32_t width, height, stride;
-    int32_t format;  // ANDROID_BITMAP_FORMAT_RGBA_8888
+    int32_t format;  // ANDROID_BITMAP_FORMAT_...
     uint32_t flags;  // alpha: 0 premultiplied, 1 opaque
 };
 constexpr int kBitmapBadParameter = -1, kBitmapFailed = -3;
@@ -429,42 +456,47 @@ struct Locked {
 };
 std::map<NativeBitmap*, Locked> g_locked;
 
-NativeBitmap* bitmap_of(uint64_t object) {
+// `pixel` gets the bytes of a pixel.
+NativeBitmap* bitmap_of(uint64_t object, int* pixel = nullptr) {
     if (!object || !graphics()) return nullptr;
     JNIEnv* env = jni::host_env();
     auto o = reinterpret_cast<jobject>(object);
     jclass cls = env->GetObjectClass(o);
     jfieldID field = env->GetFieldID(cls, "mNativePtr", "J");
+    jfieldID bytes = field ? env->GetFieldID(cls, "mPixelBytes", "I") : nullptr;
     env->DeleteLocalRef(cls);
-    if (!field) {
+    if (!bytes) {
         env->ExceptionClear();
         return nullptr;
     }
+    if (pixel) *pixel = env->GetIntField(o, bytes);
     return graphics()->Validate(env->GetLongField(o, field));
 }
 int AndroidBitmap_getInfo_(uint64_t, uint64_t object, BitmapInfo* info) {
-    NativeBitmap* b = bitmap_of(object);
+    int pixel = 4;
+    NativeBitmap* b = bitmap_of(object, &pixel);
     if (!b || !info) return kBitmapBadParameter;
     info->width = static_cast<uint32_t>(graphics()->Width(b));
     info->height = static_cast<uint32_t>(graphics()->Height(b));
-    info->stride = info->width * 4;
-    info->format = 1;
+    info->stride = info->width * static_cast<uint32_t>(pixel);
+    info->format = pixel == 1 ? 8 : pixel == 2 ? 4 : pixel == 8 ? 9 : 1;  // A_8, RGB_565, RGBA_F16, RGBA_8888
     info->flags = graphics()->HasAlpha(b) ? 0 : 1;
     return 0;
 }
 int AndroidBitmap_lockPixels_(uint64_t, uint64_t object, uint64_t* pixels) {
-    NativeBitmap* b = bitmap_of(object);
+    int pixel = 4;
+    NativeBitmap* b = bitmap_of(object, &pixel);
     if (!b) return kBitmapBadParameter;
     std::lock_guard<std::mutex> held(g_locked_lock);
     Locked& l = g_locked[b];
     if (l.count++ == 0) {
         const int width = graphics()->Width(b), height = graphics()->Height(b);
-        l.pixels.reset(PixelMemory::take(static_cast<size_t>(width) * height * 4));
+        l.pixels.reset(PixelMemory::take(static_cast<size_t>(width) * height * pixel));
         if (!l.pixels) {
             g_locked.erase(b);
             return kBitmapFailed;
         }
-        if (!quick_read(b, width, height, l.pixels.get())) read_rgba(b, reinterpret_cast<uint32_t*>(l.pixels.get()));
+        if (!quick_read(b, width, height, l.pixels.get(), pixel)) read_pixels(b, l.pixels.get(), pixel);
     }
     if (pixels) *pixels = reinterpret_cast<uint64_t>(l.pixels.get());
     return 0;
@@ -473,14 +505,15 @@ int AndroidBitmap_getDataSpace_(uint64_t, uint64_t object) {
     return bitmap_of(object) ? 142671872 : -1;  // ADATASPACE_SRGB
 }
 int AndroidBitmap_unlockPixels_(uint64_t, uint64_t object) {
-    NativeBitmap* b = bitmap_of(object);
+    int pixel = 4;
+    NativeBitmap* b = bitmap_of(object, &pixel);
     if (!b) return kBitmapBadParameter;
     std::lock_guard<std::mutex> held(g_locked_lock);
     auto it = g_locked.find(b);
     if (it == g_locked.end()) return kBitmapFailed;
     if (--it->second.count == 0) {
         const uint8_t* pixels = it->second.pixels.get();
-        if (!quick_write(b, graphics()->Width(b), graphics()->Height(b), pixels)) write_rgba(b, reinterpret_cast<const uint32_t*>(pixels));
+        if (!quick_write(b, graphics()->Width(b), graphics()->Height(b), pixels, pixel)) write_pixels(b, pixels, pixel);
         g_locked.erase(it);
     }
     return 0;
@@ -516,9 +549,10 @@ bool register_graphics_natives(JNIEnv* env) {
         {kBitmap, "nativeFree", "(J)V", (void*)&bitmap_free},
         {kBitmap, "nativeGetPixels", "(J[IIIIIII)V", (void*)&bitmap_get_pixels},
         {kBitmap, "nativeSetPixels", "(J[IIIIIII)V", (void*)&bitmap_set_pixels},
-        {kBitmap, "nativeReadRgba", "(J[B)V", (void*)&bitmap_read_rgba},
-        {kBitmap, "nativeWriteRgba", "(J[B)V", (void*)&bitmap_write_rgba},
-        {kBitmap, "nativeCopyPixels", "(JIILjava/lang/Object;ZJZ)Z", (void*)&bitmap_copy_pixels},
+        {kBitmap, "nativeReadPixels", "(J[BI)V", (void*)&bitmap_read_pixels},
+        {kBitmap, "nativeWritePixels", "(J[BI)V", (void*)&bitmap_write_pixels},
+        {kBitmap, "nativeCopyPixels", "(JIIILjava/lang/Object;ZJZ)Z", (void*)&bitmap_copy_pixels},
+        {kBitmap, "nativeTinted", "(JIIIII)J", (void*)&bitmap_tinted},
         {kGlUtils, "nativePixels", "(JIIIZ)Ljava/nio/ByteBuffer;", (void*)&glutils_pixels},
         {kGlUtils, "nativeDone", "(Ljava/nio/ByteBuffer;)V", (void*)&glutils_done},
         {kBitmap, "nativeErase", "(JI)V", (void*)&bitmap_erase},

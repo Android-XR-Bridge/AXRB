@@ -36,7 +36,9 @@ final class PixelCopies {
 
     private Bitmap bitmap(int i) {
         final int width = SIZES[i % SIZES.length][0], height = SIZES[i % SIZES.length][1];
-        final Bitmap b = Bitmap.createBitmap(width, height, i % 5 == 4 ? Bitmap.Config.RGB_565 : Bitmap.Config.ARGB_8888);
+        final Bitmap.Config[] configs = {Bitmap.Config.ARGB_8888, Bitmap.Config.ARGB_8888, Bitmap.Config.RGBA_F16, Bitmap.Config.ALPHA_8,
+                Bitmap.Config.RGB_565};
+        final Bitmap b = Bitmap.createBitmap(width, height, configs[i % 5]);
         final int[] pixels = new int[width * height];
         for (int p = 0; p < pixels.length; p++) pixels[p] = mRandom.nextInt() | (i % 3 == 0 ? 0xff000000 : 0);
         b.setPixels(pixels, 0, width, 0, 0, width, height);

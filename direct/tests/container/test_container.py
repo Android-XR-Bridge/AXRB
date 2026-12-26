@@ -205,6 +205,7 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual(r["checked"], ["true"])
         self.assertIn("true", r["scrolled"])
         self.assertEqual(r["jnigraphics"], ["4:ff112233"])
+        self.assertEqual(r["bitmap_configs"], ["ok"])
         self.assertEqual(r["native"], ["ok"])
         self.assertEqual((r["looper"], r["frames"]), (["ping"], ["ok"]))
         self.assertEqual((r["runs"], r["external"], r["asset"]), (["1"], ["1"], ["asset text"]))
@@ -302,6 +303,10 @@ class ContainerTest(unittest.TestCase):
         self.assertNotIn("shader", r)
         self.assertIn("OpenGL ES", r["version"][0])
         self.assertEqual((r["log"], r["linked"], r["attribute"]), (["true"], ["1"], ["1 corner true"]))
+        # Internal format, type and two pixels (0x80ff0000 and white) of a bitmap in each Bitmap.Config.
+        self.assertEqual(r["config_textures"][0].split(" ", 2)[:2], ["ALPHA_8:1906,1401,80,ff", "RGB_565:1907,8363,840000ff,ffffffff"])
+        self.assertEqual(r["config_textures"][0].split(" ", 2)[2], "ARGB_4444:1908,1401,80000080,ffffffff ARGB_8888:1908,1401,80000080,"
+                         "ffffffff,invalid Bitmap format RGBA_F16:881a,140b,80000080,ffffffff,invalid Bitmap format 0")
         self.assertEqual((r["left"], r["right"]), (["400x600", "320x400"], ["400x600", "320x400"]))
         self.assertEqual(r["turn_thread"], ["true"])
         self.assertLess(len(r["left_frame"]), 12)  # on demand

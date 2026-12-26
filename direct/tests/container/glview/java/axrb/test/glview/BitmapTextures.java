@@ -29,7 +29,7 @@ final class BitmapTextures {
         return b;
     }
 
-    private static int texture(int unit) {
+    static int texture(int unit) {
         final int[] name = new int[1];
         GLES20.glGenTextures(1, name, 0);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + unit);
@@ -42,7 +42,7 @@ final class BitmapTextures {
         return name[0];
     }
 
-    private static void draw(int texture, int width, int height, ByteBuffer read) {
+    static void draw(int texture, int width, int height, ByteBuffer read) {
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture);
         GLES20.glViewport(0, 0, Math.min(width, SIDE), Math.min(height, SIDE));
         GLES20.glClearColor(0, 0, 0, 0);
@@ -68,8 +68,8 @@ final class BitmapTextures {
         return wrong;
     }
 
-    /** With a context of OpenGL ES 2 that is current. "digest/GL error/wrong unpack alignments/wrong pixels". */
-    static String result() {
+    /** Lets draw() show the texture of unit 1 in another one: that program, texture and framebuffer. */
+    static int[] target() {
         final int program = GLES20.glCreateProgram();
         GLES20.glAttachShader(program, MainActivity.Turning.shader(GLES20.GL_VERTEX_SHADER, "attribute vec2 corner; varying vec2 at;"
                 + "void main() { at = corner * 0.5 + 0.5; gl_Position = vec4(corner, 0.0, 1.0); }"));
@@ -88,7 +88,19 @@ final class BitmapTextures {
         GLES20.glGenFramebuffers(1, frame, 0);
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, frame[0]);
         GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, shown, 0);
+        return new int[] {program, shown, frame[0]};
+    }
 
+    static void delete(int[] target) {
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+        GLES20.glDeleteFramebuffers(1, target, 2);
+        GLES20.glDeleteTextures(1, target, 1);
+        GLES20.glDeleteProgram(target[0]);
+    }
+
+    /** With a context of OpenGL ES 2 that is current. "digest/GL error/wrong unpack alignments/wrong pixels". */
+    static String result() {
+        final int[] target = target();
         final Random random = new Random(11);
         final ByteBuffer read = ByteBuffer.allocateDirect(4 * SIDE * SIDE);
         final int[] value = new int[1];
@@ -139,10 +151,7 @@ final class BitmapTextures {
         }
         GLES20.glDeleteTextures(6, textures, 0);
         final int error = GLES20.glGetError();
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
-        GLES20.glDeleteFramebuffers(1, frame, 0);
-        GLES20.glDeleteTextures(1, new int[] {shown}, 0);
-        GLES20.glDeleteProgram(program);
+        delete(target);
         return Long.toHexString(digest) + "/" + error + "/" + alignments + "/" + wrong;
     }
 }
