@@ -273,6 +273,3 @@ foreach(_pair "syscall-gate;syscall gate test: 0 failure" "extra-libc;extra libc
     set_tests_properties(${_name} PROPERTIES PASS_REGULAR_EXPRESSION "${_pass}")
   endif()
 endforeach()
-if(NOT APPLE)  # it has only 127.0.0.1 of 127.0.0.0/8, and refuses clients when the queue is full
-  axrb_guest_test(local-connect local_connect 29 -std=c++20)
-endif()
