@@ -638,6 +638,26 @@ public class MainActivity extends Activity {
         System.gc();  // the one that was copied above
     }
 
+    /** transferTo keeps to what the stream it writes to does. */
+    private void counted(File d) throws Exception {
+        final File file = new File(d, "file"), other = new File(d, "other");
+        Pipes.counted(file);
+        write(other, "ab");
+        final ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
+        try (FileInputStream from = new FileInputStream(other); OutputStream to = new ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])) {
+            same(from.transferTo(to), 2L);
+        }
+        try (InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(pipe[0]); OutputStream to = new FileOutputStream(other)) {
+            same(in.transferTo(to), 2L);
+        }
+        write(other, "abcdefghijkl");
+        try (FileInputStream from = new FileInputStream(other); OutputStream to = middle(d).createOutputStream()) {
+            from.transferTo(to);
+        }
+        same(text(d), "01abcde789");
+        other.delete();
+    }
+
     private void provider(File d) throws Exception {
         final Uri uri = Uri.parse("content://axrb.test.descriptors/" + d.getName() + "/file");
         try (OutputStream out = getContentResolver().openOutputStream(uri)) {
@@ -788,6 +808,13 @@ public class MainActivity extends Activity {
             test("append_switched", d -> Appending.switched(new File(d, "file")));
             test("append_any", d -> Appending.any(new File(d, "file"), 68, 200));
             test("append_at_once", d -> Appending.atOnce(new File(d, "file")));
+            test("pipe", d -> Pipes.pipe(new File(d, "file")));
+            test("pipe_not_waiting", d -> Pipes.notWaiting());
+            test("pipe_through", d -> Pipes.through());
+            test("devices", d -> Pipes.devices());
+            test("closed", d -> Pipes.closed(new File(d, "file")));
+            test("shared", d -> Pipes.shared(new File(d, "file")));
+            test("counted", this::counted);
             test("provider", this::provider);
             test("media", this::media);
             test("two_close", this::twoClose);

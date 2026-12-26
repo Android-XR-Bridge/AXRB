@@ -13,6 +13,16 @@ final class AxrbHost {
 
     private AxrbHost() {}
 
+    /** The guest's number, if the framework made the descriptor: it is in the field that the JDK does not use here. */
+    static int guestDescriptor(jdk.internal.access.JavaIOFileDescriptorAccess access, FileDescriptor fd) {
+        return (int) access.getHandle(fd);
+    }
+
+    /** Whether the JDK can use the descriptor. */
+    static boolean hasHandle(jdk.internal.access.JavaIOFileDescriptorAccess access, FileDescriptor fd) {
+        return access.get(fd) != -1;
+    }
+
     static FileSystem fileSystem() {
         return UNIX;
     }

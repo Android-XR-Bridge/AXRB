@@ -66,6 +66,7 @@ public final class Main {
     public static void main(String[] args) throws Exception {
         if ((args.length == 2 || args.length == 3) && args[0].equals("--patch-jdk")) {
             patchJdk(Path.of(args[1]), args.length == 3 ? args[2] : null);
+            DescriptorStreams.patch(Path.of(args[1]));
             return;
         }
         if (args.length != 2) {
