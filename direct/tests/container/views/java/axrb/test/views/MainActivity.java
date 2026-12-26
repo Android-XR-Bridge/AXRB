@@ -220,7 +220,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        getSystemService(LocaleManager.class).setApplicationLocales(LocaleList.forLanguageTags("fr")); // for the next run
+        // For the next run. RedrawActivity is there already, and would be made anew.
+        if (System.getenv("AXRB_TEST_REDRAW") == null) getSystemService(LocaleManager.class).setApplicationLocales(LocaleList.forLanguageTags("fr"));
         Report.result("destroyed", true);
     }
 }
