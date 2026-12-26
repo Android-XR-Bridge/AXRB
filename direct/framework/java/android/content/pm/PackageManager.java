@@ -5,7 +5,10 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.res.Resources;
 import android.graphics.drawable.Drawable;
+import android.os.Parcel;
+import android.os.Parcelable;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Package information. In the runner an application sees exactly its own
@@ -19,6 +22,121 @@ public abstract class PackageManager {
         public NameNotFoundException(String name) {
             super(name);
         }
+    }
+
+    /** A &lt;property&gt; of the manifest. */
+    public static final class Property implements Parcelable {
+        private final String mName;
+        private final String mPackageName;
+        private final String mClassName;
+        /** Boolean, Float, Integer or String. */
+        private final Object mValue;
+        private final boolean mResource;
+
+        private Property(String name, String packageName, String className, Object value, boolean resource) {
+            mName = Objects.requireNonNull(name);
+            mPackageName = Objects.requireNonNull(packageName);
+            mClassName = className;
+            mValue = value;
+            mResource = resource;
+        }
+
+        /** Not public API, like the other constructors. */
+        public Property(String name, boolean value, String packageName, String className) {
+            this(name, packageName, className, value, false);
+        }
+
+        public Property(String name, float value, String packageName, String className) {
+            this(name, packageName, className, value, false);
+        }
+
+        public Property(String name, int value, boolean isResource, String packageName, String className) {
+            this(name, packageName, className, value, isResource);
+        }
+
+        public Property(String name, String value, String packageName, String className) {
+            this(name, packageName, className, value, false);
+        }
+
+        public String getName() {
+            return mName;
+        }
+
+        public String getPackageName() {
+            return mPackageName;
+        }
+
+        /** The component it is a property of, or null for one of the application. */
+        public String getClassName() {
+            return mClassName;
+        }
+
+        public boolean isBoolean() {
+            return mValue instanceof Boolean;
+        }
+
+        public boolean getBoolean() {
+            return isBoolean() && (Boolean) mValue;
+        }
+
+        public boolean isFloat() {
+            return mValue instanceof Float;
+        }
+
+        public float getFloat() {
+            return isFloat() ? (Float) mValue : 0;
+        }
+
+        public boolean isInteger() {
+            return mValue instanceof Integer && !mResource;
+        }
+
+        public int getInteger() {
+            return isInteger() ? (Integer) mValue : 0;
+        }
+
+        public boolean isResourceId() {
+            return mResource;
+        }
+
+        public int getResourceId() {
+            return mResource ? (Integer) mValue : 0;
+        }
+
+        public boolean isString() {
+            return mValue instanceof String;
+        }
+
+        public String getString() {
+            return isString() ? (String) mValue : null;
+        }
+
+        @Override
+        public int describeContents() {
+            return 0;
+        }
+
+        @Override
+        public void writeToParcel(Parcel dest, int flags) {
+            dest.writeString(mName);
+            dest.writeString(mPackageName);
+            dest.writeString(mClassName);
+            dest.writeValue(mValue);
+            dest.writeInt(mResource ? 1 : 0);
+        }
+
+        public static final Parcelable.Creator<Property> CREATOR = new Parcelable.Creator<Property>() {
+            @Override
+            public Property createFromParcel(Parcel source) {
+                return new Property(source.readString(), source.readString(), source.readString(),
+                        source.readValue(Property.class.getClassLoader()), source.readInt() != 0);
+            }
+
+            @Override
+            public Property[] newArray(int size) {
+                return new Property[size];
+            }
+        };
     }
 
     public static final int GET_ACTIVITIES = 0x00000001;
@@ -130,6 +248,16 @@ public abstract class PackageManager {
 
     public abstract ProviderInfo resolveContentProvider(String authority, int flags);
 
+    /** A &lt;property&gt; of the application itself. */
+    public Property getProperty(String name, String packageName) throws NameNotFoundException {
+        throw new UnsupportedOperationException("getProperty not implemented in subclass");
+    }
+
+    /** A &lt;property&gt; of one of its components. */
+    public Property getProperty(String name, ComponentName component) throws NameNotFoundException {
+        throw new UnsupportedOperationException("getProperty not implemented in subclass");
+    }
+
     public abstract Intent getLaunchIntentForPackage(String packageName);
 
     public abstract Intent getLeanbackLaunchIntentForPackage(String packageName);
@@ -188,4 +316,125 @@ public abstract class PackageManager {
     public abstract int getPackageUid(String packageName, int flags) throws NameNotFoundException;
 
     public abstract List<IntentFilter> getIntentFilters(ComponentName component);
+
+    /** Flags of 64 bits, for the getters since Android 13. */
+    public static class Flags {
+        private final long mValue;
+
+        protected Flags(long value) {
+            mValue = value;
+        }
+
+        public long getValue() {
+            return mValue;
+        }
+    }
+
+    public static final class PackageInfoFlags extends Flags {
+        private PackageInfoFlags(long value) {
+            super(value);
+        }
+
+        public static PackageInfoFlags of(long value) {
+            return new PackageInfoFlags(value);
+        }
+    }
+
+    public static final class ApplicationInfoFlags extends Flags {
+        private ApplicationInfoFlags(long value) {
+            super(value);
+        }
+
+        public static ApplicationInfoFlags of(long value) {
+            return new ApplicationInfoFlags(value);
+        }
+    }
+
+    public static final class ComponentInfoFlags extends Flags {
+        private ComponentInfoFlags(long value) {
+            super(value);
+        }
+
+        public static ComponentInfoFlags of(long value) {
+            return new ComponentInfoFlags(value);
+        }
+    }
+
+    public static final class ResolveInfoFlags extends Flags {
+        private ResolveInfoFlags(long value) {
+            super(value);
+        }
+
+        public static ResolveInfoFlags of(long value) {
+            return new ResolveInfoFlags(value);
+        }
+    }
+
+    // The getters of Android 13 and later: the older ones with the flags in an object. This package manager knows
+    // no flag above the 32 bits of the older ones.
+
+    public PackageInfo getPackageInfo(String packageName, PackageInfoFlags flags) throws NameNotFoundException {
+        return getPackageInfo(packageName, (int) flags.getValue());
+    }
+
+    public int getPackageUid(String packageName, PackageInfoFlags flags) throws NameNotFoundException {
+        return getPackageUid(packageName, (int) flags.getValue());
+    }
+
+    public ApplicationInfo getApplicationInfo(String packageName, ApplicationInfoFlags flags)
+            throws NameNotFoundException {
+        return getApplicationInfo(packageName, (int) flags.getValue());
+    }
+
+    public ActivityInfo getActivityInfo(ComponentName component, ComponentInfoFlags flags)
+            throws NameNotFoundException {
+        return getActivityInfo(component, (int) flags.getValue());
+    }
+
+    public ActivityInfo getReceiverInfo(ComponentName component, ComponentInfoFlags flags)
+            throws NameNotFoundException {
+        return getReceiverInfo(component, (int) flags.getValue());
+    }
+
+    public ServiceInfo getServiceInfo(ComponentName component, ComponentInfoFlags flags)
+            throws NameNotFoundException {
+        return getServiceInfo(component, (int) flags.getValue());
+    }
+
+    public ProviderInfo getProviderInfo(ComponentName component, ComponentInfoFlags flags)
+            throws NameNotFoundException {
+        return getProviderInfo(component, (int) flags.getValue());
+    }
+
+    public ProviderInfo resolveContentProvider(String authority, ComponentInfoFlags flags) {
+        return resolveContentProvider(authority, (int) flags.getValue());
+    }
+
+    public List<PackageInfo> getInstalledPackages(PackageInfoFlags flags) {
+        return getInstalledPackages((int) flags.getValue());
+    }
+
+    public List<ApplicationInfo> getInstalledApplications(ApplicationInfoFlags flags) {
+        return getInstalledApplications((int) flags.getValue());
+    }
+
+    public ResolveInfo resolveActivity(Intent intent, ResolveInfoFlags flags) {
+        return resolveActivity(intent, (int) flags.getValue());
+    }
+
+    public ResolveInfo resolveService(Intent intent, ResolveInfoFlags flags) {
+        return resolveService(intent, (int) flags.getValue());
+    }
+
+    public List<ResolveInfo> queryIntentActivities(Intent intent, ResolveInfoFlags flags) {
+        return queryIntentActivities(intent, (int) flags.getValue());
+    }
+
+    public List<ResolveInfo> queryIntentServices(Intent intent, ResolveInfoFlags flags) {
+        return queryIntentServices(intent, (int) flags.getValue());
+    }
+
+    public List<ResolveInfo> queryBroadcastReceivers(Intent intent, ResolveInfoFlags flags) {
+        return queryBroadcastReceivers(intent, (int) flags.getValue());
+    }
 }

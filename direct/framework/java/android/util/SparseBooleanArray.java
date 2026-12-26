@@ -101,6 +101,19 @@ public class SparseBooleanArray implements Cloneable {
     }
 
     @Override
+    public boolean equals(Object o) {
+        return o instanceof SparseBooleanArray other && Arrays.equals(mKeys, 0, mSize, other.mKeys, 0, other.mSize)
+                && Arrays.equals(mValues, 0, mSize, other.mValues, 0, other.mSize);
+    }
+
+    @Override
+    public int hashCode() {
+        int hash = mSize;
+        for (int i = 0; i < mSize; i++) hash = 31 * (31 * hash + mKeys[i]) + (mValues[i] ? 1 : 0);
+        return hash;
+    }
+
+    @Override
     public String toString() {
         if (mSize <= 0) return "{}";
         StringBuilder b = new StringBuilder("{");

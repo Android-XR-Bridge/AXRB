@@ -25,13 +25,13 @@ public final class Settings {
         public static final String SCREEN_BRIGHTNESS = "screen_brightness";
         public static final String ACCELEROMETER_ROTATION = "accelerometer_rotation";
         public static final String FONT_SCALE = "font_scale";
+        /** Not set, as on Android until the user chooses: the language decides. */
         public static final String TIME_12_24 = "time_12_24";
 
         public static String getString(ContentResolver resolver, String name) {
             if (ACCELEROMETER_ROTATION.equals(name)) return "0";
             if (SCREEN_BRIGHTNESS.equals(name)) return "200";
             if (FONT_SCALE.equals(name)) return "1.0";
-            if (TIME_12_24.equals(name)) return "24";
             return null;
         }
 

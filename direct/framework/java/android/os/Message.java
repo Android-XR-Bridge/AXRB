@@ -28,6 +28,7 @@ public final class Message implements Parcelable {
             if (source.readInt() != 0) msg.obj = source.readParcelable(Message.class.getClassLoader());
             msg.when = source.readLong();
             msg.data = source.readBundle();
+            msg.replyTo = Messenger.readMessengerOrNullFromParcel(source);
             return msg;
         }
 
@@ -58,6 +59,7 @@ public final class Message implements Parcelable {
         }
         dest.writeLong(when);
         dest.writeBundle(data);
+        Messenger.writeMessengerOrNullToParcel(replyTo, dest);
     }
 
     public static Message obtain() {

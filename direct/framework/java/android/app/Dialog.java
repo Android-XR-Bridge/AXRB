@@ -50,8 +50,12 @@ public class Dialog implements DialogInterface, Window.Callback, KeyEvent.Callba
     }
 
     public Dialog(Context context, int themeResId) {
-        if (themeResId == 0) themeResId = themeOf(context, android.R.attr.dialogTheme);
-        mContext = new ContextThemeWrapper(context, themeResId);
+        this(new ContextThemeWrapper(context, themeResId != 0 ? themeResId : themeOf(context, android.R.attr.dialogTheme)), true);
+    }
+
+    /** In a context that already has the dialog's theme. */
+    Dialog(Context context, boolean themed) {
+        mContext = context;
         mWindow = new PhoneWindow(mContext);
         mWindow.setCallback(this);
         for (Context c = context; c instanceof ContextWrapper; c = ((ContextWrapper) c).getBaseContext()) {

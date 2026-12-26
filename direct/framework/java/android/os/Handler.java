@@ -8,6 +8,7 @@ public class Handler {
     final Looper looper;
     final MessageQueue queue;
     final Callback callback;
+    private Messenger.Target messengerTarget;
 
     public Handler() {
         this((Callback) null);
@@ -25,6 +26,14 @@ public class Handler {
 
     public Handler(Looper looper) {
         this(looper, null);
+    }
+
+    /** The binder of every Messenger to this handler. */
+    Messenger.Target messengerTarget() {
+        synchronized (queue) {
+            if (messengerTarget == null) messengerTarget = new Messenger.Target(this);
+            return messengerTarget;
+        }
     }
 
     public Handler(Looper looper, Callback callback) {

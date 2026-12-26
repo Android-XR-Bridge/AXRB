@@ -17,6 +17,11 @@ final class AxrbHost {
         return UNIX;
     }
 
+    /** Whatever rename(2) refuses, Android refuses as well. */
+    static boolean replace(File from, File to) {
+        return false;
+    }
+
     /** A path of the JDK, the runtime or a mounted directory; every path until the guest's are mapped. */
     static boolean isHost(String path) {
         return !AxrbPaths.enabled || (path.startsWith("/") && AxrbPaths.isHostPath(path));
@@ -36,5 +41,10 @@ final class AxrbHost {
 
     static String fromURIPath(String path) {
         return UNIX.fromURIPath(path);
+    }
+
+    /** The host has Android's devices (/dev/urandom, /dev/null...) under the same names. */
+    static String deviceFile(String path) {
+        return path;
     }
 }

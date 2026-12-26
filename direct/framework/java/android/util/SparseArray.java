@@ -1,6 +1,7 @@
 package android.util;
 
 import java.util.Arrays;
+import java.util.Objects;
 
 /** Maps int keys to objects with binary search over sorted key arrays. */
 public class SparseArray<E> implements Cloneable {
@@ -195,6 +196,19 @@ public class SparseArray<E> implements Cloneable {
         mKeys[mSize] = key;
         mValues[mSize] = value;
         mSize++;
+    }
+
+    /** equals() compares identity, and apps rely on that. */
+    public boolean contentEquals(SparseArray<?> other) {
+        if (other == null || size() != other.size()) return false;
+        for (int i = 0; i < mSize; i++) if (mKeys[i] != other.mKeys[i] || !Objects.equals(mValues[i], other.mValues[i])) return false;
+        return true;
+    }
+
+    public int contentHashCode() {
+        int hash = 0;
+        for (int i = size() - 1; i >= 0; i--) hash = 31 * (31 * hash + mKeys[i]) + Objects.hashCode(mValues[i]);
+        return hash;
     }
 
     @Override

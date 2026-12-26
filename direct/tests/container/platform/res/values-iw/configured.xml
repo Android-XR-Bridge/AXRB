@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string-array name="things">
+        <item>א</item>
+    </string-array>
+    <plurals name="hours">
+        <item quantity="one">שעה %d</item>
+        <item quantity="two">שעתיים</item>
+        <item quantity="other">%d שעות</item>
+    </plurals>
+</resources>

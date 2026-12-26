@@ -43,7 +43,8 @@ def public_api(dump, platform):
     type_ids = {}
     i = 0
     while i < len(dump):
-        found = re.match(r"\s+resource (0x[0-9a-f]{8}) ([a-z-]+)/([^ ]+) PUBLIC$", dump[i])
+        # STAGED_ID: the id it had in a preview of its platform; the first number is the final one.
+        found = re.match(r"\s+resource (0x[0-9a-f]{8}) ([a-z-]+)/([^ ]+) PUBLIC(?: STAGED_ID=0x[0-9a-f]{8})?$", dump[i])
         i += 1
         if not found:
             continue
@@ -99,7 +100,7 @@ def build(aapt2, android_jar, out, gen):
 
     # Public ids and attribute declarations (cached per platform jar).
     ids_file, attrs_file, stamp = cache / "public-ids.txt", cache / "attrs_public.xml", cache / "jar.sha256"
-    jar_hash = hashlib.sha256(android_jar.read_bytes()).hexdigest().upper() + " v3"
+    jar_hash = hashlib.sha256(android_jar.read_bytes()).hexdigest().upper() + " v4"
     if not (ids_file.is_file() and attrs_file.is_file() and stamp.is_file() and stamp.read_text(encoding="utf-8").strip() == jar_hash):
         dump = subprocess.run([str(aapt2), "dump", "resources", str(android_jar)], check=True, stdout=subprocess.PIPE).stdout
         ids, attrs = public_api(dump.decode("utf-8").splitlines(), platform)

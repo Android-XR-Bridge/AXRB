@@ -2,6 +2,7 @@ package axrb.test.platform;
 
 import android.app.Activity;
 import android.app.ActivityManager;
+import android.app.Application;
 import android.app.UiModeManager;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
@@ -40,7 +41,9 @@ import android.text.Html;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextUtils;
+import android.util.AttributeSet;
 import android.util.Log;
+import android.view.View;
 import android.webkit.CookieManager;
 import android.webkit.MimeTypeMap;
 import android.webkit.URLUtil;
@@ -109,6 +112,33 @@ public class MainActivity extends Activity {
         throw new AssertionError("did not throw " + how);
     }
 
+    /** Runs the test on the main thread and passes on what it throws. */
+    private void onUi(Test test) throws Exception {
+        final java.util.concurrent.FutureTask<Void> task = new java.util.concurrent.FutureTask<>(() -> {
+            test.run();
+            return null;
+        });
+        runOnUiThread(task);
+        try {
+            task.get();
+        } catch (java.util.concurrent.ExecutionException e) {
+            if (e.getCause() instanceof Error) throw (Error) e.getCause();
+            throw (Exception) e.getCause();
+        }
+    }
+
+    @Override
+    public View onCreateView(View parent, String name, Context context, AttributeSet attrs) {
+        final View own = LayoutTags.create(parent, name, context, attrs);
+        return own != null ? own : super.onCreateView(parent, name, context, attrs);
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration changed) {
+        super.onConfigurationChanged(changed);
+        Languages.sTold.add("activity " + changed.locale);
+    }
+
     private static boolean recreated;
     /** As caches are sized: when the app's first class loads. */
     private static final long MAX_MEMORY = Runtime.getRuntime().maxMemory();
@@ -119,6 +149,7 @@ public class MainActivity extends Activity {
         if (recreated) {
             report("recreated", state != null ? state.getString("kept") : "no state");
             report("retained", getLastNonConfigurationInstance());
+            test("recreated_language", () -> Configurations.recreated(this));
             finish();
             return;
         }
@@ -134,6 +165,23 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             test("json", this::json);
             test("sqlite_large", new LargeDatabaseTest(this)::run);
+            test("xml_text", () -> XmlText.run(this));
+            test("xml_pull", XmlPull::run);
+            test("preferences", () -> SmallClasses.preferences(this));
+            test("uri_matcher", SmallClasses::uris);
+            test("colors", Colors::values);
+            test("color_spaces", Colors::spaces);
+            test("layout_tags", () -> onUi(() -> LayoutTags.asked(this)));
+            test("fragments", () -> Fragments.run(this));
+            test("themed_contexts", () -> onUi(() -> Themed.contexts(this)));
+            test("intents", () -> Intents.copies(this));
+            test("intent_uris", () -> Intents.uris(this));
+            test("rects", Rects::values);
+            test("date_patterns", () -> Dates.patterns(this));
+            test("date_format", () -> Dates.format(this));
+            test("date_spans", () -> Dates.spans(this));
+            test("file_sizes", () -> Dates.sizes(this));
+            test("bundle_streams", BundleStreams::run);
             test("sqlite", this::sqlite);
             test("sqlite_helper", this::helper);
             test("sqlite_threads", this::threads);
@@ -152,17 +200,48 @@ public class MainActivity extends Activity {
             test("os_files", this::files);
             test("java_files", this::javaFiles);
             test("expansion", this::expansion);
+            test("os_renames", () -> Renames.run(this));
+            test("atomic_file", () -> Saving.atomicFile(this));
+            test("base64_streams", Saving::base64);
             test("os_sockets", this::sockets);
+            test("file_ways", () -> FileWays.run(this));
             test("text", this::text);
+            test("containers", Containers::run);
+            test("system_colors", () -> SystemColors.run(this));
+            test("locations", Places::run);
+            test("util_values", Values::run);
+            test("distances", Places::distances);
+            test("text_direction", Directions::run);
+            test("interface_methods", () -> Answers.run(this));
             test("services", this::services);
+            test("messengers", () -> Speaking.run(this));
             test("broadcasts", this::broadcasts);
+            test("content_observers", () -> Observers.run(this));
+            test("typed_getters", TypedGetters::run);
             test("managers", this::managers);
             test("memory", this::memory);
+            test("edit_keys", () -> EditKeys.run(this));
+            test("parcel_values", () -> ParcelValues.run(this));
+            test("configurations", Configurations::values);
+            test("locale_lists", Configurations::locales);
+            test("configuration_update", () -> Configurations.update(this));
+            test("configuration_contexts", () -> Configurations.contexts(this));
+            test("configuration_threads", () -> Configurations.contextThreads(this));
+            test("configuration_lists", () -> Configurations.contextLists(this));
+            test("app_languages", () -> Languages.choose(this));
+            test("process_name", this::processName);
             test("package", this::packages);
+            test("manifest_properties", () -> Properties.read(this));
+            test("package_flags", () -> PackageFlags.getters(this));
+            test("intents_in_xml", () -> Links.run(this));
             test("web", this::web);
+            test("bundles", () -> Bundles.run(this));
             test("plugin", this::plugin);
             recreated = true;
-            runOnUiThread(this::recreate);
+            runOnUiThread(() -> {
+                Configurations.setHebrew(this);
+                recreate();
+            });
         }).start();
     }
 
@@ -635,6 +714,17 @@ public class MainActivity extends Activity {
         same(seen.toString(), "1 3o ");
     }
 
+    /** Apps ask for it as early as this. */
+    private static final String PROCESS = Application.getProcessName();
+
+    private void processName() {
+        same(PROCESS, getPackageName());
+        same(Application.getProcessName(), getPackageName());
+        same(android.os.Process.myProcessName(), getPackageName());
+        same(getApplicationInfo().processName, getPackageName());
+        same(((ActivityManager) getSystemService(ACTIVITY_SERVICE)).getRunningAppProcesses().get(0).processName, getPackageName());
+    }
+
     private void managers() throws Exception {
         final AudioManager audio = getSystemService(AudioManager.class);
         final AudioFocusRequest request = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN).build();
@@ -672,7 +762,7 @@ public class MainActivity extends Activity {
         final PackageManager pm = getPackageManager();
         final PackageInfo info = pm.getPackageInfo(getPackageName(),
                 PackageManager.GET_SERVICES | PackageManager.GET_RECEIVERS | PackageManager.GET_SIGNING_CERTIFICATES);
-        same(info.services.length + " " + info.receivers.length, "2 1");
+        same(info.services.length + " " + info.receivers.length, "3 1");
         same(info.signingInfo.getApkContentsSigners().length, 0);  // The test's APK is not signed.
         same(pm.getServiceInfo(new ComponentName(this, Counter.class), 0).name, Counter.class.getName());
         fails(PackageManager.NameNotFoundException.class, () -> pm.getServiceInfo(new ComponentName(this, "No"), 0));

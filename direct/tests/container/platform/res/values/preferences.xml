@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <string name="quality_default">high</string>
+  <bool name="sound_default">true</bool>
+  <string-array name="hands_default">
+    <item>left</item>
+    <item>right</item>
+  </string-array>
+</resources>

@@ -246,6 +246,7 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual(r["surface_destroyed"], ["true"])
         self.assertEqual(r["activity_result"], ["5/0"])
         self.assertEqual(r["destroyed"], ["true"])
+        self.assertEqual(r["configuration"], ["640x480/640"])
         first = run.image("first.png")
         self.assertEqual(first[:2], (800, 600))
         self.near(first, 50, 166, (0x20, 0x60, 0xA0), "the panel")
@@ -310,6 +311,7 @@ class ContainerTest(unittest.TestCase):
         run = Run("views", "wait 100\nclose", label="views-twice", fresh=False)
         self.finished(run)
         self.assertEqual(run.results["runs"], ["2"])
+        self.assertEqual(run.results["languages"], ["fr fr"])
 
     def test_assets(self):
         run = Run("assets", "wait 20000", limit=40)
@@ -579,6 +581,7 @@ class ContainerTest(unittest.TestCase):
                  "sqlite_wal_stress sqlite_wal_log sqlite_wal_failures os_files java_files expansion os_sockets text "
                  "services broadcasts managers memory package web plugin").split()
         self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
+        self.assertEqual({name: got for name, got in run.results.items() if got != ["ok"] and name not in ("recreated", "retained")}, {})
         self.assertEqual((run.results["recreated"], run.results["retained"]), (["yes"], ["object"]))
         self.assertEqual(run.results["sqlite_large"], ["ok"])
 
