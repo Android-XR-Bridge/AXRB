@@ -40,6 +40,10 @@ struct Vma {
 class AddressSpace {
 public:
     bool init(bool low_memory = false);
+    // Joins mappings that differ in nothing, as Linux does, and asks the host
+    // about fewer pages. Off unless the HLE runtime turns it on, before the
+    // first guest thread.
+    void set_join_mappings(bool join) { join_mappings_ = join; }
     uint64_t arena_base() const { return base_; }
     uint64_t arena_end() const { return end_; }
     // Includes ART's optional low reservations. Host buffers outside all guest
@@ -87,6 +91,7 @@ private:
     uint64_t find_free_locked(uint64_t length, uint64_t hint) const;
     bool range_free_locked(uint64_t start, uint64_t end) const;
     void split_locked(uint64_t at);
+    void join_locked(uint64_t start, uint64_t end);
     bool fill_locked(const Vma& vma, uint64_t start, uint64_t end, const uint8_t* content = nullptr);
     // Makes the absent pages of [start, end), which lies in one mapping, present.
     // 1: done, 0: the mapping changed meanwhile, look again, -1: failed.
@@ -117,6 +122,7 @@ private:
     // Odd while a page is committed but its content not yet copied in.
     std::atomic<uint64_t> fill_sequence_{0};
     std::map<uint64_t, Vma> vmas_;  // keyed by start
+    bool join_mappings_ = false;
 };
 
 AddressSpace& address_space();

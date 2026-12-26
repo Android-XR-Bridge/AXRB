@@ -174,6 +174,9 @@ int hle_main(const HleOptions& input) {
     {
         const char* tbi = std::getenv("AXRB_DIRECT_TBI");
         configure_hle_cpu(tbi && tbi[0] == '1');
+        // AXRB_DIRECT_JOIN_MAPPINGS=0: mappings stay split, as in the ART-based mode.
+        const char* join = std::getenv("AXRB_DIRECT_JOIN_MAPPINGS");
+        address_space().set_join_mappings(!(join && join[0] == '0'));
     }
     AppTraits traits;
     ContainerPlan plan;

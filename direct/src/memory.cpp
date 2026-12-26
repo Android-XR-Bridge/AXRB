@@ -24,6 +24,7 @@ constexpr uint64_t kEagerCommitLimit = 2ull << 20;
 constexpr uint64_t kEagerFileLimit = 64ull << 20;
 constexpr uint64_t kChunk = 64 * 1024;
 constexpr uint64_t kFileChunk = 1ull << 20;  // file content read per lock release
+[[maybe_unused]] constexpr uint64_t kProtectAtOnce = 1ull << 20;
 
 }  // namespace
 
@@ -121,6 +122,26 @@ void AddressSpace::split_locked(uint64_t at) {
     if (tail.file) tail.offset = vma.offset + (at - vma.start);
     vma.end = at;
     vmas_.emplace(at, std::move(tail));
+}
+
+// Joins the mappings from the one that ends at `start` to the one that begins at
+// `end`, where neighbours differ in nothing: split_locked's work undone.
+void AddressSpace::join_locked(uint64_t start, uint64_t end) {
+    auto it = vmas_.lower_bound(start);
+    if (it != vmas_.begin()) --it;
+    while (it != vmas_.end()) {
+        const auto next = std::next(it);
+        if (next == vmas_.end() || next->first > end) return;
+        Vma& a = it->second;
+        const Vma& b = next->second;
+        if (a.end == b.start && a.prot == b.prot && a.flags == b.flags && a.file == b.file &&
+            (a.file ? a.offset + (a.end - a.start) : a.offset) == b.offset && a.name == b.name) {
+            a.end = b.end;
+            vmas_.erase(next);
+        } else {
+            it = next;
+        }
+    }
 }
 
 void AddressSpace::unmap_locked(uint64_t start, uint64_t end) {
@@ -414,11 +435,19 @@ int64_t AddressSpace::mprotect(uint64_t addr, uint64_t length, uint32_t prot) {
         Vma& vma = it->second;
         const bool was_none = vma.prot == PROT_NONE_;
         vma.prot = prot;
+#ifdef _WIN32
+        // A refusal costs a look at the range as well: not for a large one, and
+        // not where memory is made usable for the first time.
+        if (join_mappings_ && !was_none && vma.end - vma.start <= kProtectAtOnce &&
+            pages::protect_if_present(vma.start, vma.end, host_access(prot)))
+            continue;
+#endif
         pages::for_each_run(vma.start, vma.end, [&](uint64_t a, uint64_t b, bool present) {
             if (present) pages::protect(a, b, host_access(prot));
         });
         settle_locked(vma, vma.start, vma.end, was_none);
     }
+    if (join_mappings_) join_locked(addr, end);
     return 0;
 }
 
@@ -529,6 +558,13 @@ int64_t AddressSpace::msync(uint64_t addr, uint64_t length, int) {
 int64_t AddressSpace::mincore(uint64_t addr, uint64_t length, uint8_t* out) {
     if (addr & (kPageSize - 1)) return -EINVAL_;
     uint64_t pages = page_up(length) / kPageSize;
+    if (join_mappings_) {
+        std::memset(out, 0, pages);
+        pages::for_each_run(addr, addr + pages * kPageSize, [&](uint64_t a, uint64_t b, bool present) {
+            std::memset(out + (a - addr) / kPageSize, present, (b - a) / kPageSize);
+        });
+        return 0;
+    }
     for (uint64_t i = 0; i < pages; ++i) out[i] = pages::present(addr + i * kPageSize) ? 1 : 0;
     return 0;
 }

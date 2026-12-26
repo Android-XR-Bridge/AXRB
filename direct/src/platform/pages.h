@@ -67,11 +67,22 @@ inline bool commit(uint64_t start, uint64_t end) {
     return VirtualAlloc(reinterpret_cast<void*>(start), end - start, MEM_COMMIT, PAGE_READWRITE) != nullptr;
 }
 
+inline DWORD host_protection(Access access) {
+    return access == Access::Write ? PAGE_READWRITE : access == Access::Read ? PAGE_READONLY : PAGE_NOACCESS;
+}
+
 // Of pages that are all present.
 inline void protect(uint64_t start, uint64_t end, Access access) {
     DWORD old = 0;
-    VirtualProtect(reinterpret_cast<void*>(start), end - start,
-                   access == Access::Write ? PAGE_READWRITE : access == Access::Read ? PAGE_READONLY : PAGE_NOACCESS, &old);
+    VirtualProtect(reinterpret_cast<void*>(start), end - start, host_protection(access), &old);
+}
+
+// protect() without knowing whether the pages are present: false, and nothing
+// has changed, if one is not. VirtualQuery, which could tell, looks at every
+// page from `start` to the end of the committed ones, however few are asked for.
+inline bool protect_if_present(uint64_t start, uint64_t end, Access access) {
+    DWORD old = 0;
+    return VirtualProtect(reinterpret_cast<void*>(start), end - start, host_protection(access), &old) != 0;
 }
 
 inline void release(uint64_t start, uint64_t end) { VirtualFree(reinterpret_cast<void*>(start), end - start, MEM_DECOMMIT); }
