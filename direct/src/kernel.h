@@ -230,5 +230,13 @@ bool deliver_signals(GuestThread& thread);
 int64_t send_signal(GuestThread& target, int signal, const linux_abi::ksiginfo& info);
 // A synchronous fault in guest code (bad memory, undefined instruction).
 void raise_fault(GuestThread& thread, int signal, int code, uint64_t address);
+// Gives the process `handler` for the signals of a crash, as Android's linker
+// does before the app starts (debuggerd_handler.cpp): what an app's own crash
+// handler finds as the old one, and passes the signal on to. The HLE runtime
+// only; the ART-based mode runs Android's linker, which installs its own.
+void set_crash_handler(uint64_t handler);
+// What that handler does: ends the process with a report of the crash.
+// `siginfo` and `ucontext` are the arguments it was called with.
+[[noreturn]] void crash_handler(GuestThread& thread, int signal, uint64_t siginfo, uint64_t ucontext);
 
 }  // namespace axrb

@@ -9,10 +9,12 @@
 #include "../memory.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <map>
 #include <mutex>
 #include <shared_mutex>
+#include <thread>
 
 namespace axrb::hle::libc {
 using namespace linux_abi;
@@ -148,30 +150,73 @@ void cxa_finalize_(CallArg call, uint64_t dso) { run_atexit(call->thread(), dso)
 
 std::string g_abort_message;
 
-[[noreturn]] void abort_(CallArg call) {
-    LOGE("libc", "abort() called from %s%s%s", describe_guest_address(call->lr()).c_str(),
-         g_abort_message.empty() ? "" : ": ", g_abort_message.c_str());
-    dump_thread_state(call->thread(), "abort");
+uint64_t g_crash_handler = 0;  // what an app without a handler of its own has for SIGABRT (set_crash_handler)
+uint64_t g_abort_end = 0;      // where abort() goes on when the app's handler returns
+
+[[noreturn]] void abort_end_() {
     flush_all_streams();
     log_flush();
     os::exit_process(134);
 }
+
+// Whether the thread runs the handler of an earlier abort(): its frame, with
+// abort_end_ as the place to return to, is among the callers.
+bool in_abort_handler(GuestThread& t) {
+    uint64_t fp = get_reg(t, 29);
+    for (int depth = 0; depth < 1000 && fp && !(fp & 7); ++depth) {
+        uint64_t record[2];
+        if (!guest_read(fp, record, sizeof record)) return false;
+        if (record[1] == g_abort_end) return true;
+        fp = record[0];
+    }
+    return false;
+}
+
+// A handler may wait for ever, for a lock the aborting thread holds for
+// example. Android then offers to close the app; here nothing else would end it.
+// One that left with siglongjmp is not among the callers any more.
+void watch_abort_handler() {
+    static std::atomic<uint32_t> aborts{0};
+    if (aborts.fetch_add(1)) return;
+    std::thread([] {
+        uint32_t seen = 0;
+        for (int seconds = 0; seconds < 30; ++seconds) {
+            os::sleep_ms(1000);
+            std::lock_guard<std::mutex> held(process().threads_lock);
+            const bool running = std::any_of(process().threads.begin(), process().threads.end(),
+                                             [](const auto& entry) { return entry.second->cpu && in_abort_handler(*entry.second); });
+            if (const uint32_t now = aborts.load(); !running || now != seen) {
+                seen = now;
+                seconds = 0;
+            }
+        }
+        LOGE("libc", "the app's handler for SIGABRT has not come to an end in 30 seconds: ending the app");
+        log_flush();
+        os::exit_process(134);
+    }).detach();
+}
+
+void abort_(CallArg call) {
+    LOGE("libc", "abort() called from %s%s%s", describe_guest_address(call->lr()).c_str(),
+         g_abort_message.empty() ? "" : ": ", g_abort_message.c_str());
+    abort_app(call->thread(), "abort");
+}
 void set_abort_message_(const char* message) {
     if (message) g_abort_message = message;
 }
-[[noreturn]] void assert2_(CallArg call, const char* file, int line, const char* function, const char* expression) {
+void assert2_(CallArg call, const char* file, int line, const char* function, const char* expression) {
     g_abort_message = std::string(file ? file : "?") + ":" + std::to_string(line) + ": " + (function ? function : "?") +
                       ": assertion \"" + (expression ? expression : "?") + "\" failed";
     abort_(call);
 }
-[[noreturn]] void assert_(CallArg call, const char* file, int line, const char* expression) {
+void assert_(CallArg call, const char* file, int line, const char* expression) {
     assert2_(call, file, line, "?", expression);
 }
-[[noreturn]] void stack_chk_fail_(CallArg call) {
+void stack_chk_fail_(CallArg call) {
     g_abort_message = "stack corruption detected (-fstack-protector)";
     abort_(call);
 }
-[[noreturn]] void fortify_fatal_(CallArg call, const char* fmt, VarArgs& args) {
+void fortify_fatal_(CallArg call, const char* fmt, VarArgs& args) {
     g_abort_message = format(fmt, args);
     abort_(call);
 }
@@ -220,6 +265,7 @@ uint64_t signal_(int sig, uint64_t handler) {
     if (sigaction_(sig, &act, &old) < 0) return ~0ull;  // SIG_ERR
     return old.handler;
 }
+[[noreturn]] void crash_handler_(CallArg call, int sig, u64 info, u64 context) { crash_handler(call->thread(), sig, info, context); }
 int sigprocmask_(int how, u64 set, u64 old) { return static_cast<int>(sys(135, static_cast<u64>(how), set, old, 8)); }
 int sigemptyset_(uint64_t* set) {
     *set = 0;
@@ -498,6 +544,26 @@ int fd_isset_chk_(int fd, const uint64_t* set, size_t) { return (set[fd / 64] >>
 
 }  // namespace
 
+void abort_app(GuestThread& t, const char* why) {
+    dump_thread_state(t, why);
+    GuestSigaction action{};
+    sigaction_(SIGABRT_, nullptr, &action);
+    if (action.handler == SIG_DFL_ || action.handler == SIG_IGN_ || action.handler == g_crash_handler || in_abort_handler(t)) abort_end_();
+    // As Android's abort(): the handler runs even if the thread blocks the signal,
+    // and the process ends when it returns.
+    LOGW("libc", "thread %d: running the app's handler for SIGABRT", t.tid);
+    watch_abort_handler();
+    const uint64_t mask = 1ull << (SIGABRT_ - 1);
+    sigprocmask_(SIG_UNBLOCK_, reinterpret_cast<u64>(&mask), 0);
+    ksiginfo info{};
+    info.si_signo = SIGABRT_;
+    info.si_code = SI_QUEUE_;
+    info.fields.kill.pid = process().pid;
+    info.fields.kill.uid = process().uid;
+    sys(240, static_cast<u64>(process().pid), static_cast<u64>(t.tid), SIGABRT_, reinterpret_cast<u64>(&info));
+    set_pc(t, g_abort_end);
+}
+
 void env_init(const std::vector<std::string>& env) {
     std::lock_guard<std::mutex> held(g_env_lock);
     g_env.clear();
@@ -556,6 +622,9 @@ void register_libc_misc(HostLibrary& lib) {
         static const uint32_t code[] = {0xd2801168u /* mov x8, #139 */, 0xd4000001u /* svc #0 */};
         g_restorer = guest_code(code, 2);
     }
+    g_crash_handler = host_trampoline("libc.so:<crash handler>", bind<&crash_handler_>(), R);
+    set_crash_handler(g_crash_handler);
+    g_abort_end = host_trampoline("libc.so:<end of abort>", bind<&abort_end_>(), R);
     lib.fn<&sigaction_>("sigaction");
     lib.fn<&sigaction_>("sigaction64");
     lib.fn<&signal_>("signal");

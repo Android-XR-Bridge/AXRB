@@ -270,9 +270,8 @@ jfieldID jni_GetStaticFieldID(JNIEnv*, jclass cls, const char* name, const char*
     return id;
 }
 void jni_FatalError(CallArg call, JNIEnv*, const char* message) {
-    LOGE("jni", "FatalError: %s (from %s)", message ? message : "", describe_guest_address(call->lr()).c_str());
-    dump_thread_state(call->thread(), "JNI FatalError");
-    libc::process_exit(134);
+    LOGE("jni", "JNI FatalError called: %s (from %s)", message ? message : "", describe_guest_address(call->lr()).c_str());
+    libc::abort_app(call->thread(), "JNI FatalError");
 }
 
 jobject jni_NewObjectA(JNIEnv*, jclass cls, jmethodID id, const jvalue* args) { return env()->NewObjectA(cls, id, args); }

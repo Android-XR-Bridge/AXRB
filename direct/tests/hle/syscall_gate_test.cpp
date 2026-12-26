@@ -317,3 +317,299 @@ extern "C" __attribute__((visibility("default"))) int axrb_syscall_gate_test(int
     fflush(stdout);
     return failures;
 }
+
+// --- a crash (axrb_crash_handler_test) ----------------------------------------------
+
+#include <setjmp.h>
+
+namespace {
+
+struct sigaction before_ours[NSIG];
+sigjmp_buf repaired;
+volatile int repairs = 0;
+int crashes = 0;
+
+// The page is not there, so each read of it is a fault (one whose value nobody
+// uses may be left out by the translator).
+int read_nowhere(uintptr_t offset) { return *reinterpret_cast<volatile int*>(0x10000 + offset); }
+
+// What a garbage collector does: it knows the fault, repairs it and goes on.
+void repair(int, siginfo_t*, void*) {
+    repairs = repairs + 1;
+    siglongjmp(repaired, 1);
+}
+
+// What Unity's crash handler does: it passes the signal on to the handler that
+// was there before, and returns if there was none.
+void pass_on(int signal, siginfo_t* info, void* context) {
+    if (++crashes > 100) {
+        printf("FAIL the crash handler ran %d times and the app goes on\n", crashes - 1);
+        fflush(stdout);
+        _exit(1);
+    }
+    const struct sigaction& before = before_ours[signal];
+    if (before.sa_handler == SIG_DFL) return;
+    before.sa_sigaction(signal, info, context);
+}
+
+}  // namespace
+
+// An app that crashes while it has a crash handler of its own: it must end, as
+// on Android, with one report. The tests "crash-handler" and
+// "crash-handler-digitalis" look for that in the log ("fatal signal 11"), and that
+// the 3,001st of the faults repaired before (address 12ee0) is not in it.
+extern "C" __attribute__((visibility("default"))) int axrb_crash_handler_test(int, char**, char**) {
+    struct sigaction sa {};
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sa.sa_sigaction = repair;
+    for (int signal : {SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGSTKFLT, SIGSYS, SIGTRAP}) {
+        sigaction(signal, &sa, &before_ours[signal]);
+        CHECK(before_ours[signal].sa_handler != SIG_DFL && before_ours[signal].sa_handler != SIG_IGN);
+        CHECK(before_ours[signal].sa_flags & SA_SIGINFO);
+    }
+    // The translated code may be past the next few reads when the handler runs.
+    volatile int sum = 0;
+    for (volatile int i = 0; i < 100000 && repairs < 5000; i = i + 1)
+        if (!sigsetjmp(repaired, 1)) sum = sum + read_nowhere(repairs * 4);
+    CHECK(repairs == 5000);
+    printf("crash handler test: %d failure(s), %d faults repaired, now a crash\n", failures, repairs);
+    fflush(stdout);
+    sa.sa_sigaction = pass_on;
+    sigaction(SIGSEGV, &sa, nullptr);
+    for (;;) sum = sum + read_nowhere(0xbad0);
+}
+
+// --- abort() (axrb_abort_test) ------------------------------------------------------
+
+#include <assert.h>
+#include <dlfcn.h>
+#include <stdlib.h>
+#include <sys/select.h>
+
+#include <exception>
+
+#ifdef __BIONIC__
+extern "C" void android_set_abort_message(const char*);
+extern "C" int __android_log_assert(const char*, const char*, const char*, ...) __attribute__((weak));
+extern "C" void __android_log_set_aborter(void (*)(const char*)) __attribute__((weak));
+extern "C" void __android_log_call_aborter(const char*) __attribute__((weak));
+extern "C" void __android_log_default_aborter(const char*) __attribute__((weak));
+extern "C" void __stack_chk_fail();
+extern "C" char* __getcwd_chk(char*, size_t, size_t);
+constexpr int kAbortCode = SI_QUEUE;  // Android 16 and versions before it
+#else
+constexpr int kAbortCode = SI_TKILL;
+#endif
+
+namespace {
+
+sigjmp_buf escape;
+volatile int aborts = 0;       // how often the handler ran
+volatile int abort_errors = 0;  // checks that failed in it
+volatile pid_t aborting = 0;
+
+bool abort_blocked() {
+    sigset_t mask;
+    sigprocmask(SIG_SETMASK, nullptr, &mask);
+    return sigismember(&mask, SIGABRT);
+}
+
+void block_abort(int how) {
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGABRT);
+    sigprocmask(how, &mask, nullptr);
+}
+
+void check_abort(int signal, siginfo_t* info) {
+    aborts = aborts + 1;
+    if (signal != SIGABRT || info->si_signo != SIGABRT || info->si_code != kAbortCode || info->si_pid != getpid() ||
+        gettid() != aborting || !abort_blocked()) {
+        abort_errors = abort_errors + 1;
+        printf("FAIL signal %d, code %d, sent by %d to thread %d, blocked %d\n", signal, info->si_code, info->si_pid, gettid(),
+               abort_blocked());
+    }
+}
+
+void on_abort_escape(int signal, siginfo_t* info, void*) {
+    check_abort(signal, info);
+    siglongjmp(escape, 1);
+}
+
+void on_abort_return(int signal, siginfo_t* info, void*) {
+    check_abort(signal, info);
+    printf("abort handler ran, %d time(s), %d failure(s)\n", aborts, failures + abort_errors);
+    if (aborts != 1) printf("FAIL the handler ran more than once\n");
+    fflush(stdout);
+}
+
+void on_abort_abort(int signal, siginfo_t* info, void* context) {
+    on_abort_return(signal, info, context);
+    if (aborts > 3) _exit(1);
+    abort();
+}
+
+pthread_mutex_t held_by_abort = PTHREAD_MUTEX_INITIALIZER;
+
+void on_abort_wait(int signal, siginfo_t* info, void* context) {
+    on_abort_return(signal, info, context);
+    pthread_mutex_lock(&held_by_abort);
+}
+
+// Crash reporters pass the signal on: to the handler that was there before, or
+// by putting that one back and sending the signal again.
+struct sigaction before_abort;
+
+void on_abort_pass_on(int signal, siginfo_t* info, void* context) {
+    on_abort_return(signal, info, context);
+    if (before_abort.sa_handler != SIG_DFL) before_abort.sa_sigaction(signal, info, context);
+}
+
+void on_abort_send_again(int signal, siginfo_t* info, void* context) {
+    on_abort_return(signal, info, context);
+    sigaction(SIGABRT, &before_abort, nullptr);
+    syscall(SYS_tgkill, getpid(), gettid(), SIGABRT);
+}
+
+// Ends in the handler, which goes back to here.
+template <class F>
+void aborts_once(const char* what, F&& f) {
+    const int before = aborts, errors = abort_errors;
+    const bool blocked = abort_blocked();
+    aborting = gettid();
+    if (!sigsetjmp(escape, 1)) {
+        f();
+        printf("FAIL %s returned\n", what);
+        ++failures;
+    }
+    if (aborts != before + 1 || abort_errors != errors || abort_blocked() != blocked) {
+        printf("FAIL %s: the handler ran %d time(s) with %d error(s), SIGABRT blocked %d, before %d\n", what,
+               aborts - before, abort_errors - errors, abort_blocked(), blocked);
+        ++failures;
+    }
+}
+
+void abort_ways() {
+    aborts_once("abort", [] { abort(); });
+    aborts_once("std::terminate", [] { std::terminate(); });
+#ifdef __BIONIC__
+    aborts_once("__assert2", [] { __assert2("file.cpp", 1, "function", "expression"); });
+    aborts_once("android_set_abort_message", [] {
+        android_set_abort_message("a message");
+        abort();
+    });
+    aborts_once("__stack_chk_fail", [] { __stack_chk_fail(); });
+    aborts_once("__getcwd_chk", [] {
+        char small[8];
+        __getcwd_chk(small, 100, sizeof small);
+    });
+    if (__android_log_assert) aborts_once("__android_log_assert", [] { __android_log_assert("condition", "tag", "text %d", 1); });
+#endif
+}
+
+#ifdef __BIONIC__
+// An aborter of the app's own (__android_log_set_aborter): what it was called with.
+char aborter_text[64];
+volatile int aborters = 0;
+
+void keep_text(const char* text) {
+    aborters = aborters + 1;
+    snprintf(aborter_text, sizeof aborter_text, "%s", text);
+}
+
+void escape_with_text(const char* text) {
+    keep_text(text);
+    siglongjmp(escape, 1);
+}
+
+#define CHECK_ABORTER(count, text) CHECK(aborters == (count) && !strcmp(aborter_text, text))
+
+void aborter_ways() {
+    if (!__android_log_assert || !__android_log_set_aborter || !__android_log_call_aborter || !__android_log_default_aborter) {
+        printf("FAIL liblog has no aborters\n");
+        ++failures;
+        return;
+    }
+    const int before = aborts;
+    aborters = 0;
+    __android_log_set_aborter(escape_with_text);
+    if (!sigsetjmp(escape, 1)) __android_log_assert("condition", "tag", "text %d", 1);
+    CHECK_ABORTER(1, "text 1");
+    if (!sigsetjmp(escape, 1)) __android_log_assert("1 %d 2", "tag", nullptr);
+    CHECK_ABORTER(2, "Assertion failed: 1 %d 2");
+    if (!sigsetjmp(escape, 1)) __android_log_assert(nullptr, "tag", nullptr);
+    CHECK_ABORTER(3, "Unspecified assertion failed");
+    if (!sigsetjmp(escape, 1)) __android_log_call_aborter("called");
+    CHECK_ABORTER(4, "called");
+    // An aborter may return. Then the caller goes on, but __android_log_assert calls abort().
+    __android_log_set_aborter(keep_text);
+    __android_log_call_aborter("back");
+    CHECK_ABORTER(5, "back");
+    CHECK(aborts == before);
+    aborts_once("an aborter that returns", [] { __android_log_assert("condition", "tag", "text %d", 2); });
+    CHECK_ABORTER(6, "text 2");
+    __android_log_set_aborter(__android_log_default_aborter);
+    aborts_once("__android_log_assert, default aborter", [] { __android_log_assert("condition", "tag", "text %d", 3); });
+    aborts_once("__android_log_call_aborter, default aborter", [] { __android_log_call_aborter("called"); });
+    CHECK(aborters == 6);
+}
+
+// Android's old C++ library: it does not throw, not even in operator new.
+void libstdcxx_ways() {
+    void* library = dlopen("libstdc++.so", RTLD_NOW);
+    static void (*pure_virtual)();
+    static void* (*operator_new)(size_t);
+    pure_virtual = reinterpret_cast<void (*)()>(library ? dlsym(library, "__cxa_pure_virtual") : nullptr);
+    operator_new = reinterpret_cast<void* (*)(size_t)>(library ? dlsym(library, "_Znwm") : nullptr);
+    CHECK(pure_virtual && operator_new);
+    if (!pure_virtual || !operator_new) return;
+    aborts_once("__cxa_pure_virtual", [] { pure_virtual(); });
+    aborts_once("operator new", [] { operator_new(size_t{1} << 62); });
+    void* p = operator_new(100);
+    CHECK(p != nullptr);
+    free(p);
+}
+#endif
+
+}  // namespace
+
+// abort() runs the app's own handler for SIGABRT (a crash reporter's), once and
+// on the thread that called it. The handler may leave with siglongjmp. After that
+// the app ends in one of these ways, given as the argument: the handler returns
+// (no argument), calls abort() itself ("again"), passes the signal on ("old",
+// "send"), waits for a lock this thread holds ("wait": the app hangs for 30
+// seconds), or there is none ("none", "ignore").
+extern "C" __attribute__((visibility("default"))) int axrb_abort_test(int argc, char** argv, char**) {
+    struct sigaction sa {};
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sa.sa_sigaction = on_abort_escape;
+    sigaction(SIGABRT, &sa, &before_abort);
+    abort_ways();
+#ifdef __BIONIC__  // newer versions of glibc end the process then
+    block_abort(SIG_BLOCK);
+    aborts_once("abort with SIGABRT blocked", [] { abort(); });
+    block_abort(SIG_UNBLOCK);
+    aborter_ways();
+    libstdcxx_ways();
+#endif
+    for (int i = 0; i < 20; ++i) aborts_once("abort again", [] { abort(); });
+    pthread_t t;
+    pthread_create(&t, nullptr, [](void*) -> void* {
+        abort_ways();
+        return nullptr;
+    }, nullptr);
+    pthread_join(t, nullptr);
+    printf("abort test: %d failure(s), the handler ran %d times\n", failures, aborts);
+    fflush(stdout);
+
+    aborts = 0;
+    aborting = gettid();
+    const char* how = argc > 0 ? argv[argc - 1] : "";
+    const auto is = [&](const char* name) { return !strcmp(how, name); };
+    sa.sa_sigaction = is("again") ? on_abort_abort : is("old") ? on_abort_pass_on : is("send") ? on_abort_send_again
+                    : is("wait") ? on_abort_wait : on_abort_return;
+    sigaction(SIGABRT, is("none") ? &before_abort : &sa, nullptr);
+    if (is("ignore")) signal(SIGABRT, SIG_IGN);
+    pthread_mutex_lock(&held_by_abort);
+    abort();
+}

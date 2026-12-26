@@ -4,7 +4,10 @@
 #include <android/log.h>
 #include <android/window.h>
 #include <android_native_app_glue.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <cstdint>
 #include <cstdlib>
@@ -351,6 +354,31 @@ static void on_command(android_app* app, int32_t command) {
     }
 }
 
+// JNI's FatalError, which ends the app: at once, or after a handler for SIGABRT
+// that gets away the first time.
+static sigjmp_buf s_back;
+static pid_t s_thread;
+static int s_aborts = 0;
+
+static void on_abort(int) {
+    ++s_aborts;
+    RESULT("abort=%d/%d", s_aborts, gettid() == s_thread);
+    if (s_aborts == 1) siglongjmp(s_back, 1);
+}
+
+static void fatal_error(android_app* app, bool handled) {
+    JNIEnv* env = nullptr;
+    app->activity->vm->AttachCurrentThread(&env, nullptr);
+    if (handled) {
+        s_thread = gettid();
+        signal(SIGABRT, on_abort);
+        if (!sigsetjmp(s_back, 1)) env->FatalError("message");
+        RESULT("after_error=1");
+    }
+    env->FatalError("message");
+    RESULT("after_error=2");
+}
+
 static int32_t on_input(android_app* app, AInputEvent* event) {
     auto* s = static_cast<State*>(app->userData);
     if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_MOTION) {
@@ -362,6 +390,7 @@ static int32_t on_input(android_app* app, AInputEvent* event) {
     const int code = AKeyEvent_getKeyCode(event);
     RESULT("key=%d/%d", code, AKeyEvent_getAction(event));
     if (code == AKEYCODE_F) ANativeActivity_finish(app->activity);
+    if (code == AKEYCODE_E || code == AKEYCODE_G) fatal_error(app, code == AKEYCODE_E);
     return code == AKEYCODE_BACK ? 0 : 1;  // Android then leaves the activity
 }
 

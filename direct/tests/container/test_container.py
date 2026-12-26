@@ -273,6 +273,16 @@ class ContainerTest(unittest.TestCase):
         run = self.drawing("vulkan")
         self.assertEqual(run.results["swapchain"][-1], "640x400")
 
+    def test_jni_fatal_error(self):
+        """JNI's FatalError ends the app with a report, after the app's own handler for SIGABRT if there is one."""
+        for key, aborts, after in (("G", None, None), ("E", ["1/1", "2/1"], ["1"])):
+            with self.subTest(key=key):
+                run = Run("software", f"wait 300\nkey {key}", label=f"software-fatal-{key}")
+                self.assertEqual(run.code, 134, run.log[-2000:])
+                self.assertEqual((run.results.get("abort"), run.results.get("after_error")), (aborts, after))
+                self.assertIn("JNI FatalError called: message", run.log)
+                self.assertIn("): JNI FatalError", run.log)
+
     @needs_surfaces
     def test_native_gles(self):
         run = self.drawing("gles")
