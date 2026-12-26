@@ -62,10 +62,6 @@ struct GuestThread {
     std::deque<linux_abi::ksiginfo> pending_info;
     linux_abi::kstack_t altstack{0, linux_abi::SS_DISABLE_, 0, 0};
     std::atomic<bool> in_handler{false};
-    // A system call interrupted by a signal: restarted after the handler if
-    // the handler has SA_RESTART (pc of the svc and the original x0).
-    uint64_t restart_pc = 0;
-    uint64_t restart_x0 = 0;
     // sigsuspend/ppoll/epoll_pwait run with a temporary mask; the handler's
     // frame must record (and sigreturn restore) the original.
     bool restore_sigmask = false;
@@ -226,6 +222,12 @@ const char* syscall_name(uint64_t nr);
 // Delivers pending, unblocked signals to `thread` (called between guest
 // instructions, i.e. from the run loop). Returns true if a frame was pushed.
 bool deliver_signals(GuestThread& thread);
+// Whether a system call that a signal has just interrupted (-EINTR) is made
+// again once the signal's handler has run. As on Linux (signal(7)): the handler
+// has SA_RESTART, and the call waits for data, room, a connection or a futex,
+// without a timeout of its own or of its socket. The ART-based mode does not
+// ask: there such a call returns EINTR.
+bool restarts_after_signal(GuestThread& thread, uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a3);
 // Queues a signal for one thread and wakes it.
 int64_t send_signal(GuestThread& target, int signal, const linux_abi::ksiginfo& info);
 // A synchronous fault in guest code (bad memory, undefined instruction).

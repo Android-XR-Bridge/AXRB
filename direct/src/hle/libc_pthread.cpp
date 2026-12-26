@@ -530,6 +530,7 @@ int sem_wait_impl(Semaphore* s, const int64_t* abstime, bool realtime, bool once
         s->waiters.fetch_add(1, std::memory_order_seq_cst);
         const int r = futex_wait(&s->count, 0, abstime, realtime);
         s->waiters.fetch_sub(1, std::memory_order_relaxed);
+        if (r == -EINTR_ && !abstime && restarts_after_signal(self(), 98, 0, FUTEX_WAIT_, 0)) throw RetryInRunLoop{};
         if (wait_failed(r) || r == -EINTR_) {
             set_errno(-r);
             return -1;

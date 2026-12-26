@@ -307,9 +307,9 @@ void freeifaddrs_(GuestIfaddrs* list) {
 
 // --- socket calls ----------------------------------------------------------------
 
-i64 send_(int fd, u64 buf, u64 len, int flags) { return sys(206, static_cast<u64>(static_cast<i64>(fd)), buf, len, static_cast<u64>(flags), 0, 0); }
-i64 recv_(int fd, u64 buf, u64 len, int flags) { return sys(207, static_cast<u64>(static_cast<i64>(fd)), buf, len, static_cast<u64>(flags), 0, 0); }
-int accept_(int fd, u64 addr, u64 len) { return static_cast<int>(sys(242, static_cast<u64>(static_cast<i64>(fd)), addr, len, 0)); }
+i64 send_(int fd, u64 buf, u64 len, int flags) { return sys_restarting(206, static_cast<u64>(static_cast<i64>(fd)), buf, len, static_cast<u64>(flags), 0, 0); }
+i64 recv_(int fd, u64 buf, u64 len, int flags) { return sys_restarting(207, static_cast<u64>(static_cast<i64>(fd)), buf, len, static_cast<u64>(flags), 0, 0); }
+int accept_(int fd, u64 addr, u64 len) { return static_cast<int>(sys_restarting(242, static_cast<u64>(static_cast<i64>(fd)), addr, len, 0)); }
 
 int poll_(u64 fds, u64 count, int timeout) {
     int64_t ts[2];
@@ -352,10 +352,10 @@ int epoll_pwait_(int fd, u64 events, int max, int timeout, u64 mask) {
 }
 int eventfd_(unsigned value, int flags) { return static_cast<int>(sys(19, value, static_cast<u64>(flags))); }
 int eventfd_read_(int fd, uint64_t* value) {
-    return sys(63, static_cast<u64>(static_cast<i64>(fd)), reinterpret_cast<u64>(value), 8) == 8 ? 0 : -1;
+    return sys_restarting(63, static_cast<u64>(static_cast<i64>(fd)), reinterpret_cast<u64>(value), 8) == 8 ? 0 : -1;
 }
 int eventfd_write_(int fd, uint64_t value) {
-    return sys(64, static_cast<u64>(static_cast<i64>(fd)), reinterpret_cast<u64>(&value), 8) == 8 ? 0 : -1;
+    return sys_restarting(64, static_cast<u64>(static_cast<i64>(fd)), reinterpret_cast<u64>(&value), 8) == 8 ? 0 : -1;
 }
 uint64_t cmsg_nxthdr_(const uint64_t* msg, const uint64_t* cmsg) {
     // struct msghdr (LP64): name, namelen, iov, iovlen, control, controllen, flags.

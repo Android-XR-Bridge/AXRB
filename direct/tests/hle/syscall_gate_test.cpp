@@ -11,19 +11,30 @@
 // AXRB_DIRECT_TRACE=hle AXRB_DIRECT_TRACE_ONLY=libc.so:syscall the log has
 // that many lines from this library and one from the companion's first getpid
 // (a call started twice would have two).
+// It also tests which calls go on after a signal's handler (SA_RESTART).
 
+#include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/futex.h>
+#include <poll.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/select.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <initializer_list>
+#include <type_traits>
 
 namespace {
 
@@ -207,6 +218,211 @@ void test_ping_pong() {
     CHECK(p.timeouts.load() == 0);
 }
 
+// --- calls that a signal interrupts ---------------------------------------------------
+
+// A thread makes `call`, which waits, and gets signals. If the call `goes_on`
+// after a handler with SA_RESTART (signal(7), "Interruption of system calls and
+// library functions by signal handlers"), it is still waiting after three of
+// them, and `finish` then ends it. Otherwise, and always without SA_RESTART, it
+// returns EINTR.
+template <class Call, class Finish>
+void interrupted(const char* what, bool goes_on, Call&& call, Finish&& finish) {
+    for (const bool restart : {true, false}) {
+        struct sigaction sa {}, old {};
+        sa.sa_handler = on_usr1;
+        sa.sa_flags = restart ? SA_RESTART : 0;
+        sigaction(SIGUSR1, &sa, &old);
+        usr1.store(0);
+        struct Shared {
+            std::remove_reference_t<Call>& call;
+            std::atomic<bool> started{false}, done{false};
+            bool result = false;
+            int error = 0;
+        } shared{call};
+        pthread_t t;
+        pthread_create(&t, nullptr, [](void* arg) -> void* {
+            auto& s = *static_cast<Shared*>(arg);
+            s.started.store(true);
+            errno = 0;
+            s.result = s.call();
+            s.error = errno;
+            s.done.store(true);
+            return nullptr;
+        }, &shared);
+        while (!shared.started.load()) usleep(1000);
+        const bool should_wait = restart && goes_on;
+        // The first signals may come before the call waits.
+        for (int i = 0; i < (should_wait ? 3 : 200) && !shared.done.load(); ++i) {
+            usleep(10000);
+            pthread_kill(t, SIGUSR1);
+            for (int k = 0; k < 5000 && usr1.load() <= i && !shared.done.load(); ++k) usleep(1000);
+        }
+        usleep(10000);
+        const bool waits = !shared.done.load();
+        if (waits) finish();
+        pthread_join(t, nullptr);
+        if (waits != should_wait || (waits ? !shared.result || usr1.load() != 3 : shared.result || shared.error != EINTR)) {
+            ++failures;
+            printf("FAIL %s with%s SA_RESTART: %s after %d signals, then %s (errno %d)\n", what, restart ? "" : "out",
+                   waits ? "still waited" : "returned", usr1.load(), shared.result ? "succeeded" : "failed", shared.error);
+            fflush(stdout);
+        }
+        sigaction(SIGUSR1, &old, nullptr);
+    }
+}
+
+#ifdef __aarch64__
+// A system call of the program's own, without libc.
+long raw_syscall(long nr, long a0, long a1, long a2, long a3) {
+    register long x8 asm("x8") = nr;
+    register long x0 asm("x0") = a0;
+    register long x1 asm("x1") = a1;
+    register long x2 asm("x2") = a2;
+    register long x3 asm("x3") = a3;
+    asm volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory", "cc");
+    if (x0 < 0 && x0 > -4096) return errno = static_cast<int>(-x0), -1;
+    return x0;
+}
+#else
+long raw_syscall(long nr, long a0, long a1, long a2, long a3) { return syscall(nr, a0, a1, a2, a3); }
+#endif
+
+void test_interrupted_calls() {
+    int fds[2], unix_pair[2];
+    CHECK(pipe(fds) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, unix_pair) == 0);
+    static char text[8];
+    const auto hello = [](long n) { return n == 5 && !memcmp(text, "hello", 5); };
+    const auto send_hello = [&] {
+        memset(text, 0, sizeof text);
+        CHECK(write(fds[1], "hello", 5) == 5);
+    };
+    const auto nothing = [] {};
+
+    interrupted("read", true, [&] { return hello(read(fds[0], text, 5)); }, send_hello);
+    interrupted("syscall(read)", true, [&] { return hello(sc(SYS_read, fds[0], text, 5)); }, send_hello);
+    interrupted("svc read", true, [&] { return hello(raw_syscall(SYS_read, fds[0], reinterpret_cast<long>(text), 5, 0)); }, send_hello);
+    iovec parts[2] = {{text, 2}, {text + 2, 3}};
+    interrupted("readv", true, [&] { return hello(readv(fds[0], parts, 2)); }, send_hello);
+    interrupted("write", true, [&] {
+        fcntl(fds[1], F_SETFL, O_NONBLOCK);
+        const char fill[4096] = {};
+        while (write(fds[1], fill, sizeof fill) > 0) {}
+        while (write(fds[1], fill, 1) > 0) {}
+        fcntl(fds[1], F_SETFL, 0);
+        errno = 0;
+        return write(fds[1], "hello", 5) == 5;
+    }, [&] {
+        static char all[1 << 20];
+        for (long left = fcntl(fds[0], F_GETPIPE_SZ) > 0 ? fcntl(fds[0], F_GETPIPE_SZ) : 65536; left > 0;) {
+            const long n = read(fds[0], all, static_cast<size_t>(left));
+            if (n <= 0) break;
+            left -= n;
+        }
+    });
+    close(fds[0]);
+    close(fds[1]);
+
+    const auto send_unix = [&] {
+        memset(text, 0, sizeof text);
+        CHECK(write(unix_pair[1], "hello", 5) == 5);
+    };
+    interrupted("recv from a socket pair", true, [&] { return hello(recv(unix_pair[0], text, 5, 0)); }, send_unix);
+    close(unix_pair[0]);
+    close(unix_pair[1]);
+
+    const int event = eventfd(0, 0);
+    interrupted("eventfd_read", true, [&] {
+        eventfd_t value = 0;
+        return eventfd_read(event, &value) == 0 && value == 7;
+    }, [&] { CHECK(eventfd_write(event, 7) == 0); });
+    close(event);
+
+    // TCP on this computer.
+    const int listener = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t size = sizeof address;
+    CHECK(bind(listener, reinterpret_cast<sockaddr*>(&address), size) == 0 && listen(listener, 8) == 0);
+    CHECK(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size) == 0);
+    int client = -1, server = -1;
+    const auto connect_client = [&] {
+        client = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof address) == 0);
+    };
+    const auto accepted = [&](int fd) {
+        if (fd >= 0) server = fd;
+        return fd >= 0;
+    };
+    interrupted("accept", true, [&] { return accepted(accept(listener, nullptr, nullptr)); }, connect_client);
+    close(client);
+    close(server);
+    interrupted("accept4", true, [&] { return accepted(accept4(listener, nullptr, nullptr, SOCK_CLOEXEC)); }, connect_client);
+    const auto send_tcp = [&] {
+        memset(text, 0, sizeof text);
+        CHECK(send(client, "hello", 5, 0) == 5);
+    };
+    interrupted("recv", true, [&] { return hello(recv(server, text, 5, 0)); }, send_tcp);
+    interrupted("recvfrom", true, [&] { return hello(recvfrom(server, text, 5, 0, nullptr, nullptr)); }, send_tcp);
+    interrupted("recvmsg", true, [&] {
+        msghdr message{};
+        message.msg_iov = parts;
+        message.msg_iovlen = 2;
+        return hello(recvmsg(server, &message, 0));
+    }, send_tcp);
+    const timeval limit{20, 0};
+    CHECK(setsockopt(server, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit) == 0);
+    interrupted("recv with SO_RCVTIMEO", false, [&] { return hello(recv(server, text, 5, 0)); }, send_tcp);
+    interrupted("read with SO_RCVTIMEO", false, [&] { return hello(read(server, text, 5)); }, send_tcp);
+
+    // Waits that never go on.
+    pollfd wanted{server, POLLIN, 0};
+    interrupted("poll", false, [&] { return poll(&wanted, 1, 20000) == 0; }, nothing);
+    interrupted("ppoll without a timeout", false, [&] { return ppoll(&wanted, 1, nullptr, nullptr) == 1; }, send_tcp);
+    interrupted("select", false, [&] {
+        fd_set set;
+        FD_ZERO(&set);
+        FD_SET(server, &set);
+        timeval time{20, 0};
+        return select(server + 1, &set, nullptr, nullptr, &time) == 0;
+    }, nothing);
+    const int epoll = epoll_create1(0);
+    epoll_event ready{};
+    interrupted("epoll_wait", false, [&] { return epoll_wait(epoll, &ready, 1, 20000) == 0; }, nothing);
+    close(epoll);
+    const timespec long_time{20, 0};
+    interrupted("nanosleep", false, [&] { return nanosleep(&long_time, nullptr) == 0; }, nothing);
+    close(listener);
+    close(client);
+    close(server);
+
+    static std::atomic<uint32_t> word{0};
+    const auto wake = [] {
+        word.store(1);
+        CHECK(wake_one(&word, FUTEX_WAKE_PRIVATE));
+    };
+    const auto waited = [](long r) {
+        const bool woken = r == 0;
+        word.store(0);
+        return woken;
+    };
+    interrupted("syscall(FUTEX_WAIT)", true, [&] { return waited(futex(&word, FUTEX_WAIT_PRIVATE, 0)); }, wake);
+    interrupted("svc FUTEX_WAIT", true, [&] {
+        return waited(raw_syscall(SYS_futex, reinterpret_cast<long>(&word), FUTEX_WAIT_PRIVATE, 0, 0));
+    }, wake);
+    interrupted("FUTEX_WAIT with a timeout", false, [&] { return waited(futex(&word, FUTEX_WAIT_PRIVATE, 0, &long_time)); }, wake);
+    static sem_t semaphore;
+    sem_init(&semaphore, 0, 0);
+    const auto post = [] { sem_post(&semaphore); };
+    interrupted("sem_wait", true, [&] { return sem_wait(&semaphore) == 0; }, post);
+    interrupted("sem_timedwait", false, [&] {
+        timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += 20;
+        return sem_timedwait(&semaphore, &until) == 0;
+    }, post);
+}
+
 // --- signals ------------------------------------------------------------------------
 
 void test_signals() {
@@ -312,6 +528,7 @@ extern "C" __attribute__((visibility("default"))) int axrb_syscall_gate_test(int
     test_wait_results();
     test_wake_wakes();
     test_ping_pong();
+    test_interrupted_calls();
     test_signals();
     printf("syscall gate test: %d failure(s), %ld syscall() calls\n", failures, calls.load());
     fflush(stdout);

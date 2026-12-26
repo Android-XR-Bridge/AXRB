@@ -649,6 +649,7 @@ bool guest_read(uint64_t addr, void* out, size_t len) {
 void GuestCpuDeleter::operator()(GuestCpu*) const {}
 GuestThread* current_thread() { return &thread(); }
 int64_t do_syscall(GuestThread&, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) { return -38; }
+bool restarts_after_signal(GuestThread&, uint64_t, uint64_t, uint64_t, uint64_t) { return false; }
 [[noreturn]] void fatal(const char* format, ...) {
     va_list args;
     va_start(args, format);
