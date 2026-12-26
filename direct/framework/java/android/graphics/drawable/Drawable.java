@@ -430,8 +430,10 @@ public abstract class Drawable {
                 drawable = new GradientDrawable();
                 break;
             case "vector":
-            case "animated-vector":
                 drawable = new VectorDrawable();
+                break;
+            case "animated-vector":
+                drawable = new AnimatedVectorDrawable();
                 break;
             case "scale":
                 drawable = new ScaleDrawable();

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:name="all"
+    android:width="100px" android:height="100px" android:viewportWidth="100" android:viewportHeight="100">
+    <group>
+        <group android:name="box">
+            <path android:pathData="M 0,0 H 20 V 20 H 0 Z" android:fillColor="#ff0000" />
+        </group>
+    </group>
+    <path android:name="line" android:pathData="M 10,50 H 90" android:strokeColor="#ff0000" android:strokeWidth="6" android:trimPathEnd="0" />
+    <path android:name="area" android:pathData="M 0,80 H 100 V 100 H 0 Z" android:fillColor="#00ff00" />
+</vector>

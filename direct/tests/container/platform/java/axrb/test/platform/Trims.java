@@ -15,11 +15,7 @@ final class Trims {
         final Drawable vector = context.getDrawable(R.drawable.trimmed);
         trimmed(vector);
         trimmed(vector.getConstantState().newDrawable());
-        // The animations of a vector do not run yet. Without them a trim would hide the path for good, so it is left out.
-        final String all = "10-90";
-        final Bitmap whole = draw(context.getDrawable(R.drawable.trimmed_animated));
-        for (int y = 10; y <= 60; y += 10) same(y + ": " + row(whole, y), y + ": " + (y == 50 ? "10-50 60-90" : all));
-        same(whole.getPixel(20, 87), 0xFF0000FF);
+        trimmed(context.getDrawable(R.drawable.trimmed_animated));
     }
 
     private static void trimmed(Drawable vector) {
@@ -31,7 +27,7 @@ final class Trims {
         same(picture.getPixel(20, 87), 0);
     }
 
-    private static Bitmap draw(Drawable vector) {
+    static Bitmap draw(Drawable vector) {
         final Bitmap picture = Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888);
         vector.setBounds(0, 0, 100, 100);
         vector.draw(new Canvas(picture));
@@ -39,7 +35,7 @@ final class Trims {
     }
 
     /** Where a row is red. */
-    private static String row(Bitmap picture, int y) {
+    static String row(Bitmap picture, int y) {
         final StringBuilder parts = new StringBuilder();
         int from = -1;
         for (int x = 0; x <= 100; x++) {

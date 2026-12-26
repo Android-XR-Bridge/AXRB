@@ -340,6 +340,12 @@ public class ValueAnimator extends Animator implements AnimationHandler.Animatio
     }
 
     @Override
+    public void rewind() {
+        initAnimation();
+        animateValue(0);
+    }
+
+    @Override
     public void cancel() {
         if (mAnimationEndRequested) return;
         if ((mStarted || mRunning) && mListeners != null) {
