@@ -30,6 +30,11 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef __ANDROID__
+#include <android/hardware_buffer.h>
+#include <dlfcn.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <deque>
@@ -855,6 +860,70 @@ void test_close_race(int type) {
     sender.join();
 }
 
+#ifdef __ANDROID__
+// AHardwareBuffer_sendHandleToUnixSocket() and its counterpart.
+void test_hardware_buffer() {
+    trail = " an AHardwareBuffer";
+    void* lib = dlopen("libandroid.so", RTLD_NOW);
+#define FUNCTION(name) const auto name##_ = lib ? reinterpret_cast<decltype(&name)>(dlsym(lib, #name)) : nullptr
+    FUNCTION(AHardwareBuffer_allocate);
+    FUNCTION(AHardwareBuffer_release);
+    FUNCTION(AHardwareBuffer_describe);
+    FUNCTION(AHardwareBuffer_lock);
+    FUNCTION(AHardwareBuffer_unlock);
+    FUNCTION(AHardwareBuffer_sendHandleToUnixSocket);
+    FUNCTION(AHardwareBuffer_recvHandleFromUnixSocket);
+    CHECK_IS(AHardwareBuffer_allocate_ && AHardwareBuffer_sendHandleToUnixSocket_ && AHardwareBuffer_recvHandleFromUnixSocket_, 1);
+    if (!AHardwareBuffer_recvHandleFromUnixSocket_) return;
+    const AHardwareBuffer_Desc desc{64, 32, 1, AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
+                                    AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, 0, 0, 0};
+    for (const int type : {SOCK_STREAM, SOCK_SEQPACKET}) {
+        int s[2];
+        CHECK_IS(socketpair(AF_UNIX, type, 0, s), 0);
+        AHardwareBuffer* first[2] = {};
+        for (int i = 0; i < 2; ++i) {
+            CHECK_IS(AHardwareBuffer_allocate_(&desc, &first[i]), 0);
+            void* pixels = nullptr;
+            CHECK_IS(AHardwareBuffer_lock_(first[i], AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, nullptr, &pixels), 0);
+            if (pixels) memset(pixels, 10 + i, 64 * 4);
+            CHECK_IS(AHardwareBuffer_unlock_(first[i], nullptr), 0);
+            CHECK_IS(AHardwareBuffer_sendHandleToUnixSocket_(first[i], s[0]), 0);
+            AHardwareBuffer_release_(first[i]);  // it lives on in the socket
+        }
+        for (int i = 0; i < 2; ++i) {
+            AHardwareBuffer* got = nullptr;
+            CHECK_IS(AHardwareBuffer_recvHandleFromUnixSocket_(s[1], &got), 0);
+            if (!got) continue;
+            AHardwareBuffer_Desc is{};
+            AHardwareBuffer_describe_(got, &is);
+            CHECK_IS(is.width == 64 && is.height == 32 && is.layers == 1 && is.format == desc.format, 1);
+            void* pixels = nullptr;
+            CHECK_IS(AHardwareBuffer_lock_(got, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, nullptr, &pixels), 0);
+            if (pixels) CHECK_IS(static_cast<unsigned char*>(pixels)[255], 10 + i);
+            CHECK_IS(AHardwareBuffer_unlock_(got, nullptr), 0);
+            AHardwareBuffer_release_(got);
+        }
+        // Something else, nothing, nobody.
+        AHardwareBuffer* none = nullptr;
+        const int fd = eventfd(0, 0);
+        CHECK_IS(send_with(s[0], "0123456789abcdef", {fd}), 16);
+        close(fd);
+        CHECK_IS(AHardwareBuffer_recvHandleFromUnixSocket_(s[1], &none), -EINVAL);
+        CHECK_IS(write(s[0], "0123456789abcdef", 16), 16);
+        CHECK_IS(AHardwareBuffer_recvHandleFromUnixSocket_(s[1], &none), -EINVAL);
+        fcntl(s[1], F_SETFL, O_NONBLOCK);
+        CHECK_IS(AHardwareBuffer_recvHandleFromUnixSocket_(s[1], &none), -EAGAIN);
+        AHardwareBuffer* last = nullptr;
+        CHECK_IS(AHardwareBuffer_allocate_(&desc, &last), 0);
+        close(s[1]);
+        CHECK_IS(AHardwareBuffer_sendHandleToUnixSocket_(last, s[0]), -EPIPE);
+        close(s[0]);
+        CHECK_IS(AHardwareBuffer_sendHandleToUnixSocket_(last, s[0]), -EBADF);
+        AHardwareBuffer_release_(last);
+    }
+}
+#endif
+
 int run_test(int argc, char** argv) {
     uint32_t seed = 1;
     std::string folder = "/data/local/tmp";
@@ -891,6 +960,9 @@ int run_test(int argc, char** argv) {
     }
     test_limit();
     test_full_table();
+#ifdef __ANDROID__
+    test_hardware_buffer();
+#endif
     printf("descriptor passing test: %d failures (%.1f s)\n", failures, (now_ms() - start) / 1000);
     fflush(stdout);
     return failures ? 1 : 0;
