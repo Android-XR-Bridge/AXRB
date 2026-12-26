@@ -220,6 +220,7 @@ uint64_t signal_(int sig, uint64_t handler) {
     if (sigaction_(sig, &act, &old) < 0) return ~0ull;  // SIG_ERR
     return old.handler;
 }
+[[noreturn]] void crash_handler_(CallArg call, int sig, u64 info, u64 context) { crash_handler(call->thread(), sig, info, context); }
 int sigprocmask_(int how, u64 set, u64 old) { return static_cast<int>(sys(135, static_cast<u64>(how), set, old, 8)); }
 int sigemptyset_(uint64_t* set) {
     *set = 0;
@@ -556,6 +557,7 @@ void register_libc_misc(HostLibrary& lib) {
         static const uint32_t code[] = {0xd2801168u /* mov x8, #139 */, 0xd4000001u /* svc #0 */};
         g_restorer = guest_code(code, 2);
     }
+    set_crash_handler(host_trampoline("libc.so:<crash handler>", bind<&crash_handler_>(), R));
     lib.fn<&sigaction_>("sigaction");
     lib.fn<&sigaction_>("sigaction64");
     lib.fn<&signal_>("signal");

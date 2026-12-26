@@ -317,3 +317,64 @@ extern "C" __attribute__((visibility("default"))) int axrb_syscall_gate_test(int
     fflush(stdout);
     return failures;
 }
+
+// --- a crash (axrb_crash_handler_test) ----------------------------------------------
+
+#include <setjmp.h>
+
+namespace {
+
+struct sigaction before_ours[NSIG];
+sigjmp_buf repaired;
+volatile int repairs = 0;
+int crashes = 0;
+
+// The page is not there, so each read of it is a fault (one whose value nobody
+// uses may be left out by the translator).
+int read_nowhere(uintptr_t offset) { return *reinterpret_cast<volatile int*>(0x10000 + offset); }
+
+// What a garbage collector does: it knows the fault, repairs it and goes on.
+void repair(int, siginfo_t*, void*) {
+    repairs = repairs + 1;
+    siglongjmp(repaired, 1);
+}
+
+// What Unity's crash handler does: it passes the signal on to the handler that
+// was there before, and returns if there was none.
+void pass_on(int signal, siginfo_t* info, void* context) {
+    if (++crashes > 100) {
+        printf("FAIL the crash handler ran %d times and the app goes on\n", crashes - 1);
+        fflush(stdout);
+        _exit(1);
+    }
+    const struct sigaction& before = before_ours[signal];
+    if (before.sa_handler == SIG_DFL) return;
+    before.sa_sigaction(signal, info, context);
+}
+
+}  // namespace
+
+// An app that crashes while it has a crash handler of its own: it must end, as
+// on Android, with one report. The tests "crash-handler" and
+// "crash-handler-digitalis" look for that in the log ("fatal signal 11"), and that
+// the 3,001st of the faults repaired before (address 12ee0) is not in it.
+extern "C" __attribute__((visibility("default"))) int axrb_crash_handler_test(int, char**, char**) {
+    struct sigaction sa {};
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sa.sa_sigaction = repair;
+    for (int signal : {SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGSTKFLT, SIGSYS, SIGTRAP}) {
+        sigaction(signal, &sa, &before_ours[signal]);
+        CHECK(before_ours[signal].sa_handler != SIG_DFL && before_ours[signal].sa_handler != SIG_IGN);
+        CHECK(before_ours[signal].sa_flags & SA_SIGINFO);
+    }
+    // The translated code may be past the next few reads when the handler runs.
+    volatile int sum = 0;
+    for (volatile int i = 0; i < 100000 && repairs < 5000; i = i + 1)
+        if (!sigsetjmp(repaired, 1)) sum = sum + read_nowhere(repairs * 4);
+    CHECK(repairs == 5000);
+    printf("crash handler test: %d failure(s), %d faults repaired, now a crash\n", failures, repairs);
+    fflush(stdout);
+    sa.sa_sigaction = pass_on;
+    sigaction(SIGSEGV, &sa, nullptr);
+    for (;;) sum = sum + read_nowhere(0xbad0);
+}

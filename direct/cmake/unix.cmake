@@ -249,6 +249,13 @@ if(AXRB_GUEST_PREBUILT)
   file(GLOB _prebuilt "${AXRB_GUEST_PREBUILT}/../tests/libaxrb_*_test.so")
   file(COPY ${_prebuilt} DESTINATION "${_tests}")
 endif()
+if(EXISTS "${_tests}/libaxrb_syscall_gate_test.so" OR NOT AXRB_GUEST_PREBUILT)
+  add_test(NAME crash-handler COMMAND axrb-hle --data "${_tests}/crash-handler-data"
+    --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+    --hle "${_tests}/libaxrb_syscall_gate_test.so" --hle-entry axrb_crash_handler_test)
+  set_tests_properties(crash-handler PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION "fatal signal 11"
+    FAIL_REGULAR_EXPRESSION "FAIL;addr 12ee0,")
+endif()
 function(axrb_guest_test name library api)  # further arguments: flags
   set(_so "${_tests}/libaxrb_${library}_test.so")
   if(NOT AXRB_GUEST_PREBUILT)
