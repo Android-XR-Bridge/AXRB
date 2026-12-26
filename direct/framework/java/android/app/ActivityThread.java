@@ -236,10 +236,10 @@ public final class ActivityThread {
         } catch (android.content.pm.PackageManager.NameNotFoundException e) {
             Log.w(TAG, "not in the manifest: " + component);
         }
-        activity.setTheme(android.content.res.Resources.selectDefaultTheme(theme, mInfo.targetSdkVersion));
         final ContextImpl base = createContext();
         base.mOuter = activity;
         activity.attach(base, this, mApplication, intent, component, label);
+        activity.setTheme(android.content.res.Resources.selectDefaultTheme(theme, mInfo.targetSdkVersion));
         return activity;
     }
 
