@@ -295,8 +295,7 @@ public class Paint {
     }
 
     public void setBlendMode(BlendMode blendmode) {
-        xfermode = blendmode != null ? new Xfermode() : null;
-        if (blendmode != null) xfermode.mode = blendmode.host;
+        xfermode = blendmode != null ? blendmode.getXfermode() : null;
     }
 
     public Object setPathEffect(Object effect) {

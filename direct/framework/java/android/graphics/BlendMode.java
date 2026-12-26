@@ -11,4 +11,11 @@ public enum BlendMode {
     BlendMode(int host) {
         this.host = host;
     }
+
+    /** Hidden in AOSP too. */
+    Xfermode getXfermode() {
+        final Xfermode xfermode = new Xfermode();
+        xfermode.mode = host;
+        return xfermode;
+    }
 }

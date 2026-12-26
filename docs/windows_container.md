@@ -145,7 +145,8 @@ change.
 A colour filter or tint draws a filtered copy of the bitmap
 (`hle/color_filter.h`), kept until the bitmap, the part of it or the filter
 is another. `BitmapShader` is a bitmap brush of Direct2D; the renderers of macOS
-and Linux paint the plain colour instead.
+and Linux paint the plain colour instead. For a `ComposeShader` the canvas draws
+its two shaders into a bitmap as large as the shape, and paints with that.
 
 The host's canvas only knows `SRC_OVER`. With another `Xfermode` or `BlendMode` a call
 draws into a bitmap of its own, which `graphics_natives.cpp` blends with what is
@@ -153,7 +154,8 @@ there. `Canvas.saveLayer` draws into a bitmap until `restore`. A view with a lay
 type, and a window over another, get such a layer only if they have a layer paint
 or use a mode themselves (`View.draw`): every frame draws all views again, so
 other layers would only cost time. `AXRB_DIRECT_BLEND=0` turns all of this off:
-modes are ignored, and a layer only gives its alpha to what is drawn in it.
+modes and `ComposeShader` are ignored, and a layer only gives its alpha to what is
+drawn in it.
 
 `Canvas.clipPath` and a view's `setClipToOutline` clip to the shape itself, with
 smooth edges. `Canvas.java` keeps the paths of the clip and hands them on with
