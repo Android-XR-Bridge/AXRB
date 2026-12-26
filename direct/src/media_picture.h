@@ -13,9 +13,19 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace axrb::media {
+
+struct Picture;
+// Where a picture's pixels are when Picture::bytes does not have them.
+class PictureMemory {
+public:
+    virtual ~PictureMemory() = default;
+    // Fills `out.bytes`, which has its size.
+    virtual bool read(Picture& out) const = 0;
+};
 
 struct Picture {
     enum class Format { kNv12, kRgba, kBgra };
@@ -25,6 +35,7 @@ struct Picture {
     uint32_t crop_x = 0, crop_y = 0, crop_width = 0, crop_height = 0;
     // Tightly packed: NV12 rows are `width` bytes, RGBA rows 4 * width.
     std::vector<uint8_t> bytes;
+    std::shared_ptr<const PictureMemory> gpu;  // the pixels are there, and in `bytes` once somebody needed them
     int matrix = 0;            // 601, 709 or 2020; 0: by the size
     bool full_range = false;
     int64_t time_us = 0;       // the stream's
@@ -38,6 +49,42 @@ struct Picture {
     }
 };
 using PicturePtr = std::shared_ptr<const Picture>;
+
+// The picture with its pixels in `bytes`; null when they are lost.
+inline PicturePtr picture_in_memory(PicturePtr p) {
+    if (!p || !p->gpu || !p->bytes.empty()) return p;
+    auto copy = std::make_shared<Picture>(*p);
+    copy->bytes.resize(copy->stored_size());
+    return copy->gpu->read(*copy) ? copy : nullptr;
+}
+
+// Objects that are used again, with the memory they have, once nobody holds
+// them: new memory for each picture of a video costs more than filling it.
+template <class T>
+class Pool : public std::enable_shared_from_this<Pool<T>> {
+public:
+    explicit Pool(size_t kept) : kept_(kept) {}  // how many wait for their next use
+    // A new one, or one as it was left.
+    std::shared_ptr<T> take() {
+        std::unique_ptr<T> object;
+        {
+            std::lock_guard<std::mutex> held(lock_);
+            if (!free_.empty()) object = std::move(free_.back()), free_.pop_back();
+        }
+        if (!object) object = std::make_unique<T>();
+        return {object.release(), [pool = this->shared_from_this()](T* done) { pool->give_back(std::unique_ptr<T>(done)); }};
+    }
+
+private:
+    void give_back(std::unique_ptr<T> object) {
+        std::lock_guard<std::mutex> held(lock_);
+        if (free_.size() < kept_) free_.push_back(std::move(object));
+    }
+
+    const size_t kept_;
+    std::mutex lock_;
+    std::vector<std::unique_ptr<T>> free_;
+};
 
 // Y'CbCr to R'G'B' in units of 1/8192.
 struct YuvMatrix {

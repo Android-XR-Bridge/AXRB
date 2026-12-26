@@ -25,8 +25,14 @@
 #include "../platform/os.h"
 
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <string>
 #include <vector>
+
+namespace axrb::media {
+struct Picture;  // ../media_picture.h
+}
 
 namespace axrb::hle {
 
@@ -132,8 +138,16 @@ void* surface_window(uint64_t surface, int width, int height);
 // swapchain): one per refresh, of which two may be ahead, as in Android's
 // queue of buffers. A loop that only draws thus runs at the display's rate.
 void display_frame_turn(uint64_t producer);
-// A software frame, opaque 0xAARRGGBB pixels. Takes its turn.
-void surface_post(uint64_t surface, const uint32_t* pixels, int width, int height, int stride);
+// A software frame. `draw` makes its width * height pixels, 0xAARRGGBB with any
+// alpha, in a buffer that comes back frame after frame. Takes its turn.
+void surface_post(uint64_t surface, int width, int height, const std::function<void(std::vector<uint32_t>& pixels)>& draw);
+// A codec's picture for a surface without a queue (media/surface_queue.h),
+// converted when and where it shows. Takes its turn.
+void surface_show(uint64_t surface, std::shared_ptr<const media::Picture> picture);
+// Whether it does. With AXRB_DIRECT_VIDEO_WINDOW=0 it converts them at once, all of them, for surface_post.
+bool surfaces_keep_pictures();
+// Whether pictures for the surface had best stay on the GPU (media::Picture::gpu).
+bool surface_shows_gpu_pictures(uint64_t surface);
 // Writes what the display shows as a PNG; an error text or "".
 std::string display_screenshot(const std::wstring& path);
 

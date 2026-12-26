@@ -2,6 +2,8 @@
 
 #include "surface_queue.h"
 
+#include "../display.h"
+
 #include <chrono>
 
 namespace axrb::hle {
@@ -56,6 +58,7 @@ bool CodecSession::configure(const CodecSettings& settings) {
     error_told_ = false;
     if (!is_pcm(*mime_)) {
         codec_ = std::make_unique<Codec>(mime_);
+        if (surfaces_keep_pictures()) codec_->reuse_pictures();
         CodecConfig config{settings.width, settings.height, settings.sample_rate, settings.channels, settings.adts ? 1 : 0};
         std::vector<uint8_t> joined[2];
         // The engine takes two; what follows belongs to neither Opus nor the
@@ -179,6 +182,7 @@ void CodecSession::work() {
             std::unique_lock<std::mutex> decoding(codec_lock_);
             held.lock();
             const bool valid = generation == generation_ && !quit_;
+            const uint64_t surface = surface_;
             held.unlock();
             if (valid && !codec_) {
                 Codec::Frame frame;
@@ -187,6 +191,7 @@ void CodecSession::work() {
                 if (!(item.flags & kCodecConfig)) frame.bytes.assign(data, data + item.size);
                 if (!frame.bytes.empty() || (item.flags & kEndOfStream)) emit(generation, std::move(frame), item.flags & kEndOfStream);
             } else if (valid) {
+                codec_->keep_on_gpu(surface && surface_shows_gpu_pictures(surface));
                 const int64_t status = codec_->input(inputs_[item.index].bytes.data() + item.offset, item.size, item.time_us, item.flags);
                 if (status != 0 && status != kErrorMalformed) {  // a damaged frame is skipped, as devices do
                     failed_ = true;
@@ -226,7 +231,7 @@ bool CodecSession::emit(uint32_t generation, Codec::Frame&& frame, int32_t flags
     const auto slot = unused();
     slot->used = true;
     slot->taken = false;
-    slot->info = {0, static_cast<int32_t>(frame.picture ? frame.picture->bytes.size() : frame.bytes.size()), frame.time_us, flags};
+    slot->info = {0, static_cast<int32_t>(frame.picture ? frame.picture->stored_size() : frame.bytes.size()), frame.time_us, flags};
     slot->picture = std::move(frame.picture);
     slot->bytes = std::move(frame.bytes);
     ready_outputs_.push_back(static_cast<int>(slot - outputs_.begin()));
@@ -284,9 +289,13 @@ uint8_t* CodecSession::output_buffer(int index, size_t* size) {
 }
 
 PicturePtr CodecSession::output_picture(int index) {
-    std::lock_guard<std::mutex> held(lock_);
-    if (index < 0 || index >= static_cast<int>(outputs_.size()) || !outputs_[index].taken) return nullptr;
-    return outputs_[index].picture;
+    PicturePtr picture;
+    {
+        std::lock_guard<std::mutex> held(lock_);
+        if (index < 0 || index >= static_cast<int>(outputs_.size()) || !outputs_[index].taken) return nullptr;
+        picture = outputs_[index].picture;
+    }
+    return picture_in_memory(std::move(picture));
 }
 
 bool CodecSession::release_output(int index, bool render, int64_t show_at_ns) {
