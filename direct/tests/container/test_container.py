@@ -268,6 +268,18 @@ class ContainerTest(unittest.TestCase):
         self.finished(run)
         self.assertEqual(run.results["destroy"], ["1"])
 
+    def test_failed_libraries(self):
+        run = Run("libraries", "wait 10000")
+        self.finished(run)
+        r = run.results
+        self.assertNotIn("failed", r, r.get("failed"))
+        for name, why in [("nowhere", 'library "libnowhere.so" not found'), ("needy", 'library "libmissing.so" not found'),
+                          ("part", 'libpart.so": load segment past end of file')]:
+            first, second = r[name][0].split(" | ")
+            self.assertIn(why, first)
+            self.assertEqual(second, first)
+        self.assertEqual(r["number"], ["42"])
+
     @needs_surfaces
     def test_native_vulkan(self):
         run = self.drawing("vulkan")

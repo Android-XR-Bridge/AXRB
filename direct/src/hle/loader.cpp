@@ -357,6 +357,21 @@ class Linker {
 public:
     Linker(GuestThread& thread) : thread_(thread) {}
 
+    // After a load that failed: forgets all it loaded, as bionic does (find_library
+    // and soinfo_unload in linker.cpp), so that the next attempt starts afresh. None
+    // of it has run a constructor, no library from before refers to any of it, and
+    // the lock was held all the time, so no other thread has seen it.
+    void undo() {
+        Loader& l = loader();
+        l.libraries.resize(libraries_before_);
+        l.next_tls_module = tls_module_before_;
+        l.next_tls_offset = tls_offset_before_;
+        for (const auto& [start, length] : reserved_) {
+            invalidate_code(start, length);  // IFUNC resolvers may have run
+            address_space().munmap(start, length);
+        }
+    }
+
     Library* load(const std::string& name, int flags, std::string& error, Library* requester) {
         Loader& l = loader();
         if (Library* existing = l.by_name(name)) {
@@ -466,11 +481,16 @@ private:
                 align = std::max<uint64_t>(align, p.align);
             }
         if (lo >= hi) return fail("no loadable segments");
+        uint8_t last;  // of each segment: bionic refuses a file that was cut off, too
+        for (const Phdr& p : ph)
+            if (p.type == PT_LOAD && p.filesz && file.pread_host(&last, 1, p.offset + p.filesz - 1) != 1)
+                return fail("load segment past end of file");
         align = std::min<uint64_t>(align, 64 * 1024);
         // Reserve the image (aligned like the largest segment alignment, as
         // libraries built for 16 KiB pages expect), then map segments into it.
         int64_t at = address_space().mmap(0, hi - lo + align, PROT_NONE_, MAP_PRIVATE_ | MAP_ANONYMOUS_, nullptr, 0);
         if (at < 0) return fail("out of address space");
+        reserved_.push_back({static_cast<uint64_t>(at), hi - lo + align});
         uint64_t start = (static_cast<uint64_t>(at) + align - 1) & ~(align - 1);
         library.bias = start - lo;
         library.map_start = start;
@@ -763,6 +783,9 @@ private:
         uint32_t prot;
     };
     GuestThread& thread_;
+    const size_t libraries_before_ = loader().libraries.size();
+    const uint64_t tls_module_before_ = loader().next_tls_module, tls_offset_before_ = loader().next_tls_offset;
+    std::vector<std::pair<uint64_t, uint64_t>> reserved_;  // start and length of each image
     std::vector<Library*> loaded_;
     std::map<Library*, std::vector<Dyn>> dynamic_;
     std::map<Library*, std::vector<Segment>> segments_;
@@ -800,8 +823,10 @@ Library* load_library(GuestThread& thread, const std::string& name, int flags, s
     Linker linker(thread);
     const uint64_t before = l.adds;
     Library* library = linker.load(name, flags, error, nullptr);
-    if (!library) return nullptr;
-    if (!linker.relocate_all(error)) return nullptr;
+    if (!library || !linker.relocate_all(error)) {
+        linker.undo();
+        return nullptr;
+    }
     linker.construct(*library);
     ++library->refs;
     if (l.adds != before) LOGI("loader", "loaded %s", library->path.c_str());

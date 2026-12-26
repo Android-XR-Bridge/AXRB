@@ -392,6 +392,20 @@ with it a start reads only that file and the sizes of the libraries. Folders of
 other versions, and the unversioned `lib` folder of earlier builds, are left
 alone: nothing removes them.
 
+## Loader: a `dlopen` that fails
+
+A failed `dlopen` leaves nothing behind (`Linker::undo` in `hle/loader.cpp`), as
+in bionic (`find_library` and `soinfo_unload` in `linker.cpp`): all libraries
+loaded for it are forgotten and unmapped, those from before stay, no constructor
+has run, and the next attempt starts afresh. They used to stay registered, so a
+second `dlopen`, or `System.loadLibrary` of a good library with the same file
+name, returned one that was never linked. A file whose segments are cut off is
+refused; Android also refuses one that lacks only its section headers, which the
+loader does not read. A strong import that nobody has is no failure here: it is
+bound to a stub and logged ("not provided"). Tests: `failed-load`
+(`direct/tests/hle/failed_load_test.cpp`; Android's own linker passes it too)
+and `test_failed_libraries` of the container tests.
+
 ## Translator
 
 Upstream Dynarmic (0BSD) with AXRB's own patches (`direct/patches`), all AXRB's

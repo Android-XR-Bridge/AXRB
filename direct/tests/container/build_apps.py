@@ -5,6 +5,7 @@
   software NativeActivity (native_app_glue) drawing with ANativeWindow_lock
   gles     the same drawing with EGL and OpenGL ES 3
   vulkan   the same drawing with a Vulkan swapchain
+  libraries  native libraries that cannot be loaded
   glview   Java only: GLSurfaceView with OpenGL ES 2 and 1, EGL14 offscreen
   media    android.media and the NDK's media library on a small clip
   platform  the Java API beside windows and media: databases, JSON, system calls,
@@ -39,6 +40,7 @@ APPS = {
     "gles": {"dir": "native", "define": "GLES", "flags": ["-lEGL", "-lGLESv3"]},
     "vulkan": {"dir": "native", "define": "VULKAN", "flags": ["-lvulkan"]},
     "glview": {"dir": "glview", "native": {}, "flags": []},
+    "libraries": {"dir": "libraries", "native": {"arm64-v8a": ["libraries/native.cpp"]}, "lib": "librariestest", "flags": ["-Wl,--no-as-needed", "-landroid"]},
     "media": {"dir": "media", "native": {"arm64-v8a": ["media/native.cpp", "media/microphone.cpp"]}, "lib": "mediatest", "flags": ["-lmediandk", "-landroid", "-llog", "-laaudio", "-lOpenSLES"]},
     "platform": {"dir": "platform", "native": {}, "flags": [], "plugin": "platform/plugin"},
     "buffers": {"dir": "buffers", "native": {"arm64-v8a": ["buffers/main.cpp"]}, "define": "BUFFERS", "assets": "media/assets",
