@@ -20,6 +20,7 @@
 #include "../platform/host_fs.h"
 #include "../platform/os.h"
 #include "../vfs.h"
+#include "../vk_host.h"
 
 #include <thread>
 
@@ -167,6 +168,9 @@ void start_dump_thread() {
 
 int hle_main(const HleOptions& input) {
     HleOptions o = input;
+    // AXRB_DIRECT_LINUX_SHUTDOWN=0: the ART-based mode's shutdown(2), which wakes nobody.
+    const char* linux_shutdown_setting = std::getenv("AXRB_DIRECT_LINUX_SHUTDOWN");
+    if (!linux_shutdown_setting || linux_shutdown_setting[0] != '0') use_linux_shutdown();
     // The HLE runtime's CPU defaults (strict exclusive stores, guest call
     // stack). Nothing here tags pointers (the heap is the runtime's own), so
     // translated code need not clear address tags. AXRB_DIRECT_TBI=1 keeps the
@@ -175,6 +179,10 @@ int hle_main(const HleOptions& input) {
         const char* tbi = std::getenv("AXRB_DIRECT_TBI");
         configure_hle_cpu(tbi && tbi[0] == '1');
     }
+    configure_hle_textures();
+    // AXRB_DIRECT_LINUX_EPOLL=0: the ART-based mode's epoll, without EPOLLET.
+    const char* linux_epoll_setting = std::getenv("AXRB_DIRECT_LINUX_EPOLL");
+    if (!linux_epoll_setting || linux_epoll_setting[0] != '0') use_linux_epoll();
     AppTraits traits;
     ContainerPlan plan;
     if (!o.apk.empty()) {

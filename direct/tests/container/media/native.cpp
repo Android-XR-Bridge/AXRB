@@ -20,6 +20,14 @@
 
 namespace {
 
+// Counts the threads that called back and ended since: their thread_locals go.
+std::atomic<int> g_ended{0};
+struct Caller {
+    bool here = false;
+    ~Caller() { g_ended += here; }
+};
+thread_local Caller t_caller;
+
 struct Reader {
     std::atomic<int> images{0};
     std::string first, last;
@@ -48,6 +56,7 @@ std::string colours(AImage* image) {
 
 void on_image(void* context, AImageReader* reader) {
     auto* r = static_cast<Reader*>(context);
+    t_caller.here = true;
     AImage* image = nullptr;
     if (AImageReader_acquireNextImage(reader, &image) != AMEDIA_OK) return;
     if (r->images++ == 0) {
@@ -141,6 +150,7 @@ void on_input(AMediaCodec* codec, void* user, int32_t index) {
 }
 void on_output(AMediaCodec* codec, void* user, int32_t index, AMediaCodecBufferInfo* info) {
     auto* a = static_cast<Async*>(user);
+    t_caller.here = true;
     a->frames += info->size > 0;
     const bool end = info->flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM;
     AMediaCodec_releaseOutputBuffer(codec, index, false);
@@ -226,4 +236,5 @@ extern "C" JNIEXPORT void JNICALL Java_axrb_test_media_MainActivity_ndk(JNIEnv*,
     AMediaFormat_delete(format);
     AMediaExtractor_delete(extractor);
     asynchronous(fd, offset, length);
+    REPORT("ndk_threads_ended", "%d", g_ended.load());
 }

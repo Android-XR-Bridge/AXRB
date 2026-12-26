@@ -390,10 +390,18 @@ int64_t ConsoleFile::ioctl(GuestThread&, uint64_t, uint64_t) { return -ENOTTY_; 
 // ---------------------------------------------------------------------------
 // Pipes
 
+static bool g_linux_shutdown = false;
+void use_linux_shutdown() { g_linux_shutdown = true; }
+bool linux_shutdown() { return g_linux_shutdown; }
+
 PipeFile::PipeFile(std::shared_ptr<PipeBuffer> in, std::shared_ptr<PipeBuffer> out, bool socket)
     : in_(std::move(in)), out_(std::move(out)), socket_(socket) {}
 
 PipeFile::~PipeFile() {
+    if (socket_ && linux_shutdown()) {
+        shutdown(SHUT_RDWR_);
+        return;
+    }
     if (out_) {
         std::lock_guard<std::mutex> held(out_->lock);
         out_->writer_closed = true;
@@ -408,7 +416,18 @@ PipeFile::~PipeFile() {
 
 WaitQueue* PipeFile::wait_queue() { return in_ ? &in_->waiters : (out_ ? &out_->waiters : nullptr); }
 
+void PipeFile::wait_queues(uint32_t events, std::vector<WaitQueue>& out) {
+    if (in_) out.push_back(in_->waiters);
+    if (out_ && (!in_ || (events & kWriteEvents))) out.push_back(out_->waiters);
+}
+
+// Each queue serves both ends: ours are the data of one and the space of the other.
+uint64_t PipeFile::edges(uint32_t events) {
+    return (in_ ? in_->waiters.edges(events & ~kWriteEvents) : 0) + (out_ ? out_->waiters.edges(events & ~kReadEvents) : 0);
+}
+
 uint32_t PipeFile::poll_mask() {
+    if (socket_ && linux_shutdown()) return socket_mask();
     uint32_t mask = 0;
     if (in_) {
         std::lock_guard<std::mutex> held(in_->lock);
@@ -423,9 +442,31 @@ uint32_t PipeFile::poll_mask() {
     return mask;
 }
 
+// Linux's unix_poll(): POLLHUP only when both directions have ended.
+uint32_t PipeFile::socket_mask() {
+    uint32_t mask = 0;
+    bool ended, broken;
+    {
+        std::lock_guard<std::mutex> held(in_->lock);
+        ended = in_->writer_closed || in_->reader_shut;
+        if (!in_->bytes.empty() || ended) mask |= POLLIN_ | POLLRDNORM_;
+    }
+    {
+        std::lock_guard<std::mutex> held(out_->lock);
+        broken = out_->reader_closed || out_->writer_shut;
+        if (out_->bytes.size() < out_->capacity || broken) mask |= POLLOUT_ | POLLWRNORM_;
+    }
+    if (ended) mask |= POLLRDHUP_ | (broken ? POLLHUP_ : 0);
+    return mask;
+}
+
+// When a wait of `ns` from now ends, for block_until (0: never).
+static int64_t deadline_in(int64_t ns) { return ns ? add_time(ticks_now(), scale_time(ns, ticks_per_second(), 1000000000)) : 0; }
+
 int64_t PipeFile::read(GuestThread& t, uint64_t buf, uint64_t len) {
     if (!in_) return -EBADF_;
     if (!len) return 0;
+    const int64_t deadline = deadline_in(rcvtimeo_ns_);
     for (;;) {
         {
             std::lock_guard<std::mutex> held(in_->lock);
@@ -433,33 +474,51 @@ int64_t PipeFile::read(GuestThread& t, uint64_t buf, uint64_t len) {
                 size_t n = static_cast<size_t>(std::min<uint64_t>(len, in_->bytes.size()));
                 std::vector<uint8_t> chunk(in_->bytes.begin(), in_->bytes.begin() + static_cast<ptrdiff_t>(n));
                 if (!guest_write(buf, chunk.data(), n)) return -EFAULT_;
+                // Like Linux: any space is news for a socket, but only the
+                // first for a full pipe.
+                const bool space = socket_ || in_->bytes.size() >= in_->capacity;
                 in_->bytes.erase(in_->bytes.begin(), in_->bytes.begin() + static_cast<ptrdiff_t>(n));
-                in_->waiters.wake_all();  // writers waiting for space
+                in_->waiters.wake_all(space ? POLLOUT_ : 0);  // writers waiting for space
                 return static_cast<int64_t>(n);
             }
-            if (in_->writer_closed) return 0;
+            if (in_->writer_closed || in_->reader_shut) return 0;
         }
         if (nonblocking()) return -EAGAIN_;
         in_->waiters.add(&t);
         int64_t r = block_until(t, [&] {
             std::lock_guard<std::mutex> held(in_->lock);
-            return !in_->bytes.empty() || in_->writer_closed;
-        }, 0, "pipe read");
+            return !in_->bytes.empty() || in_->writer_closed || in_->reader_shut;
+        }, deadline, "pipe read");
         in_->waiters.remove(&t);
-        if (r < 0) return r;
+        if (r < 0) return r == -ETIMEDOUT_ ? -EAGAIN_ : r;
     }
 }
 
-int64_t PipeFile::write(GuestThread& t, uint64_t buf, uint64_t len) {
+int64_t PipeFile::write(GuestThread& t, uint64_t buf, uint64_t len) { return put(t, buf, len, 0); }
+
+int64_t PipeFile::send(GuestThread& t, const std::vector<kiovec>& vecs, int flags) {
+    int64_t done = 0;
+    for (const kiovec& v : vecs) {
+        const int64_t r = put(t, v.base, v.len, done ? flags | MSG_NOSIGNAL_ : flags);
+        if (r < 0) return done ? done : r;
+        done += r;
+        if (static_cast<uint64_t>(r) < v.len) break;
+    }
+    return done;
+}
+
+int64_t PipeFile::put(GuestThread& t, uint64_t buf, uint64_t len, int flags) {
     if (!out_) return -EBADF_;
+    const int64_t deadline = deadline_in(sndtimeo_ns_);
     std::vector<uint8_t> data(static_cast<size_t>(len));
     if (len && !guest_read(buf, data.data(), data.size())) return -EFAULT_;
     uint64_t done = 0;
     while (done < len) {
         {
             std::lock_guard<std::mutex> held(out_->lock);
-            if (out_->reader_closed) {
+            if (out_->reader_closed || out_->writer_shut) {
                 if (done) return static_cast<int64_t>(done);
+                if (flags & MSG_NOSIGNAL_) return -EPIPE_;
                 ksiginfo info{};
                 info.si_signo = SIGPIPE_;
                 info.si_code = SI_USER_;
@@ -472,23 +531,38 @@ int64_t PipeFile::write(GuestThread& t, uint64_t buf, uint64_t len) {
                 out_->bytes.insert(out_->bytes.end(), data.begin() + static_cast<ptrdiff_t>(done),
                                    data.begin() + static_cast<ptrdiff_t>(done + n));
                 done += n;
-                out_->waiters.wake_all();
+                out_->waiters.wake_all(POLLIN_);
                 continue;
             }
         }
-        if (nonblocking()) return done ? static_cast<int64_t>(done) : -EAGAIN_;
+        if (nonblocking() || (flags & MSG_DONTWAIT_)) return done ? static_cast<int64_t>(done) : -EAGAIN_;
         out_->waiters.add(&t);
         int64_t r = block_until(t, [&] {
             std::lock_guard<std::mutex> held(out_->lock);
-            return out_->reader_closed || out_->bytes.size() < out_->capacity;
-        }, 0, "pipe write");
+            return out_->reader_closed || out_->writer_shut || out_->bytes.size() < out_->capacity;
+        }, deadline, "pipe write");
         out_->waiters.remove(&t);
-        if (r < 0) return done ? static_cast<int64_t>(done) : r;
+        if (r < 0) return done ? static_cast<int64_t>(done) : r == -ETIMEDOUT_ ? -EAGAIN_ : r;
     }
     return static_cast<int64_t>(done);
 }
 
 void PipeFile::shutdown(int how) {
+    if (socket_ && linux_shutdown()) {
+        // Both directions first, then the wakes: a thread that waits for
+        // POLLHUP looks once.
+        if (how != SHUT_RD_) {
+            std::lock_guard<std::mutex> held(out_->lock);
+            out_->writer_closed = out_->writer_shut = true;
+        }
+        if (how != SHUT_WR_) {
+            std::lock_guard<std::mutex> held(in_->lock);
+            in_->reader_closed = in_->reader_shut = true;
+        }
+        out_->waiters.wake_all();
+        in_->waiters.wake_all();
+        return;
+    }
     if ((how == SHUT_WR_ || how == SHUT_RDWR_) && out_) {
         std::lock_guard<std::mutex> held(out_->lock);
         out_->writer_closed = true;
@@ -541,7 +615,7 @@ int64_t EventFile::read(GuestThread& t, uint64_t buf, uint64_t len) {
                 uint64_t value = semaphore_ ? 1 : counter_;
                 counter_ -= value;
                 if (!guest_write(buf, &value, 8)) return -EFAULT_;
-                waiters_.wake_all();
+                waiters_.wake_all(POLLOUT_);
                 return 8;
             }
         }
@@ -564,7 +638,7 @@ int64_t EventFile::write(GuestThread&, uint64_t buf, uint64_t len) {
     std::lock_guard<std::mutex> held(lock_);
     if (counter_ + value < counter_ || counter_ + value == ~0ull) return -EAGAIN_;
     counter_ += value;
-    waiters_.wake_all();
+    waiters_.wake_all(POLLIN_);
     return 8;
 }
 
@@ -602,6 +676,26 @@ int64_t TimerFile::readable_in_ns() {
     return std::max<int64_t>(1, next_ns_ - (clock_ == CLOCK_REALTIME_ ? realtime_ns() : monotonic_ns()));
 }
 
+// An interval timer that is not read expires many times, but Linux tells of
+// the first only.
+uint64_t TimerFile::edges_locked() {
+    const bool expired = next_ns_ && (clock_ == CLOCK_REALTIME_ ? realtime_ns() : monotonic_ns()) >= next_ns_;
+    return 2 * rounds_ + expired;
+}
+
+uint64_t TimerFile::edges(uint32_t) {
+    std::lock_guard<std::mutex> held(lock_);
+    return edges_locked();
+}
+
+int64_t TimerFile::edge_in_ns(uint32_t, uint64_t seen) {
+    std::lock_guard<std::mutex> held(lock_);
+    const uint64_t now = edges_locked();
+    if (now != seen) return 1;
+    if (!next_ns_ || (now & 1)) return -1;
+    return std::max<int64_t>(1, next_ns_ - (clock_ == CLOCK_REALTIME_ ? realtime_ns() : monotonic_ns()));
+}
+
 int64_t TimerFile::read(GuestThread& t, uint64_t buf, uint64_t len) {
     if (len < 8) return -EINVAL_;
     for (;;) {
@@ -609,7 +703,10 @@ int64_t TimerFile::read(GuestThread& t, uint64_t buf, uint64_t len) {
         {
             std::lock_guard<std::mutex> held(lock_);
             uint64_t count = expirations_locked();
-            if (count) return guest_write(buf, &count, 8) ? 8 : -EFAULT_;
+            if (count) {
+                ++rounds_;
+                return guest_write(buf, &count, 8) ? 8 : -EFAULT_;
+            }
             if (next_ns_) wait_ns = next_ns_ - (clock_ == CLOCK_REALTIME_ ? realtime_ns() : monotonic_ns());
         }
         if (nonblocking()) return -EAGAIN_;
@@ -632,6 +729,7 @@ int64_t TimerFile::settime(int flags, const kitimerspec& value, kitimerspec* old
     if (!v) next_ns_ = 0;
     else if (flags & TIMER_ABSTIME_) next_ns_ = v;
     else next_ns_ = (clock_ == CLOCK_REALTIME_ ? realtime_ns() : monotonic_ns()) + v;
+    ++rounds_;
     waiters_.wake_all();
     return 0;
 }
@@ -671,6 +769,8 @@ int64_t EpollFile::ctl(int op, int fd, const kepoll_event* event) {
             it->second.events = event->events;
             it->second.data = event->data;
             it->second.disabled = false;
+            it->second.armed = true;
+            if (linux_epoll()) ++changes_;  // another event can have another queue
             waiters_.wake_all();
             return 0;
         case EPOLL_CTL_DEL_:
@@ -756,6 +856,127 @@ int64_t EpollFile::wait(GuestThread& t, uint64_t events, int max, int64_t deadli
 int64_t EpollFile::stat(kstat& st) {
     fill_simple_stat(st, 0600, 0, reinterpret_cast<uint64_t>(this) >> 4);
     return 0;
+}
+
+// The HLE runtime's epoll (see use_linux_epoll).
+
+uint32_t LinuxEpollFile::poll_mask() {
+    std::lock_guard<std::mutex> held(lock_);
+    for (auto& [fd, interest] : interests_) {
+        auto file = interest.file.lock();
+        if (!file || interest.disabled) continue;
+        if ((interest.events & EPOLLET_) && !interest.armed && file->edges(interest.events) == interest.seen) continue;
+        if (file->poll_mask() & (interest.events | POLLERR_ | POLLHUP_)) return POLLIN_;
+    }
+    return 0;
+}
+
+int64_t LinuxEpollFile::readable_in_ns() {
+    std::lock_guard<std::mutex> held(lock_);
+    int64_t first = -1;
+    for (auto& [fd, interest] : interests_) {
+        if (interest.disabled || !(interest.events & POLLIN_)) continue;
+        if (auto file = interest.file.lock())
+            first = sooner(first, interest.events & EPOLLET_ ? file->edge_in_ns(interest.events, interest.seen) : file->readable_in_ns());
+    }
+    return first;
+}
+
+void LinuxEpollFile::wait_queues(uint32_t, std::vector<WaitQueue>& out) {
+    std::lock_guard<std::mutex> held(lock_);
+    out.push_back(waiters_);
+    for (auto& [fd, interest] : interests_)
+        if (auto file = interest.file.lock()) file->wait_queues(interest.events, out);
+}
+
+// For an epoll that watches this one: an edge of any interest is one of the
+// epoll, and so is a new or modified interest, which wakes its own queue.
+uint64_t LinuxEpollFile::edges(uint32_t) {
+    std::lock_guard<std::mutex> held(lock_);
+    for (auto& [fd, interest] : interests_) {
+        auto file = interest.file.lock();
+        if (!file || interest.disabled) continue;
+        const uint64_t now = file->edges(interest.events);
+        if (now != interest.counted) ++edges_;
+        interest.counted = now;
+    }
+    return edges_ + waiters_.edges(~0u);
+}
+
+int64_t LinuxEpollFile::edge_in_ns(uint32_t events, uint64_t seen) {
+    if (edges(events) != seen) return 1;
+    std::lock_guard<std::mutex> held(lock_);
+    int64_t first = -1;
+    for (auto& [fd, interest] : interests_)
+        if (auto file = interest.file.lock(); file && !interest.disabled)
+            first = sooner(first, file->edge_in_ns(interest.events, interest.counted));
+    return first;
+}
+
+int64_t LinuxEpollFile::wait(GuestThread& t, uint64_t events, int max, int64_t deadline) {
+    if (max <= 0) return -EINVAL_;
+    std::vector<kepoll_event> ready;
+    // The queues, not the files: a close by another thread takes effect at once.
+    std::vector<WaitQueue> watched;
+    uint64_t seen = ~0ull;
+    bool nested = false;  // an epoll is watched, whose own interests change unseen
+    auto collect = [&]() {
+        ready.clear();
+        std::lock_guard<std::mutex> held(lock_);
+        if (seen != changes_ || nested) {
+            seen = changes_;
+            std::vector<WaitQueue> queues;
+            for (auto& [fd, in] : interests_) {
+                auto file = in.file.lock();
+                if (!file) continue;
+                file->wait_queues(in.events, queues);
+                nested |= dynamic_cast<EpollFile*>(file.get()) != nullptr;
+            }
+            const auto known = watched.size();
+            for (WaitQueue& q : queues) {
+                const auto end = watched.begin() + static_cast<ptrdiff_t>(known);
+                if (std::find(watched.begin(), end, q) != end) continue;
+                q.add(&t);
+                watched.push_back(std::move(q));
+            }
+        }
+        for (auto it = interests_.begin(); it != interests_.end();) {
+            auto file = it->second.file.lock();
+            if (!file) {
+                it = interests_.erase(it);
+                continue;
+            }
+            Interest& in = it->second;
+            ++it;
+            uint64_t edges = 0;
+            if (in.events & EPOLLET_) {
+                edges = file->edges(in.events);
+                if (in.disabled || (!in.armed && edges == in.seen)) continue;
+            }
+            uint32_t mask = file->poll_mask() & (in.events | EPOLLERR_ | EPOLLHUP_);
+            if (mask && !in.disabled && static_cast<int>(ready.size()) < max) {
+                ready.push_back({mask, 0, in.data});
+                if (in.events & EPOLLONESHOT_) in.disabled = true;
+            } else if (mask) {
+                continue;  // no room: still due at the next call
+            }
+            in.armed = false;
+            in.seen = edges;
+        }
+        return !ready.empty();
+    };
+    waiters_.add(&t);
+    int64_t r = 0;
+    if (!collect()) {
+        if (deadline == -1) r = -ETIMEDOUT_;
+        else r = block_until(t, collect, deadline, "epoll_wait", [this] { return readable_in_ns(); });
+    }
+    waiters_.remove(&t);
+    for (WaitQueue& q : watched) q.remove(&t);
+    if (r == -EINTR_) return r;
+    if (ready.empty()) return 0;
+    if (!guest_write(events, ready.data(), ready.size() * sizeof(kepoll_event))) return -EFAULT_;
+    return static_cast<int64_t>(ready.size());
 }
 
 // ---------------------------------------------------------------------------
@@ -893,7 +1114,7 @@ int64_t stat_path(const std::string& path, bool follow, kstat& st) {
     switch (r.kind) {
         case Resolved::Host: {
             os::FileInfo info;
-            if (int64_t error = os::path_info(r.host, info)) return error;
+            if (int64_t error = vfs().host_info(r.host, info)) return error;
             fill_stat(st, info, r.guest);
             if (r.read_only) {
                 // Read-only mounts are the system image: root-owned, as on a device.
@@ -947,7 +1168,7 @@ int64_t open_path(GuestThread&, const std::string& path, uint32_t flags, uint32_
         }
         case Resolved::Host: {
             bool directory = false;
-            const bool exists = os::path_exists(r.host, &directory);
+            const bool exists = vfs().host_exists(r.host, &directory);
             if ((flags & O_DIRECTORY_) && exists && !directory) return -ENOTDIR_;
             if (directory && access != O_RDONLY_) return -EISDIR_;
             if (r.read_only && (wants_write || (!exists && (flags & O_CREAT_)))) return exists ? -EROFS_ : (flags & O_CREAT_) ? -EROFS_ : -ENOENT_;
@@ -1519,7 +1740,7 @@ int64_t sys_files(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled)
             return fds().install(file, (a[1] & O_CLOEXEC_) != 0);
         }
         case 20: {  // epoll_create1
-            auto file = std::make_shared<EpollFile>();
+            std::shared_ptr<EpollFile> file = linux_epoll() ? std::make_shared<LinuxEpollFile>() : std::make_shared<EpollFile>();
             return fds().install(file, (a[0] & O_CLOEXEC_) != 0);
         }
         case 21: {  // epoll_ctl

@@ -1,13 +1,19 @@
+#include "../platform/sockets.h"  // before windows.h
+
 #include "entry.h"
 
 #include "native_libs.h"
 #include "system_fonts.h"
 
+#include "../code_store.h"
 #include "../jit_warm.h"
 #include "../log.h"
 #include "../platform/host_fs.h"
 #include "../sysroot.h"
 #include "../vfs.h"
+
+#include "arun/zip_reader.h"
+#include "render.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -148,18 +154,38 @@ void warm_start_profile(const LaunchOptions& options, const std::wstring& data) 
     warm_start(data + L"\\jit-profiles\\" + widen(name) + L".hle.axrbjit", warm);
 }
 
+// Translated code kept between starts (code_store.h): a folder per app, outside
+// of what is mounted for the app, with one file for its version. Called while
+// the library's path is still the host's.
+void code_store_start_for(const LaunchOptions& options, const std::wstring& data) {
+    std::string name;
+    if (!profile_name(options.hle, name)) return;
+    const size_t fingerprint = name.rfind('-');
+    code_store_start(data + L"\\code-cache", name.substr(0, fingerprint), name.substr(fingerprint + 1));
+}
+
 }  // namespace
 
 int launch(LaunchOptions& options) {
+    arun::pkg::UseFastZipReading(true);
+    os::set_file_read_ahead(true);  // before the first file
+    os::keep_timer_resolution_when_hidden();
+    arun::fw::Graphics::parallel_images = true;
     std::wstring data = options.data.empty() ? data_root() : options.data;
     os::make_directories(data + L"\\hle-root");
     os::make_directories(data + L"\\data\\local\\tmp");
     os::make_directories(data + L"\\sdcard");
+    // AXRB_DIRECT_QUICK_PATHS=0 asks the host as the ART-based mode does.
+    const char* quick = std::getenv("AXRB_DIRECT_QUICK_PATHS");
+    vfs().set_quick(!(quick && quick[0] == '0'));
     vfs().add_mount("/", data + L"\\hle-root", true);
     vfs().add_mount("/data", data + L"\\data", false);
     vfs().add_mount("/storage/emulated/0", data + L"\\sdcard", false);
     vfs().add_symlink("/sdcard", "/storage/emulated/0");
     mount_system_fonts();
+    // AXRB_DIRECT_LINUX_LOOPBACK=0: local connects as in the ART-based mode.
+    const char* loopback = std::getenv("AXRB_DIRECT_LINUX_LOOPBACK");
+    if (!loopback || loopback[0] != '0') os::use_linux_loopback();
     for (const auto& [guest, host] : options.read_only_mounts) {
         bool directory = false;
         if (!os::path_exists(host, &directory)) {
@@ -194,6 +220,7 @@ int launch(LaunchOptions& options) {
         h.screenshot_dir = std::filesystem::absolute(os::fs_path(options.input_script)).parent_path().wstring();
     }
     h.data_root = data;
+    code_store_start_for(options, data);
     warm_start_profile(options, data);
     if (h.apk.empty()) {
         mount_host(h.library, "/data/local/tmp/axrb-host");
@@ -207,6 +234,7 @@ int launch(LaunchOptions& options) {
     for (auto& e : options.env) h.env.push_back(e);
     h.props = options.props;
     const int code = hle_main(h);
+    code_store_report();
     LOGI("main", "HLE runtime exited (%d)", code);
     log_flush();
     return code;

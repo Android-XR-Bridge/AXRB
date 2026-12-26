@@ -221,26 +221,35 @@ axrb_test(time-math SOURCES tests/time_math.cpp)
 axrb_test(sigmask-wait SOURCES tests/sigmask_wait.cpp)
 axrb_test(package-cookies SOURCES tests/hle/package_cookies.cpp)
 axrb_test(spirv-init SOURCES tests/spirv_init.cpp)
+axrb_test(gpu-astc SOURCES tests/gpu_astc.cpp INCLUDES "${AXRB_VULKAN_HEADERS}" "${AXRB_ROOT}/runtime/vulkan")
 axrb_test(xr-frame SOURCES tests/xr_frame.cpp INCLUDES ${_openxr})
 axrb_test(vrapi-layers SOURCES tests/vrapi_layers.cpp INCLUDES ${_openxr})
 axrb_test(meta-extensions SOURCES tests/meta_extensions.cpp INCLUDES ${_openxr})
 axrb_test(vk-cache SOURCES tests/vk_cache.cpp)
+axrb_test(mapped-copy SOURCES tests/mapped_copy.cpp INCLUDES "${AXRB_ROOT}/runtime/vulkan")
 axrb_test(jit-warm SOURCES tests/jit_warm.cpp)
+axrb_test(jit-fallbacks SOURCES tests/jit_fallbacks.cpp LIBRARIES dynarmic)
 axrb_test(profiler-support SOURCES tests/profiler_support.cpp)
 axrb_test(ifunc-arg SOURCES tests/hle/ifunc_arg_test.cpp)
+axrb_test(gpu-etc2 SOURCES tests/gpu_etc2.cpp src/bc7_portable.cpp LIBRARIES ${CMAKE_DL_LIBS}
+  INCLUDES src/compat "${AXRB_VULKAN_HEADERS}" "${AXRB_ROOT}/runtime/vulkan")
+target_compile_options(axrb-gpu-etc2-test PRIVATE -ffp-contract=off)  # the shader rounds every step, as x64 does
+set_tests_properties(gpu-etc2 PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL ON)  # it keeps the GPU busy, rincast-runtime measures frame times
 axrb_test(dl-api SOURCES tests/hle/dl_api_test.cpp)
 axrb_test(lse-advertise SOURCES tests/hle/lse_advertise_test.cpp src/fallback.cpp ${AXRB_PLATFORM_SOURCES})
+axrb_test(jit-tables SOURCES tests/jit_tables.cpp LIBRARIES dynarmic fmt::fmt merry::mcl tsl::robin_map INCLUDES "${DYNARMIC_SOURCE}/src")
 axrb_test(host-abi SOURCES tests/hle/host_abi_test.cpp src/hle/libm.cpp src/hle/libc_memory.cpp LIBRARIES mimalloc-static)
 axrb_test(sched SOURCES tests/hle/sched_test.cpp src/threads.cpp src/signals.cpp ${AXRB_PLATFORM_SOURCES})
 set_tests_properties(sched PROPERTIES TIMEOUT 600 FAIL_REGULAR_EXPRESSION "SCHED_HANG;SCHED_FATAL")
 axrb_test(native-libs SOURCES tests/hle/native_libs_test.cpp src/hle/native_libs.cpp src/log.cpp ${AXRB_PLATFORM_SOURCES} LIBRARIES arun_package)
+axrb_test(asset-stream SOURCES tests/hle/asset_stream_test.cpp src/hle/asset_stream.cpp LIBRARIES arun_package axrb_zlib)
 axrb_test(container-core SOURCES tests/hle/container_core_test.cpp LIBRARIES axrb-container-core)
 if(APPLE)
   axrb_test(canvas SOURCES tests/canvas/canvas_test.cpp LIBRARIES axrb-canvas)
 else()
   axrb_test(canvas SOURCES tests/canvas/canvas_test.cpp LIBRARIES axrb-canvas ARGUMENTS --basic)
 endif()
-axrb_test(platform SOURCES tests/hle/platform_test.cpp src/log.cpp ${AXRB_PLATFORM_SOURCES})
+axrb_test(platform SOURCES tests/hle/platform_test.cpp src/log.cpp src/vfs.cpp ${AXRB_PLATFORM_SOURCES})
 
 # arm64 programs in the runtime, as on Windows.
 set(_tests "${CMAKE_BINARY_DIR}/tests")
@@ -264,9 +273,24 @@ function(axrb_guest_test name library api)  # further arguments: flags
     set_tests_properties(${name} PROPERTIES TIMEOUT 300)
   endif()
 endfunction()
+axrb_guest_test(socket-shutdown socket_shutdown 29 -std=c++20)
+if(TEST socket-shutdown)  # and the ART-based mode's shutdown, see socket_shutdown_test.cpp
+  add_test(NAME socket-shutdown-host COMMAND axrb-hle --data "${_tests}/socket-shutdown-host-data"
+    --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+    --hle "${_tests}/libaxrb_socket_shutdown_test.so" --hle-entry axrb_socket_shutdown_test -- host)
+  set_tests_properties(socket-shutdown-host PROPERTIES TIMEOUT 300 ENVIRONMENT "AXRB_DIRECT_LINUX_SHUTDOWN=0")
+  set_tests_properties(socket-shutdown socket-shutdown-host PROPERTIES PASS_REGULAR_EXPRESSION "socket shutdown test: 0 failure")
+endif()
 axrb_guest_test(syscall-gate syscall_gate 29)
 axrb_guest_test(extra-libc extra_libc 35 -Wl,--no-undefined -landroid -lz -lm)
-foreach(_pair "syscall-gate;syscall gate test: 0 failure" "extra-libc;extra libc test: 0 failure")
+axrb_guest_test(epoll-edge epoll_edge 29 -std=c++20)
+if(TEST epoll-edge)  # the ART-based mode's epoll, see epoll_edge_test.cpp
+  add_test(NAME epoll-level COMMAND axrb-hle --data "${_tests}/epoll-level-data" --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+    --hle "${_tests}/libaxrb_epoll_edge_test.so" --hle-entry axrb_epoll_edge_test -- level ignored)
+  set_tests_properties(epoll-level PROPERTIES TIMEOUT 300 ENVIRONMENT "AXRB_DIRECT_LINUX_EPOLL=0")
+endif()
+foreach(_pair "syscall-gate;syscall gate test: 0 failure" "extra-libc;extra libc test: 0 failure" "epoll-edge;epoll edge test: 0 failure"
+    "epoll-level;epoll edge test: 0 failure")
   list(GET _pair 0 _name)
   list(GET _pair 1 _pass)
   if(TEST ${_name})

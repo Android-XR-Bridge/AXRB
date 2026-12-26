@@ -17,12 +17,17 @@ import os
 import pathlib
 import re
 import shutil
+import sqlite3
+import stat
 import struct
 import subprocess
 import sys
 import time
 import unittest
+import xml.etree.ElementTree
+import zipfile
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -99,14 +104,18 @@ def convert(name):
     jdk = build_apps.find_jdk(OPTIONS.jdk)
     apk = build_app(name, jdk)
     jar, stamp = apk.with_suffix(".jar"), apk.with_suffix(".jar.stamp")
-    framework = OPTIONS.build / "framework"
-    converter = framework / "axrb-converter.jar"
-    key = f"{apk.with_suffix('.stamp').read_text()} {converter.stat().st_mtime_ns}"
+    key = f"{apk.with_suffix('.stamp').read_text()} {(OPTIONS.build / 'framework' / 'axrb-converter.jar').stat().st_mtime_ns}"
     if not jar.exists() or not stamp.exists() or stamp.read_text() != key:
-        subprocess.run([str(jdk / "bin" / f"java{build_apps.EXE}"), "-cp", os.pathsep.join([str(converter), str(framework / "lib" / "*")]),
-                        "com.axrb.converter.Main", str(apk), str(jar)], check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        run_converter(jdk, apk, jar).check_returncode()
         stamp.write_text(key)
     return apk, jar, jdk
+
+
+def run_converter(jdk, code, jar, *options, errors=None):
+    framework = OPTIONS.build / "framework"
+    return subprocess.run([str(jdk / "bin" / f"java{build_apps.EXE}"), *options, "-cp",
+                           os.pathsep.join([str(framework / "axrb-converter.jar"), str(framework / "lib" / "*")]), "com.axrb.converter.Main",
+                           str(code), str(jar)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors)
 
 
 class Run:
@@ -199,11 +208,13 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual(r["orientation"], ["2"])
         self.assertEqual(r["sdk"], ["32/32"])
         self.assertGreater(int(r["memory"][0]), 1 << 30)
+        self.assertEqual(r["heap"], ["1024 of 512/1024"])  # android:largeHeap
         self.assertEqual(r["count"], ["1", "2"])
         self.assertEqual(r["long_click"], ["true"])
         self.assertEqual(r["typed"], ["Hello 1"])
         self.assertEqual(r["checked"], ["true"])
         self.assertIn("true", r["scrolled"])
+        self.assertEqual((r["text_lines"], r["text_typing"], r["text_strips"]), (["ok"], ["ok"], ["ok"]))
         self.assertEqual(r["jnigraphics"], ["4:ff112233"])
         self.assertEqual(r["native"], ["ok"])
         self.assertEqual((r["looper"], r["frames"]), (["ping"], ["ok"]))
@@ -233,6 +244,12 @@ class ContainerTest(unittest.TestCase):
         self.finished(run)
         self.assertEqual(run.results["runs"], ["2"])
 
+    def test_assets(self):
+        run = Run("assets", "wait 20000", limit=40)
+        self.finished(run)
+        areas = "content positions closed missing damaged descriptors threads abandoned native".split()
+        self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
+
     def test_phone_profile(self):
         run = Run("views", "screenshot phone.png\nclose", label="views-phone", options=["--profile", "phone"], size=None)
         self.finished(run)
@@ -259,6 +276,12 @@ class ContainerTest(unittest.TestCase):
                 self.near(image, 20, y, left, f"{name}, left half")
                 self.near(image, image[0] - 20, y, right, f"{name}, right half")
         return run
+
+    def test_http_keep_alive(self):
+        run = Run("keepalive", "wait 40000", limit=60)
+        self.finished(run)
+        areas = "http https named_time named_time_over closed_put closed_put_https closed_post limits".split()
+        self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
 
     def test_native_software(self):
         self.drawing("software")
@@ -342,7 +365,7 @@ class ContainerTest(unittest.TestCase):
             colours(last, *((yellow, others) if yuv else (rgb[1], rgb[2])))
         self.assertEqual((r["hardware_buffer_35"], r["hardware_buffer_1"], r["ndk_buffer"]), (["320x240"],) * 3)
         self.assertEqual(r["texture_updates"], ["true/true/0"])
-        self.assertEqual(r["ndk_async"], ["90/1/0"])
+        self.assertEqual((r["ndk_async"], r["ndk_threads_ended"]), (["90/1/0"], ["2"]))
         self.assertEqual(r["metadata"], ["320 3000 yes"])
         before, after, size = r["frames"][0].split()
         colours(before, rgb[0], [])
@@ -369,9 +392,82 @@ class ContainerTest(unittest.TestCase):
     def test_platform(self):
         run = Run("platform", "wait 20000", limit=40)
         self.finished(run)
-        areas = ("json sqlite sqlite_helper sqlite_threads sqlite_errors os_files os_sockets text services broadcasts managers package web plugin").split()
+        areas = ("json sqlite sqlite_helper sqlite_threads sqlite_errors sqlite_wal sqlite_wal_connections sqlite_wal_schema "
+                 "sqlite_wal_cancel sqlite_wal_modes sqlite_wal_stress os_files java_files expansion os_sockets text services "
+                 "broadcasts managers memory package web plugin").split()
         self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
         self.assertEqual((run.results["recreated"], run.results["retained"]), (["yes"], ["object"]))
+        self.assertEqual(run.results["sqlite_large"], ["ok"])
+
+    def test_preferences(self):
+        run = Run("prefs", "wait 30000", label="prefs-rules", options=["--env", "PREFS_TEST=rules"], limit=40)
+        self.finished(run)
+        self.assertNotIn("queued write failed", run.log)
+        areas = "thread commit threads listeners deleted sets errors".split()
+        self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
+
+    def applied(self, data, name="end"):
+        """The last of 300 apply() calls is in the file, and the file is whole."""
+        file = data / "data" / "data" / "axrb.test.prefs" / "shared_prefs" / f"{name}.xml"
+        entries = {e.get("name"): e.get("value") for e in xml.etree.ElementTree.parse(file).getroot()}
+        self.assertEqual((entries.get("counter"), len(entries)), ("299", 20001))
+        self.assertFalse(file.with_name(file.name + ".bak").exists())
+
+    def test_preferences_outlive_the_app(self):
+        """However it ends, right after apply()."""
+        ends = {"finish": 0, "steps": 0, "service": 0, "exit": 3, "exit_hook": 3, "exit_first": 3, "kill": 9, "crash": 1, "crash_thread": 10,
+                "end": 0, "limit": 0}
+        scripts = {"steps": "wait 100\nclose", "end": "wait 100\nclose"}  # as closing the window
+        convert("prefs")  # not in each thread
+
+        def session(end):
+            return Run("prefs", scripts.get(end, "wait 20000"), label=f"prefs-{end}", limit=3 if end == "limit" else 20,
+                       options=["--env", f"PREFS_TEST={'end' if end == 'limit' else end}"])
+        with ThreadPoolExecutor(4) as pool:
+            runs = dict(zip(ends, pool.map(session, ends), strict=True))
+        for end, run in runs.items():
+            with self.subTest(end):
+                self.assertEqual(run.code, ends[end], run.log[-3000:])
+                if end != "limit":
+                    self.assertNotIn("time limit", run.log)
+                for name in {"steps": ("paused", "stopped"), "service": ("started", "stopped")}.get(end, ("end",)):
+                    self.applied(run.dir / "data", name)
+        self.assertEqual([runs["steps"].results.get(name) for name in ("pause", "stop")], [["ok"]] * 2)
+        self.assertEqual([runs["service"].results.get(name) for name in ("service_start", "service_stop")], [["ok"]] * 2)
+
+    def test_preferences_survive_a_kill(self):
+        """The last changes may be lost then, but not the file."""
+        for count in range(4):
+            run = Run("prefs", "wait 20000", label="prefs-torn", options=["--env", "PREFS_TEST=torn"], fresh=count == 0)
+            self.assertEqual(run.code, 4, run.log[-3000:])
+            self.assertEqual(run.results.get("loaded"), ["ok"] if count else None)
+
+    def test_preferences_and_container_stop(self):
+        jdk = build_apps.find_jdk(OPTIONS.jdk)
+        root, name = OPTIONS.work / "store-prefs", "axrb.test.prefs"
+        shutil.rmtree(root, ignore_errors=True)
+        self.tool("install", build_app("prefs", jdk), "--display", OPTIONS.display, "--audio", "none", "--jdk", jdk, root=root)
+        self.tool("run", name, "--detach", "--jdk", jdk, "--", "--time-limit", 60, "--env", "PREFS_TEST=end", root=root)
+        log = root / name / "log.txt"
+        for _ in range(100):
+            if "RESULT ready=yes" in log.read_text(encoding="utf-8", errors="replace"):
+                break
+            time.sleep(0.1)
+        self.tool("stop", name, root=root)
+        self.applied(root / name / "data")
+
+    def test_java_threads_that_end(self):
+        run = Run("threads", "wait 50000", limit=60)
+        self.finished(run)
+        r = run.results
+        self.assertNotIn("error", r)
+        self.assertEqual(r["one_by_one"], ["600 keys, 600 locals, 0 wrong, 0 more threads"])
+        self.assertEqual(r["exception"], ["20 keys, 20 locals, 0 wrong, 20 caught, 0 more threads"])
+        self.assertEqual(r["attached"], ["1 keys, 1 locals, 0 wrong, 20 calls, 0 more threads"])
+        self.assertEqual(r["join"], ["EINVAL"])
+        self.assertEqual(r["looper"], ["10 pipes, 0 more threads"])
+        self.assertEqual(r["pool"], ["ok, 0 more threads, signalled"])
+        self.assertEqual(r["done"], ["0 wrong"])
 
     def test_hardware_buffers_in_vulkan(self):
         run = Run("buffers", "wait 15000", limit=20)
@@ -402,15 +498,99 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual(r["reader"], [" ".join((red, green, blue, yellow)) + " 1234000"])
         self.assertGreater(int(r["edge"][0]), 20, "multisampled edges have colours between the two sides'")
 
+    def test_http_bodies(self):
+        run = Run("httpbody", "wait 40000", limit=60)
+        self.finished(run)
+        areas = "unseen app_asks no_body errors redirects ways_to_read ways_to_ask broken cut_short reuse disconnect slow".split()
+        areas += [name + "_https" for name in areas] + ["https"]
+        self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
+
+    def etc2_textures(self, label, wait, env=None):
+        run = Run("gletc2", f"wait {wait}\nclose", label=label, env=env, limit=30)
+        self.finished(run)
+        r = run.results
+        self.assertNotIn("failed", r, r.get("failed"))
+        self.assertEqual(r["done"], ["true"])
+        rgba = ((255, 0, 0, 255), (0, 255, 0, 200), (0, 0, 255, 100), (255, 255, 0, 0))
+        rgb = [(*c[:3], 255) for c in rgba]
+        a1 = [(*c[:3], 255) if c[3] >= 128 else (0, 0, 0, 0) for c in rgba]
+        red, both = [(c[0], 0, 0, 255) for c in rgba], [(*c[:2], 0, 255) for c in rgba]
+        want = {f"{name}_{level}": (colours, level) for level in range(3) for name, colours in (
+            ("rgb", rgb), ("srgb", rgb), ("rgba", rgba), ("srgba", rgba), ("a1", a1), ("sa1", a1),
+            ("r11", red), ("signed_r11", red), ("rg11", both), ("signed_rg11", both))}
+        want |= {"image": (rgba, 0), "image_again": (rgba, 1), "copied": (rgba, 1), "whole": (rgb, 0), "layer_2": (rgba, 2), "face_3": (rgb, 3),
+                 "buffer": (rgba, 0), "buffer_rewritten": (rgba, 1), "buffer_computed": (rgba, 1), "buffer_unreadable": (rgba, 1),
+                 "last_of_many": (rgba, 299), "other_thread_0": (rgb, 0), "other_thread_77": (rgb, 77), "other_thread_199": (rgb, 199),
+                 "part": ([rgb[0], rgb[1], rgb[2], rgb[0]], 0)}
+        for name, (colours, turn) in want.items():
+            got = [tuple(map(int, c.split(","))) for c in r[name][0].split()]
+            for i in range(4):
+                expected = colours[(i + turn) % 4]
+                self.assertLess(max(abs(a - b) for a, b in zip(got[i], expected, strict=True)), 6, f"{name}: {got}, quarter {i} should be {expected}")
+        self.assertEqual(r["buffer_errors"], ["502 501 bound 0"])
+        return run.log
+
+    @needs_surfaces
+    def test_etc2_in_opengl_es(self):
+        self.assertNotIn("ETC2 and EAC textures", self.etc2_textures("gletc2-off", 3000, {"AXRB_DIRECT_GLES_ETC2": "0"}))
+        log = self.etc2_textures("gletc2", 3000)
+        if "ETC2 and EAC textures" not in log:
+            return  # a GPU that reads them, or another backend of ANGLE than Vulkan
+        # The driver may not have the shader yet: a start that lasts builds it for the next. (NVIDIA's keeps a cache
+        # for each of several programs that run at once, so the next may be without it.)
+        for turn in range(3):
+            if "textures are stored as BC" in log:
+                return
+            log = self.etc2_textures(f"gletc2-{turn}", 9000)
+        self.fail("the shader for ETC2 textures never arrives")
+
     def test_wrong_abi_is_refused(self):
         run = Run("x86", "close")
         self.assertEqual(run.code, 8)
         self.assertIn("x86_64", run.log)
 
-    def tool(self, *arguments, code=0):
+    def test_converter(self):
+        jdk = build_apps.find_jdk(OPTIONS.jdk)
+        work = OPTIONS.work / "converter"
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True)
+        dexes = []
+        for app in ("views", "platform", "media", "glview", "x86"):  # x86 has the classes of views
+            with zipfile.ZipFile(build_app(app, jdk)) as apk:
+                dexes.append(apk.read("classes.dex"))
+
+        def apk(name, dexes):
+            with zipfile.ZipFile(work / name, "w") as out:
+                for i, dex in reversed(list(enumerate(dexes, 1))):
+                    out.writestr(f"classes{i if i > 1 else ''}.dex", dex)
+                for file in ("res/raw/text", "META-INF/MANIFEST.MF", "META-INF/services/a.Service", "a/b.properties"):
+                    out.writestr(file, file)
+            return work / name
+
+        jar, again = work / "app.jar", work / "again.jar"
+        app = apk("app.apk", dexes)
+        run_converter(jdk, app, jar, "-XX:ActiveProcessorCount=8").check_returncode()
+        run_converter(jdk, app, again, "-XX:ActiveProcessorCount=1").check_returncode()
+        good = jar.read_bytes()
+        self.assertEqual(good, again.read_bytes(), "the jar does not depend on the number of threads")
+        with zipfile.ZipFile(jar) as done:
+            names = done.namelist()
+            self.assertEqual(done.read("a/b.properties"), b"a/b.properties")
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual([n for n in names if not n.endswith(".class")], ["META-INF/services/a.Service", "a/b.properties"])
+        for expected in ("axrb/test/views/MainActivity.class", "axrb/test/platform/MainActivity.class"):
+            self.assertIn(expected, names)
+
+        # The jar that is there stays if the new one cannot be made.
+        for name, broken in (("cut.apk", dexes[1][:len(dexes[1]) // 2]), ("empty.apk", b""), ("noise.apk", b"dex\n035\0" + b"\xff" * 4096)):
+            self.assertNotEqual(run_converter(jdk, apk(name, [dexes[0], broken]), jar, errors=subprocess.DEVNULL).returncode, 0, name)
+            self.assertEqual(jar.read_bytes(), good, name)
+        self.assertEqual(sorted(p.name for p in work.iterdir()), ["again.jar", "app.apk", "app.jar", "cut.apk", "empty.apk", "noise.apk"])
+
+    def tool(self, *arguments, code=0, root=None):
         """axrb-container with a store of its own."""
-        done = subprocess.run([str(program("axrb-container")), "--root", str(OPTIONS.work / "store"), *map(str, arguments)],
-                              stdin=subprocess.DEVNULL, capture_output=True, timeout=90, encoding="utf-8")
+        done = subprocess.run([str(program("axrb-container")), "--root", str(root or OPTIONS.work / "store"), *map(str, arguments)],
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=90, encoding="utf-8", errors="replace")
         self.assertEqual(done.returncode, code, done.stdout[-1500:] + done.stderr[-1500:])
         return done.stdout + done.stderr
 
@@ -463,6 +643,84 @@ class ContainerTest(unittest.TestCase):
         self.assertFalse((OPTIONS.work / "store" / name / "data").exists())
         self.tool("uninstall", name)
         self.assertFalse((OPTIONS.work / "store" / name).exists())
+
+    # What the platform app does to its expansion files, one file for each.
+    WRITES = "open truncate append map descriptor nio database time readonly rename delete".split()
+
+    def expansion_folder(self, name):
+        folder = OPTIONS.work / name
+        if folder.exists():
+            for file in folder.rglob("*"):
+                file.chmod(stat.S_IREAD | stat.S_IWRITE | stat.S_IEXEC)
+            shutil.rmtree(folder)
+        folder.mkdir(parents=True)
+        for write in self.WRITES:
+            if write == "database":
+                db = sqlite3.connect(folder / write)
+                db.execute("CREATE TABLE t(x)")
+                db.commit()
+                db.close()
+            else:
+                (folder / write).write_bytes(write.encode() * 2000)
+        return folder
+
+    @staticmethod
+    def contents(folder):
+        files = sorted(p for p in folder.rglob("*") if p.is_file())
+        return {str(p.relative_to(folder)): (p.read_bytes(), p.stat().st_mtime_ns, p.stat().st_mode) for p in files}
+
+    def run_platform(self, jdk):
+        out = self.tool("run", "axrb.test.platform", "--jdk", jdk, "--", "--input-script", OPTIONS.work / "wait.txt", "--time-limit", 60)
+        self.assertIn("RESULT expansion=ok", out)
+
+    def test_expansion_files(self):
+        jdk = build_apps.find_jdk(OPTIONS.jdk)
+        app, name = build_app("platform", jdk), "axrb.test.platform"
+        shutil.rmtree(OPTIONS.work / "store", ignore_errors=True)
+        (OPTIONS.work / "wait.txt").write_text("wait 20000", encoding="utf-8")
+        installed = OPTIONS.work / "store" / name / "app" / "obb"
+        install = ("install", app, "--display", OPTIONS.display, "--audio", "none", "--jdk", jdk)
+
+        # A copy is the app's own: whatever it does, the files it came from stay as they are.
+        folder = self.expansion_folder("expansion")
+        before = self.contents(folder)
+        self.tool(*install, "--obb", folder)
+        self.assertEqual({k: v[0] for k, v in self.contents(installed).items()}, {k: v[0] for k, v in before.items()})
+        self.run_platform(jdk)
+        self.assertEqual(self.contents(folder), before)
+        written = self.contents(installed)
+        for write in self.WRITES:
+            if write in ("rename", "delete"):
+                self.assertNotIn(write, written)
+            else:
+                self.assertNotEqual(written[write], before[write], write)
+        self.tool(*install)  # an update keeps what the app made of them
+        self.assertEqual(self.contents(installed), written)
+
+        # Moving: refused with everything as it was, or the folder is the app's.
+        self.assertIn("not both", self.tool(*install, "--obb", folder, "--move-obb", folder, code=1))
+        self.assertIn("no folder", self.tool(*install, "--move-obb", OPTIONS.work / "missing", code=1))
+        os.link(folder / "open", folder / "linked")
+        self.assertIn("is a link", self.tool(*install, "--move-obb", folder, code=1))
+        (folder / "linked").unlink()
+        if os.name == "nt":  # a file somebody has open keeps the folder where it is
+            with open(folder / "open", "rb"):
+                self.assertIn(str(folder), self.tool(*install, "--move-obb", folder, code=1))
+        self.assertEqual(self.contents(folder), before)
+        self.assertEqual(self.contents(installed), written)
+        self.tool(*install, "--move-obb", str(folder) + os.sep)
+        self.assertFalse(folder.exists())
+        self.assertEqual(self.contents(installed), before)
+        self.tool("clear", name)
+        self.run_platform(jdk)
+
+        # On a first installation too; uninstalling deletes them.
+        self.tool("uninstall", name)
+        folder = self.expansion_folder("expansion")
+        self.tool(*install, "--move-obb", folder)
+        self.assertEqual(sorted(self.contents(installed)), sorted(self.WRITES))
+        self.tool("uninstall", name)
+        self.assertFalse(installed.parent.parent.exists() or folder.exists())
 
     def test_script_error_fails_the_run(self):
         run = Run("software", "tpa 1 2\nclose", label="bad-script")

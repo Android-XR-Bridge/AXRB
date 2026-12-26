@@ -8,12 +8,14 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
+#include <errno.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #endif
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -24,10 +26,12 @@ namespace axrb::os {
 using Socket = SOCKET;
 constexpr Socket kNoSocket = INVALID_SOCKET;
 using AddressLength = int;
+constexpr int kConnectionReset = WSAECONNRESET;
 #else
 using Socket = int;
 constexpr Socket kNoSocket = -1;
 using AddressLength = socklen_t;
+constexpr int kConnectionReset = ECONNRESET;
 #endif
 
 void sockets_init();
@@ -41,6 +45,11 @@ int64_t socket_open(int host_family, int host_type, int protocol, Socket& out);
 int64_t socket_accept(Socket listener, Socket& out, sockaddr_storage& from, AddressLength& from_length);
 void socket_close(Socket socket);
 int64_t socket_connect(Socket socket, const sockaddr* to, AddressLength length);  // -EINPROGRESS: poll it
+// For the HLE runtime, before its first connect: SocketWatch::connect to any
+// loopback address behaves as on Linux, which refuses it at once when nobody
+// listens, and waits when the listener's queue is full. Without this, on
+// Windows, only 127.0.0.1 refuses at once, and there a full queue does so, too.
+void use_linux_loopback();
 struct SocketBuffer {
     void* data;
     size_t bytes;
@@ -60,23 +69,52 @@ void set_address_family(sockaddr_storage& address, int host_family);
 // The first IPv4 address of a network interface that is up, not the loopback's. Network byte order.
 bool primary_interface(uint32_t& address, uint32_t& mask);
 
+// WSAEventSelect also tells of data that a receive left behind, and it need
+// not tell of more data before the next receive.
+#ifdef _WIN32
+constexpr bool kWatchFollowsReceive = true;
+#else
+constexpr bool kWatchFollowsReceive = false;
+#endif
+
 // Calls `changed` from a thread of its own after the socket's readiness may
 // have changed. When a connect failed, with the host's error number on Windows;
-// elsewhere always with 0, and SO_ERROR has the number.
+// elsewhere always with 0, and SO_ERROR has the number. `events` is Linux's
+// POLLIN for data, POLLOUT for space, and all bits for any other change.
 class SocketWatch {
 public:
-    SocketWatch(Socket socket, std::function<void(int connect_error)> changed);
+    SocketWatch(Socket socket, std::function<void(int connect_error, uint32_t events)> changed);
     ~SocketWatch();  // no call after this; before the socket is closed
     SocketWatch(const SocketWatch&) = delete;
     SocketWatch& operator=(const SocketWatch&) = delete;
 
+    // socket_connect() for the watched socket. Until the outcome is known,
+    // connecting() may be set: then what the socket itself says is about an
+    // attempt that failed and is repeated (use_linux_loopback).
+    int64_t connect(const sockaddr* to, AddressLength length);
+#ifdef _WIN32
+    bool connecting() const { return connecting_; }
+#else
+    bool connecting() const { return false; }
+#endif
+
 private:
     Socket socket_;
-    std::function<void(int)> changed_;
+    std::function<void(int, uint32_t)> changed_;
 #ifdef _WIN32
     static void CALLBACK on_event(void* self, BOOLEAN);
+    static void CALLBACK on_timer(PTP_CALLBACK_INSTANCE, void* self, PTP_TIMER);
+    void on_connect();
+    int refused();
+    void connected(int error);
     HANDLE event_ = nullptr;
     HANDLE wait_ = nullptr;
+    std::atomic<bool> connecting_{false};
+    PTP_TIMER again_ = nullptr;  // the next attempt
+    sockaddr_storage to_{};
+    AddressLength to_length_ = 0;
+    uint64_t connect_start_ms_ = 0;
+    uint32_t pause_ms_ = 0;
 #else
     uint64_t id_ = 0;
 #endif

@@ -90,6 +90,8 @@ std::string native_path(const std::wstring& path) {
 
 int64_t last_errno() { return linux_errno(errno); }
 
+void set_file_read_ahead(bool) {}
+
 int64_t file_open(const std::wstring& path, const OpenHow& how, File& out) {
     int flags = O_CLOEXEC | (how.write ? (how.read ? O_RDWR : O_WRONLY) : O_RDONLY);
     if (how.create && !how.directory) flags |= O_CREAT | (how.exclusive ? O_EXCL : 0);
@@ -168,6 +170,18 @@ bool path_exists(const std::wstring& path, bool* directory) {
     if (directory) *directory = info.directory;
     return true;
 }
+
+// stat() is the quick way.
+int64_t quick_path_info(const std::wstring& path, FileInfo& out, bool* certain) {
+    struct stat st{};
+    const bool found = stat(native_path(path).c_str(), &st) == 0;
+    const int64_t error = found ? 0 : last_errno();
+    if (certain) *certain = found ? S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) : error == -ENOENT_;
+    if (found) out = info_of(st);
+    return error;
+}
+
+bool quick_path_exists(const std::wstring& path, bool* directory) { return path_exists(path, directory); }
 
 int64_t remove_file(const std::wstring& path) { return unlink(native_path(path).c_str()) == 0 ? 0 : last_errno(); }
 int64_t remove_empty_directory(const std::wstring& path) { return rmdir(native_path(path).c_str()) == 0 ? 0 : last_errno(); }

@@ -3,6 +3,7 @@ package android.app;
 import android.content.SharedPreferences;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -10,6 +11,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.ConcurrentModificationException;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
@@ -21,26 +23,65 @@ import java.util.Set;
  * renamed to NAME.xml.bak before a write and restored if a write never
  * completed.
  *
+ * apply() leaves the write to QueuedWork's thread, which writes the newest
+ * state only, however many calls led to it. commit() writes before it returns,
+ * with whatever was applied before.
+ *
  * Differences from Android: the file is loaded synchronously on first use,
- * apply() writes before returning (Android writes on a background thread),
  * and change listeners are held strongly (Android holds them weakly).
  */
 final class SharedPreferencesImpl implements SharedPreferences {
     private static final String TAG = "SharedPreferencesImpl";
     private static final Object CONTENT = new Object();
 
+    /**
+     * A file, locked while it is read or written. More than one object can be
+     * for it: deleteSharedPreferences() leaves the app the one it has.
+     */
+    private static final class Disk {
+        volatile SharedPreferencesImpl newest;  // changed last, so the one whose state belongs in the file
+    }
+
+    private static final HashMap<String, Disk> sDisks = new HashMap<String, Disk>();
+
     private final File mFile;
     private final File mBackupFile;
+    private final Disk mDisk;  // locked before mLock
     private final Object mLock = new Object();
-    private final Object mWritingToDiskLock = new Object();
     private HashMap<String, Object> mMap;
+    private boolean mUnsaved;  // mLock: mMap has changes the file lacks
+    private boolean mQueued;   // mLock: a write is queued and has not begun
     private final HashMap<OnSharedPreferenceChangeListener, Object> mListeners =
             new HashMap<OnSharedPreferenceChangeListener, Object>();
 
     SharedPreferencesImpl(File file) {
         mFile = file;
         mBackupFile = makeBackupFile(file);
-        mMap = loadFromDisk();
+        mDisk = disk(file);
+        synchronized (mDisk) {
+            if (mDisk.newest != null) mDisk.newest.persistQueued();
+            mMap = loadFromDisk();
+        }
+    }
+
+    private static Disk disk(File file) {
+        synchronized (sDisks) {
+            Disk disk = sDisks.get(file.getPath());
+            if (disk == null) sDisks.put(file.getPath(), disk = new Disk());
+            return disk;
+        }
+    }
+
+    /** Deletes a file, with what was applied to it and is not written yet. */
+    static boolean delete(File file) {
+        final Disk disk = disk(file);
+        final File backup = makeBackupFile(file);
+        synchronized (disk) {
+            disk.newest = null;
+            file.delete();
+            backup.delete();
+            return !file.exists() && !backup.exists();
+        }
     }
 
     static File makeBackupFile(File prefsFile) {
@@ -165,13 +206,69 @@ final class SharedPreferencesImpl implements SharedPreferences {
         boolean changesMade;
         final ArrayList<String> keysModified = new ArrayList<String>();
         OnSharedPreferenceChangeListener[] listeners;
-        HashMap<String, Object> snapshot;
     }
 
-    /** Writes `snapshot` to disk; false (leaving the backup in place) on failure. */
-    private boolean writeToFile(HashMap<String, Object> snapshot) {
-        synchronized (mWritingToDiskLock) {
-            if (mFile.exists()) {
+    /** Brings the file up to date; false (leaving the backup in place) on failure. */
+    private boolean persist() {
+        synchronized (mDisk) {
+            final boolean exists = mFile.exists();
+            final HashMap<String, Object> snapshot;
+            synchronized (mLock) {
+                if (mDisk.newest != this || !mUnsaved && exists) return true;
+                snapshot = new HashMap<String, Object>(mMap);
+                mUnsaved = false;
+            }
+            boolean ok = false;
+            try {
+                ok = writeToFile(snapshot, exists);
+            } finally {
+                if (!ok) {
+                    synchronized (mLock) {
+                        mUnsaved = true;
+                    }
+                }
+            }
+            return ok;
+        }
+    }
+
+    private void persistLater() {
+        synchronized (mLock) {
+            if (mQueued) return;  // It will take the state it finds then.
+            mQueued = true;
+        }
+        QueuedWork.queue(new Runnable() {
+            public void run() {
+                persistQueued();
+            }
+        });
+    }
+
+    private void persistQueued() {
+        synchronized (mLock) {
+            mQueued = false;
+        }
+        for (int attempt = 1;; attempt++) {
+            try {
+                persist();
+                return;
+            } catch (ConcurrentModificationException e) {
+                // The app is changing a set it got from getStringSet(). It must
+                // not, but many do, and it is over in a moment.
+                if (attempt == 10) {
+                    Log.e(TAG, "Couldn't write " + mFile.getPath(), e);
+                    return;
+                }
+                SystemClock.sleep(attempt);
+            }
+        }
+    }
+
+    private boolean writeToFile(HashMap<String, Object> snapshot, boolean exists) {
+        try {
+            // First, for the time without a complete file to be short.
+            byte[] data = SharedPreferencesXml.write(snapshot).getBytes("UTF-8");
+            if (exists) {
                 if (!mBackupFile.exists()) {
                     if (!mFile.renameTo(mBackupFile)) {
                         Log.e(TAG, "Couldn't rename file " + mFile.getPath() + " to backup file " + mBackupFile.getPath());
@@ -181,24 +278,21 @@ final class SharedPreferencesImpl implements SharedPreferences {
                     mFile.delete();
                 }
             }
+            File dir = mFile.getParentFile();
+            if (dir != null && !dir.exists()) dir.mkdirs();
+            FileOutputStream out = new FileOutputStream(mFile);
             try {
-                File dir = mFile.getParentFile();
-                if (dir != null && !dir.exists()) dir.mkdirs();
-                byte[] data = SharedPreferencesXml.write(snapshot).getBytes("UTF-8");
-                FileOutputStream out = new FileOutputStream(mFile);
-                try {
-                    out.write(data, 0, data.length);
-                } finally {
-                    out.close();
-                }
-                mBackupFile.delete();
-                return true;
-            } catch (IOException e) {
-                Log.w(TAG, "writeToFile: Got exception:", e);
+                out.write(data, 0, data.length);
+            } finally {
+                out.close();
             }
-            if (mFile.exists() && !mFile.delete()) Log.e(TAG, "Couldn't clean up partially-written file " + mFile.getPath());
-            return false;
+            mBackupFile.delete();
+            return true;
+        } catch (IOException e) {
+            Log.w(TAG, "writeToFile: Got exception:", e);
         }
+        if (mFile.exists() && !mFile.delete()) Log.e(TAG, "Couldn't clean up partially-written file " + mFile.getPath());
+        return false;
     }
 
     private void notifyListeners(final Commit c) {
@@ -305,20 +399,16 @@ final class SharedPreferencesImpl implements SharedPreferences {
                     }
                     mModified.clear();
                 }
-                c.snapshot = new HashMap<String, Object>(mMap);
+                if (c.changesMade) mUnsaved = true;
+                if (c.changesMade || mDisk.newest == null) mDisk.newest = SharedPreferencesImpl.this;
             }
             return c;
-        }
-
-        private boolean persist(Commit c) {
-            if (!c.changesMade && mFile.exists()) return true;
-            return writeToFile(c.snapshot);
         }
 
         @Override
         public boolean commit() {
             Commit c = commitToMemory();
-            boolean ok = persist(c);
+            boolean ok = persist();
             notifyListeners(c);
             return ok;
         }
@@ -326,7 +416,7 @@ final class SharedPreferencesImpl implements SharedPreferences {
         @Override
         public void apply() {
             Commit c = commitToMemory();
-            persist(c);
+            persistLater();
             notifyListeners(c);
         }
     }

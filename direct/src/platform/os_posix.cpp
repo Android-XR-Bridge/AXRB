@@ -295,6 +295,7 @@ int processor_count() {
 
 // --- process ------------------------------------------------------------------
 
+bool keep_timer_resolution_when_hidden() { return true; }
 void exit_process(int code) { _exit(code & 0xff); }
 
 uint32_t process_id() { return static_cast<uint32_t>(getpid()); }

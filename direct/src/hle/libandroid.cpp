@@ -6,6 +6,7 @@
 #include "libandroid.h"
 #include "media/hardware_buffer.h"
 
+#include "asset_stream.h"
 #include "device_profile.h"
 #include "display.h"
 #include "hle.h"
@@ -297,19 +298,20 @@ int ANativeWindow_lock_(NativeWindowHle* w, WindowBuffer* out, u64) {
 int ANativeWindow_unlockAndPost_(NativeWindowHle* w) {
     if (!w || w->locked_width <= 0) return -22;
     const size_t count = static_cast<size_t>(w->locked_width) * w->locked_height;
-    std::vector<uint32_t> argb(count);
-    if (w->format == kFormatRgb565) {
-        const auto* from = reinterpret_cast<const uint16_t*>(w->pixels.data());
-        for (size_t i = 0; i < count; ++i) {
-            const uint32_t p = from[i], r = p >> 11, g = p >> 5 & 63, b = p & 31;
-            argb[i] = 0xff000000u | (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2);
+    surface_post(w->handle, w->locked_width, w->locked_height, [&](std::vector<uint32_t>& argb) {
+        argb.resize(count);
+        if (w->format == kFormatRgb565) {
+            const auto* from = reinterpret_cast<const uint16_t*>(w->pixels.data());
+            for (size_t i = 0; i < count; ++i) {
+                const uint32_t p = from[i], r = p >> 11, g = p >> 5 & 63, b = p & 31;
+                argb[i] = 0xff000000u | (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2);
+            }
+        } else {
+            const auto* from = reinterpret_cast<const uint32_t*>(w->pixels.data());  // R, G, B, A bytes
+            const uint32_t opaque = w->format == kFormatRgba8 ? 0 : 0xff000000u;
+            for (size_t i = 0; i < count; ++i) argb[i] = opaque | (from[i] & 0xff00ff00u) | (from[i] & 0xff) << 16 | (from[i] >> 16 & 0xff);
         }
-    } else {
-        const auto* from = reinterpret_cast<const uint32_t*>(w->pixels.data());  // R, G, B, A bytes
-        const uint32_t opaque = w->format == kFormatRgba8 ? 0 : 0xff000000u;
-        for (size_t i = 0; i < count; ++i) argb[i] = opaque | (from[i] & 0xff00ff00u) | (from[i] & 0xff) << 16 | (from[i] >> 16 & 0xff);
-    }
-    surface_post(w->handle, argb.data(), w->locked_width, w->locked_height, w->locked_width);
+    });
     w->locked_width = w->locked_height = 0;
     return 0;
 }
@@ -325,21 +327,9 @@ std::shared_ptr<arun::pkg::ZipReader> apk() {
 }
 
 struct Asset {
-    const arun::pkg::ZipEntry* entry = nullptr;
-    std::vector<uint8_t> data;  // whole content (compressed entries, or after getBuffer)
-    bool loaded = false;
-    int64_t position = 0;
-    int64_t length = 0;
+    const arun::pkg::ZipEntry* entry;
+    AssetStream stream;
 };
-
-bool load(Asset* a) {
-    if (a->loaded) return true;
-    auto bytes = apk()->Extract(*a->entry);
-    if (!bytes.ok()) return false;
-    a->data = std::move(*bytes);
-    a->loaded = true;
-    return true;
-}
 
 uint64_t g_asset_manager = 0;
 
@@ -353,39 +343,29 @@ uint64_t AAssetManager_open_(uint64_t, const char* name, int) {
     while (!path.empty() && path.front() == '/') path.erase(path.begin());
     const arun::pkg::ZipEntry* e = apk()->Find("assets/" + path);
     if (!e || e->is_directory) return 0;
-    auto* a = new Asset();
-    a->entry = e;
-    a->length = static_cast<int64_t>(e->uncompressed_size);
-    return reinterpret_cast<uint64_t>(a);
+    return reinterpret_cast<uint64_t>(new Asset{e, AssetStream(apk(), *e)});
 }
 int AAsset_read_(Asset* a, uint8_t* out, size_t count) {
-    if (!a || !load(a)) return -1;
-    const int64_t n = std::min<int64_t>(static_cast<int64_t>(count), a->length - a->position);
-    if (n <= 0) return 0;
-    std::memcpy(out, a->data.data() + a->position, static_cast<size_t>(n));
-    a->position += n;
-    return static_cast<int>(n);
+    return a ? static_cast<int>(a->stream.read(out, std::min<size_t>(count, INT32_MAX))) : -1;
 }
 int64_t AAsset_seek64_(Asset* a, int64_t offset, int whence) {
     if (!a) return -1;
-    int64_t next = whence == 0 ? offset : whence == 1 ? a->position + offset : a->length + offset;
-    if (next < 0 || next > a->length) return -1;
-    a->position = next;
-    return next;
+    const int64_t next = whence == 0 ? offset : whence == 1 ? a->stream.position() + offset : a->stream.length() + offset;
+    return a->stream.seek(next) ? next : -1;
 }
 int64_t AAsset_seek_(Asset* a, int64_t offset, int whence) { return AAsset_seek64_(a, offset, whence); }
 void AAsset_close_(Asset* a) { delete a; }
-uint64_t AAsset_getBuffer_(Asset* a) { return a && load(a) ? reinterpret_cast<uint64_t>(a->data.data()) : 0; }
-int64_t AAsset_getLength_(Asset* a) { return a ? a->length : 0; }
-int64_t AAsset_getRemainingLength_(Asset* a) { return a ? a->length - a->position : 0; }
-int AAsset_isAllocated_(Asset* a) { return a && a->loaded; }
+uint64_t AAsset_getBuffer_(Asset* a) { return a ? reinterpret_cast<uint64_t>(a->stream.buffer()) : 0; }
+int64_t AAsset_getLength_(Asset* a) { return a ? a->stream.length() : 0; }
+int64_t AAsset_getRemainingLength_(Asset* a) { return a ? a->stream.length() - a->stream.position() : 0; }
+int AAsset_isAllocated_(Asset* a) { return a && a->stream.allocated(); }
 int AAsset_openFileDescriptor64_(Asset* a, int64_t* start, int64_t* length) {
     if (!a || a->entry->method != arun::pkg::CompressionMethod::kStore) return -1;
     const i64 fd = sys_raw(56, static_cast<u64>(static_cast<i64>(AT_FDCWD_)), reinterpret_cast<u64>(app_environment().guest_apk.c_str()),
                            O_RDONLY_ | O_CLOEXEC_, 0);
     if (fd < 0) return -1;
     *start = static_cast<int64_t>(a->entry->data_offset);
-    *length = a->length;
+    *length = a->stream.length();
     return static_cast<int>(fd);
 }
 int AAsset_openFileDescriptor_(Asset* a, int64_t* start, int64_t* length) {
@@ -749,7 +729,11 @@ void looper_watch(std::shared_ptr<LooperWatch>& watch, const SharedEvent& wake) 
         if (t_looper->requests.empty()) return;
     }
     auto made = std::make_shared<LooperWatch>(t_looper, wake);
-    std::thread([made] { made->run(); }).detach();
+    std::thread([made]() mutable {
+        made->run();
+        made.reset();  // may close the looper, which takes a guest thread
+        libc::release_adopted_thread();
+    }).detach();
     // The loop's reference ends the watch.
     watch = std::shared_ptr<LooperWatch>(made.get(), [made](LooperWatch* w) {
         w->ended = true;

@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.res.TypedArray;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.text.InputType;
 import android.text.TextPaint;
@@ -12,6 +13,8 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Locale;
 
 /**
@@ -40,6 +43,13 @@ public class TextView extends View {
     /** Where each line starts in the displayed text. */
     private ArrayList<Integer> mLineStarts = new ArrayList<Integer>();
     private int mLayoutWidth = -1;
+    // What the lines were made of, and where wrap() broke each of its paragraphs. Without a look for a short text:
+    // making its lines again is no more work than this.
+    private static final int SHORT_TEXT = 100;
+    private String mLayoutText;
+    private Object mLayoutLook;
+    private HashMap<String, int[]> mParagraphs;
+    private boolean mDrawAllLines;
 
     public TextView(Context context) {
         this(context, null);
@@ -559,60 +569,111 @@ public class TextView extends View {
 
     /** Breaks the display text into lines no wider than `width` (<= 0: unlimited). */
     private void makeLines(int width) {
-        mLines = new ArrayList<String>();
-        mLineStarts = new ArrayList<Integer>();
-        String s = displayText();
+        final String s = displayText();
+        // All that decides about the lines: an app can change the paint, or a text it has set, without telling.
+        final Object look = s.length() < SHORT_TEXT ? null : Arrays.asList(width, mSingleLine, mMaxLines,
+                mTextPaint.getTextSize(), mTextPaint.getTypeface(), mTextPaint.isFakeBoldText(),
+                mTextPaint.getTextScaleX(), mTextPaint.getLetterSpacing());
+        final boolean sameLook = look != null && look.equals(mLayoutLook);
+        if (sameLook && s.equals(mLayoutText)) {
+            mLayoutWidth = width;
+            return;
+        }
+        final ArrayList<String> lines = new ArrayList<String>();
+        final ArrayList<Integer> lineStarts = new ArrayList<Integer>();
+        final HashMap<String, int[]> paragraphs = look == null ? null : new HashMap<String, int[]>();
         int start = 0;
         for (;;) {
             int nl = mSingleLine ? -1 : s.indexOf('\n', start);
             String para = nl < 0 ? s.substring(start) : s.substring(start, nl);
             if (mSingleLine) para = para.replace('\n', ' ');
-            wrap(para, start, width);
+            // Typing changes one paragraph; the others break where they did.
+            int[] breaks = sameLook ? mParagraphs.get(para) : null;
+            if (breaks == null) breaks = wrap(para, width);
+            if (paragraphs != null) paragraphs.put(para, breaks);
+            for (int i = 0; i < breaks.length; i += 2) {
+                lines.add(para.substring(breaks[i], breaks[i + 1]));
+                lineStarts.add(start + breaks[i]);
+            }
             if (nl < 0) break;
             start = nl + 1;
         }
-        while (mLines.size() > mMaxLines && !isEditor()) {
-            mLines.remove(mLines.size() - 1);
-            mLineStarts.remove(mLineStarts.size() - 1);
+        while (lines.size() > mMaxLines && !isEditor()) {
+            lines.remove(lines.size() - 1);
+            lineStarts.remove(lineStarts.size() - 1);
         }
+        mLines = lines;
+        mLineStarts = lineStarts;
         mLayoutWidth = width;
-    }
-
-    private void addLine(String line, int start) {
-        mLines.add(line);
-        mLineStarts.add(start);
-    }
-
-    private void wrap(String para, int offset, int width) {
-        if (width <= 0 || mSingleLine || mTextPaint.measureText(para) <= width) {
-            addLine(para, offset);
-            return;
+        mLayoutText = s;
+        mLayoutLook = look;
+        mParagraphs = paragraphs;
+        // The renderer draws a line with one of these characters inside as several, below each other.
+        mDrawAllLines = look == null;
+        for (int i = 0; i < s.length() - 1 && !mDrawAllLines; i++) {
+            final char c = s.charAt(i);
+            mDrawAllLines = c >= 0x0b && c <= 0x0d && s.charAt(i + 1) != '\n'
+                    || c == 0x85 || c == 0x2028 || c == 0x2029;
         }
+    }
+
+    /** Where each line of the paragraph starts and ends. */
+    private int[] wrap(String para, int width) {
+        final int length = para.length();
+        if (width <= 0 || mSingleLine || mTextPaint.measureText(para) <= width) return new int[] {0, length};
+        // A line takes as many characters as measure no more than `width`. Measuring it again for each of them takes
+        // long, so the widths that they have in the paragraph tell up to where it certainly fits.
+        final float[] widths = new float[length];
+        mTextPaint.getTextWidths(para, widths);
+        final float scale = mTextPaint.getTextScaleX();
+        final float em = mTextPaint.getTextSize() * scale;
+        final float spacing = mTextPaint.getLetterSpacing() * em;
+        boolean plain = true;
+        for (int i = 0; i < length; i++) {
+            final char c = para.charAt(i);
+            // Up to the next tab stop, which depends on where the line starts: 4 em, on macOS 28 pixels.
+            if (c == '\t') widths[i] = Math.max(4 * em, 28 * scale) + spacing;
+            else if (plain) plain = isPlain(c);
+        }
+        // How much wider than the sum of these widths a line can be. Between plain characters there is only kerning
+        // (up to 0.3 em). Others change their shape where a line starts or ends.
+        final float slack = plain ? em / 2 : 4 * em;
+        int[] breaks = new int[16];
+        int count = 0;
         int lineStart = 0;
-        while (lineStart < para.length()) {
+        while (lineStart < length) {
+            // The rest of a cluster (an emoji made of several, say) that the line before has cut.
+            for (int i = lineStart; i < length && widths[i] == 0; i++) widths[i] = em + spacing;
             int lastBreak = -1;
             int end = lineStart;
-            while (end < para.length()) {
+            float sum = 0;
+            int inCluster = 0;  // characters after a cluster's first: until it is complete, they can show one by one
+            while (end < length) {
                 int next = end + 1;
-                if (mTextPaint.measureText(para, lineStart, next) > width) break;
+                inCluster = widths[end] == 0 ? inCluster + 1 : 0;
+                sum += widths[end] == 0 ? spacing : Math.max(widths[end], 0);
+                if (!(sum + inCluster * em + slack <= width)
+                        && mTextPaint.measureText(para, lineStart, next) > width) break;
                 if (para.charAt(end) == ' ') lastBreak = next;
                 end = next;
             }
-            if (end >= para.length()) {
-                addLine(para.substring(lineStart), offset + lineStart);
-                return;
-            }
-            int cut = lastBreak > lineStart ? lastBreak : Math.max(end, lineStart + 1);
-            addLine(trimTrailingSpaces(para.substring(lineStart, cut)), offset + lineStart);
+            int cut = end >= length ? length : lastBreak > lineStart ? lastBreak : Math.max(end, lineStart + 1);
+            int lineEnd = cut;
+            while (end < length && lineEnd > lineStart && para.charAt(lineEnd - 1) == ' ') lineEnd--;
+            if (count == breaks.length) breaks = Arrays.copyOf(breaks, count * 2);
+            breaks[count++] = lineStart;
+            breaks[count++] = lineEnd;
             lineStart = cut;
-            while (lineStart < para.length() && para.charAt(lineStart) == ' ') lineStart++;
+            while (lineStart < length && para.charAt(lineStart) == ' ') lineStart++;
         }
+        return Arrays.copyOf(breaks, count);
     }
 
-    private static String trimTrailingSpaces(String s) {
-        int e = s.length();
-        while (e > 0 && s.charAt(e - 1) == ' ') e--;
-        return s.substring(0, e);
+    /** Whether `c` is as wide in any text, but for kerning: Latin, Cyrillic, punctuation, Chinese, Japanese, Korean. */
+    private static boolean isPlain(char c) {
+        return c >= ' ' && c < 0x7f || c >= 0xa0 && c < 0x180 && c != 0xad || c >= 0x400 && c < 0x483
+                || c >= 0x2010 && c < 0x2028 || c >= 0x3001 && c < 0x302a || c >= 0x3041 && c < 0x3097
+                || c >= 0x30a0 && c < 0x3100 || c >= 0x4e00 && c < 0xa000 || c >= 0xac00 && c < 0xd7a4;
     }
 
     private int desiredWidth() {
@@ -785,8 +846,13 @@ public class TextView extends View {
         mTextPaint.setColor(mText.length() == 0 ? mHintColor : mTextColor);
         float baseline = lineTop(0) - mTextPaint.getFontMetrics().top;
         final int lineHeight = getLineHeight();
+        // Only the lines in view. Glyphs can be taller than a line: accents on accents, fonts of other scripts.
+        final Rect seen = mDrawAllLines ? null : canvas.getClipBounds();
+        final float reach = 4 * mTextPaint.getTextSize();
         for (String line : mLines) {
-            canvas.drawText(line, lineLeft(line), baseline, mTextPaint);
+            if (seen == null || baseline + reach >= seen.top && baseline - reach <= seen.bottom) {
+                canvas.drawText(line, lineLeft(line), baseline, mTextPaint);
+            }
             baseline += lineHeight;
         }
         if (editor) canvas.restore();

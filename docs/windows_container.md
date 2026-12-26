@@ -17,7 +17,9 @@ to XR before, and what it cannot do yet.
 
 ```
 axrb-container info app.apk                what it is, whether it can run, which device it would get
-axrb-container install app.apk [--obb DIR] installs or updates it; saved data stays
+axrb-container install app.apk             installs or updates it; saved data stays
+    --obb DIR                              with a copy of the expansion files in DIR
+    --move-obb DIR                         with DIR itself: no copy, but DIR is gone
 axrb-container list [--json]
 axrb-container run com.example.app         in a window; the exit code is the app's
 axrb-container run com.example.app --detach
@@ -47,13 +49,28 @@ Containers are in `%LOCALAPPDATA%\AXRB\containers`, or `--root` or
 ```
 <root>\<name>\container.txt   what is installed, and its settings
               app\            base.apk, app.jar (its converted code), obb\
-              data\           what the app wrote
+              data\           what the app wrote, and data\code-cache: its translated
+                              code, which the app itself cannot reach
               log.txt         the last session run with --detach
 ```
 
 An update is put together beside the installed version and takes its place in
-one step. A container runs once at a time. After an update of the runtime the
-app's code is converted again at the next start. `list --json` and
+one step. Without `--obb` or `--move-obb` it keeps the expansion files.
+
+A headset game's expansion files are often 5 to 19 GB. `--obb` copies them: the
+app may write to its files and yours never change, but the installation takes
+as long as the copy does and they are on the disk twice. `--move-obb` renames
+the folder into the container, which takes no time and no space; `uninstall`
+then deletes it with the app. The folder has to be on the containers' volume and
+hold no links. If the installation fails or is interrupted, it stays where it
+was.
+
+The tool makes no hard links to the files in `DIR`. A link is the file itself, so
+an app's writes (system calls, `java.io`, `java.nio`, SQLite) would change yours,
+and replacing yours would change the installed app.
+
+A container runs once at a time. After an update of the runtime the
+app's code is converted and translated again at the next start. `list --json` and
 `info --json` are for programs.
 
 **A container is not a sandbox.** It keeps apps' files and settings apart. An
@@ -128,6 +145,13 @@ A picture has layers: the views of all windows, and the surfaces beneath them
 Every producer of frames is held to the display's refresh rate with two frames
 ahead (`display_frame_turn`), as Android's queue of buffers does.
 
+On Windows, a layer whose video the GPU decoded has a window of its own, as a
+swapchain's has, and the pixels stay on the GPU (`video_layer_windows.h`). The
+CPU gets them for screenshots, `SurfaceTexture` and `ImageReader`, where a
+drawn surface covers a part of the video, and always when the GPU cannot do
+it: without a decoder for the format, or after an error, which the log names
+("video goes through the CPU").
+
 Java's message loop also serves the descriptors native code gives its thread's
 `ALooper`, and `AChoreographer` (`looper_watch`).
 
@@ -193,9 +217,12 @@ the pixels of their screenshots: views, dialogs and a second activity; a
 `SurfaceView`; native code with files, sockets and threads; `NativeActivity`
 with software, Vulkan and OpenGL ES; Java-only OpenGL ES; video and audio;
 hardware buffers; databases, services, broadcasts, system calls and DEX loaded
-at run time; both profiles; saved data; an app for another processor; and `axrb-container` from install to
-uninstall. The tests of Vulkan and OpenGL ES measure frame rates and fail while
-the monitor sleeps: Windows then composes about 4 frames a second.
+at run time; hundreds of Java threads that call native code and end; both
+profiles; saved data, also when an app ends right after changing it; expansion
+files; an app for another processor; the conversion of code in several DEX
+files, whole and broken; and `axrb-container` from install to uninstall. The
+tests of Vulkan and OpenGL ES measure frame rates and fail while the monitor
+sleeps: Windows then composes about 4 frames a second.
 
 The XR side is checked with `direct/tests/xr/test_xr.py` and, for whole games,
 `direct/tools/hle/run_game.py` (`hle_runtime.md`).

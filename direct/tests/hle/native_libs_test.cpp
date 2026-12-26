@@ -7,6 +7,8 @@
 #include "platform/host_fs.h"
 #include "platform/os.h"
 
+#include "arun/zip_reader.h"
+
 #ifndef _WIN32
 #include <unistd.h>
 #endif
@@ -121,6 +123,7 @@ int failures = 0;
 }  // namespace
 
 int main() {
+    arun::pkg::UseFastZipReading(true);  // as hle::launch() does
     const fs::path root = fs::temp_directory_path() / ("axrb-native-libs-test-" + std::to_string(os::process_id()));
     fs::remove_all(root);
     fs::create_directories(root);
@@ -275,6 +278,41 @@ int main() {
         std::wstring broken_dir;
         CHECK(prepare_native_libraries(broken.wstring(), cache.wstring(), broken_dir) == NativeLibraryCache::kFailed);
         CHECK(!broken_dir.empty() && !fs::exists(P(broken_dir) / "libgame.so") && !fs::exists(P(broken_dir + L".complete")));
+    }
+
+    // --- more libraries than threads -------------------------------------------------------
+    {
+        Entries entries;
+        for (int i = 0; i < 25; ++i) {
+            const std::string data(static_cast<size_t>(i * 7919 % 40000), static_cast<char>('a' + i));
+            entries.push_back({"lib/arm64-v8a/lib" + std::to_string(i) + ".so", data});
+        }
+        entries.push_back({"lib/arm64-v8a/lib3.so", "a second entry of that name"});
+        const fs::path apk = root / "many.apk", many_cache = root / "hle-cache" / "many";
+        write_apk(apk, entries);
+        std::wstring many_dir;
+        std::vector<std::string> many_skipped;
+        CHECK(prepare_native_libraries(apk.wstring(), many_cache.wstring(), many_dir, &many_skipped) == NativeLibraryCache::kExtracted);
+        CHECK(many_skipped == std::vector<std::string>{"lib/arm64-v8a/lib3.so"});
+        CHECK(count(P(many_dir)) == 25 && count(many_cache) == 2);
+        for (int i = 0; i < 25; ++i) CHECK(read(P(many_dir) / ("lib" + std::to_string(i) + ".so")) == entries[static_cast<size_t>(i)].second);
+        CHECK(prepare_native_libraries(apk.wstring(), many_cache.wstring(), many_dir) == NativeLibraryCache::kHit);
+
+        // One of them cannot be read, by its data or by its local header: the
+        // cache does not become complete, and nothing half written stays.
+        const std::string good = read(apk);
+        for (const bool header : {false, true}) {
+            std::string bytes = good;
+            const size_t at = good.find("lib/arm64-v8a/lib7.so");  // in its local header
+            bytes[header ? at - 30 : at + 21 + 1000] ^= 1;
+            write(apk, bytes);
+            fs::remove_all(many_cache);
+            CHECK(prepare_native_libraries(apk.wstring(), many_cache.wstring(), many_dir) == NativeLibraryCache::kFailed);
+            CHECK(count(many_cache) == 1 && !fs::exists(P(many_dir) / "lib7.so"));  // the folder alone
+            write(apk, good);
+            CHECK(prepare_native_libraries(apk.wstring(), many_cache.wstring(), many_dir) == NativeLibraryCache::kExtracted);
+            CHECK(count(P(many_dir)) == 25);
+        }
     }
 
     // --- names that are not files of the folder ----------------------------------------------

@@ -74,6 +74,11 @@ add_test(NAME package-cookies COMMAND axrb-package-cookies-test)
 add_executable(axrb-spirv-init-test tests/spirv_init.cpp)
 target_include_directories(axrb-spirv-init-test PRIVATE src)
 add_test(NAME spirv-init COMMAND axrb-spirv-init-test)
+# The descriptor sets of the GPU's ASTC transcoder (runtime/vulkan/texture/gpu_astc.h).
+add_executable(axrb-gpu-astc-test tests/gpu_astc.cpp)
+target_include_directories(axrb-gpu-astc-test PRIVATE "${CMAKE_BINARY_DIR}/vulkan-headers" "${AXRB_ROOT}/runtime/vulkan")
+target_compile_options(axrb-gpu-astc-test PRIVATE /W3 /utf-8 /EHsc)
+add_test(NAME gpu-astc COMMAND axrb-gpu-astc-test)
 # The OpenXR frame helpers of the HLE runtime (src/hle/xr/xr_frame.h).
 add_executable(axrb-xr-frame-test tests/xr_frame.cpp)
 target_include_directories(axrb-xr-frame-test PRIVATE src "${AXRB_ROOT}/third_party/openxr-headers/include")
@@ -91,15 +96,28 @@ target_compile_definitions(axrb-meta-extensions-test PRIVATE NOMINMAX)
 target_compile_options(axrb-meta-extensions-test PRIVATE /W3 /utf-8 /EHsc)
 add_test(NAME meta-extensions COMMAND axrb-meta-extensions-test)
 # The demuxer, the decoders and the picture conversion (src/media_engine.h, media_picture.h).
-add_executable(axrb-media-engine-test tests/media_engine.cpp)
+add_executable(axrb-media-engine-test tests/media_engine.cpp src/hle/video_layer_windows.cpp)
 target_compile_definitions(axrb-media-engine-test PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
 target_compile_options(axrb-media-engine-test PRIVATE /W3 /utf-8 /EHsc)
 target_link_libraries(axrb-media-engine-test PRIVATE ole32)
 add_test(NAME media-engine COMMAND axrb-media-engine-test)
+# ETC2 and EAC textures transcoded by this PC's GPUs (runtime/vulkan/texture/gpu_etc2.h).
+add_executable(axrb-gpu-etc2-test tests/gpu_etc2.cpp src/bc7_portable.cpp)
+target_include_directories(axrb-gpu-etc2-test PRIVATE src/compat "${CMAKE_BINARY_DIR}/vulkan-headers" "${AXRB_ROOT}/runtime/vulkan")
+target_compile_definitions(axrb-gpu-etc2-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_options(axrb-gpu-etc2-test PRIVATE /W3 /utf-8 /EHsc)
+add_test(NAME gpu-etc2 COMMAND axrb-gpu-etc2-test)
+set_tests_properties(gpu-etc2 PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL ON)  # it keeps the GPU busy, rincast-runtime measures frame times
 # The Vulkan dispatch caches (src/vk_cache.h).
 add_executable(axrb-vk-cache-test tests/vk_cache.cpp)
 target_include_directories(axrb-vk-cache-test PRIVATE src)
 add_test(NAME vk-cache COMMAND axrb-vk-cache-test)
+# Reading the game's mapped upload memory (runtime/vulkan/texture/mapped_copy.h).
+add_executable(axrb-mapped-copy-test tests/mapped_copy.cpp)
+target_include_directories(axrb-mapped-copy-test PRIVATE "${AXRB_ROOT}/runtime/vulkan")
+target_compile_definitions(axrb-mapped-copy-test PRIVATE NOMINMAX)
+target_compile_options(axrb-mapped-copy-test PRIVATE /W3 /utf-8 /EHsc)
+add_test(NAME mapped-copy COMMAND axrb-mapped-copy-test)
 # The HLE call ABI, libm and the guest heap against a fake HostCall: the real
 # sources, with no translator and no guest.
 add_executable(axrb-host-abi-test tests/hle/host_abi_test.cpp src/hle/libm.cpp src/hle/libc_memory.cpp)
@@ -127,6 +145,16 @@ add_subdirectory(vm)
 add_executable(axrb-jit-warm-test tests/jit_warm.cpp)
 target_include_directories(axrb-jit-warm-test PRIVATE src)
 add_test(NAME jit-warm COMMAND axrb-jit-warm-test)
+# The translator's tables of the code it made, in both layouts (compact_tables),
+# alone and under translated code (tests/jit_tables.cpp). Dynarmic's src
+# directory and the libraries it keeps private, as for the test below.
+add_executable(axrb-jit-tables-test tests/jit_tables.cpp)
+target_include_directories(axrb-jit-tables-test PRIVATE "${DYNARMIC_SOURCE}/src")
+target_compile_definitions(axrb-jit-tables-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(axrb-jit-tables-test PRIVATE /W3 /utf-8 /EHa)
+target_link_libraries(axrb-jit-tables-test PRIVATE dynarmic fmt::fmt merry::mcl tsl::robin_map)
+add_test(NAME jit-tables COMMAND axrb-jit-tables-test)
+set_tests_properties(jit-tables PROPERTIES TIMEOUT 600 PASS_REGULAR_EXPRESSION "JIT_TABLES_PASS")
 # Blocks that continue behind an unconditional B (block_follow_jumps,
 # AXRB_DIRECT_BLOCK_JUMPS): the translator alone, then programs run with the
 # option off and on in child processes of the test (tests/jit_block_jumps.cpp).
@@ -148,6 +176,21 @@ set_tests_properties(jit-block-jumps PROPERTIES
   ENVIRONMENT_MODIFICATION "AXRB_DIRECT_BLOCK_JUMPS=unset:;JUMPS_CYCLES=unset:")
 set_tests_properties(jit-block-jumps-cycles PROPERTIES
   ENVIRONMENT_MODIFICATION "AXRB_DIRECT_BLOCK_JUMPS=unset:;JUMPS_CYCLES=set:1")
+# The translator's calls of the memory callbacks for accesses that fault, made
+# when a block needs them (tests/jit_fallbacks.cpp).
+add_executable(axrb-jit-fallbacks-test tests/jit_fallbacks.cpp)
+target_compile_definitions(axrb-jit-fallbacks-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(axrb-jit-fallbacks-test PRIVATE /W3 /utf-8 /EHa)
+target_link_libraries(axrb-jit-fallbacks-test PRIVATE dynarmic)
+add_test(NAME jit-fallbacks COMMAND axrb-jit-fallbacks-test)
+set_tests_properties(jit-fallbacks PROPERTIES TIMEOUT 600 PASS_REGULAR_EXPRESSION "JIT_FALLBACKS_PASS")
+# The file translated code is kept in, damaged in every way (src/code_store_file.h).
+add_executable(axrb-code-store-file-test tests/code_store_file.cpp)
+target_include_directories(axrb-code-store-file-test PRIVATE src)
+target_compile_definitions(axrb-code-store-file-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_options(axrb-code-store-file-test PRIVATE /W3 /utf-8)
+add_test(NAME code-store-file COMMAND axrb-code-store-file-test)
+set_tests_properties(code-store-file PROPERTIES TIMEOUT 300 PASS_REGULAR_EXPRESSION "CODE_STORE_FILE_PASS")
 # The sampling profiler's units, cadence, block cache and guest address mapping.
 add_executable(axrb-profiler-support-test tests/profiler_support.cpp)
 target_include_directories(axrb-profiler-support-test PRIVATE src)
@@ -159,8 +202,16 @@ target_compile_definitions(axrb-native-libs-test PRIVATE WIN32_LEAN_AND_MEAN NOM
 target_compile_options(axrb-native-libs-test PRIVATE /W3 /utf-8 /EHsc)
 target_link_libraries(axrb-native-libs-test PRIVATE arun_package bcrypt psapi iphlpapi ws2_32 advapi32 synchronization onecore)
 add_test(NAME native-libs COMMAND axrb-native-libs-test)
-# What src/platform promises of the host's operating system, the same everywhere.
-add_executable(axrb-platform-test tests/hle/platform_test.cpp src/log.cpp ${AXRB_PLATFORM_SOURCES})
+# How assets are read out of an APK, against APKs the test makes.
+add_executable(axrb-asset-stream-test tests/hle/asset_stream_test.cpp src/hle/asset_stream.cpp)
+target_include_directories(axrb-asset-stream-test PRIVATE src)
+target_compile_definitions(axrb-asset-stream-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
+target_compile_options(axrb-asset-stream-test PRIVATE /W3 /utf-8 /EHsc)
+target_link_libraries(axrb-asset-stream-test PRIVATE arun_package axrb_zlib)
+add_test(NAME asset-stream COMMAND axrb-asset-stream-test)
+# What src/platform promises of the host's operating system, the same everywhere,
+# and the guest paths on top of it.
+add_executable(axrb-platform-test tests/hle/platform_test.cpp src/log.cpp src/vfs.cpp ${AXRB_PLATFORM_SOURCES})
 target_include_directories(axrb-platform-test PRIVATE src)
 target_compile_definitions(axrb-platform-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
 target_compile_options(axrb-platform-test PRIVATE /W3 /utf-8 /EHa)
@@ -173,6 +224,9 @@ target_compile_definitions(axrb-canvas-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
 target_compile_options(axrb-canvas-test PRIVATE /W3 /utf-8 /EHsc)
 target_link_libraries(axrb-canvas-test PRIVATE user32 gdi32 ole32 windowscodecs d2d1 dwrite)
 add_test(NAME canvas COMMAND axrb-canvas-test)
+add_test(NAME canvas-one-lock COMMAND axrb-canvas-test --one-lock)
+add_test(NAME canvas-late-free COMMAND axrb-canvas-test --late-free)
+set_tests_properties(canvas canvas-one-lock PROPERTIES RESOURCE_LOCK canvas_files)
 # The arguments of an arm64 IFUNC resolver (src/hle/ifunc_arg.h).
 add_executable(axrb-ifunc-arg-test tests/hle/ifunc_arg_test.cpp)
 target_include_directories(axrb-ifunc-arg-test PRIVATE src)
@@ -182,6 +236,15 @@ add_test(NAME ifunc-arg COMMAND axrb-ifunc-arg-test)
 add_executable(axrb-dl-api-test tests/hle/dl_api_test.cpp)
 target_include_directories(axrb-dl-api-test PRIVATE src)
 add_test(NAME dl-api COMMAND axrb-dl-api-test)
+# Scattered reads of databases from a mapping (src/hle/sqlite_mapping.h), with
+# the system's SQLite and disk errors made by the test.
+add_executable(axrb-sqlite-mapping-test tests/hle/sqlite_mapping_test.cpp src/hle/sqlite_mapping.cpp)
+target_include_directories(axrb-sqlite-mapping-test PRIVATE src)
+target_compile_definitions(axrb-sqlite-mapping-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(axrb-sqlite-mapping-test PRIVATE /W3 /utf-8 /EHsc)
+target_link_libraries(axrb-sqlite-mapping-test PRIVATE winsqlite3 psapi)
+add_test(NAME sqlite-mapping COMMAND axrb-sqlite-mapping-test)
+
 # The opt-in advertisement of the LSE atomics (src/hle/lse_advertise.h) and the
 # fallback interpreter's side of it, with the CPU stubbed by the test.
 add_executable(axrb-lse-advertise-test tests/hle/lse_advertise_test.cpp src/fallback.cpp ${AXRB_PLATFORM_SOURCES})
@@ -233,7 +296,9 @@ add_executable(axrb-direct
   src/profiler.cpp
   src/hle/angle_vulkan.cpp
   src/hle/display_windows.cpp
+  src/hle/video_layer_windows.cpp
   src/hle/question.cpp
+  src/hle/sqlite_mapping.cpp
   src/hle/native_entry.asm
   # The ART mode's.
   src/exec.cpp
@@ -309,6 +374,44 @@ foreach(_translator dynarmic digitalis)
     PASS_REGULAR_EXPRESSION "syscall gate test: 0 failure")
 endforeach()
 
+# shutdown(2) and the threads that wait on the socket (tests/hle/socket_shutdown_test.cpp),
+# and the shutdown of the ART-based mode, which wakes nobody.
+set(_socket_shutdown_so "${CMAKE_BINARY_DIR}/tests/libaxrb_socket_shutdown_test.so")
+add_custom_command(OUTPUT "${_socket_shutdown_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -std=c++20 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_socket_shutdown_test.so "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/socket_shutdown_test.cpp" -o "${_socket_shutdown_so}"
+  DEPENDS tests/hle/socket_shutdown_test.cpp VERBATIM)
+add_custom_target(axrb-socket-shutdown-test ALL DEPENDS "${_socket_shutdown_so}")
+add_dependencies(axrb-socket-shutdown-test axrb-direct)
+foreach(_name socket-shutdown socket-shutdown-host)
+  set(_arguments)
+  if(_name STREQUAL "socket-shutdown-host")
+    set(_arguments -- host)
+  endif()
+  add_test(NAME ${_name} COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/${_name}-data"
+    --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+    --hle "${_socket_shutdown_so}" --hle-entry axrb_socket_shutdown_test ${_arguments})
+  set_tests_properties(${_name} PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "socket shutdown test: 0 failure")
+endforeach()
+set_tests_properties(socket-shutdown-host PROPERTIES ENVIRONMENT "AXRB_DIRECT_LINUX_SHUTDOWN=0")
+
+# Translated code kept between starts (src/code_store.h): one guest program
+# (tests/hle/code_store_test.cpp) started again and again, with blocks from the
+# file, killed while it is written, with damaged files and so on.
+set(_code_store_so "${CMAKE_BINARY_DIR}/tests/libaxrb_code_store_test.so")
+add_custom_command(OUTPUT "${_code_store_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_code_store_test.so "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/code_store_test.cpp"
+    -o "${_code_store_so}"
+  DEPENDS tests/hle/code_store_test.cpp VERBATIM)
+add_custom_target(axrb-code-store-test ALL DEPENDS "${_code_store_so}")
+add_dependencies(axrb-code-store-test axrb-direct)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(NAME code-store COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/test_code_store.py"
+  --program "$<TARGET_FILE:axrb-direct>" --companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --library "${_code_store_so}" --work "${CMAKE_BINARY_DIR}/tests/code-store-data")
+set_tests_properties(code-store PROPERTIES TIMEOUT 600 PASS_REGULAR_EXPRESSION "CODE_STORE_PASS")
+
 # The rarely used functions of libc, libm, libz and libandroid, called from
 # guest code (tests/hle/extra_libc_test.cpp).
 set(_extra_libc_so "${CMAKE_BINARY_DIR}/tests/libaxrb_extra_libc_test.so")
@@ -323,6 +426,24 @@ add_test(NAME extra-libc COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/e
   --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
   --hle "${_extra_libc_so}" --hle-entry axrb_extra_libc_test)
 set_tests_properties(extra-libc PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "extra libc test: 0 failure")
+
+# Edge-triggered epoll, for every kind of descriptor (tests/hle/epoll_edge_test.cpp),
+# and the epoll of the ART-based mode, which has none.
+set(_epoll_edge_so "${CMAKE_BINARY_DIR}/tests/libaxrb_epoll_edge_test.so")
+add_custom_command(OUTPUT "${_epoll_edge_so}"
+  COMMAND "${NDK_BIN}/clang++.exe" --target=aarch64-linux-android29 -std=c++20 -O2 -Wall -Werror -fPIC -shared -static-libstdc++
+    -Wl,-soname,libaxrb_epoll_edge_test.so "${CMAKE_CURRENT_SOURCE_DIR}/tests/hle/epoll_edge_test.cpp" -o "${_epoll_edge_so}"
+  DEPENDS tests/hle/epoll_edge_test.cpp VERBATIM)
+add_custom_target(axrb-epoll-edge-test ALL DEPENDS "${_epoll_edge_so}")
+add_dependencies(axrb-epoll-edge-test axrb-direct)
+add_test(NAME epoll-edge COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/epoll-edge-data"
+  --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --hle "${_epoll_edge_so}" --hle-entry axrb_epoll_edge_test)
+add_test(NAME epoll-level COMMAND axrb-direct --data "${CMAKE_BINARY_DIR}/tests/epoll-level-data"
+  --hle-companion "${CMAKE_BINARY_DIR}/guest/lib64/libaxrb_libc.so"
+  --hle "${_epoll_edge_so}" --hle-entry axrb_epoll_edge_test -- level ignored)
+set_tests_properties(epoll-edge epoll-level PROPERTIES TIMEOUT 300 PASS_REGULAR_EXPRESSION "epoll edge test: 0 failure")
+set_tests_properties(epoll-level PROPERTIES ENVIRONMENT "AXRB_DIRECT_LINUX_EPOLL=0")
 
 # AXRB's OpenXR runtime (arm64, built with the NDK) and the host GPU-share layer,
 # installed beside the runner when they have been built.

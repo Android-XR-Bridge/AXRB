@@ -131,6 +131,21 @@ that shows in Pinball. This is by difference only. The runs did not set
 in the two builds is known to change the number of calls. The differences are
 inside `compare.py`'s tolerance of 10 %, so the comparisons stand.
 
+### Questions about files
+
+`stat`, `access`, `open`, `java.io.File` and the like first turn the guest's
+path into the host's (`vfs.cpp`) and then ask Windows about it. The HLE runtime
+asks once: the mapping needs an answer only for directories that may exist just
+because something is mounted below them (`/storage`), and the question goes to
+`GetFileInformationByName`, which does not open the file (Windows 11 24H2 and
+later; `GetFileAttributesEx` elsewhere, for links and on file systems without
+it). `File.exists`, `isDirectory`, `length` and `lastModified` are one native
+call each (`AxrbPaths.query`); links, paths over 260 characters and the length
+of a directory, for which the two calls give different numbers, still go to the
+JDK. Nothing is remembered between two questions. An app's `stat` takes 7.5
+instead of 46 microseconds. `AXRB_DIRECT_QUICK_PATHS=0` asks as before, which is
+what the ART-based mode does (`Vfs::set_quick`).
+
 ### The libc companion
 
 Small functions that games call all the time run as guest code
@@ -150,6 +165,21 @@ page. These limits used to be 256 bytes, so a build from before counts fewer
 host calls per frame for the same work (North Star's main thread 926 against
 1512 with the new companion), which `compare.py` reports as different work.
 Compare two runtimes with the same companion beside both.
+
+## Connecting to the same PC
+
+Windows takes two seconds to refuse a TCP client where nobody listens, except
+that AXRB asks for a quick answer on 127.0.0.1. `SocketWatch::connect`
+(`platform/sockets_windows.cpp`) asks for it on every loopback address. Windows
+gives the same answer when the listener's queue is full, where Linux lets the
+client wait. The watch then finds the port in the system's list of listeners and
+connects again after 10 to 320 ms, for as long as Linux does (127 s); the guest
+sees one connect in progress. The ART-based mode keeps the plain connect, and
+`AXRB_DIRECT_LINUX_LOOPBACK=0` gives the same in the HLE runtime.
+
+`getaddrinfo("localhost")` returns 127.0.0.1 first. Android's hosts file has only
+that address for the name; Windows puts `::1` first, where an app's server on
+127.0.0.1 is not found.
 
 ## Loader: `dlopen(NULL)`
 
@@ -174,6 +204,19 @@ Arguments follow AAPCS64: `hle/abi.h` turns a C++ signature into reads of
 x0-x7, v0-v7 and stack slots, including variadic calls (`printf`) and `va_list`.
 `long double` is IEEE binary128 on AArch64 and is converted at the boundary.
 
+## shutdown(2)
+
+Winsock's `shutdown` wakes nobody, so the socket files remember which direction
+was shut (`SocketFile::shutdown`, `net.cpp`; `PipeFile` for local sockets) and
+wake the threads that wait on them. `poll`, `recv`, `send` and `accept` then give
+what Linux gives. The host's receiving side is shut only when nothing is left to
+read, because Winsock would throw the unread data away and reset the connection.
+One difference remains: after the shutdown of a listener Linux refuses new
+clients, here they enter its queue until it is closed. The ART-based mode keeps
+the host's behaviour; `AXRB_DIRECT_LINUX_SHUTDOWN=0` gives the same in the HLE
+runtime. Test: `socket-shutdown` (`direct/tests/hle/socket_shutdown_test.cpp`,
+which passes on Linux, too).
+
 ## Threads and TLS
 
 A guest thread is a host thread with its own Dynarmic Jit (unchanged).
@@ -181,7 +224,15 @@ A guest thread is a host thread with its own Dynarmic Jit (unchanged).
 futex words in the guest's own objects, so statically initialised objects work.
 TPIDR_EL0 points at a bionic-compatible TLS slot array (slot 1 = thread, slot 5 =
 stack guard) followed by static ELF TLS of the loaded libraries. JVM threads
-that call native code become guest threads on first use.
+that call native code become guest threads on first use, and stop being ones
+when they end (HotSpot's ThreadEnd event, before `Thread.join` returns): the
+destructors of their pthread keys and `thread_local` objects run, then the Jit,
+the guest stack and the TLS are freed.
+
+`epoll` is Linux's here: an entry with `EPOLLET` is reported once for each edge
+(`LinuxEpollFile`, `files.cpp`), so that event loops such as Boost.Asio's sleep.
+The ART-based mode ignores `EPOLLET` and reports whatever is ready at every
+call; `AXRB_DIRECT_LINUX_EPOLL=0` does the same in the HLE runtime.
 
 ## OpenXR extensions the runtime answers itself
 
@@ -280,6 +331,22 @@ swapchain's images are imported into it (`hle/angle_vulkan.cpp`,
 "OpenGL ES"): **without its two DLLs, games on OpenGL ES do not start.** Depth
 layers are not passed on, and multiview rendering is not multisampled.
 
+PC GPUs do not read ETC2 and EAC. In every app on OpenGL ES, headset or not,
+such textures (ETC1 too) become BC ones, as with Vulkan: ANGLE is told that the
+GPU reads them, and its images and uploads go through `vk_texture.cpp`, whose
+compute shader transcodes the blocks. The app is not kept waiting, and a
+texture takes a quarter to an eighth of the memory. The colours differ a little,
+as BC formats store them less exactly.
+
+- The log says "ETC2 and EAC textures are stored as BC". "Stored uncompressed
+  until the next start" means that the driver has not built the shader yet, as
+  after an update: ANGLE decodes them this time, and the shader is built five
+  seconds after the start for the next one.
+- `AXRB_DIRECT_GLES_ETC2=0` leaves them to ANGLE, which decodes them exactly, on
+  the app's thread.
+- A GPU that reads the formats itself does so. ASTC textures are always decoded
+  by ANGLE.
+
 ### VrApi
 
 Vulkan and OpenGL ES, swapchains, all layer types, controllers, hands,
@@ -339,6 +406,11 @@ when a game misses something.**
 `WebView` exists, but every page fails to load as without a network. Services
 that ask for a process of their own run in the app's. Android's other apps and
 Google Play services do not exist.
+
+`Runtime.maxMemory()` says what it would on Android, the app's memory class:
+512 MB, or 1024 MB with `android:largeHeap`. Apps size their caches by it. It is
+not a limit here: the heap may grow to a quarter of the PC's memory, and once it
+is larger than the memory class, `maxMemory()` says how large it is.
 
 Tools: `direct/converter/tools/FrameworkGaps.java` lists what a converted app
 refers to and the framework lacks; `direct/framework/tools/VerifyClasses.java`
@@ -476,6 +548,15 @@ sections below.
   that is translated right after the one that jumps to it follows it without
   any. The guest state register points 0x80 into the state, so X0 to X30 are
   within a signed byte of it and their loads and stores are 4 bytes long.
+- The routines a block calls when a memory access of its own faults (one per
+  size, direction and pair of host registers, about 6000 in all) are made when
+  a block first needs one (`memory_fallbacks_on_demand`,
+  `A64EmitX64::Fallback`), in the cold region, and made again after the code
+  cache was emptied. Without the option, which only the HLE runtime sets, all
+  are made with the translator: 7 ms and 1.4 MB for every guest thread. Test:
+  `jit-fallbacks` in the build (`direct/tests/jit_fallbacks.cpp`) runs random
+  accesses once on memory and once on addresses without any, where every one
+  of them goes through these routines, and compares the results.
 - Condition flags that every path behind a block sets again before reading them
   are not stored (`omit_dead_flags`, `frontend/A64/nzcv_liveness.cpp`): a
   compare and branch is a compare and a branch. The code behind the block is
@@ -488,6 +569,17 @@ sections below.
   signal handler sees in PSTATE can be older than the last instruction that set
   flags. `AXRB_DIRECT_DEAD_FLAGS=1` stores them all; the ART-based mode always
   does.
+- What a translator notes about its code (its blocks, the links to each block,
+  the memory accesses that may fault) is in compact tables (`compact_tables`,
+  `backend/x64/compact_tables.h`): offsets into the code cache instead of
+  addresses, in chunks of 4 KiB, so that a table that grows moves nothing and
+  stops nobody. Accesses are kept in the order of their addresses, in which
+  they are emitted, and only looked up after a fault. The hash maps they replace
+  took 900 MB for the main thread of Pinball FX VR after a minute, over three
+  times its translated code, and doubling one of them took up to 0.1 s; the
+  ART-based mode, the emulator runtime's ARM service and the 32-bit frontend
+  still use those. Tests: `jit-tables` in the build
+  (`direct/tests/jit_tables.cpp`), and `jitfuzz` with `--new-env FUZZ_TABLES=1`.
 - A 32-bit value is not zero-extended again when the host instruction that made
   it has done so (`IsZeroExtendedInGpr`).
 - Scalar and vector code keeps values in XMM registers: 32- and 64-bit
@@ -1054,6 +1146,89 @@ Working on the translator:
 `powershell -NoProfile -ExecutionPolicy Bypass -File tests/integration/test_direct_deps.ps1`
 tests these cases against a throwaway repository in the temp directory.
 
+### Translated code kept between starts
+
+A game translates the same few hundred thousand blocks at every start (Pinball
+FX VR 850,000 until its first frame). With `direct/src/code_store.cpp` they are
+kept in a file and copied from it at the next start. HLE runtime with Dynarmic
+on x64 Windows only: the arm64 translator, the ART-based direct mode and the
+emulator's ARM service do not have a store, and `UserConfig::block_store` is
+null there.
+
+- `AXRB_DIRECT_CODE_CACHE=0` turns it off. `=check` is for tests: every block
+  taken from the file is translated as well and compared, and the first
+  difference ends the process.
+- The file is `<data>\code-cache\<package>\<fingerprint>.axrbcode`, beside the
+  folders that are mounted for the app and not in one of them. The fingerprint
+  is made of the names, sizes and CRC-32s of the APK's arm64 libraries. Files
+  of other versions of the app are deleted at the start, and the folder goes
+  with the container or when its data is cleared.
+- Its size is 380 bytes per block, 340 MiB for Pinball, and at most 768 MiB.
+  Nothing is written when less than 1 GiB is free on the drive.
+
+**Writing.** A thread that has translated a block copies it, with notes of every
+address in it, into a queue (at most 64 MiB; what does not fit is not kept).
+One thread below normal priority checks the blocks and appends them in pieces
+of 512 KiB, or after a second. What was written is mapped and used at once, so
+that threads of one run take blocks from each other as well. The end of an app
+does not wait for the thread: what is not written by then is translated and
+written at the next start.
+
+**What an address in a block becomes** (`stored_block.h` in our Dynarmic). The
+emitter notes each when it writes it, by what it is: an offset in the program,
+in the code buffer's fixed part or in its constants; a link to another block; a
+place that is patched when an access faults; a pointer to the translator's own
+objects. A block with something nobody noted is not kept, for instance one that
+calls a host function by a pointer made at run time. The writer decodes the code
+once more and refuses a block with an immediate or displacement that looks like
+an address of the host and has no note.
+
+**Reading.** At the start a thread maps the file and builds the index
+(0.2 s for Pinball's); until it has come to a block, that block is translated.
+A thread that needs a block copies it out of the mapping, and uses the copy if
+
+- the file's header names this very build (a hash of the program's code), and
+  the same processor features and translator options;
+- its checksum is right, and every offset and size in it is within bounds;
+- all instructions the translation was made from are in memory now, in a
+  mapping of a file that is executable and no longer writable. Code a game
+  generates, or a library it has patched, is translated as before and never
+  written: the writer compares a block's instructions with the library's file.
+
+From there on the block is one the translator made itself: it is linked,
+patched when an access faults, and thrown away by `mprotect`, `munmap`, an
+instruction cache flush or a full code buffer in the same way.
+
+Blocks have guest addresses in them, so the loader puts each library at an
+address that depends on its path alone, in 4 GiB at 253 GiB that are kept free
+for that. If Windows has put something there, the run has no store.
+
+**Protection.** The file holds x64 code that runs as it is. The app's file
+system has no path that leads to it: there is no store if the folder lies in a
+directory mounted for the app, also by another name (`Vfs::reaches`), and the
+test tries the ways around that. The checksums find damage, not intent: a
+program with the user's rights can change the file, as it can change `app.jar`
+or AXRB itself. The same goes for an app that sets out to break AXRB, with or
+without the file (`docs/windows_container.md`: a container is not a sandbox).
+
+**Several at once, crashes, damage.** The first instance of an app has the file
+for writing; others use what is in it and add nothing. A piece that was not
+written completely fails its checksum and is overwritten at the next start. A
+file with another header is replaced.
+
+Tests: `direct/tests/code_store_file.cpp` (the format, every bit and every
+length), `direct/tests/hle/test_code_store.py` (a guest program killed while it
+writes, started several times at once, with damaged files, with another library
+of the same name), `run.py --store` and `jitfuzz stored-damage` in
+`direct/tests/jitfuzz`.
+
+Limitations:
+
+- A first start gains only what threads take from each other, and writes the
+  file while the game loads.
+- Code of the Java part of an app is not concerned: that is the JVM's.
+- `compare.py` starts every run without the file, so it measures first starts.
+
 ### Translation ahead of execution (experimental, off)
 
 `direct/src/jit_warm.cpp` (described for the ART path in `direct_mode.md`) can
@@ -1349,10 +1524,11 @@ result too, and a single round is reported as not confirmed.
   it after every change to the translator, in each mode
   (`--new-env FUZZ_TBI=0 --new-env FUZZ_CALLS=1 --new-env FUZZ_EXITS=4`).
   `--new-env FUZZ_FLAGS=1` omits dead flags and `--new-env FUZZ_LOOPS=1` turns
-  exclusive loops into atomics, as the HLE runtime does; `--env FUZZ_ONLY=`
-  takes a list of classes, of which `flags` and `lanes` (values that go through
-  parts of vector registers) are for those paths. `--orig-build DIR` and
-  `--new-build DIR` name the two build folders.
+  exclusive loops into atomics, as the HLE runtime does, and
+  `--new-env FUZZ_FALLBACKS=1` makes the memory fallbacks on demand;
+  `--env FUZZ_ONLY=` takes a list of classes, of which `flags` and `lanes`
+  (values that go through parts of vector registers) are for those paths.
+  `--orig-build DIR` and `--new-build DIR` name the two build folders.
   Upstream does not translate class `lse`: there, and wherever AXRB's tree
   leaves one to the interpreter, a model in `jitfuzz.cpp` executes them, so
   that class compares the translation with the model. A side that exits with 4

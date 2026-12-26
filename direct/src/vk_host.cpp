@@ -121,6 +121,7 @@ Override g_overrides[kCount];
 // loader's trampolines dispatch on the handle, whichever instance they came from.
 std::mutex g_instances_lock;
 std::vector<VkInstance> g_instances;
+VkInstance g_other_instance = VK_NULL_HANDLE;  // vulkan_use_other_instance
 std::atomic<bool> g_android_surface{false};
 std::atomic<uint64_t> g_fake_handles{0x0a0b0000};
 std::mutex g_devices_lock;
@@ -197,7 +198,7 @@ F host_proc(VkInstance instance, const char* name) {
 
 VkInstance any_instance() {
     std::lock_guard<std::mutex> lock(g_instances_lock);
-    return g_instances.empty() ? VK_NULL_HANDLE : g_instances.front();
+    return g_instances.empty() ? g_other_instance : g_instances.front();
 }
 
 void* resolve(uint32_t id) {
@@ -709,6 +710,10 @@ void emulate_vulkan_device_extension(const char* name, uint32_t version) {
     if (!has_extension(g_emulated, name)) g_emulated.push_back(e);
 }
 void* vulkan_host_get_instance_proc_addr() { return load_loader() ? reinterpret_cast<void*>(g_gipa) : nullptr; }
+void vulkan_use_other_instance(uint64_t instance) {
+    std::lock_guard<std::mutex> lock(g_instances_lock);
+    g_other_instance = reinterpret_cast<VkInstance>(instance);
+}
 
 void vulkan_init() {
     vktex::init(texture_lookup);

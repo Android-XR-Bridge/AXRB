@@ -1,6 +1,7 @@
 package axrb.test.platform;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.UiModeManager;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
@@ -50,8 +51,13 @@ import android.webkit.WebViewClient;
 import java.io.File;
 import java.io.FileDescriptor;
 import java.io.FileOutputStream;
+import java.io.RandomAccessFile;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.nio.MappedByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -64,7 +70,7 @@ import org.json.JSONTokener;
 
 /** The parts of Android's Java API that are more than a call to nowhere. Each area reports "ok" or what went wrong. */
 public class MainActivity extends Activity {
-    private interface Test {
+    interface Test {
         void run() throws Exception;
     }
 
@@ -89,11 +95,11 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static void same(Object got, Object want) {
+    static void same(Object got, Object want) {
         if (got == null ? want != null : !got.equals(want)) throw new AssertionError("got <" + got + ">, want <" + want + ">");
     }
 
-    private static void fails(Class<? extends Throwable> how, Test test) {
+    static void fails(Class<? extends Throwable> how, Test test) {
         try {
             test.run();
         } catch (Throwable e) {
@@ -104,6 +110,8 @@ public class MainActivity extends Activity {
     }
 
     private static boolean recreated;
+    /** As caches are sized: when the app's first class loads. */
+    private static final long MAX_MEMORY = Runtime.getRuntime().maxMemory();
 
     @Override
     protected void onCreate(Bundle state) {
@@ -116,16 +124,27 @@ public class MainActivity extends Activity {
         }
         new Thread(() -> {
             test("json", this::json);
+            test("sqlite_large", new LargeDatabaseTest(this)::run);
             test("sqlite", this::sqlite);
             test("sqlite_helper", this::helper);
             test("sqlite_threads", this::threads);
             test("sqlite_errors", this::errors);
+            final WalTest wal = new WalTest(this);
+            test("sqlite_wal", wal::readDuringTransaction);
+            test("sqlite_wal_connections", wal::connections);
+            test("sqlite_wal_schema", wal::schema);
+            test("sqlite_wal_cancel", wal::cancel);
+            test("sqlite_wal_modes", wal::modes);
+            test("sqlite_wal_stress", wal::stress);
             test("os_files", this::files);
+            test("java_files", this::javaFiles);
+            test("expansion", this::expansion);
             test("os_sockets", this::sockets);
             test("text", this::text);
             test("services", this::services);
             test("broadcasts", this::broadcasts);
             test("managers", this::managers);
+            test("memory", this::memory);
             test("package", this::packages);
             test("web", this::web);
             test("plugin", this::plugin);
@@ -146,6 +165,56 @@ public class MainActivity extends Activity {
     }
 
     // ------------------------------------------------------------------------------
+
+    /** Changes each expansion file in the way it is named after (test_container.py: the originals must not change). */
+    private void expansion() throws Exception {
+        final File[] files = getObbDir().listFiles();
+        final byte[] text = "app".getBytes();
+        for (File file : files != null ? files : new File[0]) {
+            switch (file.getName()) {
+                case "open": {
+                    final FileDescriptor fd = Os.open(file.getPath(), OsConstants.O_RDWR, 0);
+                    Os.pwrite(fd, text, 0, text.length, 100);
+                    Os.close(fd);
+                    break;
+                }
+                case "truncate": {
+                    final FileDescriptor fd = Os.open(file.getPath(), OsConstants.O_WRONLY | OsConstants.O_TRUNC, 0);
+                    Os.close(fd);
+                    break;
+                }
+                case "append":
+                    try (FileOutputStream out = new FileOutputStream(file, true)) { out.write(text); }
+                    break;
+                case "map":
+                    try (RandomAccessFile f = new RandomAccessFile(file, "rw")) {
+                        final MappedByteBuffer map = f.getChannel().map(FileChannel.MapMode.READ_WRITE, 0, 4096);
+                        map.put(text);
+                        map.force();
+                    }
+                    break;
+                case "descriptor":
+                    try (ParcelFileDescriptor fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_WRITE);
+                            FileOutputStream out = new FileOutputStream(fd.getFileDescriptor())) {
+                        out.write(text);
+                    }
+                    break;
+                case "nio":
+                    Files.write(file.toPath(), text, StandardOpenOption.APPEND);
+                    break;
+                case "database":
+                    try (SQLiteDatabase db = SQLiteDatabase.openDatabase(file.getPath(), null, SQLiteDatabase.OPEN_READWRITE)) {
+                        db.execSQL("INSERT INTO t VALUES (2)");
+                    }
+                    break;
+                case "time": same(file.setLastModified(1000000000000L), true); break;
+                case "readonly": same(file.setReadOnly(), true); break;
+                case "rename": same(file.renameTo(new File(getFilesDir(), "renamed")), true); break;
+                case "delete": same(file.delete(), true); break;
+                default: throw new IllegalStateException(file.getName());
+            }
+        }
+    }
 
     private void json() throws Exception {
         final JSONObject o = new JSONObject("{\"a\":1,\"b\":[true,null,2.5,\"x\\u0041\\n\"],\"c\":{\"d\":\"1234567890123\"},\"e\":'single'}");
@@ -390,6 +459,53 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** java.io.File's attributes, which one native call answers or, for the odd ones, the JDK by the host path. */
+    private void javaFiles() throws Exception {
+        final File dir = new File(getFilesDir(), "queries");
+        same(dir.exists() || dir.isDirectory() || dir.isFile() || dir.length() != 0 || dir.lastModified() != 0, false);
+        same(dir.mkdir(), true);
+        same(dir.exists() && dir.isDirectory() && !dir.isFile() && dir.lastModified() > 0, true);
+        // Names Windows does not have, and one of its devices.
+        for (String name : new String[] {"plain.txt", ".hidden", "a:b?", "dot.", "w\u00f6rd \u4e2d", "aux"}) {
+            final File file = new File(dir, name);
+            same(file.exists() || file.length() != 0 || file.lastModified() != 0, false);
+            same(file.isHidden(), name.startsWith("."));
+            try (FileOutputStream out = new FileOutputStream(file)) {
+                for (int size = 1; size <= 3; size++) {
+                    out.write(size);  // seen while it is open, as on Android
+                    same(file.length(), (long) size);
+                }
+            }
+            same(file.isFile() && !file.isDirectory() && file.canRead() && file.canWrite(), true);
+            same(Os.stat(file.getPath()).st_size, 3L);
+            for (long time : new long[] {1234567890123L, 0}) {
+                same(file.setLastModified(time), true);
+                same(file.lastModified(), time);
+            }
+            same(file.delete(), true);
+            same(file.exists() || file.length() != 0 || file.lastModified() != 0, false);
+        }
+        // Longer than Windows' 260 characters.
+        File deep = dir;
+        while (deep.getPath().length() < 400) deep = new File(deep, "a directory with a long name, one of several");
+        same(deep.mkdirs() && deep.isDirectory() && deep.lastModified() > 0, true);
+        final File below = new File(deep, "file");
+        try (FileOutputStream out = new FileOutputStream(below)) {
+            out.write(new byte[7]);
+        }
+        same(below.isFile() && below.length() == 7 && below.lastModified() > 0, true);
+        for (File f = below; !f.equals(getFilesDir()); f = f.getParentFile()) same(f.delete(), true);
+        // No file of the host behind these, and a link before one.
+        same(new File("/proc/self/status").isFile(), true);
+        same(new File("/data").isDirectory(), true);
+        final File shared = new File("/sdcard/queries.txt");
+        try (FileOutputStream out = new FileOutputStream(shared)) {
+            out.write(1);
+        }
+        same(new File("/storage/emulated/0/queries.txt").length(), 1L);
+        same(shared.delete() && !new File("/storage/emulated/0/queries.txt").exists(), true);
+    }
+
     private void sockets() throws Exception {
         final InetAddress local = InetAddress.getByName("127.0.0.1");
         final FileDescriptor server = Os.socket(OsConstants.AF_INET, OsConstants.SOCK_STREAM, 0);
@@ -520,6 +636,23 @@ public class MainActivity extends Activity {
         same(MediaDrm.isCryptoSchemeSupported(widevine), false);
         fails(UnsupportedSchemeException.class, () -> new MediaDrm(widevine));
         same(createDeviceProtectedStorageContext() != null && getApplicationContext().getMainExecutor() != null, true);
+    }
+
+    private void memory() throws Exception {
+        final ActivityManager manager = getSystemService(ActivityManager.class);
+        same(manager.getMemoryClass() + " " + manager.getLargeMemoryClass(), "512 1024");
+        final Runtime runtime = Runtime.getRuntime();
+        same(MAX_MEMORY, 512L << 20);
+        // An app that needs more than its memory class still gets it, and never sees less than nothing free.
+        final byte[][] held = new byte[700][];
+        for (int i = 0; i < held.length; i++) {
+            held[i] = new byte[1 << 20];
+            if (i % 50 != 0) continue;
+            final long total = runtime.totalMemory(), free = runtime.freeMemory(), max = runtime.maxMemory();
+            same(max >= total && max - total + free >= 0, true);
+        }
+        same(runtime.maxMemory() >= 700L << 20, true);
+        same(held[699].length, 1 << 20);
     }
 
     private void packages() throws Exception {

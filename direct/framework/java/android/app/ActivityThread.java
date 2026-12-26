@@ -86,15 +86,23 @@ public final class ActivityThread {
         Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
             Log.e("AndroidRuntime", "FATAL EXCEPTION: " + t.getName() + "\nProcess: " + args[0] + ", PID: "
                     + android.os.Process.myPid(), e);
-            Runtime.getRuntime().halt(10);
+            try {
+                QueuedWork.waitToFinish();
+            } finally {
+                Runtime.getRuntime().halt(10);
+            }
         });
         Looper.prepareMainLooper();
         ActivityThread thread = new ActivityThread();
         sCurrentActivityThread = thread;
-        thread.bindApplication(args);
-        thread.launchActivity(args[2]);
-        thread.watchForStopRequest();
-        Looper.loop();
+        try {
+            thread.bindApplication(args);
+            thread.launchActivity(args[2]);
+            thread.watchForStopRequest();
+            Looper.loop();
+        } finally {
+            QueuedWork.waitToFinish();  // The host ends the process next, also after an exception.
+        }
         Log.i(TAG, "main looper ended; session over");
     }
 
@@ -123,6 +131,10 @@ public final class ActivityThread {
         com.axrb.runtime.NativeLoader.setAppClassLoader(mClassLoader);
 
         ContextImpl appContext = createContext();
+        // Before the app's first code runs: apps size their caches by it.
+        ApplicationInfo declared = ((ApplicationPackageManager) appContext.getPackageManager()).manifest().application;
+        boolean large = (declared.flags & ApplicationInfo.FLAG_LARGE_HEAP) != 0;
+        ActivityManager.nativeSetMaxMemory((long) (large ? ActivityManager.LARGE_MEMORY_CLASS : ActivityManager.MEMORY_CLASS) << 20);
         Application app;
         if (info.className == null) {
             app = new Application();

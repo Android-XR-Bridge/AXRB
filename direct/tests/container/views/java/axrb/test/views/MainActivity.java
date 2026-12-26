@@ -51,8 +51,10 @@ public class MainActivity extends Activity {
         Report.result("orientation", getResources().getConfiguration().orientation);
         Report.result("sdk", getApplicationInfo().targetSdkVersion + "/" + Build.VERSION.SDK_INT);
         ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
-        ((ActivityManager) getSystemService(ACTIVITY_SERVICE)).getMemoryInfo(memory);
+        ActivityManager manager = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+        manager.getMemoryInfo(memory);
         Report.result("memory", memory.totalMem);
+        Report.result("heap", (TestApplication.MAX_MEMORY >> 20) + " of " + manager.getMemoryClass() + "/" + manager.getLargeMemoryClass());
 
         final Button count = findViewById(R.id.count);
         count.setOnClickListener(v -> {
@@ -77,6 +79,9 @@ public class MainActivity extends Activity {
         final ScrollView scroll = findViewById(R.id.scroll);
         scroll.setOnScrollChangeListener((v, x, y, ox, oy) -> Report.result("scrolled", y > 0));
 
+        Report.result("text_lines", TextLayout.lines(this));
+        Report.result("text_typing", TextLayout.typing(this));
+        Report.result("text_strips", TextLayout.strips(this));
         Bitmap bitmap = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888);
         Report.result("jnigraphics", fillBitmap(bitmap, 0xff112233) + ":" + Integer.toHexString(bitmap.getPixel(3, 3)));
         Report.result("native", selfTest(getFilesDir().getAbsolutePath()));

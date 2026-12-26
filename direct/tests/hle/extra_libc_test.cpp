@@ -23,6 +23,8 @@
 #include <iconv.h>
 #include <locale.h>
 #include <math.h>
+#include <netdb.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <regex.h>
@@ -34,6 +36,7 @@
 #include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/select.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
 #include <sys/timerfd.h>
@@ -45,6 +48,8 @@
 
 #include <atomic>
 #include <string>
+#include <thread>
+#include <vector>
 
 // <complex.h> and wcstoimax: libc++'s headers leave the C functions out.
 extern "C" {
@@ -153,6 +158,94 @@ void test_streams() {
     CHECK(ungetwc(0x20ac, f) == 0x20ac && fgetwc(f) == 0x20ac);
     fclose(f);
     unlink("/data/local/tmp/extra-wide.txt");
+}
+
+// One descriptor used by several threads, and files that grow or are gone.
+void test_descriptors() {
+    const char* path = "/data/local/tmp/extra-shared.bin";
+    constexpr int kBlocks = 1500, kInts = 1024;  // 4 KB blocks, full of their number
+    const auto block = [](int number) { return std::vector<int>(kInts, number); };
+    const auto whole = [](const std::vector<int>& b, int number) { return b.front() == number && b.back() == number; };
+    for (const bool gone : {false, true}) {
+        int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0600);
+        CHECK(fd >= 0);
+        for (int i = 0; i < kBlocks; ++i) CHECK(write(fd, block(i).data(), 4096) == 4096);
+        if (gone) CHECK(unlink(path) == 0 && access(path, F_OK) != 0);
+        CHECK(lseek(fd, 0, SEEK_SET) == 0);
+        // read() hands every block to one of the threads, whatever the others do.
+        std::vector<std::atomic<int>> seen(kBlocks);
+        std::vector<std::thread> threads;
+        const int again = dup(fd);
+        for (int t = 0; t < 3; ++t)
+            threads.emplace_back([&, t] {
+                std::vector<int> b(kInts);
+                while (read(t ? fd : again, b.data(), 4096) == 4096) {
+                    CHECK(b[0] >= 0 && b[0] < kBlocks && whole(b, b[0]));
+                    if (b[0] >= 0 && b[0] < kBlocks) ++seen[b[0]];
+                }
+            });
+        for (int t = 0; t < 2; ++t)
+            threads.emplace_back([&, t] {
+                std::vector<int> b(kInts);
+                for (int i = 0; i < kBlocks; ++i) {
+                    const int number = t ? i : i * 787 % kBlocks;
+                    CHECK(pread(fd, b.data(), 4096, off_t(number) * 4096) == 4096 && whole(b, number));
+                }
+            });
+        threads.emplace_back([&] {  // the same content again, and the size never changes
+            struct stat st;
+            for (int i = 0; i < kBlocks; i += 3) {
+                CHECK(pwrite(fd, block(i).data(), 4096, off_t(i) * 4096) == 4096);
+                CHECK(fstat(fd, &st) == 0 && st.st_size == off_t(kBlocks) * 4096);
+                const off_t at = lseek(fd, 0, SEEK_CUR);
+                CHECK(at >= 0 && at <= st.st_size && at % 4096 == 0);
+            }
+        });
+        for (std::thread& t : threads) t.join();
+        for (const std::atomic<int>& count : seen) CHECK(count == 1);
+        CHECK(lseek(again, 0, SEEK_CUR) == off_t(kBlocks) * 4096 && lseek(fd, -4096, SEEK_END) == off_t(kBlocks - 1) * 4096);
+        std::vector<int> last(kInts);
+        CHECK(read(again, last.data(), 4096) == 4096 && whole(last, kBlocks - 1) && read(fd, last.data(), 4096) == 0);
+        close(again);
+        close(fd);
+    }
+
+    // Appended to by two threads while a third reads what is there so far.
+    unlink(path);
+    const int out = open(path, O_CREAT | O_WRONLY | O_APPEND, 0600), in = open(path, O_RDONLY);
+    CHECK(out >= 0 && in >= 0);
+    std::vector<std::thread> writers;
+    for (int t = 0; t < 2; ++t)
+        writers.emplace_back([&, t] {
+            char line[16];
+            for (int i = t; i < 2000; i += 2) {
+                snprintf(line, sizeof line, "%07d\n", i);
+                CHECK(write(out, line, 8) == 8);
+            }
+        });
+    std::vector<int> found(2000);
+    size_t have = 0;
+    char lines[104];
+    while (have < 2000 * 8) {
+        const ssize_t n = read(in, lines + have % 8, sizeof lines - 8);
+        CHECK(n >= 0);
+        if (n < 0) break;
+        const size_t end = have % 8 + static_cast<size_t>(n);
+        for (size_t at = 0; at + 8 <= end; at += 8) {
+            const int number = atoi(std::string(lines + at, 7).c_str());
+            CHECK(lines[at + 7] == '\n' && number >= 0 && number < 2000);
+            if (number >= 0 && number < 2000) ++found[number];
+        }
+        memmove(lines, lines + end / 8 * 8, end % 8);
+        have += static_cast<size_t>(n);
+        if (!n) usleep(200);
+    }
+    for (std::thread& t : writers) t.join();
+    for (int count : found) CHECK(count == 1);
+    CHECK(read(in, lines, sizeof lines) == 0);
+    close(in);
+    close(out);
+    unlink(path);
 }
 
 int visited = 0;
@@ -397,6 +490,66 @@ void test_timer_wakes() {
     CHECK(frames == 1);
 }
 
+// Android's hosts file has 127.0.0.1 alone for "localhost": a client that takes
+// the first address must reach a server there.
+void test_localhost() {
+    const int server = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in at = {};
+    at.sin_family = AF_INET;
+    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t length = sizeof at;
+    CHECK(!bind(server, reinterpret_cast<sockaddr*>(&at), sizeof at) && !listen(server, 4) &&
+          !getsockname(server, reinterpret_cast<sockaddr*>(&at), &length));
+    for (const char* name : {"localhost", "LocalHost"}) {
+        addrinfo hints = {}, *list = nullptr;
+        hints.ai_socktype = SOCK_STREAM;
+        char port[8];
+        snprintf(port, sizeof port, "%d", ntohs(at.sin_port));
+        CHECK(getaddrinfo(name, port, &hints, &list) == 0);
+        if (!list) continue;
+        const auto* first = reinterpret_cast<const sockaddr_in*>(list->ai_addr);
+        CHECK(list->ai_family == AF_INET && first->sin_addr.s_addr == htonl(INADDR_LOOPBACK) && first->sin_port == at.sin_port);
+        const int client = socket(list->ai_family, list->ai_socktype, list->ai_protocol);
+        CHECK(!connect(client, list->ai_addr, list->ai_addrlen));
+        close(client);
+        freeaddrinfo(list);
+    }
+    // More clients than its queue holds: they wait until it has time for them.
+    CHECK(!listen(server, 1));
+    pollfd clients[8];
+    for (pollfd& p : clients) {
+        p = {socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0), POLLOUT, 0};
+        CHECK(connect(p.fd, reinterpret_cast<sockaddr*>(&at), sizeof at) == -1 && errno == EINPROGRESS);
+    }
+    int accepted[8], count = 0;
+    usleep(50000);
+    fcntl(server, F_SETFL, O_NONBLOCK);
+    for (pollfd& p : clients) {
+        int error = -1;
+        length = sizeof error;
+        CHECK(!getsockopt(p.fd, SOL_SOCKET, SO_ERROR, &error, &length) && error == 0);
+    }
+    for (pollfd& p : clients) {
+        for (int i = 0; i < 1000 && poll(&p, 1, 10) == 0; ++i) {
+            const int fd = accept(server, nullptr, nullptr);
+            if (fd >= 0 && count < 8) accepted[count++] = fd;
+        }
+        CHECK(p.revents == POLLOUT);
+        int error = -1;
+        length = sizeof error;
+        CHECK(!getsockopt(p.fd, SOL_SOCKET, SO_ERROR, &error, &length) && error == 0);
+        close(p.fd);
+    }
+    while (count) close(accepted[--count]);
+    close(server);
+    addrinfo hints = {}, *list = nullptr;  // IPv6, when it is asked for
+    hints.ai_family = AF_INET6;
+    if (getaddrinfo("localhost", nullptr, &hints, &list) == 0) {
+        CHECK(list->ai_family == AF_INET6);
+        freeaddrinfo(list);
+    }
+}
+
 }  // namespace
 
 // A function of the app's own that bionic has too: the app's must be called.
@@ -408,6 +561,7 @@ extern "C" __attribute__((visibility("default"))) int axrb_extra_libc_test() {
     test_options();
     test_streams();
     test_files();
+    test_descriptors();
     test_search();
     test_math();
     test_time();
@@ -415,6 +569,7 @@ extern "C" __attribute__((visibility("default"))) int axrb_extra_libc_test() {
     test_configuration();
     test_epoll_grows();
     test_timer_wakes();
+    test_localhost();
     warnx("own");
     CHECK(own_warnings == 1);
     CHECK(getprogname() && *getprogname());

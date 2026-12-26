@@ -2,15 +2,21 @@
 
   views    Java views, resources, a dialog, a SurfaceView drawn with lockCanvas,
            a second activity and a JNI library (bitmaps, sockets, files, threads)
+  assets   AssetManager.open and AAsset: stored, compressed and damaged assets
   software NativeActivity (native_app_glue) drawing with ANativeWindow_lock
   gles     the same drawing with EGL and OpenGL ES 3
   vulkan   the same drawing with a Vulkan swapchain
   glview   Java only: GLSurfaceView with OpenGL ES 2 and 1, EGL14 offscreen
+  keepalive  Java only: HttpURLConnection's idle connections, with servers of its own
   media    android.media and the NDK's media library on a small clip
   platform  the Java API beside windows and media: databases, JSON, system calls,
            services, broadcasts
+  prefs    preferences that apply() leaves to be written later, and ways to end before that
+  threads  Java threads that call native code, hundreds of them, and end
   buffers  native only: AHardwareBuffers, of video as well, in Vulkan
   glbuffers  native only: AHardwareBuffers and an ImageReader with OpenGL ES
+  httpbody  Java only: the bodies HttpURLConnection gives, with servers of its own
+  gletc2   native only: ETC2 and EAC textures with OpenGL ES
   x86      a copy of views with x86_64 code only, which must be refused
 
 usage: build_apps.py --out DIR [--only NAME]...
@@ -23,6 +29,7 @@ import hashlib
 import os
 import pathlib
 import shutil
+import struct
 import subprocess
 import sys
 import zipfile
@@ -35,16 +42,22 @@ NDK_HOST = "windows-x86_64" if WINDOWS else "darwin-x86_64" if MACOS else "linux
 
 APPS = {
     "views": {"dir": "views", "native": {"arm64-v8a": ["views/native.cpp"]}, "lib": "viewstest", "flags": ["-ljnigraphics", "-landroid", "-llog"]},
+    "assets": {"dir": "assets", "native": {"arm64-v8a": ["assets/native.cpp"]}, "lib": "assetstest", "flags": ["-landroid"], "numbers": True},
     "software": {"dir": "native", "define": "SOFTWARE", "flags": []},
     "gles": {"dir": "native", "define": "GLES", "flags": ["-lEGL", "-lGLESv3"]},
     "vulkan": {"dir": "native", "define": "VULKAN", "flags": ["-lvulkan"]},
     "glview": {"dir": "glview", "native": {}, "flags": []},
+    "keepalive": {"dir": "keepalive", "native": {}, "flags": []},
     "media": {"dir": "media", "native": {"arm64-v8a": ["media/native.cpp", "media/microphone.cpp"]}, "lib": "mediatest", "flags": ["-lmediandk", "-landroid", "-llog", "-laaudio", "-lOpenSLES"]},
     "platform": {"dir": "platform", "native": {}, "flags": [], "plugin": "platform/plugin"},
+    "prefs": {"dir": "prefs", "native": {}, "flags": []},
+    "threads": {"dir": "threads", "native": {"arm64-v8a": ["threads/native.cpp"]}, "lib": "threadstest", "flags": ["-landroid"]},
     "buffers": {"dir": "buffers", "native": {"arm64-v8a": ["buffers/main.cpp"]}, "define": "BUFFERS", "assets": "media/assets",
                 "shaders": ["buffers/sample.comp"], "flags": ["-lvulkan", "-lmediandk", "-lnativewindow"]},
     "glbuffers": {"dir": "buffers", "native": {"arm64-v8a": ["buffers/gles.cpp"]}, "define": "GLBUFFERS",
                   "flags": ["-lEGL", "-lGLESv3", "-lmediandk", "-lnativewindow"]},
+    "httpbody": {"dir": "httpbody", "native": {}, "flags": []},
+    "gletc2": {"dir": "buffers", "native": {"arm64-v8a": ["buffers/etc2.cpp"]}, "define": "GLETC2", "flags": ["-lEGL", "-lGLESv3"]},
     "x86": {"dir": "views", "native": {"x86_64": ["views/native.cpp"]}, "lib": "viewstest", "flags": ["-ljnigraphics", "-landroid", "-llog"]},
 }
 
@@ -68,6 +81,23 @@ def sdk_home():
 
 def run(command, **options):
     subprocess.run([str(part) for part in command], check=True, stdin=subprocess.DEVNULL, **options)
+
+
+def write_numbers(apk):
+    """The assets app's: 0, 1, 2... as 32-bit integers."""
+    large, small = (struct.pack(f"<{size // 4 + 1}I", *range(size // 4 + 1))[:size] for size in (1200002, 5001))
+    with zipfile.ZipFile(apk, "a", zipfile.ZIP_DEFLATED) as z:
+        for name, data, method in (("stored", large, zipfile.ZIP_STORED), ("packed", large, None), ("small_stored", small, zipfile.ZIP_STORED),
+                                   ("small_packed", small, None), ("crc_stored", large, zipfile.ZIP_STORED), ("crc_packed", large, None),
+                                   ("cut", large, None), ("small_crc", small, None), ("empty", b"", None), ("folder/file", small, None)):
+            z.writestr(f"assets/{name}.bin", data, method)
+        cut = z.getinfo("assets/cut.bin").compress_size // 2
+    # Damage: a wrong CRC-32, and compressed data that ends early.
+    data = bytearray(apk.read_bytes())
+    for name, field, value in (("crc_stored", 16, 1), ("crc_packed", 16, 1), ("small_crc", 16, 1), ("cut", 20, cut)):
+        entry = data.rindex(f"assets/{name}.bin".encode()) - 46  # in the directory at the end
+        data[entry + field:entry + field + 4] = struct.pack("<I", value)
+    apk.write_bytes(data)
 
 
 def build(name, out, jdk):
@@ -147,6 +177,8 @@ def build(name, out, jdk):
             z.write(library, f"lib/{abi}/{library.name}", zipfile.ZIP_STORED)
         for file_name, library in prebuilt.items():
             z.write(library, f"lib/arm64-v8a/{file_name}", zipfile.ZIP_STORED)
+    if app.get("numbers"):
+        write_numbers(work / "base.apk")
     shutil.copyfile(work / "base.apk", apk)
     stamp.write_text(key)
     return apk

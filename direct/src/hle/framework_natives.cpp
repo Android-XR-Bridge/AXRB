@@ -4,6 +4,7 @@
 
 #include "jni_bridge.h"
 
+#include "asset_stream.h"
 #include "display.h"
 #include "jni_util.h"
 #include "media/hardware_buffer.h"
@@ -48,7 +49,6 @@ AppEnvironment g_app;
 // --- resources -------------------------------------------------------------------
 
 constexpr uint64_t kMaxResourceFileBytes = 64ull << 20;
-constexpr uint64_t kMaxAssetBytes = 512ull << 20;
 
 struct Resources {
     std::shared_ptr<arun::pkg::ZipReader> apks[kPackageCount];
@@ -391,14 +391,41 @@ bool asset_name(JNIEnv* env, jstring text, std::string& name) {
     return true;
 }
 
-jbyteArray JNICALL am_openAsset(JNIEnv* env, jclass, jstring text) {
+// The content of a small asset. Of a larger one null, and {an AssetStream, the
+// length} in `stream`. Null and nothing there: no such asset.
+jbyteArray JNICALL am_openAsset(JNIEnv* env, jclass, jstring text, jlongArray stream) {
     std::string name;
     if (!init_resources() || !asset_name(env, text, name) || name.empty() || !g_res->apks[1]) return nullptr;
     const arun::pkg::ZipEntry* e = g_res->apks[1]->Find("assets/" + name);
     if (!e || e->is_directory) return nullptr;
-    auto bytes = read_package_file(env, kAppPackage, "assets/" + name, kMaxAssetBytes);
+    if (e->uncompressed_size > AssetStream::kSmall) {
+        auto* asset = new AssetStream(g_res->apks[1], *e);
+        const jlong values[2] = {reinterpret_cast<jlong>(asset), static_cast<jlong>(asset->length())};
+        env->SetLongArrayRegion(stream, 0, 2, values);
+        return nullptr;
+    }
+    auto bytes = read_package_file(env, kAppPackage, "assets/" + name, AssetStream::kSmall);
     return bytes ? byte_array(env, *bytes) : nullptr;
 }
+// Fills out[at, at + count) from `position` on as far as the asset goes.
+jint JNICALL am_readAsset(JNIEnv* env, jclass, jlong ptr, jlong position, jbyteArray out, jint at, jint count) {
+    auto* asset = reinterpret_cast<AssetStream*>(ptr);
+    if (!asset->seek(position)) return 0;
+    jint done = 0;
+    while (done < count) {
+        const auto bytes = asset->next(static_cast<size_t>(count - done));
+        if (!bytes) {
+            throw_new(env, "java/io/IOException", "The asset is damaged at or after byte " + std::to_string(asset->position()));
+            return done;
+        }
+        if (bytes->empty()) break;
+        const auto size = static_cast<jsize>(bytes->size());
+        env->SetByteArrayRegion(out, at + done, size, reinterpret_cast<const jbyte*>(bytes->data()));
+        done += size;
+    }
+    return done;
+}
+void JNICALL am_closeAsset(JNIEnv*, jclass, jlong ptr) { delete reinterpret_cast<AssetStream*>(ptr); }
 
 jobjectArray JNICALL am_list(JNIEnv* env, jclass, jstring text) {
     std::string dir;
@@ -505,6 +532,28 @@ jint JNICALL log_println(JNIEnv* env, jclass, jint, jint priority, jstring tag, 
 }
 jlong JNICALL total_memory(JNIEnv*, jclass) { return static_cast<jlong>(guest_total_memory()); }
 jlong JNICALL available_memory(JNIEnv*, jclass) { return static_cast<jlong>(guest_free_memory()); }
+
+// Runtime.maxMemory() as on Android: the heap of the app's memory class.
+// HotSpot's answer is a quarter of the PC's memory, of which apps would take
+// their usual share for caches. The heap itself may still grow to that. Where
+// it has outgrown the memory class, the answer is its size, so that what an app
+// works out as free (maxMemory - totalMemory + freeMemory) is not negative.
+jlong g_max_memory = 0;   // the memory class, in bytes
+jlong g_heap_limit = 0;   // HotSpot's answer
+jmethodID g_heap_size = nullptr;
+jlong JNICALL max_memory(JNIEnv* env, jobject runtime) {
+    return std::min(g_heap_limit, std::max(g_max_memory, env->CallLongMethod(runtime, g_heap_size)));
+}
+// The JDK reads the limit only while it starts, for direct buffers; those keep it.
+void JNICALL set_max_memory(JNIEnv* env, jclass, jlong bytes) {
+    jclass cls = env->FindClass("java/lang/Runtime");
+    jobject runtime = env->CallStaticObjectMethod(cls, env->GetStaticMethodID(cls, "getRuntime", "()Ljava/lang/Runtime;"));
+    g_max_memory = bytes;
+    g_heap_limit = env->CallLongMethod(runtime, env->GetMethodID(cls, "maxMemory", "()J"));
+    g_heap_size = env->GetMethodID(cls, "totalMemory", "()J");
+    const JNINativeMethod method{const_cast<char*>("maxMemory"), const_cast<char*>("()J"), (void*)&max_memory};
+    if (env->RegisterNatives(cls, &method, 1) != JNI_OK) env->ExceptionDescribe();
+}
 jobject JNICALL app_class_loader(JNIEnv* env, jclass) {
     jclass loader = env->FindClass("java/lang/ClassLoader");
     jmethodID system = env->GetStaticMethodID(loader, "getSystemClassLoader", "()Ljava/lang/ClassLoader;");
@@ -628,7 +677,9 @@ bool register_framework_natives(JNIEnv* env) {
         {"android/content/res/AssetManager", "nativeRetrieveAttributes", "([I[I[I[I[I[I)V", (void*)&am_retrieveAttributes},
         {"android/content/res/AssetManager", "nativeOpenNonAsset", "(ILjava/lang/String;)[B", (void*)&am_openNonAsset},
         {"android/content/res/AssetManager", "nativeOpenXmlBlock", "(ILjava/lang/String;)[Ljava/lang/Object;", (void*)&am_openXmlBlock},
-        {"android/content/res/AssetManager", "nativeOpenAsset", "(Ljava/lang/String;)[B", (void*)&am_openAsset},
+        {"android/content/res/AssetManager", "nativeOpenAsset", "(Ljava/lang/String;[J)[B", (void*)&am_openAsset},
+        {"android/content/res/AssetManager", "nativeReadAsset", "(JJ[BII)I", (void*)&am_readAsset},
+        {"android/content/res/AssetManager", "nativeCloseAsset", "(J)V", (void*)&am_closeAsset},
         {"android/content/res/AssetManager", "nativeList", "(Ljava/lang/String;)[Ljava/lang/String;", (void*)&am_list},
         {"android/content/res/AssetManager", "nativeOpenAssetFd", "(Ljava/lang/String;)[J", (void*)&am_openAssetFd},
         {"android/content/res/AssetManager", "nativeOpenNonAssetFd", "(Ljava/lang/String;)[J", (void*)&am_openNonAssetFd},
@@ -642,6 +693,7 @@ bool register_framework_natives(JNIEnv* env) {
         {"android/util/Log", "println_native", "(IILjava/lang/String;Ljava/lang/String;)I", (void*)&log_println},
         {"android/app/ActivityManager", "nativeTotalMemory", "()J", (void*)&total_memory},
         {"android/app/ActivityManager", "nativeAvailableMemory", "()J", (void*)&available_memory},
+        {"android/app/ActivityManager", "nativeSetMaxMemory", "(J)V", (void*)&set_max_memory},
         {"android/app/ActivityThread", "nativeWaitForStopRequest", "()V", (void*)&wait_for_stop},
         {"android/content/res/ResourcesHost", "nativeDisplayInfo", "([I)V", (void*)&rh_displayInfo},
         {"android/os/ParcelFileDescriptor", "nativeOpen", "(Ljava/lang/String;I)I", (void*)&pfd_open},

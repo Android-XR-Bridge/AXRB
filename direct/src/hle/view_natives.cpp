@@ -57,9 +57,7 @@ void JNICALL surface_post_bitmap(JNIEnv*, jclass, jlong handle, jlong bitmap) {
     arun::fw::Graphics* g = arun::fw::Graphics::Get(&error);
     arun::fw::NativeBitmap* b = g ? g->Validate(bitmap) : nullptr;
     if (!b) return;
-    std::vector<uint32_t> pixels;
-    g->CopyPixels(b, &pixels);
-    surface_post(static_cast<uint64_t>(handle), pixels.data(), g->Width(b), g->Height(b), g->Width(b));
+    surface_post(static_cast<uint64_t>(handle), g->Width(b), g->Height(b), [&](std::vector<uint32_t>& pixels) { g->CopyPixels(b, &pixels); });
 }
 // Frames of video surfaces: nothing produces any here yet.
 jlong JNICALL surface_read_frame(JNIEnv*, jclass, jlong, jlong, jint, jint, jlong serial) { return serial; }

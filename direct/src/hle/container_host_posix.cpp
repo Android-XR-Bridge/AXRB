@@ -17,6 +17,7 @@
 #include <spawn.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -158,6 +159,11 @@ int run_program(const std::vector<std::wstring>& command, const fs::path& output
     const Descriptor file = output_file(output);
     const pid_t child = start(command, file.value, -1, 0);
     return child ? wait(child) : -1;
+}
+
+bool same_volume(const fs::path& a, const fs::path& b) {
+    struct stat one, other;
+    return stat(a.c_str(), &one) == 0 && stat(b.c_str(), &other) == 0 && one.st_dev == other.st_dev;
 }
 
 std::unique_ptr<Lock> lock_container(const fs::path& directory) {
