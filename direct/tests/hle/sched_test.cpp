@@ -103,6 +103,12 @@ void attach_cpu(GuestThread&) {}
 void detach_cpu(GuestThread& thread) {
     if (t_current == &thread) t_current = nullptr;
 }
+GuestThread* new_guest_thread(uint64_t) { return new GuestThread(); }
+void attach_guest_thread(GuestThread&) {}
+void end_guest_thread(GuestThread& thread, uint64_t) {
+    if (thread.host_thread) os::thread_close(thread.host_thread);
+    delete &thread;
+}
 void load_context(GuestThread&, const CpuContext& context) { t_context = context; }
 void save_context(GuestThread&, CpuContext& context) { context = t_context; }
 void dump_thread_state(GuestThread&, const char*) {}

@@ -765,13 +765,10 @@ void release_thread(ThreadInfo* info) {
 
 // The end of a guest thread, on its host thread, after its last guest code. Its
 // record stays: whoever holds it may still ask for the result.
-void end_thread(GuestThread& t) {
+void end_thread(GuestThread& t, uint64_t routine) {
     tls_thread_exited(t.tpidr);
     finish_thread(t);
-    detach_cpu(t);
-    if (t.host_thread) os::thread_close(t.host_thread);
-    t.host_thread = nullptr;
-    delete &t;
+    end_guest_thread(t, routine);
 }
 
 void thread_main(void* param) {
@@ -779,7 +776,7 @@ void thread_main(void* param) {
     GuestThread& t = *info->thread;
     const os::Event done = info->done_signal;
     set_current_thread(&t);
-    attach_cpu(t);
+    attach_guest_thread(t);
     CpuContext start{};
     start.pc = info->start_routine;
     start.x[0] = info->start_arg;
@@ -790,7 +787,7 @@ void thread_main(void* param) {
         run_guest(t, false);
     } catch (const ThreadExit&) {
     }
-    end_thread(t);
+    end_thread(t, info->start_routine);
     // The record belongs to the joiner or the detacher from here on, unless
     // the thread was detached before: they may release it at once, so the
     // thread signals through its own handle.
@@ -826,7 +823,7 @@ int pthread_create_(uint64_t* out, const Attr* attr, uint64_t routine, uint64_t 
     info->done = os::event_create(true);
     info->done_signal = os::event_duplicate(info->done);
 
-    auto* t = new GuestThread();
+    auto* t = new_guest_thread(routine);
     t->tid = process().next_tid.fetch_add(1);
     t->name = self().name;
     t->sigmask = self().sigmask;
@@ -841,7 +838,7 @@ int pthread_create_(uint64_t* out, const Attr* attr, uint64_t routine, uint64_t 
     // A large reserved host stack: nested host -> guest calls recurse on it.
     const os::Thread h = info->done_signal ? os::thread_start(thread_main, info, 16ull << 20, true, &t->host_tid) : nullptr;
     if (!h) {
-        delete t;
+        end_guest_thread(*t, routine);
         info->thread = nullptr;
         if (info->done_signal) os::event_close(info->done_signal);
         release_thread(info);
@@ -1005,7 +1002,7 @@ bool has_destructors(const ThreadInfo& info) {
 
 void end_adopted_thread(GuestThread& t) {
     ThreadInfo* info = thread_info(t);
-    end_thread(t);
+    end_thread(t, info->start_routine);
     os::event_set(info->done);
     release_thread(info);
 }
@@ -1059,14 +1056,14 @@ void init_main_thread(GuestThread& t, u64 stack_base, u64 stack_size) {
 }
 
 GuestThread* adopt_current_thread() {
-    auto* t = new GuestThread();
+    auto* t = new_guest_thread(0);
     t->tid = process().next_tid.fetch_add(1);
     t->name = "java";
     t->host_thread = os::thread_self();
     t->host_tid = os::thread_id();
     register_main_thread(t);
     set_current_thread(t);
-    attach_cpu(*t);
+    attach_guest_thread(*t);
     constexpr uint64_t kStack = 1024 * 1024;
     const int64_t stack = address_space().mmap(0, kStack, PROT_READ_ | PROT_WRITE_, MAP_PRIVATE_ | MAP_ANONYMOUS_ | MAP_STACK_,
                                                nullptr, 0, "[anon:java thread stack]");
