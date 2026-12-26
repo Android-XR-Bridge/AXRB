@@ -1,4 +1,5 @@
 #include "cpu.h"
+#include "code_ranges.h"
 #include "cpu_engine.h"
 #include "kernel.h"
 
@@ -194,10 +195,14 @@ static std::atomic<bool> g_top_byte_ignore{true};
 // The HLE runtime's defaults for the settings below that differ from the
 // ART-based mode's (configure_hle_cpu). Independent of Top Byte Ignore.
 static std::atomic<bool> g_hle_cpu{false};
+static std::atomic<bool> g_join_flushes{false};  // code_ranges.h
 void set_top_byte_ignore(bool enabled) { g_top_byte_ignore.store(enabled); }
 void configure_hle_cpu(bool top_byte_ignore) {
     g_hle_cpu.store(true);
     g_top_byte_ignore.store(top_byte_ignore);
+    // AXRB_DIRECT_JOIN_FLUSHES=0: every flushed line stays an entry of its own.
+    const char* join = std::getenv("AXRB_DIRECT_JOIN_FLUSHES");
+    g_join_flushes.store(!(join && join[0] == '0'));
 }
 bool host_call_in_jit() { return t_current && t_current->in_jit_call; }
 
@@ -434,16 +439,16 @@ public:
 
     void queue_invalidation(uint64_t addr, uint64_t len) {
         std::lock_guard<std::mutex> held(invalidate_lock_);
-        invalidations_.push_back({addr, len});
+        invalidations_.add(addr, len, g_join_flushes.load(std::memory_order_relaxed));
         jit_->HaltExecution(kHaltInvalidate);
     }
     void apply_invalidations() {
-        std::vector<std::pair<uint64_t, uint64_t>> ranges;
+        std::vector<CodeRanges::Range> ranges;
         {
             std::lock_guard<std::mutex> held(invalidate_lock_);
-            ranges.swap(invalidations_);
+            ranges.swap(invalidations_.ranges);
         }
-        for (auto& [addr, len] : ranges) jit_->InvalidateCacheRange(addr, len);
+        for (const auto& range : ranges) jit_->InvalidateCacheRange(range.first, range.length());
     }
 
     // --- Dynarmic callbacks ---------------------------------------------------
@@ -711,7 +716,7 @@ private:
     uint64_t tpidrro_ = 0;
     HostCall::Registers registers_{};  // jit_'s
     std::mutex invalidate_lock_;
-    std::vector<std::pair<uint64_t, uint64_t>> invalidations_;
+    CodeRanges invalidations_;
     os::SharedLock visit_lock_;
 };
 

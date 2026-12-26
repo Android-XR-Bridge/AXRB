@@ -652,6 +652,16 @@ Limitations of strict:
 
 Tests: jitfuzz `exclusive` and `exclusive-stress` ("Other tools" below).
 
+### Flushed code
+
+`IC IVAU` flushes one 64-byte line, for every thread. Each thread has a queue of
+ranges whose translations it discards before it runs guest code again; one that
+sleeps takes nothing from it. Lines that follow one another are joined into one
+range, and a queue of 1024 ranges is shortened to half by joining the ones with
+the smallest gaps (`direct/src/code_ranges.h`): more may be discarded than was
+flushed, never less. `AXRB_DIRECT_JOIN_FLUSHES=0` keeps every line an entry of its
+own. Test: `code-ranges`.
+
 ### Inline LSE atomics
 
 The ARMv8.1 atomics are translated; upstream Dynarmic leaves them to the

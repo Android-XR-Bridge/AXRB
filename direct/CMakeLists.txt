@@ -127,6 +127,11 @@ add_subdirectory(vm)
 add_executable(axrb-jit-warm-test tests/jit_warm.cpp)
 target_include_directories(axrb-jit-warm-test PRIVATE src)
 add_test(NAME jit-warm COMMAND axrb-jit-warm-test)
+# The queue of flushed code a thread has still to discard (src/code_ranges.h).
+add_executable(axrb-code-ranges-test tests/hle/code_ranges_test.cpp)
+target_include_directories(axrb-code-ranges-test PRIVATE src)
+target_compile_options(axrb-code-ranges-test PRIVATE /W3 /utf-8 /EHsc)
+add_test(NAME code-ranges COMMAND axrb-code-ranges-test)
 # Blocks that continue behind an unconditional B (block_follow_jumps,
 # AXRB_DIRECT_BLOCK_JUMPS): the translator alone, then programs run with the
 # option off and on in child processes of the test (tests/jit_block_jumps.cpp).
