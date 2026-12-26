@@ -8,6 +8,7 @@
 
 #include <iphlpapi.h>
 #include <mstcpip.h>
+#include <mswsock.h>
 
 #include <algorithm>
 #include <cstring>
@@ -60,9 +61,24 @@ int64_t socket_errno(int error) {
     }
 }
 
+// Whether a UDP socket is told that nobody listens where it has sent to. Windows
+// tells each of them, Linux only one that is connected. (Fails for TCP.)
+static void tell_refused(Socket socket, bool tell) {
+    BOOL on = tell;
+    DWORD unused = 0;
+    WSAIoctl(socket, SIO_UDP_CONNRESET, &on, sizeof on, nullptr, 0, &unused, nullptr, nullptr);
+}
+
+static bool is_datagram(Socket socket) {
+    int type = 0, size = sizeof type;
+    return getsockopt(socket, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &size) == 0 && type == SOCK_DGRAM;
+}
+
 int64_t socket_open(int family, int type, int protocol, Socket& out) {
     out = ::socket(family, type, protocol);
-    return out == INVALID_SOCKET ? socket_errno() : 0;
+    if (out == INVALID_SOCKET) return socket_errno();
+    if (linux_sockets && type == SOCK_DGRAM) tell_refused(out, false);
+    return 0;
 }
 
 int64_t socket_accept(Socket listener, Socket& out, sockaddr_storage& from, AddressLength& from_length) {
@@ -83,7 +99,10 @@ static void refuse_at_once(Socket socket) {
 
 int64_t socket_connect(Socket socket, const sockaddr* to, AddressLength length) {
     if (to->sa_family == AF_INET && reinterpret_cast<const sockaddr_in*>(to)->sin_addr.s_addr == htonl(INADDR_LOOPBACK)) refuse_at_once(socket);
-    if (::connect(socket, to, length) == 0) return 0;
+    if (::connect(socket, to, length) == 0) {
+        if (linux_sockets && is_datagram(socket)) tell_refused(socket, true);
+        return 0;
+    }
     const int error = WSAGetLastError();
     return error == WSAEWOULDBLOCK ? -EINPROGRESS_ : socket_errno(error);
 }
@@ -110,6 +129,7 @@ int64_t socket_receive(Socket socket, const SocketBuffer* buffers, size_t count,
         return static_cast<int64_t>(got);
     }
     if (error == WSAESHUTDOWN || error == WSAECONNABORTED) return 0;
+    if (error == WSAECONNRESET && linux_sockets && is_datagram(socket)) return -ECONNREFUSED_;
     return socket_errno(error);
 }
 
