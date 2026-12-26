@@ -306,7 +306,6 @@ class ContainerTest(unittest.TestCase):
             self.near(image, width * 5 // 8, height // 4, yellow, f"{name}, ES 1, the rectangle")
             self.near(image, width * 7 // 8, height * 3 // 4, blue, f"{name}, ES 1, the background")
 
-    @needs_codecs
     @unittest.skipUnless(os.name == "nt", "only Windows tells of the changes of others so far")
     def test_file_observer(self):
         log, data = OPTIONS.work / "runs" / "watch" / "log.txt", OPTIONS.work / "runs" / "watch" / "data"
@@ -349,6 +348,7 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual({name: run.results.get(name) for name in areas}, {name: ["ok"] for name in areas})
         self.assertEqual(done, [True])
 
+    @needs_codecs
     def test_media(self):
         run = Run("media", "\n".join(f"wait 600\nscreenshot {i:02}.png" for i in range(80)), limit=40, env={"AXRB_MICROPHONE": "tone"})
         self.finished(run)
