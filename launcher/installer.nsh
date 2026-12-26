@@ -10,3 +10,15 @@
     ${endif}
   ${endif}
 !macroend
+
+; electron-builder puts AXRB into a subfolder with its name if the folder's path does
+; not contain that name. An update would move AXRB so after a silent installation.
+!macro customPageAfterChangeDir
+  !undef MUI_PAGE_CUSTOMFUNCTION_PRE
+  !define MUI_PAGE_CUSTOMFUNCTION_PRE axrbFolder
+  Function axrbFolder
+    ${ifNot} ${isUpdated}
+      Call instFilesPre
+    ${endIf}
+  FunctionEnd
+!macroend

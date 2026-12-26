@@ -50,8 +50,10 @@ export async function setup(file, args) {
 
 // A launcher whose page answers over the DevTools protocol.
 export async function launch(program, name = 'AXRB-Emulatorless.exe', port = 9333) {
-  spawn(path.join(program, name), [`--remote-debugging-port=${port}`], { detached: true, stdio: 'ignore', env: clean }).unref();
+  let failure;
+  spawn(path.join(program, name), [`--remote-debugging-port=${port}`], { detached: true, stdio: 'ignore', env: clean }).on('error', error => { failure = error; }).unref();
   const page = await until('the launcher\u2019s page', async () => {
+    if (failure) throw failure;
     try { return (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find(target => target.type === 'page' && target.url.startsWith('file:')); } catch { return null; }
   }, 90);
   const socket = new WebSocket(page.webSocketDebuggerUrl), waiting = new Map();

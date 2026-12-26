@@ -53,7 +53,7 @@ async function checkSetup() {
   await launcher.close();
   // Everything that an update has to keep.
   const kept = async () => {
-    const state = await launcher.call('state');
+    const state = await until('the check at the start', async () => { const now = await launcher.call('state'); return now.setup.phase !== 'checking' && now; });
     return { games: state.games.map(({ id, package: name, installed: there, source }) => ({ id, name, there, source })), settings: state.settings, phase: state.setup.phase, directory: state.setup.directory };
   };
   const releases = await feed(next);
@@ -109,7 +109,7 @@ async function checkSetup() {
   await ended(program);
   launcher = await launch(program);
   assert.deepEqual(await kept(), before);
-  await play(3);
+  await play(4);  // the game above was start 3
   await launcher.close();
   releases.close(); newer.close();
 
