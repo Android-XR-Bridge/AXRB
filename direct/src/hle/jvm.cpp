@@ -322,7 +322,12 @@ bool start_jvm(const JvmOptions& o) {
         "--enable-native-access=ALL-UNNAMED",
         "-Xlog:jni+resolve=off",
     };
-#ifndef _WIN32
+#ifdef _WIN32
+    // A Selector wakes itself through a socket named in a temporary directory,
+    // which the JDK makes in its own default file system only. No directory has
+    // this name, so it takes a connection to itself, as it does without such sockets.
+    texts.push_back("-Djdk.net.unixdomain.tmpdir=?");
+#else
     // Java's default is /tmp even where the user's directory is another; a
     // file it makes there would be looked for among the guest's.
     texts.push_back("-Djava.io.tmpdir=" + narrow(host_path(os::temporary_directory())));
