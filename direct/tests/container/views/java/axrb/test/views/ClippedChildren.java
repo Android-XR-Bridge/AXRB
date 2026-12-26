@@ -27,6 +27,7 @@ final class ClippedChildren {
         checks.oneLevel();
         checks.twoLevels();
         checks.padding();
+        checks.clipBounds();
         checks.scrolled();
         checks.reactNative();
         checks.pager();
@@ -87,6 +88,24 @@ final class ClippedChildren {
         parent.setClipToPadding(true);
         parent.setPadding(0, 0, 0, 0);
         shows("no padding any more", root, child, 5, 5, 55, 55);
+    }
+
+    private void clipBounds() {
+        final FrameLayout root = root(), parent = group(root, 10, 10, 40, 40);
+        final View child = child(parent, 0, 0, 30, 30);
+        parent.setClipBounds(new Rect(5, 6, 20, 22));
+        shows("clip bounds of the parent", root, child, 15, 16, 30, 32);
+        parent.setClipChildren(false);
+        root.setClipChildren(false);
+        shows("clip bounds though nobody clips children", root, child, 15, 16, 30, 32);
+        parent.scrollTo(4, 0);
+        child.layout(0, 0, 21, 30);
+        shows("clip bounds of a scrolled parent", root, child, 15, 16, 27, 32);
+        parent.scrollTo(0, 0);
+        parent.setClipBounds(new Rect(21, 0, 30, 30));
+        same("a child beside the clip bounds", false, child.getGlobalVisibleRect(new Rect()));
+        parent.setClipBounds(null);
+        shows("no clip bounds any more", root, child, 10, 10, 31, 40);
     }
 
     private void scrolled() {

@@ -787,6 +787,8 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         if (rectIsVisible && clipsToPadding()) {
             rectIsVisible = rect.intersect(mPaddingLeft, mPaddingTop, width - mPaddingRight, height - mPaddingBottom);
         }
+        final Rect clip = getClipBounds();
+        if (rectIsVisible && clip != null) rectIsVisible = rect.intersect(clip.left, clip.top, clip.right, clip.bottom);
         r.set((int) Math.floor(rect.left), (int) Math.floor(rect.top), (int) Math.ceil(rect.right),
                 (int) Math.ceil(rect.bottom));
         if (rectIsVisible && mParent != null) rectIsVisible = mParent.getChildVisibleRect(this, r, offset);
