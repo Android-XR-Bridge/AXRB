@@ -33,8 +33,10 @@ public class Canvas {
 
     /** Whether paths clip as they are, and not to their bounds. */
     private static final class ClipPaths {
-        static final boolean ON = nativeClipsPaths();
-        static final int EVEN_ODD = 1, OUT = 2, HARD = 4;  // render.h: kClip...
+        private static final int WAY = nativeClipsPaths();  // ClipPaths in src/hle/graphics_natives.cpp
+        static final boolean ON = WAY != 0;
+        static final boolean GROUPS = WAY == 2;
+        static final int EVEN_ODD = 1, OUT = 2, HARD = 4, GROUP = 8;  // render.h: kClip...
     }
 
     private long mTarget;
@@ -65,6 +67,7 @@ public class Canvas {
     private final ArrayList<Layer> mLayers = new ArrayList<Layer>();
     private int mLeft, mTop;  // of the target, the layer or 0
     private int mBlends;
+    private int mGroups;
 
     public Canvas() {
         this(0L, 0, 0);
@@ -234,6 +237,20 @@ public class Canvas {
     public int saveFaded(int alpha) {
         final int count = save();
         mAlpha *= alpha / 255f;
+        return count;
+    }
+
+    /**
+     * Runtime-internal: saveLayerAlpha() for what only draws over: a transfer mode sees what is below the layer, and not what is in it.
+     * On Windows the canvas mixes it itself, without a bitmap.
+     */
+    public int saveGroup(float left, float top, float right, float bottom, int alpha) {
+        if (!Blends.ON || alpha <= 0) return saveFaded(alpha);
+        if (!ClipPaths.GROUPS) return saveLayerAlpha(left, top, right, bottom, alpha);
+        final int count = save();
+        if (!clipRect(left, top, right, bottom)) return count;
+        addClip(ClipPaths.GROUP, new float[] {alpha / 255f * mAlpha, ++mGroups}, 2);
+        mAlpha = 1f;
         return count;
     }
 
@@ -487,17 +504,21 @@ public class Canvas {
     private boolean addPath(Path path, Matrix matrix, int flags) {
         final Path p = new Path();
         p.addPath(path, matrix);
-        final float[] state = Arrays.copyOf(mState, mState.length + 6 + p.mCount);
+        addClip(flags, p.mOps, p.mCount);
+        return true;
+    }
+
+    private void addClip(int flags, float[] numbers, int count) {
+        final float[] state = Arrays.copyOf(mState, mState.length + 6 + count);
         int at = mState.length;
         state[at++] = flags;
         state[at++] = mClipL;
         state[at++] = mClipT;
         state[at++] = mClipR;
         state[at++] = mClipB;
-        state[at++] = p.mCount;
-        System.arraycopy(p.mOps, 0, state, at, p.mCount);
+        state[at++] = count;
+        System.arraycopy(numbers, 0, state, at, count);
         mState = state;
-        return true;
     }
 
     public boolean isClipEmpty() {
@@ -867,11 +888,11 @@ public class Canvas {
     }
 
     // --- natives ---------------------------------------------------------------------------------
-    // state = {m11 m12 m21 m22 dx dy, clipL clipT clipR clipB, alpha, mode, dx dy of the clip paths, those: addPath()}
+    // state = {m11 m12 m21 m22 dx dy, clipL clipT clipR clipB, alpha, mode, dx dy of the clip paths, those: addClip()}
 
     private static native boolean nativeBlends();
 
-    private static native boolean nativeClipsPaths();
+    private static native int nativeClipsPaths();
 
     private static native void nativeClear(long target, float[] state, int color);
 

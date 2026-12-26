@@ -207,7 +207,7 @@ class ContainerTest(unittest.TestCase):
         self.assertEqual(r["jnigraphics"], ["4:ff112233"])
         self.assertEqual([r[name] for name in ("bitmap_configs", "bitmap_reuse", "bitmap_parcels", "color_filters")], [["ok"]] * 4)
         if os.name == "nt":  # the other renderers paint a plain colour, and that of Linux leaves out some shapes
-            self.assertEqual((r["bitmap_shaders"], r["xfermodes"], r["clip_paths"]), (["ok"],) * 3)
+            self.assertEqual((r["bitmap_shaders"], r["xfermodes"], r["clip_paths"], r["view_alphas"]), (["ok"],) * 4)
         self.assertEqual(r["native"], ["ok"])
         self.assertEqual((r["looper"], r["frames"]), (["ping"], ["ok"]))
         self.assertEqual((r["runs"], r["external"], r["asset"]), (["1"], ["1"], ["asset text"]))
@@ -237,7 +237,7 @@ class ContainerTest(unittest.TestCase):
     def test_drawing_without_modes(self):
         run = Run("views", "wait 300\ntap 100 406\nwait 400\nscreenshot surface.png\nclose", label="views-no-modes", env={"AXRB_DIRECT_BLEND": "0"})
         self.finished(run)
-        self.assertEqual(run.results["xfermodes"], ["ok"])
+        self.assertEqual((run.results["xfermodes"], run.results["view_alphas"]), (["ok"], ["ok"]))
         self.near(run.image("surface.png"), 400, 350, (255, 0, 0), "the surface through its hole")
 
     @unittest.skipUnless(os.name == "nt", "only the canvas of Windows is checked this closely")
@@ -246,7 +246,7 @@ class ContainerTest(unittest.TestCase):
         for setting in ("0", "pixels"):
             run = Run("views", "wait 300\nclose", label=f"views-clip-{setting}", env={"AXRB_DIRECT_CLIP_PATHS": setting})
             self.finished(run)
-            self.assertEqual((run.results["clip_paths"], run.results["xfermodes"]), (["ok"], ["ok"]))
+            self.assertEqual((run.results["clip_paths"], run.results["xfermodes"], run.results["view_alphas"]), (["ok"],) * 3)
 
     def test_pixels_in_one_pass(self):
         """Bitmaps copied the quick way and the old one: the same bytes in buffers, in native code and in textures."""

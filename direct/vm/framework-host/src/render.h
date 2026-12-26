@@ -48,12 +48,15 @@ struct DrawState {
   // bottom, n, n numbers as for DrawPath]..., in pixels and moved by
   // `paths_at`. The rectangle is the clip from before the path, and what is
   // drawn lies in it. Only on Windows; elsewhere they are left out.
+  // With kClipGroup the two numbers are no path but how opaque all that is
+  // drawn in there is as one, and any number that the group next to it has not.
   std::span<const float> paths;
   float paths_at[2] = {0, 0};
 };
 constexpr int kClipEvenOdd = 0x1;
 constexpr int kClipOut = 0x2;   // to all but the path
 constexpr int kClipHard = 0x4;  // without antialiasing
+constexpr int kClipGroup = 0x8;
 
 // A paint as the Java side packs it.
 struct PaintSpec {

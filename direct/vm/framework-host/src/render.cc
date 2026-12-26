@@ -377,6 +377,12 @@ struct Graphics::Impl {
   void PushPath(NativeBitmap* b, const float* path) {
     const int flags = static_cast<int>(path[0]);
     const D2D1_RECT_F bounds = D2D1::RectF(path[1], path[2], path[3], path[4]);
+    const D2D1_MATRIX_3X2_F moved = D2D1::Matrix3x2F::Translation(b->paths_at[0], b->paths_at[1]);
+    if (flags & kClipGroup) {
+      b->target->SetTransform(moved);
+      b->target->PushLayer(D2D1::LayerParameters(bounds, nullptr, D2D1_ANTIALIAS_MODE_ALIASED, D2D1::IdentityMatrix(), path[6]), nullptr);
+      return;
+    }
     Com<ID2D1PathGeometry> shape = Geometry({path + 6, static_cast<std::size_t>(path[5])}, (flags & kClipEvenOdd) != 0);
     if (shape && (flags & kClipOut)) {
       Com<ID2D1RectangleGeometry> all;
@@ -392,7 +398,6 @@ struct Graphics::Impl {
         shape.reset();
       }
     }
-    const D2D1_MATRIX_3X2_F moved = D2D1::Matrix3x2F::Translation(b->paths_at[0], b->paths_at[1]);
     b->target->SetTransform(moved);
     b->target->PushLayer(D2D1::LayerParameters(bounds, shape.get(),
                                                flags & kClipHard ? D2D1_ANTIALIAS_MODE_ALIASED : D2D1_ANTIALIAS_MODE_PER_PRIMITIVE),
