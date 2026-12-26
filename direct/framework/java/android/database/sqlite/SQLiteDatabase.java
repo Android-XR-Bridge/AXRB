@@ -15,18 +15,18 @@ import com.axrb.runtime.SQLiteHost;
 import java.io.File;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BinaryOperator;
 import java.util.function.BooleanSupplier;
-import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -41,9 +41,11 @@ import java.util.regex.Pattern;
  *
  * With write-ahead logging a thread outside a transaction reads on one of a few
  * more connections, the readers, and waits for no writer. It sees what was
- * committed when its statement began. What a reader cannot answer, the main
- * connection does. There are no readers until two threads want the database at
- * the same time. Lock order: mLock, then mReaders.
+ * committed when its statement began. There are no readers until two threads
+ * want the database at the same time, and none any more (useMainOnly()) once a
+ * reader fails or the app does something that belongs to one connection. App
+ * code never runs on a reader. Lock order: mLock, then mReaders.
+ * AXRB_DIRECT_SQLITE_READERS=0: one connection for everything, as it was once.
  */
 public final class SQLiteDatabase extends SQLiteClosable {
     private static final String TAG = "SQLiteDatabase";
@@ -103,9 +105,7 @@ public final class SQLiteDatabase extends SQLiteClosable {
     private static final class Connection {
         final long handle;
         final LinkedHashMap<String, Long> statements = new LinkedHashMap<>(16, 0.75f, true);
-        // A reader's: the last of mSettings it has, and how many statements it is running.
-        int settings;
-        int uses;
+        int generation;  // A reader's: the mGeneration it is up to date with.
 
         Connection(long handle) {
             this.handle = handle;
@@ -122,17 +122,6 @@ public final class SQLiteDatabase extends SQLiteClosable {
         void close() {
             trim(0);
             SQLiteHost.close(handle);
-        }
-    }
-
-    /** Something the main connection was told and the readers need too. */
-    private static final class Setting {
-        final int number;
-        final Consumer<Connection> apply;
-
-        Setting(int number, Consumer<Connection> apply) {
-            this.number = number;
-            this.apply = apply;
         }
     }
 
@@ -154,16 +143,28 @@ public final class SQLiteDatabase extends SQLiteClosable {
 
     // With the main connection Android's usual pool of four.
     private static final int READERS = 3;
-    // What only the main connection can tell.
-    private static final Pattern MAIN_ONLY = Pattern.compile("\\b(?:changes|total_changes|last_insert_rowid)\\s*\\(|\\bsqlite_temp_|\\bpragma_",
-            Pattern.CASE_INSENSITIVE);
+    private static final boolean ONE_CONNECTION = "0".equals(System.getenv("AXRB_DIRECT_SQLITE_READERS"));
+    // How much the log grows before a checkpoint waits for the reads, 4 times where SQLite does one that does not.
+    private static final long LOG_STEP = 16 << 20;
+    // What a connection knows only of itself. As in every such check here, a match too many costs time, never a wrong answer.
+    private static final Pattern OWN = Pattern.compile("\\b(?:changes|total_changes|last_insert_rowid|optimize|fts3_tokenizer)\\b"
+            + "|\\bsqlite_(?:temp_|stmt)|\\bpragma_", Pattern.CASE_INSENSITIVE);
+    // Without this in its text a statement makes no first temporary table. Asking SQLite each time would make a temporary database,
+    // with which it refuses a checkpoint right after the change to write-ahead logging.
+    private static final Pattern TEMPORARY = Pattern.compile("\\btemp(?:orary)?\\b", Pattern.CASE_INSENSITIVE);
     // What fails while another connection is open, or (a checkpoint) is not done completely while one reads.
     private static final Pattern ALONE = Pattern.compile("journal_mode|locking_mode|wal_checkpoint", Pattern.CASE_INSENSITIVE);
-    // Settings of one connection that change what its reads return or how long they take.
-    private static final Pattern SETTING = Pattern.compile("PRAGMA\\s+(?:\\w+\\s*\\.\\s*)?(automatic_index|busy_timeout|cache_size|case_sensitive_like"
-            + "|full_column_names|mmap_size|reverse_unordered_selects|short_column_names|temp_store)\\s*[=(]", Pattern.CASE_INSENSITIVE);
+    private static final Pattern PRAGMA = Pattern.compile("PRAGMA\\s+(?:\\w+\\s*\\.\\s*)?(\\w+)\\s*([=(]?)", Pattern.CASE_INSENSITIVE);
+    // PRAGMAs that change how long reads take, which the readers get too.
+    private static final Set<String> FOR_SPEED = Set.of("busy_timeout", "cache_size", "mmap_size", "temp_store");
+    // PRAGMAs that change nothing for reads, or the file for everybody.
+    private static final Set<String> NOT_FOR_READS = Set.of("analysis_limit", "application_id", "auto_vacuum", "defer_foreign_keys", "encoding",
+            "foreign_key_check", "foreign_key_list", "foreign_keys", "ignore_check_constraints", "incremental_vacuum", "index_info",
+            "index_list", "index_xinfo", "integrity_check", "journal_mode", "journal_size_limit", "max_page_count", "optimize", "page_size",
+            "quick_check", "read_uncommitted", "recursive_triggers", "secure_delete", "synchronous", "table_info", "table_list",
+            "table_xinfo", "user_version", "wal_autocheckpoint", "wal_checkpoint");
 
-    private final ReentrantLock mLock = new ReentrantLock(true);
+    private final ReentrantLock mLock = new ReentrantLock(!ONE_CONNECTION);
     private final Turns mLockTurns = new Turns();
     private final String mPath;
     private final CursorFactory mFactory;
@@ -180,15 +181,18 @@ public final class SQLiteDatabase extends SQLiteClosable {
     private final Semaphore mReaders = new Semaphore(READERS, true);
     private final Turns mReaderTurns = new Turns();
     private final ConcurrentLinkedDeque<Connection> mIdle = new ConcurrentLinkedDeque<>();
-    // The reader whose statement called an app's SQL function on this thread.
-    private final ThreadLocal<Connection> mReading = new ThreadLocal<>();
-    // By what they set, the newest last. mSettings: the newest one's number, or that of a change to the tables.
-    private final LinkedHashMap<String, Setting> mSetup = new LinkedHashMap<>();
-    private volatile int mSettings;
     private volatile boolean mContended;  // Two threads have wanted the main connection at once.
-    private boolean mSchemaChanged;
-    private volatile boolean mSavepoint;  // Open without beginTransaction(): only the main connection sees what it wrote.
-    private volatile boolean mMainOnly;
+    private volatile boolean mMainOnly = ONE_CONNECTION;
+    // Counts what a reader has to learn before its next statement. One older than mReopen is replaced instead.
+    private volatile int mGeneration;
+    private volatile int mReopen;
+    private final Map<String, String> mSpeed = new ConcurrentHashMap<>();  // PRAGMAs by their name.
+    private final Set<String> mTemporary = ConcurrentHashMap.newKeySet();  // Every temporary table and view there ever was.
+    // By the transaction that is not committed yet.
+    private boolean mTablesChanged;
+    private boolean mStatisticsChanged;
+    private long mLogChecked;
+    private long mLogLimit = LOG_STEP;
 
     private SQLiteDatabase(String path, OpenParams params) {
         mPath = path;
@@ -280,7 +284,8 @@ public final class SQLiteDatabase extends SQLiteClosable {
             final Connection main = mMain;
             if (main == null) return;
             mTransactions.clear();
-            closeReaders();
+            pauseReaders();
+            closeIdle();
             mMain = null;
             mReaders.release(READERS);
             main.close();
@@ -297,7 +302,6 @@ public final class SQLiteDatabase extends SQLiteClosable {
     /** Closed with the last program and cursor that still uses it, like Android's. */
     @Override
     public void close() {
-        requireNotReading();
         if (mMain != null) super.close();
     }
 
@@ -343,17 +347,13 @@ public final class SQLiteDatabase extends SQLiteClosable {
         T run(long db, long statement);
     }
 
-    /** An app's SQL function writes. As on Android it cannot on a reader; its statement runs again on the main connection. */
-    private void requireNotReading() {
-        if (mReading.get() != null) {
-            throw new SQLiteException("Cannot execute this statement because it might modify the database but the connection is read-only.");
-        }
-    }
-
     private void lockOpen() {
-        requireNotReading();
-        if (!mContended && mLock.isLocked() && !mLock.isHeldByCurrentThread()) mContended = true;
-        mLockTurns.take(mLock::hasQueuedThreads, mLock::tryLock, mLock::lock);
+        if (mLock.isHeldByCurrentThread()) {
+            mLock.lock();  // No turn of its own: at the end of a transaction those who wait would not be due yet.
+        } else {
+            if (!mContended && mLock.isLocked()) mContended = true;
+            mLockTurns.take(mLock::hasQueuedThreads, mLock::tryLock, mLock::lock);
+        }
         if (mMain == null) {
             mLock.unlock();
             throw new IllegalStateException("attempt to re-open an already-closed object: " + this);
@@ -373,28 +373,32 @@ public final class SQLiteDatabase extends SQLiteClosable {
             }
             mContended = true;
         }
+        final int generation = mGeneration;
         final Connection reader = takeReader();
-        if (reader != null) {
-            try {
-                if (reader.statements.containsKey(sql) || !MAIN_ONLY.matcher(sql).find()) return run(reader, sql, args, cancellation, work);
-            } catch (SQLiteDoneException e) {
-                throw e;  // It ran and has no row.
-            } catch (SQLiteException e) {
-                // It may need what only the main connection has, a temporary table say. If not, that one fails the same way.
-            } finally {
-                giveBack(reader);
-            }
+        if (reader == null) return onMain(type, sql, args, cancellation, work);
+        SQLiteException failure = null;
+        try {
+            if (reader.statements.containsKey(sql) || !isForMain(sql)) return run(reader, sql, args, cancellation, work);
+        } catch (SQLiteDoneException e) {
+            throw e;  // It ran and has no row.
+        } catch (SQLiteException e) {
+            failure = e;
+        } finally {
+            giveBack(reader);
         }
-        return onMain(type, sql, args, cancellation, work);
+        final T result = onMain(type, sql, args, cancellation, work);
+        // It is not the statement that is wrong, then, unless it had to wait for the tables of another thread's transaction.
+        if (failure != null && generation == mGeneration) useMainOnly(failure.toString());
+        return result;
     }
 
     private <T> T onMain(int type, String sql, Object[] args, CancellationSignal cancellation, Work<T> work) {
         lockOpen();
         boolean corrupt = false;
-        // Tables of another file are only seen by the connection it is attached to.
-        final boolean alone = type == DatabaseUtils.STATEMENT_ATTACH || type == DatabaseUtils.STATEMENT_PRAGMA && ALONE.matcher(sql).find();
-        if (alone) closeReaders();
+        final boolean alone = type == DatabaseUtils.STATEMENT_PRAGMA && ALONE.matcher(sql).find();
+        if (alone) pauseReaders();
         try {
+            if (alone && !sql.toLowerCase(Locale.ROOT).contains("wal_checkpoint")) closeIdle();
             final T result = run(mMain, sql, args, cancellation, work);
             tellReaders(type, sql);
             return result;
@@ -402,7 +406,7 @@ public final class SQLiteDatabase extends SQLiteClosable {
             corrupt = true;
             throw e;
         } finally {
-            if (alone) readAgain(type, sql);
+            if (alone) readAgain();
             mLock.unlock();
             if (corrupt && mConnected) mErrorHandler.onCorruption(this);
         }
@@ -410,8 +414,11 @@ public final class SQLiteDatabase extends SQLiteClosable {
 
     private <T> T run(Connection connection, String sql, Object[] args, CancellationSignal cancellation, Work<T> work) {
         final long db = connection.handle;
+        // SQLite forgets an interrupt when a statement starts and no other one runs. So one does before anybody can cancel.
+        final long other = cancellation == null ? 0 : SQLiteHost.prepare(db, "SELECT 1");
         try {
             if (cancellation != null) {
+                SQLiteHost.step(db, other);
                 cancellation.throwIfCanceled();
                 cancellation.setOnCancelListener(() -> SQLiteHost.interrupt(db));
             }
@@ -427,54 +434,69 @@ public final class SQLiteDatabase extends SQLiteClosable {
             } finally {
                 if (statement != 0) {
                     SQLiteHost.reset(statement);
-                    final Long other = keep ? connection.statements.put(sql, statement) : statement;
-                    if (other != null) SQLiteHost.finalizeStatement(other);
+                    final Long unused = keep ? connection.statements.put(sql, statement) : statement;
+                    if (unused != null) SQLiteHost.finalizeStatement(unused);
                     connection.trim(mCacheSize);
                 }
             }
         } finally {
-            if (cancellation != null) cancellation.setOnCancelListener(null);
+            if (cancellation != null) {
+                cancellation.setOnCancelListener(null);
+                SQLiteHost.finalizeStatement(other);
+            }
         }
     }
 
     // --- readers ------------------------------------------------------------------
 
     private boolean readersServe() {
-        return mWal && mConnected && !mMainOnly && !mSavepoint && mMain != null && !mLock.isHeldByCurrentThread();
+        return mWal && mConnected && !mMainOnly && mMain != null && !mLock.isHeldByCurrentThread();
+    }
+
+    /** From now on as without write-ahead logging. For good, so that a problem shows once and not now and then. */
+    private void useMainOnly(String why) {
+        if (mMainOnly) return;
+        mMainOnly = true;
+        if (mWal) Log.w(TAG, "One connection for all threads that use " + mPath + ": " + why);
+        closeIdle();
+    }
+
+    private boolean isForMain(String sql) {
+        if (OWN.matcher(sql).find()) return true;
+        if (mTemporary.isEmpty()) return false;
+        final String lower = sql.toLowerCase(Locale.ROOT);
+        for (String name : mTemporary) if (lower.contains(name)) return true;
+        return false;
     }
 
     /** A reader for this thread, for giveBack(). Null if the main connection has to do it. */
     private Connection takeReader() {
         if (!readersServe()) return null;
-        Connection reader = mReading.get();
-        if (reader == null) {
-            mReaderTurns.take(mReaders::hasQueuedThreads, mReaders::tryAcquire, mReaders::acquireUninterruptibly);
-            try {
-                // Again: whoever closed the readers has let this thread go on.
-                if (readersServe()) reader = idleOrNewReader();
-            } catch (SQLiteException e) {
-                Log.w(TAG, "No more connections to " + mPath + ", using one", e);
-                mMainOnly = true;
-            } finally {
-                if (reader == null) mReaders.release();
-            }
-            if (reader == null) return null;
-            mReading.set(reader);
+        mReaderTurns.take(mReaders::hasQueuedThreads, mReaders::tryAcquire, mReaders::acquireUninterruptibly);
+        Connection reader = null;
+        try {
+            // Again: whoever paused the readers has let this thread go on.
+            if (readersServe()) reader = idleOrNewReader();
+        } catch (SQLiteException e) {
+            useMainOnly(e.toString());
+        } finally {
+            if (reader == null) mReaders.release();
         }
-        reader.uses++;
         return reader;
     }
 
     private Connection idleOrNewReader() {
         Connection reader = mIdle.pollFirst();
+        if (reader != null && reader.generation < mReopen) {
+            reader.close();
+            reader = null;
+        }
         if (reader == null) reader = new Connection(SQLiteHost.open(mPath, true, false));
-        if (reader.settings == mSettings) return reader;
+        if (reader.generation == mGeneration) return reader;
         boolean ready = false;
         try {
-            synchronized (mSetup) {
-                for (Setting setting : mSetup.values()) if (setting.number > reader.settings) setting.apply.accept(reader);
-                reader.settings = mSettings;
-            }
+            reader.generation = mGeneration;  // First: what changes from here on is for the next time.
+            for (String pragma : mSpeed.values()) run(reader, pragma, null, null, SQLiteHost::step);
             // SQLite notices changed tables when a statement steps. Its columns may be asked for before that.
             reader.trim(0);
             run(reader, "SELECT 1 FROM sqlite_master LIMIT 1", null, null, SQLiteHost::step);
@@ -486,21 +508,22 @@ public final class SQLiteDatabase extends SQLiteClosable {
     }
 
     private void giveBack(Connection reader) {
-        if (--reader.uses > 0) return;
-        mReading.remove();
         mIdle.addFirst(reader);
+        if (mMainOnly) closeIdle();
         mReaders.release();
     }
 
-    /** Waits for what is being read and keeps new readers out until all of mReaders is released. */
-    private void closeReaders() {
+    /** Waits for what is being read and keeps new reads out until all of mReaders is released. */
+    private void pauseReaders() {
         mReaderTurns.take(mReaders::hasQueuedThreads, () -> mReaders.tryAcquire(READERS), () -> mReaders.acquireUninterruptibly(READERS));
+    }
+
+    private void closeIdle() {
         for (Connection idle; (idle = mIdle.pollFirst()) != null; ) idle.close();
     }
 
-    private void readAgain(int type, String sql) {
+    private void readAgain() {
         try {
-            if (type == DatabaseUtils.STATEMENT_ATTACH || sql.toLowerCase(Locale.ROOT).contains("locking_mode")) mMainOnly = true;
             if (mWal) {
                 mWal = "wal".equalsIgnoreCase(run(mMain, "PRAGMA journal_mode", null, null,
                         (db, statement) -> SQLiteHost.step(db, statement) ? SQLiteHost.columnString(statement, 0) : null));
@@ -514,39 +537,72 @@ public final class SQLiteDatabase extends SQLiteClosable {
     private void tellReaders(int type, String sql) {
         switch (type) {
             case DatabaseUtils.STATEMENT_DDL:
-                mSchemaChanged = true;
+                mTablesChanged = true;
+                if (!mTemporary.isEmpty() || TEMPORARY.matcher(sql).find()) {
+                    run(mMain, "SELECT name FROM sqlite_temp_master WHERE type IN ('table', 'view')", null, null, this::findTemporary);
+                }
+                break;
+            case DatabaseUtils.STATEMENT_UNPREPARED:
+                mStatisticsChanged = true;
+                break;
+            case DatabaseUtils.STATEMENT_ATTACH:
+                useMainOnly("it has another file attached");
                 break;
             case DatabaseUtils.STATEMENT_PRAGMA:
-                final Matcher setting = SETTING.matcher(sql);
-                if (setting.lookingAt()) setOnReaders(setting.group(1).toLowerCase(Locale.ROOT), sql, null);
+                final Matcher pragma = PRAGMA.matcher(sql);
+                final String name = pragma.lookingAt() ? pragma.group(1).toLowerCase(Locale.ROOT) : "";
+                if (name.equals("optimize")) mStatisticsChanged = true;
+                if (!name.isEmpty() && (pragma.group(2).isEmpty() || NOT_FOR_READS.contains(name))) break;
+                if (FOR_SPEED.contains(name)) {
+                    mSpeed.put(name, sql);
+                    mGeneration++;
+                } else {
+                    useMainOnly("it has a setting of its own, " + sql);
+                }
                 break;
-            case DatabaseUtils.STATEMENT_OTHER:
-                mSavepoint = mTransactions.isEmpty() && !SQLiteHost.autocommit(mMain.handle);
+            case DatabaseUtils.STATEMENT_BEGIN:
                 break;
             default:
+                if (!mTransactions.isEmpty() || type != DatabaseUtils.STATEMENT_OTHER) break;
+                if (!SQLiteHost.autocommit(mMain.handle)) useMainOnly("a transaction without beginTransaction(), " + sql);
                 break;
         }
-        if (mSchemaChanged && SQLiteHost.autocommit(mMain.handle)) {
-            mSchemaChanged = false;
-            setOnReaders(null, null);
+        // As on Android: compiled statements name the columns of the old table until they step. Also after a rollback.
+        if (mTablesChanged && type != DatabaseUtils.STATEMENT_SELECT && type != DatabaseUtils.STATEMENT_UPDATE) mMain.trim(0);
+        if ((mTablesChanged || mStatisticsChanged) && SQLiteHost.autocommit(mMain.handle)) {
+            // No schema change, so an open connection would keep to the old statistics.
+            if (mStatisticsChanged) mReopen = mGeneration + 1;
+            mGeneration++;
+            mTablesChanged = mStatisticsChanged = false;
         }
+        if (mContended && mWal && !mMainOnly) limitLog();
     }
 
-    private void setOnReaders(String key, String sql, Object[] args) {
-        setOnReaders(key, reader -> run(reader, sql, args, null, (db, statement) -> {
-            while (statement != 0 && SQLiteHost.step(db, statement)) { }
-            return null;
-        }));
+    private Object findTemporary(long db, long statement) {
+        while (SQLiteHost.step(db, statement)) {
+            final String name = SQLiteHost.columnString(statement, 0);
+            if (!name.matches("\\w+")) useMainOnly("the name of the temporary table " + name);
+            if (mTemporary.add(name.toLowerCase(Locale.ROOT))) mGeneration++;  // Compiled statements do not ask isForMain().
+        }
+        return null;
     }
 
-    private void setOnReaders(String key, Consumer<Connection> setting) {
-        synchronized (mSetup) {
-            final int number = mSettings + 1;
-            if (key != null) {
-                mSetup.remove(key);
-                mSetup.put(key, new Setting(number, setting));
-            }
-            mSettings = number;
+    /** SQLite begins the log anew when all of it is in the file and nobody reads. If reads overlap that never happens by itself. */
+    private void limitLog() {
+        final long now = System.nanoTime();
+        if (now - mLogChecked < 100_000_000 || !SQLiteHost.autocommit(mMain.handle)) return;
+        mLogChecked = now;
+        final long length = new File(mPath + "-wal").length();
+        if (length < LOG_STEP) mLogLimit = LOG_STEP;
+        if (length < mLogLimit) return;
+        mLogLimit = length + LOG_STEP;
+        try {
+            // The reads that are running have to end, as every write waited for them once. Then the next write begins the log anew
+            // and cuts the file. It waits for no other program: with one that reads, the log grows on.
+            onMain(DatabaseUtils.STATEMENT_PRAGMA, "PRAGMA journal_size_limit = " + LOG_STEP / 4, null, null, SQLiteHost::step);
+            onMain(DatabaseUtils.STATEMENT_PRAGMA, "PRAGMA wal_checkpoint(PASSIVE)", null, null, SQLiteHost::step);
+        } catch (SQLiteException e) {
+            Log.w(TAG, "The log of " + mPath + " stays at " + length + " bytes", e);
         }
     }
 
@@ -565,16 +621,14 @@ public final class SQLiteDatabase extends SQLiteClosable {
         }
     }
 
+    /** Written out transactions nest with those of beginTransaction(). Android does not compile them ahead. */
+    private static boolean isTransaction(String sql) {
+        final int type = DatabaseUtils.getSqlStatementType(sql);
+        return type == DatabaseUtils.STATEMENT_BEGIN || type == DatabaseUtils.STATEMENT_COMMIT || type == DatabaseUtils.STATEMENT_ABORT;
+    }
+
     int parameterCount(String sql, CancellationSignal cancellation) {
-        // Android does not compile these ahead: they go through its transactions.
-        switch (DatabaseUtils.getSqlStatementType(sql)) {
-            case DatabaseUtils.STATEMENT_BEGIN:
-            case DatabaseUtils.STATEMENT_COMMIT:
-            case DatabaseUtils.STATEMENT_ABORT:
-                return 0;
-            default:
-                return withStatement(sql, null, cancellation, (db, statement) -> SQLiteHost.parameters(statement));
-        }
+        return isTransaction(sql) ? 0 : withStatement(sql, null, cancellation, (db, statement) -> SQLiteHost.parameters(statement));
     }
 
     String[] columnNames(String sql, CancellationSignal cancellation) {
@@ -583,6 +637,11 @@ public final class SQLiteDatabase extends SQLiteClosable {
 
     /** Reads all rows into `window`; the names of the columns. */
     String[] query(String sql, Object[] args, CursorWindow window, CancellationSignal cancellation) {
+        if (isTransaction(sql)) {
+            execute(sql, null, RESULT_NONE);
+            window.clear();
+            return new String[0];
+        }
         return withStatement(sql, args, cancellation, (db, statement) -> {
             window.clear();
             boolean more = statement != 0 && SQLiteHost.step(db, statement);
@@ -607,9 +666,8 @@ public final class SQLiteDatabase extends SQLiteClosable {
 
     /** Runs a statement for one of RESULT_*. */
     Object execute(String sql, Object[] args, int result) {
-        // Written out transactions nest with those of beginTransaction().
-        final int type = DatabaseUtils.getSqlStatementType(sql);
-        if (type == DatabaseUtils.STATEMENT_BEGIN || type == DatabaseUtils.STATEMENT_COMMIT || type == DatabaseUtils.STATEMENT_ABORT) {
+        if (isTransaction(sql)) {
+            final int type = DatabaseUtils.getSqlStatementType(sql);
             if (type == DatabaseUtils.STATEMENT_BEGIN) {
                 beginTransaction();
             } else {
@@ -650,7 +708,7 @@ public final class SQLiteDatabase extends SQLiteClosable {
 
     public void execPerConnectionSQL(String sql, Object[] bindArgs) throws SQLException {
         execute(sql.trim(), bindArgs, RESULT_NONE);
-        setOnReaders(sql + Arrays.deepToString(bindArgs), sql.trim(), bindArgs == null ? null : bindArgs.clone());
+        useMainOnly("execPerConnectionSQL()");
     }
 
     public void validateSql(String sql, CancellationSignal cancellationSignal) {
@@ -1124,8 +1182,8 @@ public final class SQLiteDatabase extends SQLiteClosable {
         lockOpen();
         try {
             SQLiteHost.scalarFunction(mMain.handle, functionName, scalarFunction);
-            setOnReaders("function " + functionName.toLowerCase(Locale.ROOT),
-                    reader -> SQLiteHost.scalarFunction(reader.handle, functionName, scalarFunction));
+            // Android calls it on every connection, on several threads at once. It may not expect that here.
+            useMainOnly("the app's SQL function " + functionName);
         } finally {
             mLock.unlock();
         }
