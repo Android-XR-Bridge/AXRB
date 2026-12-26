@@ -26,29 +26,35 @@ final class ContextImpl extends Context {
     private final ActivityThread mThread;
     private final ApplicationInfo mInfo;
     private final ClassLoader mClassLoader;
-    private final AssetManager mAssets;
     private final Resources mResources;
     private int mThemeResource;
     /** The activity, service or application this is the base of: what a receiver is called with. */
     Context mOuter = this;
 
-    ContextImpl(ActivityThread thread, ApplicationInfo info, ClassLoader loader, AssetManager assets,
-            Resources resources) {
+    ContextImpl(ActivityThread thread, ApplicationInfo info, ClassLoader loader, Resources resources) {
         mThread = thread;
         mInfo = info;
         mClassLoader = loader;
-        mAssets = assets;
         mResources = resources;
     }
 
     @Override
     public AssetManager getAssets() {
-        return mAssets;
+        return mResources.getAssets();
     }
 
     @Override
     public Resources getResources() {
         return mResources;
+    }
+
+    /** Over the display's configuration, not over what this context has: that is so on Android too. */
+    @Override
+    public Context createConfigurationContext(android.content.res.Configuration overrideConfiguration) {
+        if (overrideConfiguration == null) throw new IllegalArgumentException("overrideConfiguration must not be null");
+        final ContextImpl made = mThread.createContext(Resources.forDisplay(overrideConfiguration));
+        made.mPackageManager = mPackageManager;
+        return made;
     }
 
     @Override

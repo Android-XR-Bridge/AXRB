@@ -111,6 +111,7 @@ public class MainActivity extends Activity {
         if (recreated) {
             report("recreated", state != null ? state.getString("kept") : "no state");
             report("retained", getLastNonConfigurationInstance());
+            test("recreated_language", () -> Configurations.recreated(this));
             finish();
             return;
         }
@@ -130,11 +131,16 @@ public class MainActivity extends Activity {
             test("configurations", Configurations::values);
             test("locale_lists", Configurations::locales);
             test("configuration_update", () -> Configurations.update(this));
+            test("configuration_contexts", () -> Configurations.contexts(this));
+            test("configuration_threads", () -> Configurations.contextThreads(this));
             test("package", this::packages);
             test("web", this::web);
             test("plugin", this::plugin);
             recreated = true;
-            runOnUiThread(this::recreate);
+            runOnUiThread(() -> {
+                Configurations.setHebrew(this);
+                recreate();
+            });
         }).start();
     }
 

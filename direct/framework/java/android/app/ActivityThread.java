@@ -3,7 +3,6 @@ package android.app;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
-import android.content.res.AssetManager;
 import android.content.res.Resources;
 import android.os.Bundle;
 import android.os.Handler;
@@ -154,11 +153,17 @@ public final class ActivityThread {
         }
     }
 
+    /** Those of the application and its services, and those of its activities. A language that an app sets stays in them. */
+    private Resources mAppResources, mActivityResources;
+
+    /** For the application and its services. */
     ContextImpl createContext() {
-        Resources system = Resources.getSystem();
-        AssetManager assets = new AssetManager();
-        Resources res = new Resources(assets, system.getDisplayMetrics(), system.getConfiguration());
-        return new ContextImpl(this, mInfo, mClassLoader, assets, res);
+        if (mAppResources == null) mAppResources = Resources.forDisplay(null);
+        return createContext(mAppResources);
+    }
+
+    ContextImpl createContext(Resources resources) {
+        return new ContextImpl(this, mInfo, mClassLoader, resources);
     }
 
     private void launchActivity(String className) throws Exception {
@@ -237,7 +242,8 @@ public final class ActivityThread {
             Log.w(TAG, "not in the manifest: " + component);
         }
         activity.setTheme(android.content.res.Resources.selectDefaultTheme(theme, mInfo.targetSdkVersion));
-        final ContextImpl base = createContext();
+        if (mActivityResources == null) mActivityResources = Resources.forDisplay(null);
+        final ContextImpl base = createContext(mActivityResources);
         base.mOuter = activity;
         activity.attach(base, this, mApplication, intent, component, label);
         return activity;
