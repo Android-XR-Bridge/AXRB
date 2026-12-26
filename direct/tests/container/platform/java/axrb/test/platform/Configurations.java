@@ -6,10 +6,19 @@ import android.content.Context;
 import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.content.res.Resources;
+import android.content.res.TypedArray;
+import android.graphics.Color;
 import android.os.LocaleList;
+import android.os.SystemClock;
 import android.text.TextUtils;
 import android.util.DisplayMetrics;
+import android.view.ContextThemeWrapper;
+import android.view.LayoutInflater;
+import android.widget.TextView;
+import java.util.Arrays;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** What an app does with configurations and lists of languages, most of all to choose a language of its own. */
 final class Configurations {
@@ -116,5 +125,145 @@ final class Configurations {
         }
         same(res.getConfiguration(), before);
         same(res.getDisplayMetrics().scaledDensity, metrics.scaledDensity);
+    }
+
+    /** Contexts with another language, night mode or shape than the display's, side by side. */
+    static void contexts(Context context) throws Exception {
+        final Configuration display = new Configuration(context.getResources().getConfiguration());
+        final String greeting = context.getString(R.string.greeting);
+        final Configuration change = new Configuration();
+        change.setLocale(Locale.GERMANY);
+        final Context german = context.createConfigurationContext(change);
+        change.setLocale(HEBREW);
+        final Context hebrew = context.createConfigurationContext(change);
+        change.setLocale(Locale.US);
+        change.uiMode = Configuration.UI_MODE_NIGHT_YES;
+        change.orientation = Configuration.ORIENTATION_LANDSCAPE;
+        change.fontScale = 2;
+        final Context night = context.createConfigurationContext(change);
+        for (int i = 0; i < 2; i++) {
+            same(german.getString(R.string.greeting) + hebrew.getString(R.string.greeting) + night.getString(R.string.greeting),
+                    "Guten Tag\u05e9\u05dc\u05d5\u05ddGood day");
+            same(context.getString(R.string.greeting), greeting);
+        }
+        same(german.getColor(R.color.ground) + " " + night.getColor(R.color.ground), Color.WHITE + " " + 0xFF102030);
+        same(night.getString(R.string.shape), "wide");
+        same(night.getResources().getDisplayMetrics().scaledDensity, night.getResources().getDisplayMetrics().density * 2);
+        same(german.getResources().getConfiguration().getLocales(), new LocaleList(Locale.GERMANY));
+        same(german.getResources().getConfiguration().uiMode, display.uiMode);
+        same(night.getResources().getConfiguration().uiMode, Configuration.UI_MODE_TYPE_NORMAL | Configuration.UI_MODE_NIGHT_YES);
+        same(context.getResources().getConfiguration(), display);
+        same(german.getPackageName(), context.getPackageName());
+        // Over the display's configuration, not over that of the context.
+        same(night.createConfigurationContext(new Configuration()).getString(R.string.greeting), greeting);
+        MainActivity.fails(IllegalArgumentException.class, () -> context.createConfigurationContext(null));
+
+        // A theme with a colour of its own, and views made with it.
+        final ContextThemeWrapper dark = new ContextThemeWrapper(context, R.style.Configured);
+        final Configuration only = new Configuration();
+        only.uiMode = Configuration.UI_MODE_NIGHT_YES;
+        only.setLocale(Locale.GERMANY);
+        dark.applyOverrideConfiguration(only);
+        MainActivity.fails(IllegalStateException.class, () -> dark.applyOverrideConfiguration(only));
+        final ContextThemeWrapper light = new ContextThemeWrapper(german, R.style.Configured);
+        for (int i = 0; i < 2; i++) {
+            same(ground(dark), 0xFF102030);
+            same(ground(light), Color.WHITE);
+        }
+        same(dark.getAssets(), dark.getResources().getAssets());
+        MainActivity.fails(IllegalStateException.class, () -> light.applyOverrideConfiguration(only));
+        final TextView view = (TextView) LayoutInflater.from(context).cloneInContext(dark).inflate(R.layout.configured, null);
+        same(view.getText() + " " + view.getCurrentTextColor(), "Guten Tag " + 0xFF102030);
+    }
+
+    private static int ground(Context context) {
+        final TypedArray a = context.obtainStyledAttributes(new int[] {R.attr.ground});
+        final int color = a.getColor(0, 0);
+        a.recycle();
+        return color;
+    }
+
+    /** Two configurations at the same time on several threads: texts, and arrays, plurals and styles, whose sizes differ. */
+    static void contextThreads(Context context) throws Exception {
+        final Configuration change = new Configuration();
+        change.setLocale(HEBREW);
+        final Context hebrew = new ContextThemeWrapper(context.createConfigurationContext(change), R.style.Configured);
+        change.setLocale(Locale.GERMANY);
+        change.uiMode = Configuration.UI_MODE_NIGHT_YES;
+        final Context german = new ContextThemeWrapper(context.createConfigurationContext(change), R.style.Configured);
+        final String[] want = {"\u05e9\u05dc\u05d5\u05dd [\u05d0] \u05e9\u05e2\u05ea\u05d9\u05d9\u05dd " + Color.WHITE,
+                "Guten Tag [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24] 2 Stunden " + 0xFF102030};
+        final long end = System.nanoTime() + 700_000_000L;
+        final AtomicInteger right = new AtomicInteger();
+        final AtomicReference<Object> wrong = new AtomicReference<>();
+        final Thread[] threads = new Thread[4];
+        for (int i = 0; i < threads.length; i++) {
+            final int which = i % 2;
+            final Context own = which == 1 ? german : hebrew;
+            threads[i] = new Thread(() -> {
+                try {
+                    while (System.nanoTime() < end && wrong.get() == null) {
+                        for (int k = 0; k < 50; k++) {
+                            final String got = own.getString(R.string.greeting) + " " + Arrays.toString(own.getResources().getStringArray(R.array.things)) + " "
+                                    + own.getResources().getQuantityString(R.plurals.hours, 2, 2) + " " + ground(own);
+                            if (got.equals(want[which])) right.incrementAndGet();
+                            else wrong.set(got);
+                        }
+                        if (own == german) SystemClock.sleep(1); // so that the other one also reads without a lock
+                    }
+                } catch (Throwable e) {
+                    wrong.set(e);
+                }
+            });
+            threads[i].start();
+        }
+        for (Thread t : threads) t.join();
+        same(wrong.get(), null);
+        same(right.get() > 1000, true);
+    }
+
+    /** Lists alone, as often as possible: the native code throws them away when the other configuration comes. */
+    static void contextLists(Context context) throws Exception {
+        final Configuration change = new Configuration();
+        change.setLocale(Locale.GERMANY);
+        final Resources german = context.createConfigurationContext(change).getResources();
+        change.setLocale(HEBREW);
+        final Resources hebrew = context.createConfigurationContext(change).getResources();
+        final long end = System.nanoTime() + 1_500_000_000L;
+        final AtomicReference<Object> wrong = new AtomicReference<>();
+        final Thread[] threads = new Thread[4];
+        for (int i = 0; i < threads.length; i++) {
+            final Resources own = i % 2 == 0 ? german : hebrew;
+            final int length = i % 2 == 0 ? 24 : 1;
+            threads[i] = new Thread(() -> {
+                try {
+                    while (System.nanoTime() < end && wrong.get() == null) {
+                        for (int k = 0; k < 100; k++) {
+                            final int got = own.getIntArray(R.array.things).length;
+                            if (got != length) wrong.set(got);
+                            own.getQuantityText(R.plurals.hours, 2);
+                        }
+                    }
+                } catch (Throwable e) {
+                    wrong.set(e);
+                }
+            });
+            threads[i].start();
+        }
+        for (Thread t : threads) t.join();
+        same(wrong.get(), null);
+    }
+
+    /** The language that the activity set before it was made anew is still there, as on Android. The application has its own. */
+    static void recreated(Context activity) {
+        same(activity.getString(R.string.greeting), "\u05e9\u05dc\u05d5\u05dd");
+        same(activity.getApplicationContext().getResources().getConfiguration().locale, Locale.getDefault());
+    }
+
+    @SuppressWarnings("deprecation")
+    static void setHebrew(Context activity) {
+        final Configuration change = new Configuration();
+        change.setLocale(HEBREW);
+        activity.getResources().updateConfiguration(change, null);
     }
 }

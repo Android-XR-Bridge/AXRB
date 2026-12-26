@@ -372,6 +372,7 @@ public abstract class Context {
         return f != null ? new File[] {f} : new File[0];
     }
 
+    /** This app's resources for another configuration: what overrideConfiguration defines is laid over the display's. */
     public Context createConfigurationContext(android.content.res.Configuration overrideConfiguration) {
         return this;
     }

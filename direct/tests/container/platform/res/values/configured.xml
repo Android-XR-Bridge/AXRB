@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <attr name="ground" format="color" />
+    <color name="ground">#FFFFFF</color>
+    <string name="shape">tall</string>
+    <style name="Configured">
+        <item name="ground">@color/ground</item>
+    </style>
+    <string-array name="things">
+        <item>a</item><item>b</item><item>c</item>
+    </string-array>
+    <plurals name="hours">
+        <item quantity="one">%d hour</item>
+        <item quantity="other">%d hours</item>
+    </plurals>
+</resources>
