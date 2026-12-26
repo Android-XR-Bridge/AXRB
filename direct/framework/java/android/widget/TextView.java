@@ -802,6 +802,11 @@ public class TextView extends View {
         }
     }
 
+    /** ViewTreeObserver.OnPreDrawListener, for a subclass that calls it: false would stop the drawing. */
+    public boolean onPreDraw() {
+        return true;
+    }
+
     @Override
     public String toString() {
         return super.toString() + " text=\"" + mText + "\"";
