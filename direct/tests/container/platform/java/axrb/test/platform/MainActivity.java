@@ -154,6 +154,10 @@ public class MainActivity extends Activity {
             test("fragments", () -> Fragments.run(this));
             test("themed_contexts", () -> onUi(() -> Themed.contexts(this)));
             test("rects", Rects::values);
+            test("date_patterns", () -> Dates.patterns(this));
+            test("date_format", () -> Dates.format(this));
+            test("date_spans", () -> Dates.spans(this));
+            test("file_sizes", () -> Dates.sizes(this));
             test("sqlite", this::sqlite);
             test("sqlite_helper", this::helper);
             test("sqlite_threads", this::threads);
