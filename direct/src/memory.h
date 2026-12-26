@@ -1,5 +1,7 @@
 #pragma once
 
+#include "platform/host_fs.h"
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -21,6 +23,16 @@ constexpr uint64_t untag(uint64_t address) { return address & 0x00ff'ffff'ffff'f
 
 class OpenFile;  // files.h
 
+// What the shared mappings (MAP_SHARED) of one file have in common. Each has a
+// copy of its part of the file, which it writes back when it goes, until
+// something else gets at the same bytes: a second mapping, or a read or write
+// through a descriptor. From then on they are all views of the file itself.
+struct SharedFile {
+    uint64_t first = UINT64_MAX, last = 0;  // the part of the file they (have) cover(ed)
+    bool written = false;                   // one of them is or was writable
+    bool views = false;
+};
+
 // Guest memory is identity mapped: a guest address is the host address of the
 // same byte, so structures with pointers inside (Vulkan, OpenXR, JNI) cross
 // the boundary unchanged. Linux mappings live inside one large reservation
@@ -35,11 +47,17 @@ struct Vma {
     std::shared_ptr<OpenFile> file;  // file-backed mapping (content read on fault)
     uint64_t offset = 0;    // file offset of `start`
     std::string name;       // for /proc/self/maps
+    // Of a shared mapping of a file, when share_files is on:
+    std::shared_ptr<SharedFile> shared;
+    bool written = false;   // it is or was writable: its copy goes back to the file
+    bool views() const { return shared && shared->views; }
 };
 
 class AddressSpace {
 public:
-    bool init(bool low_memory = false);
+    // `share_files`: shared mappings of a file see each other's writes (the HLE
+    // runtime asks for it).
+    bool init(bool low_memory = false, bool share_files = false);
     uint64_t arena_base() const { return base_; }
     uint64_t arena_end() const { return end_; }
     // Includes ART's optional low reservations. Host buffers outside all guest
@@ -58,6 +76,18 @@ public:
     int64_t mincore(uint64_t addr, uint64_t length, uint8_t* out);
     void set_brk_base(uint64_t base);
     void name_range(uint64_t addr, uint64_t length, const std::string& name);
+
+    // Whether there has been a shared mapping of a file, or a view of one;
+    // never while share_files is off.
+    bool has_shared_files() const { return has_shared_files_.load(std::memory_order_relaxed); }
+    bool has_file_views() const { return has_file_views_.load(std::memory_order_relaxed); }
+    // A descriptor is about to read or write this part of a file.
+    void before_file_access(const os::FileId& id, uint64_t offset, uint64_t length, bool write);
+    // Of a file that may have shared mappings.
+    int64_t resize_file(os::File file, const os::FileId& id, uint64_t bytes);
+    // The executable views of the bytes in [addr, addr+len), which lies on a
+    // page of a view that is not executable itself: visit(addr, len).
+    void executable_views(uint64_t addr, uint64_t len, const std::function<void(uint64_t, uint64_t)>& visit) const;
 
     // Called by the host's fault handler. True if the fault was a
     // first touch of a mapping and the access may be retried.
@@ -87,6 +117,15 @@ private:
     uint64_t find_free_locked(uint64_t length, uint64_t hint) const;
     bool range_free_locked(uint64_t start, uint64_t end) const;
     void split_locked(uint64_t at);
+    std::shared_ptr<SharedFile> shared_file_locked(const os::FileId& id) const;
+    // `vma` has just come to cover its part of a file: makes views of the
+    // file's mappings if another one covers some of that too.
+    void meet_shared_locked(Vma& vma);
+    void make_views_locked(const std::shared_ptr<SharedFile>& file);
+    // Puts the view around an absent page in place. False: the page lies behind
+    // the end of the file, or the host cannot do it.
+    bool view_locked(const Vma& vma, uint64_t page);
+    void write_back_locked(const Vma& vma, uint64_t start, uint64_t end);
     bool fill_locked(const Vma& vma, uint64_t start, uint64_t end, const uint8_t* content = nullptr);
     // Makes the absent pages of [start, end), which lies in one mapping, present.
     // 1: done, 0: the mapping changed meanwhile, look again, -1: failed.
@@ -101,6 +140,7 @@ private:
         uint32_t prot;
         std::shared_ptr<OpenFile> file;
         uint64_t offset;
+        bool views;  // see SharedFile
         bool operator==(const Part&) const = default;
     };
     std::vector<Part> usable_parts_locked(uint64_t start, uint64_t end) const;
@@ -117,6 +157,9 @@ private:
     // Odd while a page is committed but its content not yet copied in.
     std::atomic<uint64_t> fill_sequence_{0};
     std::map<uint64_t, Vma> vmas_;  // keyed by start
+    bool share_files_ = false;
+    std::atomic<bool> has_shared_files_{false}, has_file_views_{false};
+    std::map<os::FileId, std::weak_ptr<SharedFile>> shared_files_;
 };
 
 AddressSpace& address_space();

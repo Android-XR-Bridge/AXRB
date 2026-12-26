@@ -183,6 +183,35 @@ TPIDR_EL0 points at a bionic-compatible TLS slot array (slot 1 = thread, slot 5 
 stack guard) followed by static ELF TLS of the loaded libraries. JVM threads
 that call native code become guest threads on first use.
 
+## Shared memory
+
+Mappings with `MAP_SHARED` of the same file, memfd or `ASharedMemory` show each
+other's writes, and so do `read` and `write` on a descriptor: JIT compilers map
+their code once writable and once executable, ring buffers map the same pages
+twice in a row, LMDB reads through a mapping and writes with `pwrite`.
+
+A shared mapping starts as a copy that is filled on first touch and written back
+by `msync` and `munmap`. It stays one while nothing else gets at the same bytes.
+With a second mapping of them (one of the descriptors can write), or a `read` or
+`write` of them, the copies of that file are written back and dropped, and the
+next touch maps a view of the file itself (`AddressSpace::view_locked`). On
+Windows the guest's arena is reserved through a placeholder for this (Windows 10
+1803 or later). Shortening a file takes its views away for a moment, because
+Windows refuses it otherwise.
+
+`IC IVAU` on a writable view also discards the translations of the executable
+view of the same bytes: `CTR_EL0` tells the guest that the instruction cache is
+physically tagged and indexed, and there one address is enough.
+
+What is not there: `mremap` with an old size of 0 on memory without a file gives
+new memory; a futex in shared memory wakes only waiters at the same address;
+descriptors do not go through sockets (`SCM_RIGHTS`); and where the host's pages
+are larger than 4 KiB (Apple Silicon) shared mappings remain copies.
+`AXRB_DIRECT_SHARED_FILES=0` makes them copies everywhere.
+
+Tests: `shared-files` (the memory layer against a model) and `shared-memory`
+(arm64 code; the same source is a Linux program).
+
 ## OpenXR extensions the runtime answers itself
 
 Some extensions Quest games expect are offered to the game even when the PC's

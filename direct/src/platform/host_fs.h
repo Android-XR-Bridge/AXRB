@@ -36,6 +36,12 @@ struct FileInfo {
     int64_t modified_ns = 0, accessed_ns = 0, created_ns = 0;  // since 1970
 };
 
+// Which file it is, whatever name it was opened by.
+struct FileId {
+    uint64_t device = 0, file = 0;
+    auto operator<=>(const FileId&) const = default;
+};
+
 struct OpenHow {
     bool read = false, write = false;  // neither: the file's attributes only
     bool create = false;               // if it is not there
@@ -54,6 +60,7 @@ int64_t file_size(File file);
 int64_t file_resize(File file, uint64_t bytes);
 void file_sync(File file);
 int64_t file_info(File file, FileInfo& out);
+bool file_id(File file, FileId& out);
 // A new file that is gone when it is closed; `path` is where it was made.
 int64_t file_temporary(File& out, std::wstring& path);
 

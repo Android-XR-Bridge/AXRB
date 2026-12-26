@@ -31,6 +31,10 @@ extern const char kOptionsUsage[];
 
 std::vector<std::string> default_environment();
 
+// Whether shared mappings of a file see each other's writes (AddressSpace::init):
+// yes, unless AXRB_DIRECT_SHARED_FILES=0.
+bool share_files_wanted();
+
 // Mounts the app's file system and runs it; the program's exit code. The
 // guest's memory, the fault handler and the sockets are ready.
 int launch(LaunchOptions& options);

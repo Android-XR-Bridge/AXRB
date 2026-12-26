@@ -46,7 +46,7 @@ int main(int argc, char** argv) {
     log_init();
     session_watch_signals();
     install_crash_reporter();
-    if (!address_space().init(false)) return 3;
+    if (!address_space().init(false, hle::share_files_wanted())) return 3;
     install_translator_fault_handler();
     install_fault_handler();
     net_init();

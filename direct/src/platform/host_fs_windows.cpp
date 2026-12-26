@@ -129,6 +129,13 @@ int64_t file_info(File file, FileInfo& out) {
     return 0;
 }
 
+bool file_id(File file, FileId& out) {
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(file, &info)) return false;
+    out = {info.dwVolumeSerialNumber, join(info.nFileIndexHigh, info.nFileIndexLow)};
+    return true;
+}
+
 int64_t file_temporary(File& out, std::wstring& path) {
     wchar_t name[MAX_PATH];
     GetTempFileNameW(temporary_directory().c_str(), L"amf", 0, name);

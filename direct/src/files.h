@@ -51,6 +51,12 @@ public:
     // Host-level access for mmap.
     virtual int64_t pread_host(void* buf, uint64_t len, uint64_t offset);
     virtual int64_t pwrite_host(const void* buf, uint64_t len, uint64_t offset);
+    // The host's file, when the content is exactly that.
+    virtual os::File host_file() const { return os::kNoFile; }
+    // The guest is about to read or write that part through a descriptor, which
+    // pread_host and pwrite_host alone do not say: shared mappings may hold
+    // something newer.
+    virtual void before_access(uint64_t, uint64_t, bool) {}
     virtual bool mappable() const { return false; }
     // Objects that live in guest memory already (the property area): mmap
     // returns this address instead of making a copy.
@@ -91,6 +97,8 @@ public:
     int64_t pread_host(void* buf, uint64_t len, uint64_t offset) override;
     int64_t pwrite_host(const void* buf, uint64_t len, uint64_t offset) override;
     bool mappable() const override { return !directory_; }
+    os::File host_file() const override { return directory_ ? os::kNoFile : handle_; }
+    void before_access(uint64_t offset, uint64_t length, bool write) override;
     os::File handle() const { return handle_; }
     const std::wstring& host_path() const { return host_path_; }
     bool read_only() const { return read_only_; }
@@ -104,6 +112,9 @@ private:
     bool read_only_;
     std::mutex lock_;
     int64_t position_ = 0;
+    os::FileId id_;  // once it was needed
+    std::once_flag id_known_;
+    const os::FileId& id();
     // Directory listing state.
     struct Entry {
         std::string name;
