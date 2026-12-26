@@ -721,6 +721,19 @@ bool Graphics::StorePixels(NativeBitmap* b, const std::uint32_t* in, int stride)
   });
 }
 
+bool Graphics::ForEachRow(NativeBitmap* b, int width, int height, bool write, const RowUse& use) {
+  std::lock_guard<std::mutex> hold(impl_->lock);
+  if (impl_->live.count(b) == 0 || b->width != width || b->height != height) return false;
+  impl_->Flush(b);
+  if (write) ++b->generation;
+  const DWORD access = write ? WICBitmapLockWrite : WICBitmapLockRead;
+  return WithPixels(b->wic.get(), width, height, access, [&](BYTE* data, UINT row_bytes) {
+    for (int y = 0; y < height; ++y) {
+      use(y, reinterpret_cast<std::uint32_t*>(data + static_cast<std::size_t>(y) * row_bytes), b->has_alpha);
+    }
+  });
+}
+
 std::vector<std::uint8_t> Graphics::Encode(NativeBitmap* b, int format, int quality, std::string* error) {
   EnsureCom();
   std::lock_guard<std::mutex> hold(impl_->lock);

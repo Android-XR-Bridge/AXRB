@@ -227,6 +227,21 @@ class ContainerTest(unittest.TestCase):
         self.assertNotEqual(run.image("dialog.png")[2](20, 80), (255, 255, 255), "a dialog dims what is behind it")
         self.assertEqual(run.image("small.png")[:2], (640, 480))
 
+    def test_pixels_in_one_pass(self):
+        """Bitmaps copied the quick way and the old one: the same bytes in buffers, in native code and in textures."""
+        def both(app, names):
+            old, quick = (Run(app, "wait 4000\nclose", label=f"{app}-pixels-{setting}", env={"AXRB_DIRECT_QUICK_PIXELS": setting}) for setting in "01")
+            for run in (old, quick):
+                self.finished(run)
+                self.assertNotIn("in one pass", run.log)
+            for name in names:
+                self.assertEqual(old.results[name], quick.results[name], name)
+            return quick.results
+
+        self.assertEqual(both("views", ["pixel_buffers", "pixel_locks"])["pixel_threads"], ["0"])
+        if not sys.platform.startswith("linux"):
+            self.assertRegex(both("glview", ["bitmap_textures"])["bitmap_textures"][0], "^[0-9a-f]+/0/0/0$")
+
     def test_second_run_keeps_data(self):
         Run("views", "close", label="views-twice")
         run = Run("views", "wait 100\nclose", label="views-twice", fresh=False)

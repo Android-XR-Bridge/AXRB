@@ -10,6 +10,8 @@
 
 #include "render.h"
 
+#include "../../src/hle/bitmap_pixels.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -223,6 +225,165 @@ static void test_pixels() {
     CHECK(g->HasAlpha(o.b) && g->EraseColor(o.b, 0x80ff0000) && o.at(0, 0) == 0x80ff0000);
     g->SetHasAlpha(o.b, false);
     CHECK(o.at(0, 0) == kRed);
+}
+
+// The bytes of a texture (GLUtils.pixels) by way of GetPixels, as android.opengl.GLUtils still makes
+// them if it has to: what the pass over the rows of the canvas is compared with.
+static std::vector<uint8_t> texture_by_pixels(const Canvas& c, int size, bool premultiplied) {
+    std::vector<uint32_t> argb(static_cast<size_t>(c.width) * c.height);
+    CHECK(g->GetPixels(c.b, 0, 0, c.width, c.height, argb.data(), c.width));
+    const bool opaque = !g->HasAlpha(c.b) || !premultiplied;
+    std::vector<uint8_t> out;
+    for (const uint32_t p : argb) {
+        const uint32_t a = p >> 24;
+        uint32_t channels[3] = {p >> 16 & 255, p >> 8 & 255, p & 255};
+        if (size == 1) {
+            out.push_back(static_cast<uint8_t>(a));
+            continue;
+        }
+        if (size == 2) {
+            const auto word = static_cast<uint16_t>(channels[0] >> 3 << 11 | channels[1] >> 2 << 5 | channels[2] >> 3);
+            const auto* bytes = reinterpret_cast<const uint8_t*>(&word);
+            out.insert(out.end(), bytes, bytes + 2);
+            continue;
+        }
+        for (uint32_t& v : channels) {
+            if (!opaque && a != 255) v = (v * a + 127) / 255;
+            out.push_back(static_cast<uint8_t>(v));
+        }
+        if (size == 4) out.push_back(static_cast<uint8_t>(a));
+    }
+    return out;
+}
+static std::vector<uint8_t> rgba_by_pixels(const Canvas& c) {
+    std::vector<uint8_t> out;
+    for (const uint32_t p : c.stored())
+        for (const int shift : {16, 8, 0, 24}) out.push_back(static_cast<uint8_t>(p >> shift));
+    return out;
+}
+
+// Reads the canvas in every format, and writes pixels to it, in one pass and
+// the old way: the same bytes, and none beside them. `shift`: how far the memory
+// is from an aligned address.
+static void one_pass(const Canvas& c, const std::vector<uint32_t>& to_write, size_t shift) {
+    using namespace axrb::hle;
+    const size_t count = static_cast<size_t>(c.width) * c.height;
+    const uint64_t generation = g->Generation(c.b);
+    auto read = [&](int size, Colours colours) {
+        std::vector<uint8_t> memory(shift + count * size + 8, 0xa5);
+        CHECK(g->ForEachRow(c.b, c.width, c.height, false, [&](int y, uint32_t* row, bool has_alpha) {
+            read_row(row, c.width, has_alpha, colours, memory.data() + shift + static_cast<size_t>(y) * c.width * size, size);
+        }));
+        CHECK(std::all_of(memory.begin(), memory.begin() + shift, [](uint8_t v) { return v == 0xa5; }));
+        CHECK(std::all_of(memory.end() - 8, memory.end(), [](uint8_t v) { return v == 0xa5; }));
+        return std::vector<uint8_t>(memory.begin() + shift, memory.end() - 8);
+    };
+    for (const bool premultiplied : {true, false}) {
+        const Colours colours = premultiplied ? Colours::kPremultiplied : Colours::kStraight;
+        CHECK(read(4, colours) == texture_by_pixels(c, 4, premultiplied));
+        CHECK(read(3, colours) == texture_by_pixels(c, 3, premultiplied));
+    }
+    CHECK(read(2, Colours::kStraight) == texture_by_pixels(c, 2, true));
+    CHECK(read(1, Colours::kStored) == texture_by_pixels(c, 1, true));
+    CHECK(read(4, Colours::kStored) == rgba_by_pixels(c));
+    CHECK(g->Generation(c.b) == generation);
+
+    // `to_write` once as R, G, B, A bytes in one pass, then as the words that StorePixels takes.
+    std::vector<uint8_t> bytes(shift);
+    std::vector<uint32_t> words;
+    for (const uint32_t p : to_write) {
+        for (const int s : {0, 8, 16, 24}) bytes.push_back(static_cast<uint8_t>(p >> s));
+        words.push_back((p & 0xff00ff00) | (p & 0xff) << 16 | (p >> 16 & 0xff));
+    }
+    CHECK(g->ForEachRow(c.b, c.width, c.height, true, [&](int y, uint32_t* row, bool has_alpha) {
+        write_row(bytes.data() + shift + static_cast<size_t>(y) * c.width * 4, c.width, has_alpha, row);
+    }));
+    CHECK(g->Generation(c.b) > generation);
+    // The words of the canvas itself: CopyPixels would hide a wrong alpha in a bitmap without alpha,
+    // which shows as soon as the bitmap gets one.
+    auto words_of_canvas = [&] {
+        std::vector<uint32_t> all;
+        CHECK(g->ForEachRow(c.b, c.width, c.height, false, [&](int, uint32_t* row, bool) { all.insert(all.end(), row, row + c.width); }));
+        return all;
+    };
+    const std::vector<uint32_t> written = words_of_canvas();
+    CHECK(g->StorePixels(c.b, words.data(), c.width) && words_of_canvas() == written);
+    // Reading and writing back changes nothing.
+    bytes = read(4, Colours::kStored);
+    CHECK(g->ForEachRow(c.b, c.width, c.height, true, [&](int y, uint32_t* row, bool has_alpha) {
+        write_row(bytes.data() + static_cast<size_t>(y) * c.width * 4, c.width, has_alpha, row);
+    }));
+    CHECK(words_of_canvas() == written);
+}
+
+static void test_one_pass() {
+    // Every colour with every alpha in each channel: as they come, also colours above their alpha,
+    // which only native code can store, and only those that a premultiplied pixel may have.
+    std::vector<uint32_t> all;
+    for (uint32_t a = 0; a < 256; ++a)
+        for (uint32_t v = 0; v < 256; ++v) all.push_back(a << 24 | v << 16 | ((v * 7 + 13) & 255) << 8 | (255 - v));
+    for (const bool valid : {false, true}) {
+        if (valid)
+            for (uint32_t& p : all) p = axrb::hle::at_most_alpha(p);
+        for (const bool alpha : {true, false}) {
+            Canvas c(256, 256);
+            CHECK(g->StorePixels(c.b, all.data(), 256));
+            g->SetHasAlpha(c.b, alpha);
+            one_pass(c, all, 0);
+        }
+    }
+
+    uint32_t state = 1;
+    auto random = [&](uint32_t below) {
+        state = state * 1664525 + 1013904223;
+        return static_cast<uint32_t>(static_cast<uint64_t>(state) * below >> 32);
+    };
+    const int edges[] = {1, 2, 3, 255, 256, 257, 511, 512, 513, 700};
+    for (int i = 0; i < 400; ++i) {
+        const int width = i % 2 ? edges[random(10)] : 1 + static_cast<int>(random(300));
+        const int height = i % 5 ? 1 + static_cast<int>(random(12)) : edges[random(10)];
+        Canvas c(width, height, 0, random(4) != 0);
+        // Opaque, premultiplied, anything, and opaque but for a few.
+        const uint32_t kind = random(4);
+        std::vector<uint32_t> pixels(static_cast<size_t>(width) * height), others(pixels.size());
+        for (uint32_t& p : pixels) {
+            p = random(~0u);
+            if (kind == 0 || (kind == 3 && random(200))) p |= 0xff000000u;
+            if (kind != 2) p = axrb::hle::at_most_alpha(p);
+        }
+        for (uint32_t& p : others) p = random(~0u);
+        CHECK(g->StorePixels(c.b, pixels.data(), width));
+        // What drawing leaves, still in its batch when it is read.
+        if (random(2)) c.rect(random(20) * 0.3f, 0.4f, width * 0.7f, height * 0.8f, paint(random(~0u)), 3, 3);
+        if (random(8) == 0) g->SetHasAlpha(c.b, !g->HasAlpha(c.b));
+        one_pass(c, others, random(16));
+    }
+
+    // Not a bitmap of that size, or none any more: `use` is not called.
+    std::string error;
+    NativeBitmap* b = g->CreateBitmap(4, 3, true, &error);
+    int calls = 0;
+    auto count = [&](int, uint32_t*, bool) { ++calls; };
+    CHECK(!g->ForEachRow(b, 3, 3, false, count) && !g->ForEachRow(b, 4, 4, true, count) && !calls);
+    CHECK(g->ForEachRow(b, 4, 3, false, count) && calls == 3);
+    g->Free(b);
+    CHECK(!g->ForEachRow(b, 4, 3, false, count) && !g->ForEachRow(nullptr, 4, 3, true, count) && calls == 3);
+
+    // A pass sees a bitmap that another thread draws to as it is between two draws.
+    Canvas c(300, 200, kRed);
+    std::thread other([&] {
+        for (int i = 0; i < 300; ++i) g->EraseColor(c.b, i % 2 ? kRed : 0x80004000);
+    });
+    int mixed = 0;
+    for (int i = 0; i < 300; ++i) {
+        uint32_t first = 0;
+        CHECK(g->ForEachRow(c.b, 300, 200, false, [&](int y, uint32_t* row, bool) {
+            if (y == 0) first = row[0];
+            mixed += std::any_of(row, row + 300, [&](uint32_t p) { return p != first; });
+        }));
+    }
+    other.join();
+    CHECK(mixed == 0);
 }
 
 static void test_clear() {
@@ -1147,6 +1308,7 @@ int main(int argc, char** argv) {
     } tests[] = {
         {"bitmaps", test_bitmaps, true},
         {"pixels", test_pixels, true},
+        {"one-pass", test_one_pass, true},
         {"clear", test_clear, true},
         {"rects", test_rects, true},
         {"clip", test_clip, true},

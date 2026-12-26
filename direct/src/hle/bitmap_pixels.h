@@ -1,0 +1,103 @@
+// The pixels of a bitmap in one pass between the canvas (premultiplied
+// 0xAARRGGBB words, render.h) and the bytes that apps see. The results are
+// those of Graphics::GetPixels, CopyPixels and StorePixels with a loop after
+// or before them (tests/canvas/canvas_test.cpp compares them). The loops are
+// plain so that every compiler vectorises them.
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+namespace axrb::hle {
+
+enum class Colours {
+    kStored,         // as the canvas has them
+    kStraight,       // divided by the alpha, as Bitmap.getPixels gives them
+    kPremultiplied,  // the same, multiplied again unless the bitmap is opaque
+};
+
+inline uint32_t swap_red_blue(uint32_t p) { return (p & 0xff00ff00) | (p & 0xff) << 16 | (p >> 16 & 0xff); }
+
+inline uint32_t divided_by_alpha(uint32_t p) {
+    const uint32_t a = p >> 24;
+    if (a == 255) return p;
+    if (a == 0) return 0;
+    auto channel = [&](int shift) { return std::min<uint32_t>(255, ((p >> shift & 0xff) * 255 + a / 2) / a) << shift; };
+    return a << 24 | channel(16) | channel(8) | channel(0);
+}
+// What is left of a pixel that is divided by its alpha and multiplied again.
+inline uint32_t at_most_alpha(uint32_t p) {
+    const uint32_t a = p >> 24;
+    auto channel = [&](int shift) { return std::min(p >> shift & 0xff, a) << shift; };
+    return a << 24 | channel(16) | channel(8) | channel(0);
+}
+
+constexpr int kPixelBlock = 256;  // so many at a time stay in the first cache
+
+// Whether all pixels of a block are what `colours` asks for already. That is
+// the rule: they are opaque, and no colour of the others is above its alpha.
+inline bool already(const uint32_t* from, int count, Colours colours) {
+    uint32_t all = ~0u;
+    if (colours == Colours::kStraight) {
+        for (int i = 0; i < count; ++i) all &= from[i];
+        return all >> 24 == 255;
+    }
+    // Two channels at once: the bit above the alpha is lost if the colour is above it.
+    if (colours == Colours::kPremultiplied) {
+        for (int i = 0; i < count; ++i) {
+            const uint32_t p = from[i], alpha = 0x01000100 | p >> 24 | (p >> 8 & 0x00ff0000);
+            all &= (alpha - (p & 0x00ff00ff)) & (alpha - (p >> 8 & 0xff));
+        }
+        return (all & 0x01000100) == 0x01000100;
+    }
+    return true;
+}
+
+// One row of the canvas as `size` bytes per pixel: 4 are R, G, B, A, 3 are
+// R, G, B, 2 a 5-6-5 word and 1 the alpha.
+inline void read_row(const uint32_t* from, int width, bool has_alpha, Colours colours, uint8_t* to, int size) {
+    const uint32_t opaque = has_alpha ? 0 : 0xff000000u;
+    if (!has_alpha && colours == Colours::kPremultiplied) colours = Colours::kStraight;
+    uint32_t block[kPixelBlock];
+    for (int at = 0; at < width; at += kPixelBlock, from += kPixelBlock, to += kPixelBlock * size) {
+        const int count = std::min(kPixelBlock, width - at);
+        const uint32_t* p = from;
+        if (!already(from, count, colours)) {
+            for (int i = 0; i < count; ++i) block[i] = colours == Colours::kStraight ? divided_by_alpha(from[i]) : at_most_alpha(from[i]);
+            p = block;
+        }
+        if (size == 4) {
+            uint32_t rgba[kPixelBlock];
+            for (int i = 0; i < count; ++i) rgba[i] = swap_red_blue(p[i]) | opaque;
+            std::memcpy(to, rgba, static_cast<size_t>(count) * 4);
+        } else if (size == 3) {
+            for (int i = 0; i < count; ++i) {
+                to[3 * i] = static_cast<uint8_t>(p[i] >> 16);
+                to[3 * i + 1] = static_cast<uint8_t>(p[i] >> 8);
+                to[3 * i + 2] = static_cast<uint8_t>(p[i]);
+            }
+        } else if (size == 2) {
+            uint16_t rgb[kPixelBlock];
+            for (int i = 0; i < count; ++i)
+                rgb[i] = static_cast<uint16_t>((p[i] >> 8 & 0xf800) | (p[i] >> 5 & 0x07e0) | (p[i] >> 3 & 0x001f));
+            std::memcpy(to, rgb, static_cast<size_t>(count) * 2);
+        } else {
+            for (int i = 0; i < count; ++i) to[i] = static_cast<uint8_t>((p[i] | opaque) >> 24);
+        }
+    }
+}
+
+// R, G, B, A bytes as one row of the canvas.
+inline void write_row(const uint8_t* from, int width, bool has_alpha, uint32_t* to) {
+    const uint32_t opaque = has_alpha ? 0 : 0xff000000u;
+    uint32_t block[kPixelBlock];
+    for (int at = 0; at < width; at += kPixelBlock, from += sizeof block, to += kPixelBlock) {
+        const int count = std::min(kPixelBlock, width - at);
+        std::memcpy(block, from, static_cast<size_t>(count) * 4);
+        for (int i = 0; i < count; ++i) to[i] = swap_red_blue(block[i]) | opaque;
+    }
+}
+
+}  // namespace axrb::hle

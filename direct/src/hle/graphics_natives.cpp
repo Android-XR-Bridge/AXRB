@@ -5,6 +5,7 @@
 
 #include "jni_util.h"
 
+#include "bitmap_pixels.h"
 #include "hle.h"
 #include "jni_bridge.h"
 
@@ -13,11 +14,14 @@
 #include "render.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <vector>
 
 namespace axrb::hle {
@@ -214,8 +218,119 @@ void JNICALL bitmap_set_pixels(JNIEnv* env, jclass, jlong handle, jintArray pixe
         env->GetIntArrayRegion(pixels, offset + row * stride, w, reinterpret_cast<jint*>(copy.data() + static_cast<size_t>(row) * w));
     if (!graphics()->SetPixels(b, x, y, w, h, copy.data(), w)) throw_new(env, "java/lang/IllegalArgumentException", "pixel region");
 }
+
+// Whole bitmaps are copied in one pass (bitmap_pixels.h). AXRB_DIRECT_QUICK_PIXELS=0, or a
+// pass that fails, leaves it to the functions below and to the loop of GLUtils.
+bool quick_pixels() {
+    static const bool on = [] {
+        const char* setting = std::getenv("AXRB_DIRECT_QUICK_PIXELS");
+        return !(setting && setting[0] == '0');
+    }();
+    return on;
+}
+
+// Memory for such copies. What was given back serves the next copy, as fresh memory costs more
+// than the copy itself: at most four pieces and 32 MB, two bitmaps of 2048x2048, wait for that.
+class PixelMemory {
+public:
+    // Of any content; null if there is no memory.
+    static uint8_t* take(size_t size) {
+        std::lock_guard<std::mutex> held(lock_);
+        Piece* best = nullptr;
+        for (Piece& p : pieces_)
+            if (!p.used && p.size >= size && (!best || p.size < best->size)) best = &p;
+        if (best) {
+            best->used = true;
+            return best->memory.get();
+        }
+        std::unique_ptr<uint8_t[]> memory(new (std::nothrow) uint8_t[size]);
+        if (!memory) return nullptr;
+        pieces_.push_back({std::move(memory), size, true});
+        return pieces_.back().memory.get();
+    }
+    // Nothing happens for memory of others.
+    static void give(const void* memory) {
+        std::lock_guard<std::mutex> held(lock_);
+        const auto it = std::find_if(pieces_.begin(), pieces_.end(), [&](const Piece& p) { return p.memory.get() == memory; });
+        if (it == pieces_.end()) return;
+        it->used = false;
+        std::rotate(it, it + 1, pieces_.end());  // the last one is given up last
+        size_t count = 0, bytes = 0;
+        for (size_t i = pieces_.size(); i-- > 0;) {
+            if (pieces_[i].used) continue;
+            if (quick_pixels() && count < 4 && bytes + pieces_[i].size <= size_t{32} << 20) ++count, bytes += pieces_[i].size;
+            else pieces_.erase(pieces_.begin() + static_cast<std::ptrdiff_t>(i));
+        }
+    }
+
+private:
+    struct Piece {
+        std::unique_ptr<uint8_t[]> memory;
+        size_t size;
+        bool used;
+    };
+    static inline std::mutex lock_;
+    static inline std::vector<Piece>& pieces_ = *new std::vector<Piece>;  // threads may copy until the process has ended
+};
+struct GiveBack {
+    void operator()(uint8_t* memory) const { PixelMemory::give(memory); }
+};
+using PixelCopy = std::unique_ptr<uint8_t[], GiveBack>;
+
+bool done_in_one_pass(NativeBitmap* b, int width, int height, bool write, const Graphics::RowUse& use) {
+    if (!quick_pixels()) return false;
+    if (graphics()->ForEachRow(b, width, height, write, use)) return true;
+    static std::atomic<bool> told{false};
+    if (!told.exchange(true)) LOGW("graphics", "a %dx%d bitmap could not be copied in one pass", width, height);
+    return false;
+}
+bool quick_read(NativeBitmap* b, int width, int height, uint8_t* to, int size = 4, Colours colours = Colours::kStored) {
+    return done_in_one_pass(b, width, height, false, [&](int y, uint32_t* row, bool has_alpha) {
+        read_row(row, width, has_alpha, colours, to + static_cast<size_t>(y) * width * size, size);
+    });
+}
+bool quick_write(NativeBitmap* b, int width, int height, const uint8_t* from) {
+    return done_in_one_pass(b, width, height, true, [&](int y, uint32_t* row, bool has_alpha) {
+        write_row(from + static_cast<size_t>(y) * width * 4, width, has_alpha, row);
+    });
+}
+
+// `memory` is a direct buffer or an array of numbers.
+jboolean JNICALL bitmap_copy_pixels(JNIEnv* env, jclass, jlong handle, jint width, jint height, jobject memory, jboolean array, jlong start,
+                                    jboolean to_bitmap) {
+    NativeBitmap* b = graphics() ? graphics()->Validate(handle) : nullptr;
+    if (!b || !quick_pixels()) return JNI_FALSE;
+    if (!array) {
+        auto* at = static_cast<uint8_t*>(env->GetDirectBufferAddress(memory));
+        return at && (to_bitmap ? quick_write(b, width, height, at + start) : quick_read(b, width, height, at + start));
+    }
+    // The collector may have to wait while the array is held, so nothing here waits for the canvas then.
+    const size_t size = static_cast<size_t>(width) * height * 4;
+    const PixelCopy copy(PixelMemory::take(size));
+    if (!copy || (!to_bitmap && !quick_read(b, width, height, copy.get()))) return JNI_FALSE;
+    auto* at = static_cast<uint8_t*>(env->GetPrimitiveArrayCritical(static_cast<jarray>(memory), nullptr));
+    if (!at) return JNI_FALSE;
+    if (to_bitmap) std::memcpy(copy.get(), at + start, size);
+    else std::memcpy(at + start, copy.get(), size);
+    env->ReleasePrimitiveArrayCritical(static_cast<jarray>(memory), at, to_bitmap ? JNI_ABORT : 0);
+    return !to_bitmap || quick_write(b, width, height, copy.get());
+}
+
+jobject JNICALL glutils_pixels(JNIEnv* env, jclass, jlong handle, jint width, jint height, jint size, jboolean premultiplied) {
+    NativeBitmap* b = graphics() ? graphics()->Validate(handle) : nullptr;
+    if (!b || !quick_pixels()) return nullptr;
+    const size_t bytes = static_cast<size_t>(width) * height * size;
+    // 5-6-5 words are of the colours without alpha, whatever the bitmap.
+    const Colours colours = size == 1 ? Colours::kStored : size > 2 && premultiplied ? Colours::kPremultiplied : Colours::kStraight;
+    PixelCopy copy(PixelMemory::take(bytes));
+    if (!copy || !quick_read(b, width, height, copy.get(), size, colours)) return nullptr;
+    jobject buffer = env->NewDirectByteBuffer(copy.get(), static_cast<jlong>(bytes));
+    if (buffer) copy.release();
+    return buffer;
+}
+void JNICALL glutils_done(JNIEnv* env, jclass, jobject buffer) { PixelMemory::give(env->GetDirectBufferAddress(buffer)); }
+
 // Bitmap.copyPixelsTo/FromBuffer: premultiplied R, G, B, A bytes, as ARGB_8888 is in memory.
-uint32_t swap_red_blue(uint32_t p) { return (p & 0xff00ff00) | (p & 0xff) << 16 | (p >> 16 & 0xff); }
 void read_rgba(NativeBitmap* b, uint32_t* out) {
     std::vector<uint32_t> argb;
     graphics()->CopyPixels(b, &argb);
@@ -309,7 +424,7 @@ constexpr int kBitmapBadParameter = -1, kBitmapFailed = -3;
 
 std::mutex g_locked_lock;
 struct Locked {
-    std::unique_ptr<uint32_t[]> pixels;
+    PixelCopy pixels;
     int count = 0;
 };
 std::map<NativeBitmap*, Locked> g_locked;
@@ -343,8 +458,13 @@ int AndroidBitmap_lockPixels_(uint64_t, uint64_t object, uint64_t* pixels) {
     std::lock_guard<std::mutex> held(g_locked_lock);
     Locked& l = g_locked[b];
     if (l.count++ == 0) {
-        l.pixels = std::make_unique<uint32_t[]>(static_cast<size_t>(graphics()->Width(b)) * graphics()->Height(b));
-        read_rgba(b, l.pixels.get());
+        const int width = graphics()->Width(b), height = graphics()->Height(b);
+        l.pixels.reset(PixelMemory::take(static_cast<size_t>(width) * height * 4));
+        if (!l.pixels) {
+            g_locked.erase(b);
+            return kBitmapFailed;
+        }
+        if (!quick_read(b, width, height, l.pixels.get())) read_rgba(b, reinterpret_cast<uint32_t*>(l.pixels.get()));
     }
     if (pixels) *pixels = reinterpret_cast<uint64_t>(l.pixels.get());
     return 0;
@@ -359,7 +479,8 @@ int AndroidBitmap_unlockPixels_(uint64_t, uint64_t object) {
     auto it = g_locked.find(b);
     if (it == g_locked.end()) return kBitmapFailed;
     if (--it->second.count == 0) {
-        write_rgba(b, it->second.pixels.get());
+        const uint8_t* pixels = it->second.pixels.get();
+        if (!quick_write(b, graphics()->Width(b), graphics()->Height(b), pixels)) write_rgba(b, reinterpret_cast<const uint32_t*>(pixels));
         g_locked.erase(it);
     }
     return 0;
@@ -377,7 +498,7 @@ void register_libjnigraphics() {
 
 bool register_graphics_natives(JNIEnv* env) {
     static const char kCanvas[] = "android/graphics/Canvas", kPaint[] = "android/graphics/Paint", kBitmap[] = "android/graphics/Bitmap",
-                      kFactory[] = "android/graphics/BitmapFactory";
+                      kFactory[] = "android/graphics/BitmapFactory", kGlUtils[] = "android/opengl/GLUtils";
     const Native natives[] = {
         {kCanvas, "nativeClear", "(J[FIZ)V", (void*)&canvas_clear},
         {kCanvas, "nativeDrawRect", "(J[FFFFFFFIIFF[F)V", (void*)&canvas_rect},
@@ -397,6 +518,9 @@ bool register_graphics_natives(JNIEnv* env) {
         {kBitmap, "nativeSetPixels", "(J[IIIIIII)V", (void*)&bitmap_set_pixels},
         {kBitmap, "nativeReadRgba", "(J[B)V", (void*)&bitmap_read_rgba},
         {kBitmap, "nativeWriteRgba", "(J[B)V", (void*)&bitmap_write_rgba},
+        {kBitmap, "nativeCopyPixels", "(JIILjava/lang/Object;ZJZ)Z", (void*)&bitmap_copy_pixels},
+        {kGlUtils, "nativePixels", "(JIIIZ)Ljava/nio/ByteBuffer;", (void*)&glutils_pixels},
+        {kGlUtils, "nativeDone", "(Ljava/nio/ByteBuffer;)V", (void*)&glutils_done},
         {kBitmap, "nativeErase", "(JI)V", (void*)&bitmap_erase},
         {kBitmap, "nativeHasAlpha", "(J)Z", (void*)&bitmap_has_alpha},
         {kBitmap, "nativeSetHasAlpha", "(JZ)V", (void*)&bitmap_set_has_alpha},

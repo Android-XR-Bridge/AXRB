@@ -41,14 +41,22 @@ public final class GLUtils {
         }
     }
 
+    /** What pixels() gives, in memory for nativeDone(). Null if it has to be done here. */
+    private static native ByteBuffer nativePixels(long bitmap, int width, int height, int size, boolean premultiplied);
+
+    /** Takes that memory back; any other buffer is left alone. */
+    private static native void nativeDone(ByteBuffer pixels);
+
     /** The rows in the format's layout, bottom of the buffer last. */
     private static ByteBuffer pixels(Bitmap bitmap, int format, int type) {
         final int width = bitmap.getWidth(), height = bitmap.getHeight();
+        final boolean packed = type == GLES20.GL_UNSIGNED_SHORT_5_6_5;
+        final int size = packed ? 2 : format == GLES20.GL_ALPHA ? 1 : format == GLES20.GL_RGB ? 3 : 4;
+        final ByteBuffer quick = nativePixels(bitmap.getNativeInstance(), width, height, size, bitmap.isPremultiplied());
+        if (quick != null) return quick;
         final int[] argb = new int[width * height];
         // Textures have premultiplied colours, as Android's bitmaps do in memory.
         bitmap.getPixels(argb, 0, width, 0, 0, width, height);
-        final boolean packed = type == GLES20.GL_UNSIGNED_SHORT_5_6_5;
-        final int size = packed ? 2 : format == GLES20.GL_ALPHA ? 1 : format == GLES20.GL_RGB ? 3 : 4;
         final ByteBuffer out = ByteBuffer.allocateDirect(width * height * size).order(ByteOrder.nativeOrder());
         final boolean opaque = !bitmap.hasAlpha() || !bitmap.isPremultiplied();
         for (int p : argb) {
@@ -98,8 +106,10 @@ public final class GLUtils {
         final int[] alignment = new int[1];
         GLES20.glGetIntegerv(GLES20.GL_UNPACK_ALIGNMENT, alignment, 0);
         GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
+        final ByteBuffer pixels = pixels(bitmap, format, type);
         GLES20.glTexImage2D(target, level, internalformat, bitmap.getWidth(), bitmap.getHeight(), border, format, type,
-                pixels(bitmap, format, type));
+                pixels);
+        nativeDone(pixels);
         GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, alignment[0]);
     }
 
@@ -116,8 +126,10 @@ public final class GLUtils {
         final int[] alignment = new int[1];
         GLES20.glGetIntegerv(GLES20.GL_UNPACK_ALIGNMENT, alignment, 0);
         GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
+        final ByteBuffer pixels = pixels(bitmap, format, type);
         GLES20.glTexSubImage2D(target, level, xoffset, yoffset, bitmap.getWidth(), bitmap.getHeight(), format, type,
-                pixels(bitmap, format, type));
+                pixels);
+        nativeDone(pixels);
         GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, alignment[0]);
     }
 
