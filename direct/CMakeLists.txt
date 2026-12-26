@@ -127,6 +127,16 @@ add_subdirectory(vm)
 add_executable(axrb-jit-warm-test tests/jit_warm.cpp)
 target_include_directories(axrb-jit-warm-test PRIVATE src)
 add_test(NAME jit-warm COMMAND axrb-jit-warm-test)
+# The translator's compact tables of the code it made (compact_tables), alone and
+# under translated code (tests/jit_tables.cpp). Dynarmic's src
+# directory and the libraries it keeps private, as for the test below.
+add_executable(axrb-jit-tables-test tests/jit_tables.cpp)
+target_include_directories(axrb-jit-tables-test PRIVATE "${DYNARMIC_SOURCE}/src")
+target_compile_definitions(axrb-jit-tables-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(axrb-jit-tables-test PRIVATE /W3 /utf-8 /EHa)
+target_link_libraries(axrb-jit-tables-test PRIVATE dynarmic fmt::fmt merry::mcl tsl::robin_map)
+add_test(NAME jit-tables COMMAND axrb-jit-tables-test)
+set_tests_properties(jit-tables PROPERTIES TIMEOUT 600 PASS_REGULAR_EXPRESSION "JIT_TABLES_PASS")
 # Blocks that continue behind an unconditional B (block_follow_jumps,
 # AXRB_DIRECT_BLOCK_JUMPS): the translator alone, then programs run with the
 # option off and on in child processes of the test (tests/jit_block_jumps.cpp).

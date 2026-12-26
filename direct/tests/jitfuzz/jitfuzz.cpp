@@ -1160,6 +1160,12 @@ Dynarmic::A64::UserConfig make_config(Env& env, Dynarmic::ExclusiveMonitor& moni
 #ifdef JITFUZZ_HAS_SITE_DISPATCH
     if (const char* sites = std::getenv("FUZZ_SITES"); sites && sites[0] == '1') config.indirect_branch_site_cache = true;
 #endif
+#ifdef JITFUZZ_HAS_COMPACT_TABLES
+    if (const char* tables = std::getenv("FUZZ_TABLES"); tables && tables[0] != '0') {
+        config.compact_tables = true;
+        config.check_compact_tables = tables[0] == 'c';  // FUZZ_TABLES=check
+    }
+#endif
     if (const char* none = std::getenv("FUZZ_NOOPT"); none && none[0] == '1') config.optimizations = Dynarmic::no_optimizations;
     return config;
 }

@@ -488,6 +488,21 @@ sections below.
   signal handler sees in PSTATE can be older than the last instruction that set
   flags. `AXRB_DIRECT_DEAD_FLAGS=1` stores them all; the ART-based mode always
   does.
+- What a translator notes about its code (its blocks, the links to each block,
+  the memory accesses that may fault) is in compact tables (`compact_tables`,
+  `backend/x64/compact_tables.h`): offsets into the code cache instead of
+  addresses, in chunks of up to 64 KiB, so that a table that grows moves next to
+  nothing and stops nobody. Accesses are kept in the order of their addresses,
+  in which they are emitted, and only looked up after a fault. The hash maps
+  they replace took 900 MB for the main thread of Pinball FX VR after a minute,
+  over three times its translated code, and doubling one of them took up to
+  0.1 s. `AXRB_DIRECT_COMPACT_TABLES=0` uses the hash maps again, as the
+  ART-based mode and the emulator runtime's ARM service always do.
+  `AXRB_DIRECT_COMPACT_TABLES=check` fills both and compares them at every
+  lookup, link and invalidation: it prints how much it has compared (`dynarmic:
+  compact tables and hash maps: ...`) and ends the program at the first
+  difference. Tests: `jit-tables` in the build (`direct/tests/jit_tables.cpp`),
+  and `jitfuzz` with `--new-env FUZZ_TABLES=1` or `=check`.
 - A 32-bit value is not zero-extended again when the host instruction that made
   it has done so (`IsZeroExtendedInGpr`).
 - Scalar and vector code keeps values in XMM registers: 32- and 64-bit

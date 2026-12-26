@@ -293,6 +293,16 @@ public:
             return v && v[0] == '1';
         }();
         config.omit_dead_flags = g_hle_cpu.load() && !store_dead_flags;
+        // What the translator notes about its code in tables an eighth as large
+        // (see UserConfig::compact_tables). AXRB_DIRECT_COMPACT_TABLES=0: in
+        // hash maps, as in the ART-based mode; =check: in both, compared at
+        // every use, and the program ends at the first difference.
+        static const char compact_tables = [] {
+            const char* v = std::getenv("AXRB_DIRECT_COMPACT_TABLES");
+            return v ? v[0] : '1';
+        }();
+        config.compact_tables = g_hle_cpu.load() && compact_tables != '0';
+        config.check_compact_tables = compact_tables == 'c';
         // LDXR/STXR loops that are one atomic operation become one (see
         // UserConfig::exclusive_loops_as_atomics). IL2CPP's write barrier and
         // reference counts are such loops. AXRB_DIRECT_ATOMIC_LOOPS=0: off.
