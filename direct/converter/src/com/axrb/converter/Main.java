@@ -2,6 +2,7 @@ package com.axrb.converter;
 
 import com.googlecode.d2j.dex.Dex2jar;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -33,10 +34,11 @@ import org.objectweb.asm.Opcodes;
  * Each classes*.dex goes through dex2jar (with stack-map frames), then every
  * class is rewritten so Android-only calls reach AXRB's framework: native
  * library loading (System.loadLibrary would look for a library of the PC) and the
- * few java.* members that exist only in Android's core library. Java
+ * few java.* members that exist only in Android's core library, and calls of
+ * interface methods are marked (Interfaces). Java
  * resources from the APK (outside res/, assets/, lib/) are copied too.
  *
- * usage: Main <app.apk | code.dex> <out.jar>
+ * usage: Main <app.apk | code.dex> <out.jar> [<jar with other classes that the code uses>...]
  *        Main --patch-jdk <classes directory> [<JDK directory>]
  */
 public final class Main {
@@ -68,8 +70,8 @@ public final class Main {
             patchJdk(Path.of(args[1]), args.length == 3 ? args[2] : null);
             return;
         }
-        if (args.length != 2) {
-            System.err.println("usage: Main <app.apk> <out.jar>");
+        if (args.length < 2) {
+            System.err.println("usage: Main <app.apk> <out.jar> [<jar>...]");
             System.exit(2);
         }
         Path apk = Path.of(args[0]);
@@ -135,11 +137,20 @@ public final class Main {
                 }
             }
         }
+        List<ZipFile> jars = new ArrayList<>();
+        File framework = Path.of(Main.class.getProtectionDomain().getCodeSource().getLocation().toURI()).resolveSibling("framework.jar").toFile();
+        if (framework.exists()) jars.add(new ZipFile(framework));
+        for (int i = 2; i < args.length; ++i) jars.add(new ZipFile(args[i]));
+        Interfaces interfaces = new Interfaces(jars);
+        for (byte[] bytes : classes.values()) {
+            ClassReader reader = new ClassReader(bytes);
+            interfaces.add(reader.getClassName(), reader.getAccess(), reader.getInterfaces());
+        }
         Path temp = out.resolveSibling(out.getFileName() + ".part");
         try (ZipOutputStream jar = new ZipOutputStream(Files.newOutputStream(temp))) {
             for (Map.Entry<String, byte[]> e : classes.entrySet()) {
                 byte[] bytes = e.getValue();
-                byte[] patched = rewrite(bytes);
+                byte[] patched = rewrite(bytes, interfaces);
                 if (patched != bytes) ++rewritten;
                 jar.putNextEntry(new ZipEntry(e.getKey()));
                 jar.write(patched);
@@ -214,7 +225,7 @@ public final class Main {
     }
 
     /** The class with replaced calls, or the same array if nothing changed. */
-    static byte[] rewrite(byte[] bytes) {
+    static byte[] rewrite(byte[] bytes, Interfaces interfaces) {
         ClassReader reader = new ClassReader(bytes);
         boolean[] changed = {false};
         ClassWriter writer = new ClassWriter(reader, 0);
@@ -230,6 +241,16 @@ public final class Main {
                             changed[0] = true;
                             super.visitMethodInsn(Opcodes.INVOKESTATIC, target[0], target[1], target[2], false);
                             return;
+                        }
+                        if (!itf && (opcode == Opcodes.INVOKESTATIC || opcode == Opcodes.INVOKESPECIAL) && interfaces.contains(owner)) {
+                            changed[0] = itf = true;
+                            if (opcode == Opcodes.INVOKESPECIAL && !owner.equals(reader.getClassName())) {
+                                owner = interfaces.through(reader.getInterfaces(), owner);
+                                if (owner == null) {  // It comes from a superclass.
+                                    owner = reader.getSuperName();
+                                    itf = false;
+                                }
+                            }
                         }
                         super.visitMethodInsn(opcode, owner, mname, mdesc, itf);
                     }

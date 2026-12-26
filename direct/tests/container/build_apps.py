@@ -105,12 +105,6 @@ def build(name, out, jdk):
     run(link)
 
     java = sorted((source / "java").rglob("*.java")) if (source / "java").is_dir() else []
-    if "plugin" in app:  # code of its own, loaded at run time: assets/plugin.dex
-        (work / "plugin").mkdir()
-        run([jdk / "bin" / f"javac{EXE}", "-nowarn", "-Xlint:-options", "-source", "11", "-target", "11", "-cp", platform, "-d", work / "plugin",
-             *sorted((HERE / app["plugin"]).rglob("*.java"))])
-        run([jdk / "bin" / f"java{EXE}", "-cp", tools / "lib" / "d8.jar", "com.android.tools.r8.D8", "--release", "--min-api", "29", "--lib", platform,
-             "--output", work / "plugin", *sorted((work / "plugin").rglob("*.class"))])
     if java:
         java += sorted((work / "gen").rglob("*.java"))
         (work / "classes").mkdir()
@@ -118,6 +112,12 @@ def build(name, out, jdk):
              "-d", work / "classes", *java])
         run([jdk / "bin" / f"java{EXE}", "-cp", tools / "lib" / "d8.jar", "com.android.tools.r8.D8", "--release", "--min-api", "29", "--lib", platform,
              "--output", work, *sorted((work / "classes").rglob("*.class"))])
+    if "plugin" in app:  # code of its own, loaded at run time: assets/plugin.dex
+        (work / "plugin").mkdir()
+        run([jdk / "bin" / f"javac{EXE}", "-nowarn", "-Xlint:-options", "-source", "11", "-target", "11", "-cp", f"{platform}{os.pathsep}{work / 'classes'}",
+             "-d", work / "plugin", *sorted((HERE / app["plugin"]).rglob("*.java"))])
+        run([jdk / "bin" / f"java{EXE}", "-cp", tools / "lib" / "d8.jar", "com.android.tools.r8.D8", "--release", "--min-api", "29", "--lib", platform,
+             "--classpath", work / "classes", "--output", work / "plugin", *sorted((work / "plugin").rglob("*.class"))])
 
     clang = ndk / "toolchains" / "llvm" / "prebuilt" / NDK_HOST / "bin" / f"clang++{EXE}"
     glue = ndk / "sources" / "android" / "native_app_glue"

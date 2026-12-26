@@ -121,6 +121,7 @@ jboolean JNICALL native_guest_file_exists(JNIEnv* env, jclass, jstring path) {
 std::wstring g_java;       // the java program
 std::wstring g_framework;  // the directory of framework.jar and the converter
 std::wstring g_converted;  // the directory for the results, kept between sessions
+std::wstring g_app_jar;    // the app's own code, which that code uses
 
 // What stands between the entries of a class path.
 #ifdef _WIN32
@@ -153,8 +154,9 @@ jstring JNICALL native_converted_jar(JNIEnv* env, jclass, jstring path) {
     if (!os::path_exists(jar)) {
         LOGI("jvm", "converting %s, which the app loads code from", name.c_str());
         os::make_directory(g_converted);
-        const std::vector<std::wstring> arguments = {L"-Xmx2g", L"-cp", host_path(g_framework + L"\\axrb-converter.jar") + kPathSeparator + host_path(g_framework + L"\\lib\\*"),
+        std::vector<std::wstring> arguments = {L"-Xmx2g", L"-cp", host_path(g_framework + L"\\axrb-converter.jar") + kPathSeparator + host_path(g_framework + L"\\lib\\*"),
                                                      L"com.axrb.converter.Main", host_path(found.host), host_path(jar)};
+        if (!g_app_jar.empty()) arguments.push_back(host_path(g_app_jar));
         std::string error;
         const int code = os::run_program(g_java, arguments, &error);
         if (code == -1 && !error.empty()) {
@@ -289,6 +291,7 @@ bool start_jvm(const JvmOptions& o) {
 #endif
     if (!o.classpath.empty()) g_framework = parent_directory(o.classpath[0]);
     g_converted = o.app_jar + L".loaded";
+    g_app_jar = o.app_jar;
     std::string error;
     void* jvm = os::library_open(library, &error);
     if (!jvm) {

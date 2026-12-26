@@ -548,7 +548,7 @@ public class MainActivity extends Activity {
                 new dalvik.system.InMemoryDexClassLoader(java.nio.ByteBuffer.wrap(code), getClassLoader())}) {
             final Class<?> plugin = loader.loadClass("axrb.plugin.Plugin");
             same(plugin.getClassLoader(), loader);
-            same(((java.util.function.Supplier<String>) plugin.getDeclaredConstructor().newInstance()).get(), "from the plugin");
+            same(((java.util.function.Supplier<String>) plugin.getDeclaredConstructor().newInstance()).get(), "from the plugin, not from the app");
         }
         fails(ClassNotFoundException.class, () -> getClassLoader().loadClass("axrb.plugin.Plugin"));
     }
