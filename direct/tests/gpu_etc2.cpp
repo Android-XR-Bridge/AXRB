@@ -1,7 +1,7 @@
 // Host test of ETC2 and EAC uploads (runtime/vulkan/texture/gpu_etc2.h and copy_on_gpu in astc_substitution.h) on this PC's
 // GPUs: textures go through the substitution as a game's do, and the BC blocks that end up in the image have to be the ones
 // etc2_to_bc.h makes on the CPU, bit for bit. For every format, kind of block and shape of upload, for what only the CPU
-// path takes, for errors at any time, for a GPU that calculates wrongly, and with the HLE runtime's switch off.
+// path takes, for errors at any time, for a GPU that calculates wrongly, and with the switches off.
 //
 //   axrb-gpu-etc2-test [seconds]     more random blocks for that long
 // Exits with 77 (skipped) without a GPU that has what is needed.
@@ -730,6 +730,30 @@ void test_first(VkPhysicalDevice physical) {
     }
 }
 
+void test_switch(VkPhysicalDevice physical) {
+    auto set = [](const char* value) {
+#if defined(_WIN32)
+        _putenv_s("AXRB_DIRECT_GPU_ETC2", value);
+#else
+        setenv("AXRB_DIRECT_GPU_ETC2", value, 1);
+#endif
+    };
+    set("0");
+    {
+        Gpu gpu(physical, true);
+        for (int i = 0; i < 3; ++i) {
+            for (const Format& f : kFormats) small_upload(gpu, f, Way::Cpu, std::string(f.name) + ", switched off");
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    }
+    set("1");
+    {
+        Gpu gpu(physical, true);
+        CHECK(warm_up(gpu));
+    }
+    set("");
+}
+
 void test_end(VkPhysicalDevice physical) {
     // A command buffer that is still recorded when the device goes.
     Gpu gpu(physical, true);
@@ -796,6 +820,7 @@ int main(int argc, char** argv) {
         test_errors(physical);
         test_wrong_gpu(physical);
         test_first(physical);
+        test_switch(physical);
         test_end(physical);
     }
     if (g_instance) VK(vkDestroyInstance)(g_instance, nullptr);

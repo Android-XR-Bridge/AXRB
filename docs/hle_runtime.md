@@ -283,6 +283,7 @@ used, the CPU does it and the app waits at the submit.
 
 - The log says "ETC2/EAC mode: GPU (CPU fallback)", or "ETC2/EAC mode: CPU" and
   why.
+- `AXRB_DIRECT_GPU_ETC2=0` leaves ETC2 and EAC to the CPU.
 - As on a headset, the GPU reads the app's upload buffer some time after the
   submit. An app that overwrites it without waiting gets a mixed texture.
 

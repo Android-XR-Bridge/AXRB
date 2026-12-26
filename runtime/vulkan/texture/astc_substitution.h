@@ -603,7 +603,9 @@ private:
             __system_property_get("debug.axrb.astc_gpu", value);
             if (std::strcmp(value,"0") && c.gdpa && c.loader && c.computeFamilies && c.maxStorageRange >= (16u << 20))
                 gpu = std::make_unique<GpuAstc>(c.device, c.gdpa, c.loader);
-            if (gpu && hle_textures()) etc2 = std::make_unique<GpuEtc2>(c.device, c.gdpa, c.loader);
+            const char* setting = std::getenv("AXRB_DIRECT_GPU_ETC2");
+            if (gpu && hle_textures() && !(setting && !std::strcmp(setting, "0")))
+                etc2 = std::make_unique<GpuEtc2>(c.device, c.gdpa, c.loader);
         }
         std::unique_ptr<GpuAstc> gpu;
         std::unique_ptr<GpuEtc2> etc2;  // the HLE runtime's
