@@ -57,7 +57,7 @@ final class Xfermodes extends Checks {
     }
 
     /** In BlendMode. */
-    private static String name(Object mode) {
+    static String name(Object mode) {
         return mode == PorterDuff.Mode.MULTIPLY ? "MODULATE" : mode == PorterDuff.Mode.ADD ? "PLUS" : mode.toString();
     }
 
