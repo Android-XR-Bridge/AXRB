@@ -24,8 +24,10 @@ import java.util.zip.ZipOutputStream;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Label;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
 
 /**
  * Converts an APK's DEX code into a jar for the desktop JVM.
@@ -160,43 +162,130 @@ public final class Main {
     }
 
     /**
-     * The java.io stream classes of a JDK (the running one, or the one in the
-     * directory `jdk`, which may be another system's) with guest path mapping:
-     * their private open(String, ...) first passes the path through
-     * java.io.AxrbPaths.host (direct/framework/javabase). Written as class
+     * Classes of a JDK (the running one, or the one in the directory `jdk`,
+     * which may be another system's) that open files by path and go past
+     * java.io.File and the default file system of java.nio, with guest path
+     * mapping (java.io.AxrbPaths, direct/framework/javabase). Written as class
      * files under `out` for --patch-module java.base.
+     *
+     * Streams and RandomAccessFile: their private open(String, ...) opens the
+     * host's file. ZipFile (JarFile, "jar:" addresses, URLClassLoader): reads
+     * the archive's attributes with the host's file system. Path.toFile(). In
+     * a JDK for Windows also "file:" addresses, which get backslashes there, and streams
+     * of Android's devices, which Windows does not have (AxrbHost.device).
      */
     static void patchJdk(Path out, String jdk) throws IOException {
         java.net.URI modules = java.net.URI.create("jrt:/");
         FileSystem jrt = jdk == null ? FileSystems.getFileSystem(modules) : FileSystems.newFileSystem(modules, Map.of("java.home", jdk));
+        boolean windows = Files.exists(jrt.getPath("modules", "java.base", "java", "io", "WinNTFileSystem.class"));
         for (String name : new String[] {"FileInputStream", "FileOutputStream", "RandomAccessFile"}) {
-            byte[] bytes = Files.readAllBytes(jrt.getPath("modules", "java.base", "java", "io", name + ".class"));
-            ClassReader reader = new ClassReader(bytes);
-            ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
-            int[] patched = {0};
-            reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
-                @Override
-                public MethodVisitor visitMethod(int access, String mname, String desc, String signature, String[] exceptions) {
-                    MethodVisitor next = super.visitMethod(access, mname, desc, signature, exceptions);
-                    if (!mname.equals("open") || !desc.startsWith("(Ljava/lang/String;") || (access & Opcodes.ACC_NATIVE) != 0) return next;
-                    ++patched[0];
-                    return new MethodVisitor(Opcodes.ASM9, next) {
-                        @Override
-                        public void visitCode() {
-                            super.visitCode();
-                            super.visitVarInsn(Opcodes.ALOAD, 1);
-                            super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/io/AxrbPaths", "host", "(Ljava/lang/String;)Ljava/lang/String;", false);
-                            super.visitVarInsn(Opcodes.ASTORE, 1);
-                        }
-                    };
-                }
-            }, 0);
-            if (patched[0] != 1) throw new IOException(name + ": expected one open(String...) method, found " + patched[0]);
-            Path target = out.resolve("java/io/" + name + ".class");
-            Files.createDirectories(target.getParent());
-            Files.write(target, writer.toByteArray());
+            boolean stream = !name.equals("RandomAccessFile");
+            patchClass(jrt, out, "java/io/" + name, 1, (access, method, desc, next) -> {
+                if (!method.equals("open") || !desc.startsWith("(Ljava/lang/String;") || (access & Opcodes.ACC_NATIVE) != 0) return null;
+                return new MethodVisitor(Opcodes.ASM9, next) {
+                    @Override
+                    public void visitCode() {
+                        super.visitCode();
+                        super.visitVarInsn(Opcodes.ALOAD, 1);
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/io/AxrbPaths", stream ? "hostOrDevice" : "host", PATH, false);
+                        super.visitVarInsn(Opcodes.ASTORE, 1);
+                    }
+                };
+            });
         }
-        System.out.println("patched java.io streams into " + out);
+        patchClass(jrt, out, "java/util/zip/ZipFile$Source", 1, (access, method, desc, next) -> !method.equals("get") ? null : new MethodVisitor(Opcodes.ASM9, next) {
+            @Override
+            public void visitMethodInsn(int opcode, String owner, String name, String desc, boolean itf) {
+                super.visitMethodInsn(opcode, owner, name, desc, itf);
+                if (owner.equals("java/io/File") && name.equals("getPath")) super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/io/AxrbPaths", "host", PATH, false);
+            }
+        });
+        // The default file system's paths are the host's (GuestFileSystemProvider), so toFile() found all of them to be another's.
+        patchClass(jrt, out, "java/nio/file/Path", 1, (access, method, desc, next) -> !method.equals("toFile") ? null : new MethodVisitor(Opcodes.ASM9, next) {
+            @Override
+            public void visitMethodInsn(int opcode, String owner, String name, String desc, boolean itf) {
+                if (name.equals("getDefault")) super.visitMethodInsn(opcode, "sun/nio/fs/DefaultFileSystemProvider", "theFileSystem", desc, false);
+                else super.visitMethodInsn(opcode, owner, name, desc, itf);
+            }
+        });
+        if (windows) {
+            // if (AxrbHost.device(path, closed) is not null) return its answer.
+            List<String> reads = List.of("read", "skip", "available", "readAllBytes", "readNBytes");
+            patchClass(out, "java/io/FileInputStream", Files.readAllBytes(out.resolve("java/io/FileInputStream.class")), 7, (access, method, desc, next) -> !reads.contains(method) ? null : new MethodVisitor(Opcodes.ASM9, next) {
+                @Override
+                public void visitCode() {
+                    super.visitCode();
+                    Label file = new Label();
+                    super.visitVarInsn(Opcodes.ALOAD, 0);
+                    super.visitFieldInsn(Opcodes.GETFIELD, "java/io/FileInputStream", "path", "Ljava/lang/String;");
+                    super.visitVarInsn(Opcodes.ALOAD, 0);
+                    super.visitFieldInsn(Opcodes.GETFIELD, "java/io/FileInputStream", "closed", "Z");
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/io/AxrbHost", "device", "(Ljava/lang/String;Z)Ljava/io/InputStream;", false);
+                    super.visitInsn(Opcodes.DUP);
+                    super.visitJumpInsn(Opcodes.IFNULL, file);
+                    int local = 1;
+                    for (Type t : Type.getArgumentTypes(desc)) {
+                        super.visitVarInsn(t.getOpcode(Opcodes.ILOAD), local);
+                        local += t.getSize();
+                    }
+                    super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/io/InputStream", method, desc, false);
+                    super.visitInsn(Type.getReturnType(desc).getOpcode(Opcodes.IRETURN));
+                    super.visitLabel(file);
+                    super.visitFrame(Opcodes.F_SAME1, 0, null, 1, new Object[] {"java/io/InputStream"});
+                    super.visitInsn(Opcodes.POP);
+                }
+            });
+            // Without their replace('/', '\\'): java.io.File takes both in a host path, and only '/' in one of the guest's.
+            for (String name : new String[] {"sun/net/www/protocol/file/Handler", "jdk/internal/loader/FileURLMapper"}) {
+                patchClass(jrt, out, name, 1, (access, method, desc, next) -> !method.equals("getPath") && (!method.equals("openConnection") || !desc.contains("Proxy")) ? null : new MethodVisitor(Opcodes.ASM9, next) {
+                    private int pushed;
+
+                    @Override
+                    public void visitIntInsn(int opcode, int operand) {
+                        super.visitIntInsn(opcode, operand);
+                        pushed = operand;
+                    }
+
+                    @Override
+                    public void visitMethodInsn(int opcode, String owner, String name, String desc, boolean itf) {
+                        if (pushed == '\\' && name.equals("replace") && desc.equals("(CC)Ljava/lang/String;")) super.visitInsn(Opcodes.POP2);
+                        else super.visitMethodInsn(opcode, owner, name, desc, itf);
+                    }
+                });
+            }
+        }
+        System.out.println("patched the JDK's file classes into " + out);
+    }
+
+    private static final String PATH = "(Ljava/lang/String;)Ljava/lang/String;";
+
+    /** The changed code of a method; null leaves it as it is. */
+    private interface MethodPatch {
+        MethodVisitor visit(int access, String name, String desc, MethodVisitor next);
+    }
+
+    private static void patchClass(FileSystem jrt, Path out, String name, int methods, MethodPatch patch) throws IOException {
+        patchClass(out, name, Files.readAllBytes(jrt.getPath("modules", "java.base", name + ".class")), methods, patch);
+    }
+
+    private static void patchClass(Path out, String name, byte[] bytes, int methods, MethodPatch patch) throws IOException {
+        ClassReader reader = new ClassReader(bytes);
+        ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+        int[] patched = {0};
+        reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override
+            public MethodVisitor visitMethod(int access, String mname, String desc, String signature, String[] exceptions) {
+                MethodVisitor next = super.visitMethod(access, mname, desc, signature, exceptions);
+                MethodVisitor changed = patch.visit(access, mname, desc, next);
+                if (changed == null) return next;
+                ++patched[0];
+                return changed;
+            }
+        }, 0);
+        if (patched[0] != methods) throw new IOException(name + ": expected " + methods + " method(s) to change, found " + patched[0]);
+        Path target = out.resolve(name + ".class");
+        Files.createDirectories(target.getParent());
+        Files.write(target, writer.toByteArray());
     }
 
     private static int dexIndex(String name) {

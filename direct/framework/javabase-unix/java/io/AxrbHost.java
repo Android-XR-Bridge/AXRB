@@ -37,4 +37,9 @@ final class AxrbHost {
     static String fromURIPath(String path) {
         return UNIX.fromURIPath(path);
     }
+
+    /** The host has Android's devices (/dev/urandom, /dev/null...) under the same names. */
+    static String deviceFile(String path) {
+        return path;
+    }
 }
