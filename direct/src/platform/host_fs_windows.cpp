@@ -208,6 +208,11 @@ int64_t file_open(const std::wstring& path, const OpenHow& how, File& out) {
 
 void file_close(File file) { delete &handles(file); }
 
+void* file_handle(File file) {
+    const FileHandles& f = handles(file);
+    return f.read_only ? f.synchronous : f.overlapped;
+}
+
 int64_t file_read(File file, void* buffer, uint64_t bytes, uint64_t offset) {
     FileHandles& f = handles(file);
     if (f.read_ahead && !f.read_only) {
@@ -249,7 +254,7 @@ int64_t file_info(File file, FileInfo& out) {
 
 bool file_id(File file, FileId& out) {
     BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(file, &info)) return false;
+    if (!GetFileInformationByHandle(Use(file).handle, &info)) return false;
     out = {info.dwVolumeSerialNumber, join(info.nFileIndexHigh, info.nFileIndexLow)};
     return true;
 }
@@ -269,9 +274,14 @@ int64_t file_temporary(File& out, std::wstring& path) {
 }
 
 int64_t file_until_exit(const std::wstring& path, File& out) {
-    out = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, kShareAll, nullptr, CREATE_ALWAYS,
-                      FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OVERLAPPED, nullptr);
-    return out == INVALID_HANDLE_VALUE ? last_errno() : 0;
+    out = kNoFile;
+    HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, kShareAll, nullptr, CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OVERLAPPED, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return last_errno();
+    auto* file = new FileHandles;
+    file->overlapped = handle;
+    out = file;
+    return 0;
 }
 
 int64_t path_info(const std::wstring& path, FileInfo& out) {

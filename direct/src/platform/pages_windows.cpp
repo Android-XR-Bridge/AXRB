@@ -3,6 +3,7 @@
 #include "pages.h"
 
 #include "../log.h"
+#include "host_fs.h"
 
 #include <algorithm>
 #include <map>
@@ -183,7 +184,7 @@ void release_parts(uint64_t start, uint64_t end, Which which) {
 }
 
 bool view(uint64_t start, uint64_t end, void* file, uint64_t offset, uint64_t bytes, bool writable, Access access) {
-    const HANDLE section = CreateFileMappingW(file, nullptr, writable ? PAGE_READWRITE : PAGE_READONLY, 0, 0, nullptr);
+    const HANDLE section = CreateFileMappingW(os::file_handle(file), nullptr, writable ? PAGE_READWRITE : PAGE_READONLY, 0, 0, nullptr);
     if (!section) return false;
     // The view ends with the file, not with the file's last page.
     const bool ok = place(start, end, section, offset, std::min(end - start, bytes - offset), writable, access);

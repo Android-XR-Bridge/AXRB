@@ -56,6 +56,10 @@ struct OpenHow {
 void set_file_read_ahead(bool on);
 int64_t file_open(const std::wstring& path, const OpenHow& how, File& out);
 void file_close(File file);
+#ifdef _WIN32
+// The HANDLE of an open file, for calls that neither read nor write it.
+void* file_handle(File file);
+#endif
 // Positioned; several threads may use one file at once. A read is shorter
 // than asked for only at the end of the file.
 int64_t file_read(File file, void* buffer, uint64_t bytes, uint64_t offset);
