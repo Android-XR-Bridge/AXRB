@@ -3,6 +3,7 @@ package android.content;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Parcel;
@@ -123,6 +124,10 @@ public class Intent implements Cloneable, Parcelable {
     public static final int FILL_IN_SOURCE_BOUNDS = 1 << 5;
     public static final int FILL_IN_SELECTOR = 1 << 6;
     public static final int FILL_IN_CLIP_DATA = 1 << 7;
+    public static final int FILL_IN_IDENTIFIER = 1 << 8;
+
+    private static final int GRANTS = FLAG_GRANT_READ_URI_PERMISSION | FLAG_GRANT_WRITE_URI_PERMISSION
+            | FLAG_GRANT_PERSISTABLE_URI_PERMISSION | FLAG_GRANT_PREFIX_URI_PERMISSION;
 
     private String mAction;
     private Uri mData;
@@ -133,19 +138,31 @@ public class Intent implements Cloneable, Parcelable {
     private HashSet<String> mCategories;
     private Bundle mExtras;
     private String mIdentifier;
+    private Intent mSelector;
+    private Rect mSourceBounds;
+    private ClipData mClipData;
 
     public Intent() {}
 
     public Intent(Intent o) {
+        this(o, true);
+    }
+
+    /** all: false for only what filterEquals compares. */
+    private Intent(Intent o, boolean all) {
         mAction = o.mAction;
         mData = o.mData;
         mType = o.mType;
         mPackage = o.mPackage;
         mComponent = o.mComponent;
-        mFlags = o.mFlags;
         mIdentifier = o.mIdentifier;
         if (o.mCategories != null) mCategories = new HashSet<String>(o.mCategories);
+        if (!all) return;
+        mFlags = o.mFlags;
         if (o.mExtras != null) mExtras = new Bundle(o.mExtras);
+        if (o.mSelector != null) mSelector = new Intent(o.mSelector);
+        if (o.mSourceBounds != null) mSourceBounds = new Rect(o.mSourceBounds);
+        if (o.mClipData != null) mClipData = new ClipData(o.mClipData);
     }
 
     public Intent(String action) {
@@ -180,10 +197,35 @@ public class Intent implements Cloneable, Parcelable {
         return intent;
     }
 
+    /** Starts the main activity of an app of a kind (CATEGORY_APP_BROWSER, ...), whatever its name is. */
+    public static Intent makeMainSelectorActivity(String selectorAction, String selectorCategory) {
+        Intent selector = new Intent(selectorAction);
+        selector.addCategory(selectorCategory);
+        Intent intent = new Intent(ACTION_MAIN);
+        intent.addCategory(CATEGORY_LAUNCHER);
+        intent.setSelector(selector);
+        return intent;
+    }
+
     public static Intent createChooser(Intent target, CharSequence title) {
+        return createChooser(target, title, null);
+    }
+
+    public static Intent createChooser(Intent target, CharSequence title, IntentSender sender) {
         Intent intent = new Intent(ACTION_CHOOSER);
         intent.putExtra(EXTRA_INTENT, target);
         if (title != null) intent.putExtra(EXTRA_TITLE, title);
+        if (sender != null) intent.putExtra("android.intent.extra.CHOOSER_RESULT_INTENT_SENDER", sender);
+        // Who gets the right to read the data gets it through the chooser.
+        final int grants = target.mFlags & GRANTS;
+        ClipData clip = target.mClipData;
+        if (clip == null && target.mData != null) {
+            clip = new ClipData(null, target.mType != null ? new String[] {target.mType} : new String[0], new ClipData.Item(target.mData));
+        }
+        if (grants != 0 && clip != null) {
+            intent.setClipData(clip);
+            intent.addFlags(grants);
+        }
         return intent;
     }
 
@@ -193,14 +235,7 @@ public class Intent implements Cloneable, Parcelable {
     }
 
     public Intent cloneFilter() {
-        Intent i = new Intent();
-        i.mAction = mAction;
-        i.mData = mData;
-        i.mType = mType;
-        i.mPackage = mPackage;
-        i.mComponent = mComponent;
-        if (mCategories != null) i.mCategories = new HashSet<String>(mCategories);
-        return i;
+        return new Intent(this, false);
     }
 
     // --- action, data, type ------------------------------------------------------
@@ -269,11 +304,17 @@ public class Intent implements Cloneable, Parcelable {
     }
 
     public String resolveType(Context context) {
-        return mType;
+        return resolveType(context.getContentResolver());
+    }
+
+    /** The type, or that of the data when it belongs to a provider. */
+    public String resolveType(ContentResolver resolver) {
+        if (mType != null || resolver == null || mData == null || !"content".equals(mData.getScheme())) return mType;
+        return resolver.getType(mData);
     }
 
     public String resolveTypeIfNeeded(ContentResolver resolver) {
-        return mType;
+        return mComponent != null ? mType : resolveType(resolver);
     }
 
     public String getIdentifier() {
@@ -292,8 +333,38 @@ public class Intent implements Cloneable, Parcelable {
     }
 
     public Intent setPackage(String packageName) {
+        if (packageName != null && mSelector != null) throw new IllegalArgumentException("Can't set package name when selector is already set");
         mPackage = packageName;
         return this;
+    }
+
+    public Intent getSelector() {
+        return mSelector;
+    }
+
+    /** What decides which activity is started, in place of this intent, which that activity gets. */
+    public void setSelector(Intent selector) {
+        if (selector == this) throw new IllegalArgumentException("Intent being set as a selector of itself");
+        if (selector != null && mPackage != null) throw new IllegalArgumentException("Can't set selector when package name is already set");
+        mSelector = selector;
+    }
+
+    /** Where on the screen the user pressed to start this. */
+    public Rect getSourceBounds() {
+        return mSourceBounds;
+    }
+
+    public void setSourceBounds(Rect r) {
+        mSourceBounds = r != null ? new Rect(r) : null;
+    }
+
+    public ClipData getClipData() {
+        return mClipData;
+    }
+
+    /** More data than getData has room for, with the same rights (FLAG_GRANT_READ_URI_PERMISSION). */
+    public void setClipData(ClipData clip) {
+        mClipData = clip;
     }
 
     public ComponentName getComponent() {
@@ -723,9 +794,25 @@ public class Intent implements Cloneable, Parcelable {
             mCategories = new HashSet<String>(other.mCategories);
             changes |= FILL_IN_CATEGORIES;
         }
-        if (other.mPackage != null && (mPackage == null || (flags & FILL_IN_PACKAGE) != 0)) {
+        if (other.mIdentifier != null && (mIdentifier == null || (flags & FILL_IN_IDENTIFIER) != 0)) {
+            mIdentifier = other.mIdentifier;
+            changes |= FILL_IN_IDENTIFIER;
+        }
+        if (other.mPackage != null && (mPackage == null || (flags & FILL_IN_PACKAGE) != 0) && mSelector == null) {
             mPackage = other.mPackage;
             changes |= FILL_IN_PACKAGE;
+        }
+        if (other.mSelector != null && (flags & FILL_IN_SELECTOR) != 0 && mPackage == null) {
+            mSelector = new Intent(other.mSelector);
+            changes |= FILL_IN_SELECTOR;
+        }
+        if (other.mClipData != null && (mClipData == null || (flags & FILL_IN_CLIP_DATA) != 0)) {
+            mClipData = other.mClipData;
+            changes |= FILL_IN_CLIP_DATA;
+        }
+        if (other.mSourceBounds != null && (mSourceBounds == null || (flags & FILL_IN_SOURCE_BOUNDS) != 0)) {
+            mSourceBounds = new Rect(other.mSourceBounds);
+            changes |= FILL_IN_SOURCE_BOUNDS;
         }
         if (other.mComponent != null && (flags & FILL_IN_COMPONENT) != 0) {
             mComponent = other.mComponent;
@@ -775,6 +862,9 @@ public class Intent implements Cloneable, Parcelable {
             out.writeInt(0);
         }
         out.writeBundle(mExtras);
+        out.writeTypedObject(mSelector, flags);
+        out.writeTypedObject(mSourceBounds, flags);
+        out.writeTypedObject(mClipData, flags);
     }
 
     public void readFromParcel(Parcel in) {
@@ -790,6 +880,9 @@ public class Intent implements Cloneable, Parcelable {
         mCategories = null;
         for (int i = 0; i < n; i++) addCategory(in.readString());
         mExtras = in.readBundle();
+        mSelector = in.readTypedObject(CREATOR);
+        mSourceBounds = in.readTypedObject(Rect.CREATOR);
+        mClipData = in.readTypedObject(ClipData.CREATOR);
     }
 
     /** A copy made by flattening, as the system makes when an intent crosses processes. */
@@ -806,22 +899,75 @@ public class Intent implements Cloneable, Parcelable {
 
     // --- URI form ------------------------------------------------------------------------
 
+    /**
+     * flags: with URI_INTENT_SCHEME "intent:", with URI_ANDROID_APP_SCHEME "android-app://package/scheme/host/path"; else the data
+     * comes first. The rest of the intent follows as "#Intent;name=value;...;end". Extras that are not simple values are left out.
+     */
     public String toUri(int flags) {
-        StringBuilder uri = new StringBuilder(128);
-        if (mData != null) uri.append(mData.toString());
-        uri.append("#Intent;");
-        if (mAction != null) uri.append("action=").append(Uri.encode(mAction)).append(';');
-        if (mCategories != null) {
-            for (String c : mCategories) uri.append("category=").append(Uri.encode(c)).append(';');
+        final StringBuilder uri = new StringBuilder(128);
+        String scheme = null, usual = ACTION_VIEW, known = null;
+        if ((flags & URI_ANDROID_APP_SCHEME) != 0) {
+            if (mPackage == null) throw new IllegalArgumentException("Intent must include an explicit package name to build an android-app: " + this);
+            uri.append("android-app://").append(Uri.encode(mPackage));
+            known = mPackage;
+            if (mData == null || mData.getScheme() == null) {
+                usual = ACTION_MAIN;
+            } else {
+                uri.append('/').append(mData.getScheme());
+                if (mData.getEncodedAuthority() != null) {
+                    uri.append('/').append(mData.getEncodedAuthority());
+                    if (mData.getEncodedPath() != null) uri.append(mData.getEncodedPath());
+                    if (mData.getEncodedQuery() != null) uri.append('?').append(mData.getEncodedQuery());
+                    if (mData.getEncodedFragment() != null) uri.append('#').append(mData.getEncodedFragment());
+                }
+            }
+        } else {
+            String data = mData != null ? mData.toString() : "";
+            if ((flags & URI_INTENT_SCHEME) != 0) {
+                if (mData == null) {
+                    uri.append("intent:");
+                } else if (data.matches("(?s)[a-zA-Z0-9.+-]+:.*")) {
+                    scheme = data.substring(0, data.indexOf(':'));
+                    uri.append("intent:");
+                    data = data.substring(scheme.length() + 1);
+                }
+            }
+            uri.append(data);
         }
-        if (mType != null) uri.append("type=").append(Uri.encode(mType, "/")).append(';');
-        if (mFlags != 0) uri.append("launchFlags=0x").append(Integer.toHexString(mFlags)).append(';');
-        if (mPackage != null) uri.append("package=").append(Uri.encode(mPackage)).append(';');
-        if (mComponent != null) {
-            uri.append("component=").append(Uri.encode(mComponent.flattenToShortString(), "/")).append(';');
+        final int start = uri.length();
+        appendFields(uri, scheme, usual, known);
+        if (mSelector != null) {
+            uri.append("SEL;");
+            mSelector.appendFields(uri, mSelector.mData != null ? mSelector.mData.getScheme() : null, null, null);
         }
-        uri.append("end");
+        if (uri.length() > start) uri.insert(start, "#Intent;").append("end");
         return uri.toString();
+    }
+
+    private void appendFields(StringBuilder uri, String scheme, String usualAction, String knownPackage) {
+        append(uri, "scheme", Uri.encode(scheme));
+        if (mAction != null && !mAction.equals(usualAction)) append(uri, "action", Uri.encode(mAction));
+        if (mCategories != null) {
+            for (String c : mCategories) append(uri, "category", Uri.encode(c));
+        }
+        append(uri, "type", Uri.encode(mType, "/"));
+        append(uri, "identifier", Uri.encode(mIdentifier, "/"));
+        if (mFlags != 0) append(uri, "launchFlags", "0x" + Integer.toHexString(mFlags));
+        if (mPackage != null && !mPackage.equals(knownPackage)) append(uri, "package", Uri.encode(mPackage));
+        if (mComponent != null) append(uri, "component", Uri.encode(mComponent.flattenToShortString(), "/"));
+        if (mSourceBounds != null) append(uri, "sourceBounds", Uri.encode(mSourceBounds.flattenToString()));
+        if (mExtras == null) return;
+        for (String key : mExtras.keySet()) {
+            final Object value = mExtras.get(key);
+            final String type = value instanceof String ? "S" : value instanceof Boolean ? "B" : value instanceof Byte ? "b"
+                    : value instanceof Character ? "c" : value instanceof Double ? "d" : value instanceof Float ? "f"
+                    : value instanceof Integer ? "i" : value instanceof Long ? "l" : value instanceof Short ? "s" : null;
+            if (type != null) append(uri, type + "." + Uri.encode(key), Uri.encode(value.toString()));
+        }
+    }
+
+    private static void append(StringBuilder uri, String name, String value) {
+        if (value != null) uri.append(name).append('=').append(value).append(';');
     }
 
     @Deprecated
@@ -829,29 +975,118 @@ public class Intent implements Cloneable, Parcelable {
         return toUri(0);
     }
 
+    /** What toUri makes, also when it comes from a web page: rights to read data are taken out unless flags has URI_ALLOW_UNSAFE. */
     public static Intent parseUri(String uri, int flags) throws java.net.URISyntaxException {
-        int i = uri.lastIndexOf("#Intent;");
-        if (i < 0) return new Intent(ACTION_VIEW, Uri.parse(uri));
-        Intent intent = new Intent(ACTION_VIEW);
-        String data = i > 0 ? uri.substring(0, i) : null;
-        int pos = i + 8;
-        while (pos < uri.length() && !uri.startsWith("end", pos)) {
-            int eq = uri.indexOf('=', pos);
-            int semi = uri.indexOf(';', pos);
-            if (eq < 0 || semi < 0 || eq > semi) throw new java.net.URISyntaxException(uri, "bad intent URI", pos);
-            String key = uri.substring(pos, eq);
-            String value = Uri.decode(uri.substring(eq + 1, semi));
-            if (key.equals("action")) intent.setAction(value);
-            else if (key.equals("category")) intent.addCategory(value);
-            else if (key.equals("type")) intent.mType = value;
-            else if (key.equals("launchFlags")) intent.mFlags = Integer.decode(value);
-            else if (key.equals("package")) intent.mPackage = value;
-            else if (key.equals("component")) intent.mComponent = ComponentName.unflattenFromString(value);
-            else if (key.startsWith("S.")) intent.putExtra(key.substring(2), value);
-            pos = semi + 1;
+        final boolean app = uri.startsWith("android-app:");
+        int at = uri.lastIndexOf('#');
+        if (at >= 0 && !uri.startsWith("#Intent;", at)) at = -1;
+        if (!app && (at < 0 || (flags & (URI_INTENT_SCHEME | URI_ANDROID_APP_SCHEME)) != 0 && !uri.startsWith("intent:"))) {
+            return new Intent(ACTION_VIEW, Uri.parse(uri));
         }
-        if (data != null) intent.mData = Uri.parse(data);
-        return intent;
+        final Intent result = new Intent(ACTION_VIEW);
+        Intent intent = result;
+        boolean action = false;
+        String scheme = null;
+        int i = at < 0 ? uri.length() : at + "#Intent;".length();
+        try {
+            for (int end; at >= 0 && !uri.startsWith("end", i); i = end + 1) {
+                end = uri.indexOf(';', i);
+                if (end < 0) throw new java.net.URISyntaxException(uri, "uri end not found");
+                final String field = uri.substring(i, end);
+                final int equal = field.indexOf('=');
+                final String name = equal < 0 ? field : field.substring(0, equal), value = equal < 0 ? "" : Uri.decode(field.substring(equal + 1));
+                if (field.equals("SEL")) {
+                    intent = new Intent();
+                } else if (name.equals("action")) {
+                    intent.setAction(value);
+                    action |= intent == result;
+                } else if (name.equals("scheme")) {
+                    if (intent == result) scheme = value;
+                    else intent.mData = Uri.parse(value + ":");
+                } else if (!intent.setField(name, value, flags)) {
+                    throw new java.net.URISyntaxException(uri, "unknown EXTRA type", i);
+                }
+            }
+            if (intent != result && result.mPackage == null) result.mSelector = intent;
+            String data = at < 0 ? uri : uri.substring(0, at);
+            if (data.startsWith("intent:")) {
+                data = (scheme != null ? scheme + ":" : "") + data.substring("intent:".length());
+            } else if (app) {
+                // //package/scheme/host/path
+                final String[] parts = data.startsWith("//", 12) ? data.substring(14).split("/", 4) : new String[] {null};
+                if (parts[0] != null) result.mPackage = Uri.decode(parts[0]);
+                if (parts.length > 1 && !parts[1].isEmpty()) scheme = Uri.decode(parts[1]);
+                if (parts[0] != null && scheme == null && !action) result.setAction(ACTION_MAIN);
+                data = scheme == null || parts[0] == null ? "" : parts.length < 3 ? scheme + ":"
+                        : scheme + "://" + parts[2] + (parts.length > 3 ? "/" + parts[3] : "");
+            }
+            if (!data.isEmpty()) result.mData = Uri.parse(data);
+            return result;
+        } catch (IndexOutOfBoundsException e) {
+            throw new java.net.URISyntaxException(uri, "illegal Intent URI format", i);
+        }
+    }
+
+    /** False when there is no field of that name. A letter and a point in front stand for an extra and its type. */
+    private boolean setField(String name, String value, int uriFlags) {
+        switch (name) {
+            case "category":
+                addCategory(value);
+                return true;
+            case "type":
+                mType = value;
+                return true;
+            case "identifier":
+                mIdentifier = value;
+                return true;
+            case "launchFlags":
+                mFlags = Long.decode(value).intValue();
+                if ((uriFlags & URI_ALLOW_UNSAFE) == 0) mFlags &= ~GRANTS;
+                return true;
+            case "extendedLaunchFlags":
+                return true;
+            case "package":
+                mPackage = value;
+                return true;
+            case "component":
+                mComponent = ComponentName.unflattenFromString(value);
+                return true;
+            case "sourceBounds":
+                mSourceBounds = Rect.unflattenFromString(value);
+                return true;
+        }
+        final String key = Uri.decode(name.substring(2));
+        switch (name.charAt(1) == '.' ? name.charAt(0) : ' ') {
+            case 'S':
+                putExtra(key, value);
+                return true;
+            case 'B':
+                putExtra(key, Boolean.parseBoolean(value));
+                return true;
+            case 'b':
+                putExtra(key, Byte.parseByte(value));
+                return true;
+            case 'c':
+                putExtra(key, value.charAt(0));
+                return true;
+            case 'd':
+                putExtra(key, Double.parseDouble(value));
+                return true;
+            case 'f':
+                putExtra(key, Float.parseFloat(value));
+                return true;
+            case 'i':
+                putExtra(key, Integer.parseInt(value));
+                return true;
+            case 'l':
+                putExtra(key, Long.parseLong(value));
+                return true;
+            case 's':
+                putExtra(key, Short.parseShort(value));
+                return true;
+            default:
+                return false;
+        }
     }
 
     public static Intent getIntent(String uri) throws java.net.URISyntaxException {
@@ -868,7 +1103,10 @@ public class Intent implements Cloneable, Parcelable {
         if (mFlags != 0) b.append("flg=0x").append(Integer.toHexString(mFlags)).append(' ');
         if (mPackage != null) b.append("pkg=").append(mPackage).append(' ');
         if (mComponent != null) b.append("cmp=").append(mComponent.flattenToShortString()).append(' ');
+        if (mSourceBounds != null) b.append("bnds=").append(mSourceBounds.toShortString()).append(' ');
+        if (mClipData != null) b.append("(has clip) ");
         if (mExtras != null) b.append("(has extras) ");
+        if (mSelector != null) b.append("sel=").append(mSelector).append(' ');
         return b.append('}').toString();
     }
 }
