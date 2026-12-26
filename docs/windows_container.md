@@ -249,6 +249,17 @@ On Windows, pictures are decoded, encoded and copied beside the drawing
 they need little memory (`image_turns.h`). `AXRB_DIRECT_PARALLEL_IMAGES=0` does
 all of it under the one lock of the drawing, as before.
 
+Activities lie on top of each other as on Android. What is below one that covers
+the display (its theme is neither translucent nor a dialog's) is stopped once
+the display shows the one above, and its windows are hidden until it comes back:
+they are not laid out or drawn, ask for no frames, take no input, and their views
+hear `onWindowVisibilityChanged(GONE)`. Below a translucent activity or a dialog
+it is only paused, and goes on showing. Unlike on Android, a stopped activity
+keeps the surfaces of its `SurfaceView`s and of a `NativeActivity`, out of sight:
+a game that comes back need not set up its graphics again.
+`AXRB_DIRECT_STOPPED_WINDOWS=0` brings the old way back, which stopped the
+activity below at once in every case and went on drawing all windows.
+
 Audio is WASAPI, or silent with the same timing.
 
 On Windows, a layer whose video the GPU decoded has a window of its own, as a
@@ -323,8 +334,8 @@ python direct/tests/converter/test_NAME.py          code from D8 and R8, convert
 
 `test_container.py` builds small apps (`build_apps.py`, one with R8; it needs the Android
 SDK, an NDK and a JDK), runs them with scripts and checks what they report and
-the pixels of their screenshots: views, dialogs and a second activity; a
-`SurfaceView`; native code with files, sockets and threads; `NativeActivity`
+the pixels of their screenshots: views, dialogs and a second activity;
+activities on top of each other; a `SurfaceView`; native code with files, sockets and threads; `NativeActivity`
 with software, Vulkan and OpenGL ES; Java-only OpenGL ES; binaries of OpenGL ES
 programs; video and audio;
 hardware buffers; bitmaps in buffers, native code and textures; databases,

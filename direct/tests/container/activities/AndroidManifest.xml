@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="axrb.test.activities" android:versionCode="1" android:versionName="1.0">
+    <application android:label="Activities" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <activity android:name=".MainActivity" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <activity android:name=".MainActivity$Opaque" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout"/>
+        <activity android:name=".MainActivity$Clear" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout" android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
+        <activity android:name=".MainActivity$Floating" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout" android:theme="@android:style/Theme.Material.Light.Dialog"/>
+        <activity android:name=".MainActivity$Brief" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout"/>
+    </application>
+</manifest>
