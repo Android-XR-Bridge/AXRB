@@ -150,6 +150,7 @@ public class MainActivity extends Activity {
             test("velocities", Velocities::run);
             test("edge_effect", () -> Edges.run(this));
             test("public_members", PublicMembers::run);
+            test("progress_bars", () -> ProgressBars.run(this));
             recreated = true;
             runOnUiThread(this::recreate);
         }).start();
