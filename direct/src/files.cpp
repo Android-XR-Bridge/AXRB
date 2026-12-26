@@ -271,10 +271,11 @@ int64_t HostFile::getdents64(uint64_t buf, uint64_t len) {
 int64_t HostFile::truncate(int64_t length) {
     if (directory_) return -EISDIR_;
     if (read_only_) return -EROFS_;
-    if (os::FileId id; address_space().has_file_views() && os::file_id(handle_, id))
-        return address_space().resize_file(handle_, id, static_cast<uint64_t>(length));
     watch::Change change(host_path_);
-    const int64_t e = os::file_resize(handle_, static_cast<uint64_t>(length));
+    os::FileId id;
+    const int64_t e = address_space().has_file_views() && os::file_id(handle_, id)
+                          ? address_space().resize_file(handle_, id, static_cast<uint64_t>(length))
+                          : os::file_resize(handle_, static_cast<uint64_t>(length));
     if (!e) change.add(IN_MODIFY_, false);
     return e;
 }
