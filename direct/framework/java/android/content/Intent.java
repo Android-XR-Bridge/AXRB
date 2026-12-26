@@ -621,6 +621,14 @@ public class Intent implements Cloneable, Parcelable {
         return mExtras == null ? null : mExtras.<T>getParcelableArrayList(name);
     }
 
+    public <T> T[] getParcelableArrayExtra(String name, Class<T> clazz) {
+        return mExtras == null ? null : mExtras.getParcelableArray(name, clazz);
+    }
+
+    public <T> ArrayList<T> getParcelableArrayListExtra(String name, Class<? extends T> clazz) {
+        return mExtras == null ? null : mExtras.<T>getParcelableArrayList(name, clazz);
+    }
+
     public Serializable getSerializableExtra(String name) {
         return mExtras == null ? null : mExtras.getSerializable(name);
     }
