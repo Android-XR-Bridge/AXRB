@@ -23,6 +23,7 @@
 #include "rincast_axrb_bridge.h"
 #include "xr_api.h"
 #include "xr_frame.h"
+#include "reference_spaces.h"
 
 #include "../display.h"
 #include "../hle.h"
@@ -98,6 +99,8 @@ std::atomic<bool> g_timespec{false};    // the guest asked for XR_KHR_convert_ti
 // Extensions the PC's runtime lacks that are implemented here for g_instance (xr_frame.h).
 std::atomic<uint64_t> g_emulated{0};            // xrframe::emulation_bits
 std::atomic<uint64_t> g_system_answers{0};      // xrmeta::answered_by_host
+xrframe::ReferenceSpaces g_reference_spaces;
+std::atomic<bool> g_steamvr{false};
 std::atomic<XrDuration> g_frame_period{0};      // the last xrWaitFrame's
 std::atomic<float> g_refresh_rate{0};           // what the app was told (emulated extension)
 // Per command: what xrframe::kAbsentCommands answers while its bit is in g_emulated.
@@ -330,6 +333,9 @@ const xrframe::EmulationOffer& emulation_offer() {
 
 // g_lock held. Everything of the current instance; `instance` null: there is none.
 void set_current_instance(XrInstance instance, const xrframe::Emulation& emulation, bool timespec, uint64_t system_answers) {
+    XrInstanceProperties props{XR_TYPE_INSTANCE_PROPERTIES};
+    auto get = instance ? reinterpret_cast<PFN_xrGetInstanceProperties>(host_fn(instance, "xrGetInstanceProperties")) : nullptr;
+    g_steamvr.store(get && XR_SUCCEEDED(get(instance, &props)) && std::strncmp(props.runtimeName, "SteamVR", 7) == 0);
     g_instance.store(instance, std::memory_order_release);
     for (uint32_t i = 0; i < kXrCount; ++i) g_host_fns[i].store(nullptr, std::memory_order_release);
     g_counter_to_time.fn.store(nullptr, std::memory_order_release);
@@ -557,6 +563,7 @@ uint64_t DestroyInstance(const uint64_t* a) {
     const auto gles = gles_session();
     const auto device = gles ? gles->share() : nullptr;  // the host's session still uses it
     if (current) {
+        g_reference_spaces.clear();
         set_layers(nullptr, XR_NULL_HANDLE);
         set_gles(nullptr);
         xrmixed::begin(XR_NULL_HANDLE, false);
@@ -858,6 +865,7 @@ uint64_t CreateReferenceSpace(const uint64_t* a) {
         LOGI("xr", "reference space %d unsupported by the runtime: using %d (%d)", static_cast<int>(info->referenceSpaceType),
              static_cast<int>(fallback.referenceSpaceType), static_cast<int>(r));
     }
+    if (XR_SUCCEEDED(r) && out && *out && g_steamvr.load()) g_reference_spaces.add(session, *out);
     return result(r);
 }
 
@@ -1099,6 +1107,7 @@ uint64_t DestroySession(const uint64_t* a) {
     const auto device = gles ? gles->share() : nullptr;  // the host's session still uses it
     set_gles(nullptr);
     xrmixed::session_ended();
+    g_reference_spaces.forget(reinterpret_cast<XrSession>(a[0]));
     auto fn = XR_HOST(xrDestroySession);
     return result(fn ? fn(reinterpret_cast<XrSession>(a[0])) : XR_ERROR_FUNCTION_UNSUPPORTED);
 }
@@ -1121,8 +1130,9 @@ uint64_t PollEvent(const uint64_t* a) {
 uint64_t DestroySpace(const uint64_t* a) {
     auto fn = XR_HOST(xrDestroySpace);
     if (!fn) return result(XR_ERROR_FUNCTION_UNSUPPORTED);
-    xrmixed::space_destroyed(reinterpret_cast<XrSpace>(a[0]));
-    return result(fn(reinterpret_cast<XrSpace>(a[0])));
+    const auto space = reinterpret_cast<XrSpace>(a[0]);
+    xrmixed::space_destroyed(space);
+    return result(g_steamvr.load() ? g_reference_spaces.retire(space, fn) : fn(space));
 }
 
 // Which hand each tracker is of, for its mesh.
@@ -1498,13 +1508,14 @@ void gl_flush() {
 // gets a copy of the layers without it (xr_frame.h); the guest's frame is
 // never written, and after the first frames nothing is allocated.
 uint64_t EndFrame(const uint64_t* a) {
+    const auto session = reinterpret_cast<XrSession>(a[0]);
     if (freerun()) {  // not shown: nothing to submit
+        if (g_steamvr.load()) g_reference_spaces.submitted(session, XR_HOST(xrDestroySpace));
         count_frame();
         return result(XR_SUCCESS);
     }
     auto fn = XR_HOST(xrEndFrame);
     if (!fn) return result(XR_ERROR_FUNCTION_UNSUPPORTED);
-    const auto session = reinterpret_cast<XrSession>(a[0]);
     auto* info = p<const XrFrameEndInfo>(a[1]);
     const XrFrameEndInfo* host_info = info;
     if (emulate_space_warp()) {
@@ -1527,6 +1538,7 @@ uint64_t EndFrame(const uint64_t* a) {
     if (layers) host_info = layers->prepare(host_info);
     if (layers && backdrop) host_info = layers->put_behind(host_info, xrmixed::backdrop_color());
     const XrResult r = with_queue(fn, session, host_info);
+    if (g_steamvr.load()) g_reference_spaces.submitted(session, XR_HOST(xrDestroySpace));
     count_frame();
     return result(r);
 }

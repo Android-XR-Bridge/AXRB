@@ -3,6 +3,7 @@
 // are emulated for an instance, and the free-running frame clock's arithmetic.
 
 #include "hle/xr/xr_frame.h"
+#include "hle/xr/reference_spaces.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -547,7 +548,38 @@ void test_clock() {
 
 }  // namespace
 
+static void test_reference_spaces() {
+    axrb::hle::xrframe::ReferenceSpaces spaces;
+    auto first = reinterpret_cast<XrSession>(1);
+    auto second = reinterpret_cast<XrSession>(2);
+    auto old = reinterpret_cast<XrSpace>(3);
+    auto action = reinterpret_cast<XrSpace>(4);
+    std::vector<XrSpace> destroyed;
+    auto destroy = [&](XrSpace s) { destroyed.push_back(s); return XR_SUCCESS; };
+    spaces.add(first, old);
+    CHECK(spaces.retire(old, destroy) == XR_SUCCESS);
+    CHECK(spaces.retire(old, destroy) == XR_ERROR_HANDLE_INVALID);
+    spaces.submitted(second, destroy);
+    spaces.submitted(first, destroy);
+    CHECK(destroyed.empty());
+    CHECK(spaces.retire(action, destroy) == XR_SUCCESS);
+    CHECK(destroyed.size() == 1 && destroyed[0] == action);
+    spaces.submitted(first, destroy);
+    CHECK(destroyed.size() == 2 && destroyed[1] == old);
+    for (uintptr_t n = 10; n < 75; ++n) {
+        auto space = reinterpret_cast<XrSpace>(n);
+        spaces.add(first, space);
+        CHECK(spaces.retire(space, destroy) == XR_SUCCESS);
+    }
+    CHECK(destroyed.size() == 3 && destroyed.back() == reinterpret_cast<XrSpace>(10));
+    spaces.forget(first);
+    spaces.submitted(first, destroy);
+    spaces.submitted(first, destroy);
+    CHECK(destroyed.size() == 3);
+}
+
 int main() {
+    test_reference_spaces();
     using namespace axrb::hle::xrframe;
     CHECK(floor_lift(nullptr) == 0);
     for (auto bad : {"", "nan", "inf", "0.9m", "-1", "1.61"}) CHECK(floor_lift(bad) == 0);
