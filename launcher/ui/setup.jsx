@@ -26,7 +26,292 @@ function DirectModeSkip({ setup, invoke, directory, licensed, accepted, setAccep
 }
 
 export function SetupScreen({ setup }) {
-  return !buildProfile.emulatorEnabled || setup.emulatorDisabled ? <DirectSetupScreen setup={setup} /> : <LegacySetupScreen setup={setup} />;
+  return setup.backend === 'frame' ? <FrameSetupScreen setup={setup} /> : setup.backend === 'waydroid' ? <WaydroidSetupScreen setup={setup} />
+    : setup.backend === 'hle' && setup.host === 'windows' ? <HleWindowsSetupScreen setup={setup} />
+    : setup.backend === 'hle' ? <HleSetupScreen setup={setup} />
+    : !buildProfile.emulatorEnabled || setup.emulatorDisabled ? <DirectSetupScreen setup={setup} /> : <LegacySetupScreen setup={setup} />;
+}
+// macOS and Windows: what the HLE runtime needs (core/hle.mjs, HleSetup.inspectHle),
+// for setup and Settings. only: a filter for the checks to show.
+export function HleFacts({ hle, only = () => true }) {
+  const checks = hle?.checks.filter(only);
+  if (!checks?.length) return null;
+  return <ul className="space-y-2 text-sm" data-hle-checks>{checks.map(check => <li key={check.id} data-check={check.id} data-ok={check.ok}>
+    <div className="flex gap-2"><span aria-hidden="true">{check.ok ? '✓' : check.required ? '✗' : '–'}</span><span className="font-medium">{check.label}</span>
+      {!check.required && <span className="text-muted-foreground">({check.note || 'optional'})</span>}</div>
+    {check.ok ? <p className="ml-6 break-all text-xs text-muted-foreground">{check.detail}</p> : <p className="ml-6 text-xs text-muted-foreground">{check.help}</p>}
+  </li>)}</ul>;
+}
+function HleSetupScreen({ setup }) {
+  const [checking, setChecking] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [accepted, setAccepted] = useState(false);
+  const [error, setError] = useState('');
+  const check = async () => {
+    setChecking(true); setError('');
+    try { await call('setupCheck'); } catch (e) { setError(e.message); } finally { setChecking(false); }
+  };
+  const start = async skipAngle => {
+    setStarting(true); setError('');
+    try { await call('setupStart', { accepted, skipAngle }); } catch (e) { setError(e.message); } finally { setStarting(false); }
+  };
+  const jdkMissing = setup.hle?.checks?.some(check => check.id === 'jdk' && !check.ok);
+  const angleMissing = setup.hle?.checks?.some(check => check.id === 'angle' && !check.ok);
+  const busy = checking || starting || setup.active;
+  const percent = setup.total ? Math.min(100, Math.round(100 * setup.received / setup.total)) : 0;
+  return <main className="flex min-h-screen items-center justify-center p-6"><section className="w-full max-w-xl space-y-5" aria-label="HLE runtime setup">
+    <h1 className="text-xl font-semibold">AXRB-Emulatorless for macOS</h1>
+    <p>Games run in AXRB's HLE runtime on this Mac: no emulator, no Android image. Quest games stream to your headset through RinCast's streamer. The app already includes the runtime, framework and MoltenVK. A Java runtime and, for OpenGL ES games, ANGLE are installed into your Application Support folder on first launch. Homebrew is not required.</p>
+    {setup.phase === 'checking' ? <div className="flex items-center gap-3" role="status"><Loader2 className="size-4 animate-spin" />Checking the HLE runtime…</div> : <>
+      {setup.phase === 'unsupported' && <p role="alert">At least {buildProfile.minimumMemoryGB} GB of system RAM is required. This Mac reports {Number(setup.memoryGB).toFixed(1)} GB.</p>}
+      {setup.phase === 'missing' && <p role="alert" className="font-medium">Some parts the HLE runtime needs are missing. Install them below; they are remembered for later launches.</p>}
+      {setup.phase === 'deps' && <p className="font-medium">The runtime is ready for Vulkan games. OpenGL ES games need ANGLE, which can be installed now or later.</p>}
+      {setup.phase === 'installing' && <div className="space-y-2" role="status"><div className="flex items-center gap-3"><Loader2 className="size-4 animate-spin" />Installing runtime components…</div>
+        {setup.total > 0 && <progress max="100" value={percent} aria-label="Download progress" />}</div>}
+      <HleFacts hle={setup.hle} />
+      {jdkMissing && <p className="text-sm text-muted-foreground">Eclipse Temurin 21 is downloaded from Adoptium (about 200 MB) and kept in {setup.hle?.deps || 'the runtime folder'}.</p>}
+      {angleMissing && <label className="flex items-start gap-3 text-sm"><input id="hle-sdk-license" type="checkbox" checked={accepted} onChange={e => setAccepted(e.target.checked)} className="mt-1" /><span>I accept the <a className="underline" href="https://developer.android.com/studio/terms" target="_blank" rel="noreferrer">Android SDK license</a> so AXRB can download Google's emulator package and keep its ANGLE libraries (about 400 MB download, 15 MB kept).</span></label>}
+      {(error || setup.error) && <p role="alert">{error || setup.error}</p>}
+      {setup.logs?.length > 0 && <pre className="max-h-32 overflow-auto rounded border p-2 text-xs text-muted-foreground">{setup.logs.join('')}</pre>}
+      <div className="flex flex-wrap gap-2">
+        {jdkMissing && setup.phase !== 'unsupported' && <Button data-setup-start disabled={busy} onClick={() => start(false)}>{busy ? 'Installing…' : 'Install Java and continue'}</Button>}
+        {!jdkMissing && angleMissing && setup.phase !== 'unsupported' && <Button data-setup-start disabled={busy || !accepted} onClick={() => start(false)}>{busy ? 'Installing…' : 'Install OpenGL ES (ANGLE)'}</Button>}
+        {angleMissing && !jdkMissing && <Button variant="outline" disabled={busy} onClick={() => start(true)}>Skip OpenGL ES for now</Button>}
+        <Button variant="outline" disabled={busy} onClick={check}>{checking ? 'Checking…' : 'Check again'}</Button>
+      </div>
+    </>}
+  </section></main>;
+}
+// One of the folders setup asks for on Windows.
+function FolderField({ id, label, value, setValue, recommended, description, disabled, setError }) {
+  const browse = async () => {
+    try { setError(''); const chosen = await call('chooseFolder'); if (chosen) setValue(chosen); }
+    catch (e) { setError(e.message); }
+  };
+  return <div className="space-y-2">
+    <label htmlFor={id} className="text-sm font-medium">{label}</label>
+    <div className="flex gap-2"><Input id={id} value={value} disabled={disabled} onChange={e => setValue(e.target.value)} />
+      <Button variant="outline" disabled={disabled} onClick={browse} aria-label={`Browse ${label.toLowerCase()}`}>Browse</Button></div>
+    <p className="text-xs text-muted-foreground">{description}</p>
+    <p className="break-all text-xs text-muted-foreground">Recommended: {recommended}</p>
+    <button className="text-xs underline" disabled={disabled || !recommended} onClick={() => setValue(recommended)}>Use recommended</button>
+  </div>;
+}
+// The choice to download ANGLE, for setup and Settings on Windows.
+export function AngleChoice({ accepted, setAccepted, disabled }) {
+  return <label className="flex items-start gap-3 text-sm" data-angle-choice><input id="hle-sdk-license" type="checkbox" checked={accepted} disabled={disabled} onChange={e => setAccepted(e.target.checked)} className="mt-1" />
+    <span>Install OpenGL ES support<span className="block text-xs text-muted-foreground">Needed by games and apps that draw with OpenGL ES instead of Vulkan. AXRB downloads Google's Android Emulator package (420 MB) and keeps only its ANGLE libraries (14 MB). By choosing this you accept the <button type="button" className="underline" onClick={e => { e.preventDefault(); call('setupLicense').catch(() => {}); }}>Android SDK license</button>.</span></span></label>;
+}
+function HleWindowsSetupScreen({ setup }) {
+  const [directory, setDirectory] = useState(setup.directory || '');
+  const [downloads, setDownloads] = useState(setup.downloadDirectory || setup.recommendedDownloadDirectory || '');
+  const [accepted, setAccepted] = useState(false);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const attempt = async (name, options) => {
+    setBusy(true); setError('');
+    try { await call(name, options); } catch (e) { setError(e.message); } finally { setBusy(false); }
+  };
+  const absent = id => setup.hle?.checks.some(check => check.id === id && !check.ok);
+  const angleMissing = absent('angle');
+  const working = busy || setup.active, asking = ['install', 'deps'].includes(setup.phase);
+  const folders = !setup.configured;
+  const start = () => attempt('setupStart', { ...(folders ? { runtimeDirectory: directory, downloadDirectory: downloads } : {}), accepted, skipAngle: !accepted });
+  const megabytes = value => Math.round(value / 1e6);
+  return <main className="flex min-h-screen items-center justify-center p-6"><section className="w-full max-w-xl space-y-5" aria-label="HLE runtime setup">
+    <h1 className="text-xl font-semibold">AXRB-Emulatorless</h1>
+    <p>Quest games and other Android apps run in AXRB's own runtime on this PC, without an emulator or an Android image. VR games appear in your headset through the PC's OpenXR runtime, such as SteamVR or Meta Quest Link.</p>
+    <p className="text-sm text-muted-foreground">Requires Windows x64, a GPU with Vulkan support, and at least {buildProfile.minimumMemoryGB} GB of system RAM.</p>
+    {setup.phase === 'checking' && <div className="flex items-center gap-3" role="status"><Loader2 className="size-4 animate-spin" />Checking this PC…</div>}
+    {setup.phase === 'unsupported' && <p role="alert">At least {buildProfile.minimumMemoryGB} GB of system RAM is required. This PC reports {Number(setup.memoryGB).toFixed(1)} GB.</p>}
+    {setup.phase === 'missing' && <><p role="alert" className="font-medium">This installation of AXRB-Emulatorless is incomplete.</p>
+      <HleFacts hle={setup.hle} only={check => check.required && !check.ok} /></>}
+    {setup.phase === 'installing' && <div className="space-y-2" role="status">
+      <div className="flex items-center gap-3"><Loader2 className="size-4 animate-spin" />{setup.logs?.at(-1)?.trim() || 'Installing…'}</div>
+      {setup.total > 0 && setup.received < setup.total && <><progress className="w-full" max={setup.total} value={setup.received} aria-label="Download progress" />
+        <p className="text-xs text-muted-foreground tabular-nums">{megabytes(setup.received)} of {megabytes(setup.total)} MB</p></>}
+      <Button variant="outline" onClick={() => call('setupCancel').catch(() => {})}>Cancel</Button>
+    </div>}
+    {asking && <>
+      {folders && <>
+        <FolderField id="runtime-directory" label="Runtime data folder" value={directory} setValue={setDirectory} recommended={setup.recommendedDirectory || setup.directory} disabled={working} setError={setError}
+          description="Installed games with their saves. Each installed game needs its full size here. The exact folder shown will be used." />
+        <FolderField id="download-directory" label="Game downloads folder" value={downloads} setValue={setDownloads} recommended={setup.recommendedDownloadDirectory} disabled={working} setError={setError}
+          description="Downloaded games and imported ZIPs." />
+      </>}
+      {angleMissing && <AngleChoice accepted={accepted} setAccepted={setAccepted} disabled={working} />}
+      {angleMissing && !accepted && <p className="text-xs text-muted-foreground">You can also add OpenGL ES support later in Settings.</p>}
+      <HleFacts hle={setup.hle} only={check => !check.ok && check.id !== 'angle'} />
+    </>}
+    {(error || setup.error) && !setup.active && <p role="alert" className="break-words text-sm text-destructive">{error || setup.error}</p>}
+    <div className="flex flex-wrap gap-2">
+      {asking && <Button data-setup-start disabled={working || (folders && (!directory.trim() || !downloads.trim()))} onClick={start}>{accepted ? 'Download and continue' : 'Continue'}</Button>}
+      {!['checking', 'installing'].includes(setup.phase) && <Button variant="outline" disabled={working} onClick={() => attempt('setupCheck')}>Check again</Button>}
+    </div>
+  </section></main>;
+}
+const gigabytes = value => value === null || value === undefined ? 'unknown' : `${(value / 1024 ** 3).toFixed(1)} GB`;
+// The Steam Frame's state, for setup and Settings.
+export function FrameFacts({ frame }) {
+  if (!frame) return null;
+  const compat = frame.compat?.present ? 'included' : frame.compat?.library === 'placeholder' ? 'missing from this build (placeholder)' : 'missing from this build';
+  return <dl className="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1 text-sm" data-frame-status>
+    <dt className="text-muted-foreground">Steam</dt><dd className="break-all">{frame.steamRoot ? `${frame.steamRunning ? 'running' : 'not running'} (${frame.steamRoot})` : 'not found'}</dd>
+    <dt className="text-muted-foreground">Lepton</dt><dd className="break-all">{frame.lepton?.installed ? frame.lepton.directory : frame.lepton?.detail || 'not installed'}</dd>
+    <dt className="text-muted-foreground">Steam accounts</dt><dd>{frame.accounts?.length ? frame.accounts.map(account => account.name).join(', ') : 'none found'}</dd>
+    <dt className="text-muted-foreground">Free space</dt><dd>{gigabytes(frame.freeBytes)}</dd>
+    <dt className="text-muted-foreground">Java</dt><dd>{frame.java || 'not found'}</dd>
+    <dt className="text-muted-foreground">OpenXR compatibility layer</dt><dd className={frame.compat?.present ? '' : 'text-destructive'}>{compat}</dd>
+  </dl>;
+}
+function FrameSetupScreen({ setup }) {
+  const [directory, setDirectory] = useState(setup.directory || '');
+  const [downloads, setDownloads] = useState(setup.downloadDirectory || setup.recommendedDownloadDirectory || '');
+  const frame = setup.frame;
+  const [account, setAccount] = useState(null);
+  const [error, setError] = useState('');
+  const [starting, setStarting] = useState(false);
+  const invoke = async (name, value) => { try { setError(''); return await call(name, value); } catch (e) { setError(e.message); } };
+  const chosen = account ?? frame?.account ?? '';
+  const browse = async setter => { const value = await invoke('chooseFolder'); if (value) setter(value); };
+  const folder = (id, label, value, setter, description) => <div className="space-y-2">
+    <label htmlFor={id} className="text-sm font-medium">{label}</label>
+    <div className="flex gap-2"><Input id={id} value={value} disabled={starting} onChange={e => setter(e.target.value)} />
+      <Button variant="outline" disabled={starting} onClick={() => browse(setter)} aria-label={`Browse ${label.toLowerCase()}`}>Browse</Button></div>
+    <p className="text-xs text-muted-foreground">{description}</p>
+  </div>;
+  const start = async () => {
+    setStarting(true);
+    try { await invoke('setupStart', { runtimeDirectory: directory, downloadDirectory: downloads, ...(chosen ? { account: chosen } : {}) }); }
+    finally { setStarting(false); }
+  };
+  return <main className="flex min-h-screen items-center justify-center p-6"><section className="w-full max-w-2xl space-y-5" aria-label="Steam Frame setup">
+    <h1 className="text-xl font-semibold">AXRB-Emulatorless for Steam Frame</h1>
+    <p>Quest games run in Lepton, Valve's Android container, with SteamVR's OpenXR runtime. AXRB patches each game with OVRPort, adds its OpenXR compatibility layer, installs it for Lepton and adds it to your Steam library.</p>
+    {setup.phase === 'checking' ? <div className="flex items-center gap-3" role="status"><Loader2 className="size-4 animate-spin" />Checking Steam and Lepton…</div> : <>
+      <FrameFacts frame={frame} />
+      {setup.phase === 'steam-missing' && <p role="alert" className="font-medium">Steam was not found in this account's home folder. Start Steam once, then check again.</p>}
+      {setup.phase === 'lepton-missing' && <div className="space-y-2" role="alert">
+        <p className="font-medium">Lepton is not installed.</p>
+        <p className="text-sm text-muted-foreground">Lepton is a free Steam app. Install it from Steam, wait for the download to finish, then check again.</p>
+        <Button variant="outline" onClick={() => invoke('frameInstallLepton')}>Install Lepton</Button>
+      </div>}
+      {setup.phase === 'install' && <>
+        {folder('runtime-directory', 'Runtime data folder', directory, setDirectory, 'Logs and launcher data. Games are installed in ~/Applications/axrb-frame.')}
+        {folder('download-directory', 'Game downloads folder', downloads, setDownloads, 'Downloaded games, imported ZIPs, and patched APKs.')}
+        {frame?.accounts?.length > 0 && <div className="space-y-2">
+          <label htmlFor="frame-setup-account" className="text-sm font-medium">Steam account for game shortcuts</label>
+          <select id="frame-setup-account" className="w-full rounded-md border bg-background p-2" value={chosen} onChange={e => setAccount(e.target.value)}>
+            {frame.accounts.map(item => <option key={item.id} value={item.id}>{item.name}{item.mostRecent ? ' (signed in last)' : ''}</option>)}
+          </select>
+        </div>}
+        <p className="text-xs text-muted-foreground">Choose the OVRPort CLI (a .jar) in Settings after setup. It runs with the Java included in AXRB.</p>
+        <Button data-setup-start disabled={starting || !directory.trim() || !downloads.trim()} onClick={start}>{starting ? 'Preparing…' : 'Continue'}</Button>
+      </>}
+      <Button variant="ghost" className="ml-2" disabled={starting} onClick={() => invoke('setupCheck')}>Check again</Button>
+    </>}
+    {(error || setup.error) && <p role="alert" className="break-words text-sm text-destructive">{error || setup.error}</p>}
+  </section></main>;
+}
+// What Waydroid reported, for setup and Settings.
+export function WaydroidFacts({ waydroid }) {
+  if (!waydroid) return null;
+  const yes = value => value === null || value === undefined ? 'unknown' : value ? 'installed' : 'not installed';
+  return <dl className="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1 text-sm" data-waydroid-status>
+    <dt className="text-muted-foreground">Waydroid</dt><dd>{waydroid.installed ? waydroid.version || 'installed (version unknown)' : 'not installed'}</dd>
+    {waydroid.installed && <>
+      <dt className="text-muted-foreground">Android image</dt><dd>{waydroid.initialized === false ? 'not initialized' : waydroid.image || (waydroid.initialized ? 'initialized' : 'unknown')}</dd>
+      <dt className="text-muted-foreground">Session</dt><dd>{waydroid.session || 'unknown'}</dd>
+      <dt className="text-muted-foreground">Digitalis bridge</dt><dd>{yes(waydroid.bridge)}</dd>
+      <dt className="text-muted-foreground">AXRB runtime</dt><dd>{yes(waydroid.runtime)}</dd>
+      {waydroid.ip && <><dt className="text-muted-foreground">Container</dt><dd>{waydroid.ip}{waydroid.gateway ? ` (host ${waydroid.gateway})` : ''}</dd></>}
+    </>}
+    {waydroid.adb === false && <><dt className="text-muted-foreground">adb</dt><dd className="text-destructive">not installed</dd></>}
+    {waydroid.helperError && <><dt className="text-muted-foreground">Helper</dt><dd className="break-words text-destructive">{waydroid.helperError}</dd></>}
+    {waydroid.warning && <><dt className="text-muted-foreground">Warning</dt><dd className="break-words">{waydroid.warning}</dd></>}
+  </dl>;
+}
+export function WaydroidResourceWarning({ waydroid }) {
+  const bad = Object.values(waydroid?.resources || {}).filter(item => item.state !== 'ok');
+  if (!bad.length) return null;
+  return <div role="alert" className="space-y-1 rounded-md border border-destructive p-3 text-sm" data-waydroid-resources>
+    <p className="font-medium">This build is missing Linux runtime files</p>
+    <ul className="list-disc pl-5">{bad.map(item => <li key={item.path} className="break-all">{item.label}: {item.state} ({item.path})</li>)}</ul>
+  </div>;
+}
+function WaydroidSetupScreen({ setup }) {
+  const [directory, setDirectory] = useState(setup.directory || '');
+  const [downloads, setDownloads] = useState(setup.downloadDirectory || setup.recommendedDownloadDirectory || '');
+  const waydroid = setup.waydroid;
+  const [image, setImage] = useState(null);
+  const [confirmed, setConfirmed] = useState(false);
+  const [error, setError] = useState('');
+  const [starting, setStarting] = useState(false);
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (!setup.active || !setup.startedAt) return undefined;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [setup.active, setup.startedAt]);
+  const invoke = async (name, value) => { try { setError(''); return await call(name, value); } catch (e) { setError(e.message); } };
+  // An installed AXRB setup can keep its image; a fresh Waydroid gets the Android 16 image.
+  const choice = image ?? (waydroid?.initialized && waydroid?.android16 !== false && waydroid?.bridge !== false ? 'keep' : 'a16');
+  // Unless Waydroid reports no image, installing one may replace existing data.
+  const replacing = choice === 'a16' && waydroid?.initialized !== false;
+  const browse = async setter => { const value = await invoke('chooseFolder'); if (value) setter(value); };
+  const folder = (id, label, value, setter, recommended, description) => <div className="space-y-2">
+    <label htmlFor={id} className="text-sm font-medium">{label}</label>
+    <div className="flex gap-2"><Input id={id} value={value} disabled={starting} onChange={e => setter(e.target.value)} />
+      <Button variant="outline" disabled={starting} onClick={() => browse(setter)} aria-label={`Browse ${label.toLowerCase()}`}>Browse</Button></div>
+    <p className="text-xs text-muted-foreground">{description}</p>
+    {recommended && <button className="text-xs underline" disabled={starting} onClick={() => setter(recommended)}>Use recommended ({recommended})</button>}
+  </div>;
+  const start = async () => {
+    setStarting(true);
+    try { await invoke('setupStart', { runtimeDirectory: directory, downloadDirectory: downloads, image: choice, confirmReplace: confirmed }); }
+    finally { setStarting(false); }
+  };
+  const elapsed = setup.active && setup.startedAt ? Math.max(0, Math.floor((now - setup.startedAt) / 1000)) : 0;
+  const installHelp = <div className="space-y-2 text-sm">
+    <p>Install Waydroid {setup.minimumWaydroid} or later from your distribution, then check again:</p>
+    <ul className="space-y-1">{(setup.installHelp || []).map(item => <li key={item.distro}><span className="text-muted-foreground">{item.distro}:</span> <code className="break-all rounded bg-muted px-1.5 py-0.5 text-xs">{item.command}</code></li>)}</ul>
+    <p className="text-xs text-muted-foreground">Debian and Ubuntu packages are often older than {setup.minimumWaydroid}; the repository script above installs the current release. See <span className="underline">https://docs.waydro.id</span> for other distributions.</p>
+  </div>;
+  return <main className="flex min-h-screen items-center justify-center p-6"><section className="w-full max-w-2xl space-y-5" aria-label="Waydroid setup">
+    <h1 className="text-xl font-semibold">AXRB-Emulatorless for Linux</h1>
+    <p>Games run in Waydroid, an Android 16 container on your Linux kernel, with the Digitalis ARM64 bridge and the AXRB OpenXR runtime.</p>
+    <p className="text-sm text-muted-foreground">Requires a Wayland session, a GPU with Mesa drivers (AMD, Intel; NVIDIA only with nouveau), an OpenXR runtime with a headset (SteamVR, Monado, WiVRn or ALVR), and at least {buildProfile.minimumMemoryGB} GB of RAM. The proprietary NVIDIA driver is not supported by Waydroid.</p>
+    {setup.phase === 'checking' ? <div className="flex items-center gap-3" role="status"><Loader2 className="size-4 animate-spin" />Checking Waydroid…</div>
+    : setup.phase === 'unsupported' ? <p role="alert">At least {buildProfile.minimumMemoryGB} GB of system RAM is required. This PC reports {Number(setup.memoryGB).toFixed(1)} GB.</p>
+    : setup.phase === 'waydroid-missing' ? <><p role="alert" className="font-medium">{[!waydroid?.installed && 'Waydroid', waydroid?.installed && waydroid?.adb === false && 'adb'].filter(Boolean).join(' and ') || 'Waydroid'} is not installed.</p>{waydroid?.installed && <p className="text-sm text-muted-foreground">AXRB reaches Android in Waydroid through adb (package adb or android-tools).</p>}{waydroid?.version && !waydroid.supported && <p role="alert" className="font-medium">Waydroid {waydroid.version} is also too old; AXRB needs {setup.minimumWaydroid} or later.</p>}{installHelp}<Button variant="outline" onClick={() => invoke('setupCheck')}>Check again</Button></>
+    : setup.phase === 'waydroid-old' ? <><p role="alert" className="font-medium">Waydroid {waydroid?.version} is too old. AXRB needs {setup.minimumWaydroid} or later.</p>{installHelp}<Button variant="outline" onClick={() => invoke('setupCheck')}>Check again</Button></>
+    : setup.active ? <>
+      <div className="flex items-center gap-3" role="status"><Loader2 className="size-4 animate-spin" /><span>Setting up Waydroid</span><span className="ml-auto tabular-nums text-sm text-muted-foreground" aria-label="Elapsed time">{Math.floor(elapsed / 60)}:{String(elapsed % 60).padStart(2, '0')}</span></div>
+      <p className="text-sm text-muted-foreground">Approve the administrator prompt when it appears. Downloading and initializing the Android image can take a while.</p>
+      {setup.logs?.length > 0 && <pre aria-label="Setup log" className="max-h-64 overflow-auto rounded-md bg-muted p-3 text-[11px] leading-4 whitespace-pre-wrap">{setup.logs.join('\n')}</pre>}
+      <Button variant="outline" onClick={() => invoke('setupCancel')}>Cancel</Button>
+    </> : <>
+      <WaydroidFacts waydroid={waydroid} />
+      <WaydroidResourceWarning waydroid={waydroid} />
+      {waydroid && !waydroid.wayland && <p role="alert" className="text-sm">No Wayland session was detected. Waydroid needs one; log in to a Wayland session before playing.</p>}
+      {folder('runtime-directory', 'Runtime data folder', directory, setDirectory, setup.recommendedDirectory, 'Logs and staging files. Android data lives in Waydroid.')}
+      {folder('download-directory', 'Game downloads folder', downloads, setDownloads, setup.recommendedDownloadDirectory, 'Downloaded games, imported ZIPs, and patched APKs.')}
+      <fieldset className="space-y-2 rounded-lg border p-4 text-sm" data-waydroid-image>
+        <legend className="px-1 font-medium">Android image</legend>
+        <label className="flex items-start gap-3"><input type="radio" name="waydroid-image" className="mt-1" checked={choice === 'a16'} onChange={() => { setImage('a16'); setConfirmed(false); }} />
+          <span>Install the Android 16 image (LineageOS 23.2, WayDroid-ATV) that the Digitalis bridge is built for. Waydroid downloads it from its own update channel.</span></label>
+        <label className="flex items-start gap-3"><input type="radio" name="waydroid-image" className="mt-1" checked={choice === 'keep'} disabled={waydroid?.initialized === false} onChange={() => setImage('keep')} />
+          <span>Keep the current image{waydroid?.image ? ` (${waydroid.image})` : ''}.{waydroid?.android16 === false ? ' It is not the Android 16 image the bridge needs, so games will not run on it.' : ' Only works if it is that Android 16 image.'}</span></label>
+        {replacing && <label className="flex items-start gap-3 rounded-md border border-destructive p-3"><input id="waydroid-confirm-replace" type="checkbox" className="mt-1" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />
+          <span><strong>This replaces your existing Waydroid image and erases its Android data</strong>: every app installed in Waydroid and its saves. I understand.</span></label>}
+      </fieldset>
+      <p className="text-xs text-muted-foreground">Setup installs the Digitalis bridge into Waydroid's system overlay and the AXRB runtime app. It needs administrator rights and asks for them through your desktop's password prompt (pkexec).</p>
+      <Button data-setup-start disabled={starting || !directory.trim() || !downloads.trim() || (replacing && !confirmed) || !waydroid?.installed}
+        onClick={start}>{starting ? 'Starting…' : ['error', 'cancelled'].includes(setup.phase) ? 'Retry setup' : 'Set up Waydroid'}</Button>
+      <Button variant="ghost" className="ml-2" disabled={starting} onClick={() => invoke('setupCheck')}>Check again</Button>
+    </>}
+    {(error || setup.error) && <p role="alert" className="break-words text-sm text-destructive">{error || setup.error}</p>}
+  </section></main>;
 }
 function DirectSetupScreen({ setup }) {
   const [directory, setDirectory] = useState(setup.directory || '');
@@ -39,18 +324,8 @@ function DirectSetupScreen({ setup }) {
     try { await call('setupStart', { runtimeDirectory: directory, downloadDirectory: downloads, accepted }); } catch (e) { setError(e.message); }
     finally { setStarting(false); }
   };
-  const browse = async setter => {
-    try { setError(''); const value = await call('chooseFolder'); if (value) setter(value); }
-    catch (e) { setError(e.message); }
-  };
-  const folder = (id, label, value, setter, recommended, description) => <div className="space-y-2">
-    <label htmlFor={id} className="text-sm font-medium">{label}</label>
-    <div className="flex gap-2"><Input id={id} value={value} disabled={starting} onChange={e => setter(e.target.value)} />
-      <Button variant="outline" disabled={starting} onClick={() => browse(setter)} aria-label={`Browse ${label.toLowerCase()}`}>Browse</Button></div>
-    <p className="text-xs text-muted-foreground">{description}</p>
-    <p className="break-all text-xs text-muted-foreground">Recommended: {recommended}</p>
-    <button className="text-xs underline" disabled={starting || !recommended} onClick={() => setter(recommended)}>Use recommended</button>
-  </div>;
+  const folder = (id, label, value, setValue, recommended, description) =>
+    <FolderField id={id} label={label} value={value} setValue={setValue} recommended={recommended} description={description} disabled={starting} setError={setError} />;
   return <main className="flex min-h-screen items-center justify-center p-6"><section className="w-full max-w-xl space-y-5" aria-label="Direct runtime setup">
     <h1 className="text-xl font-semibold">AXRB-Emulatorless</h1>
     <p>Run APKs with the Android framework directly on Windows. Android system libraries download automatically the first time you play.</p>

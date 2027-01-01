@@ -76,7 +76,7 @@ LEGACY_DRIVER_ROOT = '/data/app/com.oculus.systemdriver-axrb'
 
 def prepare(*, apk, activity, sysroot, data, bootstrap, native, proxies,
             runtime=None, assets=None, check_jni=False, diagnostics=False,
-            legacy_oculus_driver=None, quest_identity=False, controllers_only=False):
+            legacy_oculus_driver=None, quest_identity=False, controllers_only=False, gles=False):
     apk, bootstrap = required(apk), required(bootstrap)
     sysroot, data = Path(sysroot).resolve(), Path(data).resolve()
     native, proxies = Path(native), Path(proxies)
@@ -141,7 +141,10 @@ def prepare(*, apk, activity, sysroot, data, bootstrap, native, proxies,
         for key, value in QUEST_IDENTITY.items():
             for scope in ('', 'system.', 'vendor.', 'product.', 'odm.', 'system_ext.'):
                 args.extend(['--prop', f'ro.product.{scope}{key}={value}'])
-    for prop in ('ro.hardware.egl=axrb', 'servicemanager.ready=true',
+    # OpenGL ES: the image's ANGLE on the Vulkan host bridge. Without it the
+    # EGL driver has no display, so engines that can choose use Vulkan.
+    args.extend(['--prop', 'ro.hardware.egl=' + ('angle' if gles else 'axrb')])
+    for prop in ('servicemanager.ready=true',
                  'dalvik.vm.usejit=false', 'dalvik.vm.usejitprofiles=false'):
         args.extend(['--prop', prop])
     for env in ('LD_LIBRARY_PATH=/apex/com.android.art/lib64:/apex/com.android.os.statsd/lib64:/apex/com.android.runtime/lib64/bionic:/system/lib64',
@@ -168,6 +171,7 @@ def main():
     parser.add_argument('--quest-identity', action='store_true')
     parser.add_argument('--controllers-only', action='store_true')
     parser.add_argument('--diagnostics', action='store_true')
+    parser.add_argument('--gles', action='store_true', help='Provide OpenGL ES (ANGLE on Vulkan)')
     print(json.dumps(prepare(**vars(parser.parse_args())), ensure_ascii=True))
 
 

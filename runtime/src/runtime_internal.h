@@ -7,6 +7,7 @@
 #include "pose_client.h"
 #include "perf_stats.h"
 #include "vulkan_backend.h"
+#include "gles_vulkan.h"
 #include "android_surface.h"
 #include <memory>
 #include "controller_input.h"
@@ -181,7 +182,7 @@ XrResult XRAPI_CALL xrConvertTimeToTimespecTimeKHR_impl(XrInstance instance, XrT
 #endif
 void queue_session_state(XrSessionState state);
 void destroy_swapchain_images(SwapchainRecord& sc);
-void create_opengles_swapchain_images(SwapchainRecord& sc, const XrSwapchainCreateInfo& createInfo);
+void create_opengles_swapchain_images(SwapchainRecord& sc, const XrSwapchainCreateInfo& createInfo, bool anyFormat = false);
 struct PreparedGpuLayer {
     std::array<SwapchainRecord*, 2> swapchains{};
     XrSwapchainSubImage subimages[2]{};

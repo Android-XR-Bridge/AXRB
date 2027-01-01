@@ -51,7 +51,7 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools'
@@ -74,11 +74,13 @@ jobs:
           KEY_PASSWORD: ${{ secrets.AXRB_ANDROID_KEY_PASSWORD }}
           KEY_ALIAS: ${{ secrets.AXRB_ANDROID_KEY_ALIAS }}
         run: |
-          if (!$env:KEYSTORE) { throw 'Set AXRB_ANDROID_KEYSTORE_BASE64 to the existing runtime keystore before publishing.' }
+          # Signs the Android runtime of the older backends (launcher/core/build-profile.mjs).
+          # With this set, a build that makes that APK stops without the keystore.
+          'AXRB_REQUIRE_SIGNING=1' >> $env:GITHUB_ENV
+          if (!$env:KEYSTORE) { Write-Output 'No runtime keystore: only builds without the Android runtime can be published.'; exit 0 }
           $file = Join-Path $env:RUNNER_TEMP 'axrb-runtime.keystore'
           [IO.File]::WriteAllBytes($file, [Convert]::FromBase64String($env:KEYSTORE))
           "AXRB_KEYSTORE_PATH=$file" >> $env:GITHUB_ENV
-          'AXRB_REQUIRE_SIGNING=1' >> $env:GITHUB_ENV
           "AXRB_KEYSTORE_PASSWORD=$env:STORE_PASSWORD" >> $env:GITHUB_ENV
           "AXRB_KEY_PASSWORD=$env:KEY_PASSWORD" >> $env:GITHUB_ENV
           "AXRB_KEY_ALIAS=$env:KEY_ALIAS" >> $env:GITHUB_ENV
@@ -95,7 +97,7 @@ jobs:
             "CSC_LINK=$file" >> $env:GITHUB_ENV
             "CSC_KEY_PASSWORD=$env:CERT_PASSWORD" >> $env:GITHUB_ENV
           }
-      # Direct mode builds Dynarmic and fetches pinned Boost headers (scripts/build/direct_deps.ps1).
+      # The HLE runtime builds Dynarmic and fetches pinned Boost headers (scripts/build/direct_deps.ps1).
       - uses: actions/cache@v4
         with:
           path: out/deps
@@ -103,6 +105,9 @@ jobs:
       - name: Build complete setup
         shell: powershell
         run: ./scripts/build/build-launcher.ps1 -Setup -KeepUnpacked
+      # The setup contains OpenJDK, whose license asks for the source at the same place.
+      - name: Fetch the source of the Java in the setup
+        run: node launcher/release-java.mjs --sources out/releases
       - uses: actions/upload-artifact@v4
         with:
           name: AXRB-${{ needs.version.outputs.version }}-${{ github.run_id }}
@@ -112,9 +117,9 @@ jobs:
             out/releases/AXRB-Emulatorless-Setup-*.exe
             out/releases/AXRB-Emulatorless-Setup-*.exe.blockmap
             out/releases/*-source.zip
+            out/releases/OpenJDK21U-jdk-sources_*.tar.gz
             out/releases/*-setup.txt
-            out/releases/*.yml
-            !out/releases/builder-debug.yml
+            out/releases/latest.yml
       - name: Remove signing material
         if: always()
         shell: pwsh
@@ -129,6 +134,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: docs/releases
       - uses: actions/download-artifact@v4
         with:
           name: AXRB-${{ needs.version.outputs.version }}-${{ github.run_id }}
@@ -144,10 +153,13 @@ jobs:
           set -euo pipefail
           flags=()
           if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
+          # Written by hand if there is a file for this version, else GitHub's list of pull requests.
+          notes=(--generate-notes)
+          if [ -f "docs/releases/$VERSION.md" ]; then notes=(--notes-file "docs/releases/$VERSION.md"); fi
           if gh release view "v$VERSION" --json isDraft,targetCommitish > existing.json 2>/dev/null; then
             node -e 'const r=require("./existing.json"); if(!r.isDraft || r.targetCommitish!==process.env.TARGET) throw Error("Refusing to overwrite an existing release or another commit");'
             gh release upload "v$VERSION" release/* --clobber
           else
-            gh release create "v$VERSION" release/* --draft --target "$TARGET" --title "AXRB $VERSION" --generate-notes "${flags[@]}"
+            gh release create "v$VERSION" release/* --draft --target "$TARGET" --title "AXRB $VERSION" "${notes[@]}" "${flags[@]}"
           fi
           gh release edit "v$VERSION" --draft=false "${flags[@]}"

@@ -14,10 +14,10 @@ typedef struct {
   uint32_t bytes, used;
 } OutputBuffer;
 struct OutputObject {
-  OutputInterface object, engine, play, queue, volume, config;
-  SLuint32 kind, state, playState, queueCapacity, head, count, completed;
+  OutputInterface object, engine, play, record, queue, volume, config;
+  SLuint32 kind, state, playState /* or the recorder's */, queueCapacity, head, count, completed;
   SLDataFormat_PCM pcm;
-  SLuint32 representation, streamType, performance;
+  SLuint32 representation, streamType, performance, preset;
   SLmillibel level;
   SLboolean mute;
   slAndroidSimpleBufferQueueCallback callback;
@@ -52,6 +52,15 @@ static SLresult object_interface(SLObjectItf self, const SLInterfaceID iid,
       itf = &o->queue;
     if (iid_equal(iid, SL_IID_VOLUME))
       itf = &o->volume;
+    if (iid_equal(iid, SL_IID_ANDROIDCONFIGURATION))
+      itf = &o->config;
+  }
+  if (o->kind == SL_OBJECTID_AUDIORECORDER) {
+    if (iid_equal(iid, SL_IID_RECORD))
+      itf = &o->record;
+    if (iid_equal(iid, SL_IID_ANDROIDSIMPLEBUFFERQUEUE) ||
+        iid_equal(iid, SL_IID_BUFFERQUEUE))
+      itf = &o->queue;
     if (iid_equal(iid, SL_IID_ANDROIDCONFIGURATION))
       itf = &o->config;
   }
@@ -122,20 +131,84 @@ static aaudio_data_callback_result_t output_callback(AAudioStream *stream,
          (size_t)(frames - done) * o->pcm.numChannels * sizeof(float));
   return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
+// One recorded sample in the recorder's format.
+static void store_sample(uint8_t *dst, float value, uint32_t bytes,
+                         int isFloat) {
+  if (isFloat) {
+    memcpy(dst, &value, 4);
+    return;
+  }
+  double wide = value * 2147483648.0;
+  int32_t n = wide >= 2147483647.0    ? INT32_MAX
+              : wide <= -2147483648.0 ? INT32_MIN
+                                      : (int32_t)wide;
+  if (bytes == 1)
+    *dst = (uint8_t)((n >> 24) + 128);
+  else
+    memcpy(dst, (const uint8_t *)&n + 4 - bytes, bytes);
+}
+static aaudio_data_callback_result_t input_callback(AAudioStream *stream,
+                                                    void *context, void *input,
+                                                    int32_t frames) {
+  (void)stream;
+  OutputObject *o = context;
+  const float *src = input;
+  int32_t done = 0;
+  while (done < frames) {
+    pthread_mutex_lock(&o->lock);
+    if (!o->count || o->playState != SL_RECORDSTATE_RECORDING) {
+      pthread_mutex_unlock(&o->lock);
+      break; /* nowhere to put it: lost, as on a device */
+    }
+    OutputBuffer *b = &o->buffers[o->head];
+    uint32_t sampleBytes = o->pcm.containerSize / 8,
+             frameBytes = sampleBytes * o->pcm.numChannels;
+    uint32_t count = (b->bytes - b->used) / frameBytes;
+    if (count > (uint32_t)(frames - done))
+      count = frames - done;
+    uint8_t *dst = (uint8_t *)b->data + b->used;
+    int isFloat = o->representation == SL_ANDROID_PCM_REPRESENTATION_FLOAT &&
+                  sampleBytes == 4;
+    for (uint32_t i = 0; i < count * o->pcm.numChannels; ++i)
+      store_sample(dst + i * sampleBytes,
+                   src[(size_t)done * o->pcm.numChannels + i], sampleBytes,
+                   isFloat);
+    b->used += count * frameBytes;
+    done += count;
+    o->frames += count;
+    int completed = b->used == b->bytes;
+    slAndroidSimpleBufferQueueCallback callback = o->callback;
+    void *user = o->callbackContext;
+    if (completed) {
+      o->head = (o->head + 1) % o->queueCapacity;
+      --o->count;
+      ++o->completed;
+    }
+    pthread_mutex_unlock(&o->lock);
+    if (completed && callback)
+      callback((SLAndroidSimpleBufferQueueItf)&o->queue, user);
+  }
+  return AAUDIO_CALLBACK_RESULT_CONTINUE;
+}
 static SLresult object_realize(SLObjectItf self, SLboolean async) {
   OutputObject *o = owner(self);
   if (async)
     return SL_RESULT_FEATURE_UNSUPPORTED;
   if (o->state == SL_OBJECT_STATE_REALIZED)
     return SL_RESULT_PRECONDITIONS_VIOLATED;
-  if (o->kind == SL_OBJECTID_AUDIOPLAYER) {
+  if (o->kind == SL_OBJECTID_AUDIOPLAYER ||
+      o->kind == SL_OBJECTID_AUDIORECORDER) {
+    int input = o->kind == SL_OBJECTID_AUDIORECORDER;
     AAudioStreamBuilder *builder = 0;
     if (AAudio_createStreamBuilder(&builder) != AAUDIO_OK)
       return SL_RESULT_RESOURCE_ERROR;
     AAudioStreamBuilder_setSampleRate(builder, o->pcm.samplesPerSec / 1000);
     AAudioStreamBuilder_setChannelCount(builder, o->pcm.numChannels);
     AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
-    AAudioStreamBuilder_setDataCallback(builder, output_callback, o);
+    if (input)
+      AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_INPUT);
+    AAudioStreamBuilder_setDataCallback(
+        builder, input ? input_callback : output_callback, o);
     AAudioStreamBuilder_setPerformanceMode(builder,
                                            AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
     aaudio_result_t result =
@@ -175,6 +248,19 @@ static SLresult play_set(SLPlayItf self, SLuint32 state) {
       state == SL_PLAYSTATE_PLAYING  ? AAudioStream_requestStart(o->stream)
       : state == SL_PLAYSTATE_PAUSED ? AAudioStream_requestPause(o->stream)
                                      : AAudioStream_requestStop(o->stream);
+  return result == AAUDIO_OK ? 0 : SL_RESULT_RESOURCE_ERROR;
+}
+static SLresult record_set(SLRecordItf self, SLuint32 state) {
+  OutputObject *o = owner(self);
+  if (state < SL_RECORDSTATE_STOPPED || state > SL_RECORDSTATE_RECORDING ||
+      !o->stream)
+    return SL_RESULT_PRECONDITIONS_VIOLATED;
+  pthread_mutex_lock(&o->lock);
+  o->playState = state;
+  pthread_mutex_unlock(&o->lock);
+  aaudio_result_t result = state == SL_RECORDSTATE_RECORDING
+                               ? AAudioStream_requestStart(o->stream)
+                               : AAudioStream_requestStop(o->stream);
   return result == AAUDIO_OK ? 0 : SL_RESULT_RESOURCE_ERROR;
 }
 static SLresult play_state(SLPlayItf self, SLuint32 *value) {
@@ -297,6 +383,8 @@ static SLuint32 *configuration(OutputObject *o, const SLchar *key) {
     return &o->streamType;
   if (!strcmp((const char *)key, (const char *)SL_ANDROID_KEY_PERFORMANCE_MODE))
     return &o->performance;
+  if (!strcmp((const char *)key, (const char *)SL_ANDROID_KEY_RECORDING_PRESET))
+    return &o->preset;
   return 0;
 }
 static SLresult config_set(SLAndroidConfigurationItf self, const SLchar *key,
@@ -331,6 +419,7 @@ static SLresult config_get(SLAndroidConfigurationItf self, const SLchar *key,
 static struct SLObjectItf_ objectTable;
 static struct SLEngineItf_ engineTable;
 static struct SLPlayItf_ playTable;
+static struct SLRecordItf_ recordTable;
 static struct SLAndroidSimpleBufferQueueItf_ queueTable;
 static struct SLVolumeItf_ volumeTable;
 static struct SLAndroidConfigurationItf_ configTable;
@@ -349,6 +438,7 @@ static OutputObject *create_object(SLuint32 kind) {
   o->object = (OutputInterface){&objectTable, o};
   o->engine = (OutputInterface){&engineTable, o};
   o->play = (OutputInterface){&playTable, o};
+  o->record = (OutputInterface){&recordTable, o};
   o->queue = (OutputInterface){&queueTable, o};
   o->volume = (OutputInterface){&volumeTable, o};
   o->config = (OutputInterface){&configTable, o};
@@ -384,22 +474,15 @@ static SLresult engine_mix(SLEngineItf self, SLObjectItf *out, SLuint32 count,
   *out = (SLObjectItf)&o->object;
   return 0;
 }
-static SLresult engine_player(SLEngineItf self, SLObjectItf *out,
-                              SLDataSource *source, SLDataSink *sink,
-                              SLuint32 count, const SLInterfaceID *ids,
+static SLresult create_stream(SLuint32 kind, SLObjectItf *out,
+                              SLDataLocator_AndroidSimpleBufferQueue *locator,
+                              SLDataFormat_PCM *pcm, SLuint32 count,
+                              const SLInterfaceID *ids,
                               const SLboolean *required) {
-  (void)self;
-  if (!out || !source || !source->pLocator || !source->pFormat || !sink ||
-      !sink->pLocator)
-    return 2;
-  *out = 0;
-  SLDataLocator_AndroidSimpleBufferQueue *locator = source->pLocator;
-  SLDataFormat_PCM *pcm = source->pFormat;
   if ((locator->locatorType != SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE &&
        locator->locatorType != SL_DATALOCATOR_BUFFERQUEUE) ||
       (pcm->formatType != SL_DATAFORMAT_PCM &&
-       pcm->formatType != SL_ANDROID_DATAFORMAT_PCM_EX) ||
-      *(SLuint32 *)sink->pLocator != SL_DATALOCATOR_OUTPUTMIX)
+       pcm->formatType != SL_ANDROID_DATAFORMAT_PCM_EX))
     return SL_RESULT_CONTENT_UNSUPPORTED;
   if (!locator->numBuffers || locator->numBuffers > 1024 || !pcm->numChannels ||
       pcm->numChannels > 8 || !pcm->samplesPerSec ||
@@ -407,7 +490,7 @@ static SLresult engine_player(SLEngineItf self, SLObjectItf *out,
       (pcm->containerSize != 8 && pcm->containerSize != 16 &&
        pcm->containerSize != 24 && pcm->containerSize != 32))
     return SL_RESULT_PARAMETER_INVALID;
-  OutputObject *o = create_object(SL_OBJECTID_AUDIOPLAYER);
+  OutputObject *o = create_object(kind);
   if (!o)
     return 3;
   o->pcm = *pcm;
@@ -428,6 +511,37 @@ static SLresult engine_player(SLEngineItf self, SLObjectItf *out,
   *out = (SLObjectItf)&o->object;
   return 0;
 }
+static SLresult engine_player(SLEngineItf self, SLObjectItf *out,
+                              SLDataSource *source, SLDataSink *sink,
+                              SLuint32 count, const SLInterfaceID *ids,
+                              const SLboolean *required) {
+  (void)self;
+  if (!out || !source || !source->pLocator || !source->pFormat || !sink ||
+      !sink->pLocator)
+    return 2;
+  *out = 0;
+  SLDataLocator_AndroidSimpleBufferQueue *locator = source->pLocator;
+  SLDataFormat_PCM *pcm = source->pFormat;
+  if (*(SLuint32 *)sink->pLocator != SL_DATALOCATOR_OUTPUTMIX)
+    return SL_RESULT_CONTENT_UNSUPPORTED;
+  return create_stream(SL_OBJECTID_AUDIOPLAYER, out, locator, pcm, count, ids,
+                       required);
+}
+static SLresult engine_recorder(SLEngineItf self, SLObjectItf *out,
+                                SLDataSource *source, SLDataSink *sink,
+                                SLuint32 count, const SLInterfaceID *ids,
+                                const SLboolean *required) {
+  (void)self;
+  if (!out || !source || !source->pLocator || !sink || !sink->pLocator ||
+      !sink->pFormat)
+    return SL_RESULT_PARAMETER_INVALID;
+  *out = 0;
+  SLDataLocator_AndroidSimpleBufferQueue *locator = sink->pLocator;
+  if (*(SLuint32 *)source->pLocator != SL_DATALOCATOR_IODEVICE)
+    return SL_RESULT_CONTENT_UNSUPPORTED;
+  return create_stream(SL_OBJECTID_AUDIORECORDER, out, locator, sink->pFormat,
+                       count, ids, required);
+}
 static void fill_table(void *table, size_t bytes) {
   void **slots = table;
   for (size_t i = 0; i < bytes / sizeof(void *); ++i)
@@ -437,6 +551,7 @@ static void initialize_tables(void) {
   fill_table(&objectTable, sizeof(objectTable));
   fill_table(&engineTable, sizeof(engineTable));
   fill_table(&playTable, sizeof(playTable));
+  fill_table(&recordTable, sizeof(recordTable));
   fill_table(&queueTable, sizeof(queueTable));
   fill_table(&volumeTable, sizeof(volumeTable));
   fill_table(&configTable, sizeof(configTable));
@@ -446,6 +561,11 @@ static void initialize_tables(void) {
   objectTable.Destroy = object_destroy;
   engineTable.CreateAudioPlayer = engine_player;
   engineTable.CreateOutputMix = engine_mix;
+  engineTable.CreateAudioRecorder = engine_recorder;
+  recordTable.SetRecordState = record_set;
+  /* The same functions but for the interface's type. */
+  recordTable.GetRecordState = (void *)play_state;
+  recordTable.GetPosition = (void *)play_position;
   playTable.SetPlayState = play_set;
   playTable.GetPlayState = play_state;
   playTable.GetDuration = play_duration;

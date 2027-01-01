@@ -1,6 +1,6 @@
 {
   "name": "axrb-emulatorless-launcher",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "private": true,
   "description": "Quest library and native Windows AXRB launcher",
   "license": "GPL-3.0-or-later",
@@ -75,7 +75,12 @@
         }
       ],
       "artifactName": "AXRB-Emulatorless-${version}.${ext}",
-      "icon": "assets/axrb.ico"
+      "icon": "assets/axrb.ico",
+      "publish": {
+        "provider": "github",
+        "owner": "Android-XR-Bridge",
+        "repo": "AXRB"
+      }
     },
     "portable": {
       "unpackDirName": false
@@ -88,7 +93,8 @@
       "deleteAppDataOnUninstall": false,
       "createDesktopShortcut": true,
       "shortcutName": "AXRB-Emulatorless",
-      "runAfterFinish": true
+      "runAfterFinish": true,
+      "include": "installer.nsh"
     },
     "beforePack": "./prepare-builder.cjs",
     "afterPack": "./verify-packaged-release.cjs",

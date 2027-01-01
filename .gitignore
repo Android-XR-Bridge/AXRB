@@ -76,3 +76,6 @@ meta-session.bin
 graphify-out/.graphify_python
 graphify-out/.graphify_root
 graphify-out/cache/
+
+# Generated macOS icon
+launcher/assets/axrb.icns

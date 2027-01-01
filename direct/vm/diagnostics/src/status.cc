@@ -1,6 +1,8 @@
 #include "arun/status.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <array>
 #include <cstdio>
@@ -89,6 +91,7 @@ Status Err(ReasonCode code, std::string message) {
   return Status(code, std::move(message));
 }
 
+#ifdef _WIN32
 Status Win32Err(std::string_view what, unsigned long last_error) {
   char* buffer = nullptr;
   const DWORD len = FormatMessageA(
@@ -118,5 +121,6 @@ Status Win32Err(std::string_view what, unsigned long last_error) {
   message += prefix;
   return Status(ReasonCode::kHostOsError, std::move(message));
 }
+#endif
 
 }  // namespace arun

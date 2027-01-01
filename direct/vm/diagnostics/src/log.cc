@@ -1,10 +1,18 @@
 #include "arun/log.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <pthread.h>
+#include <unistd.h>
+#endif
 
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <ctime>
+#include <filesystem>
 #include <mutex>
 
 namespace arun::log {
@@ -28,10 +36,50 @@ constexpr Level kDefaultLevel(Category c) {
   }
 }
 
+#ifdef _WIN32
+using File = HANDLE;
+const File kNoFile = INVALID_HANDLE_VALUE;
+File StandardError() { return GetStdHandle(STD_ERROR_HANDLE); }
+void Write(File file, const char* text, std::size_t length) {
+  DWORD written = 0;
+  WriteFile(file, text, static_cast<DWORD>(length), &written, nullptr);
+}
+File OpenAppend(const std::wstring& path) {
+  return CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                     OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+}
+void Close(File file) { CloseHandle(file); }
+unsigned long ThreadId() { return GetCurrentThreadId(); }
+void LocalTime(std::tm* tm, const std::time_t* t) { localtime_s(tm, t); }
+#else
+using File = int;
+constexpr File kNoFile = -1;
+File StandardError() { return STDERR_FILENO; }
+void Write(File file, const char* text, std::size_t length) {
+  if (write(file, text, length) < 0) {
+    // There is nowhere to say so.
+  }
+}
+File OpenAppend(const std::wstring& path) {
+  return open(std::filesystem::path(path).c_str(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
+}
+void Close(File file) { close(file); }
+unsigned long ThreadId() {
+#ifdef __APPLE__
+  std::uint64_t id = 0;
+  pthread_threadid_np(nullptr, &id);
+  return static_cast<unsigned long>(id);
+#else
+  return static_cast<unsigned long>(gettid());
+#endif
+}
+void LocalTime(std::tm* tm, const std::time_t* t) { localtime_r(t, tm); }
+#endif
+
 struct State {
   std::mutex mutex;
   std::array<Level, kCategoryCount> levels{};
-  HANDLE file = INVALID_HANDLE_VALUE;
+  File file = kNoFile;
 
   State() {
     for (std::size_t i = 0; i < kCategoryCount; ++i) {
@@ -105,13 +153,13 @@ void Emit(Category category, Level level, std::string_view message) {
   const auto ms = duration_cast<milliseconds>(now.time_since_epoch()) % 1000;
   const std::time_t t = system_clock::to_time_t(now);
   std::tm tm{};
-  localtime_s(&tm, &t);
+  LocalTime(&tm, &t);
 
   char line[4096];
   const int n = std::snprintf(
       line, sizeof(line), "%02d:%02d:%02d.%03lld [%s] %-9s tid=%lu %.*s\n",
       tm.tm_hour, tm.tm_min, tm.tm_sec, static_cast<long long>(ms.count()),
-      LevelName(level), CategoryName(category), GetCurrentThreadId(),
+      LevelName(level), CategoryName(category), ThreadId(),
       static_cast<int>(message.size()), message.data());
   if (n <= 0) return;
   const std::size_t len = (static_cast<std::size_t>(n) < sizeof(line))
@@ -120,21 +168,16 @@ void Emit(Category category, Level level, std::string_view message) {
 
   State& s = state();
   std::lock_guard lock(s.mutex);
-  DWORD written = 0;
-  WriteFile(GetStdHandle(STD_ERROR_HANDLE), line, static_cast<DWORD>(len), &written, nullptr);
-  if (s.file != INVALID_HANDLE_VALUE) {
-    WriteFile(s.file, line, static_cast<DWORD>(len), &written, nullptr);
-  }
+  Write(StandardError(), line, len);
+  if (s.file != kNoFile) Write(s.file, line, len);
 }
 
 bool OpenFileSink(const std::wstring& path) {
-  HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA,
-                         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                         OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (h == INVALID_HANDLE_VALUE) return false;
+  const File h = OpenAppend(path);
+  if (h == kNoFile) return false;
   State& s = state();
   std::lock_guard lock(s.mutex);
-  if (s.file != INVALID_HANDLE_VALUE) CloseHandle(s.file);
+  if (s.file != kNoFile) Close(s.file);
   s.file = h;
   return true;
 }
@@ -142,9 +185,9 @@ bool OpenFileSink(const std::wstring& path) {
 void CloseFileSink() {
   State& s = state();
   std::lock_guard lock(s.mutex);
-  if (s.file != INVALID_HANDLE_VALUE) {
-    CloseHandle(s.file);
-    s.file = INVALID_HANDLE_VALUE;
+  if (s.file != kNoFile) {
+    Close(s.file);
+    s.file = kNoFile;
   }
 }
 

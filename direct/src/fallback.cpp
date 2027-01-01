@@ -1,17 +1,19 @@
 // Instructions Dynarmic does not translate, executed one at a time on the
-// thread's register state: the ARMv8.1 LSE atomics (CAS, CASP, LD<op>, SWP),
-// RCPC loads/stores (LDAPR, LDAPUR, STLUR) and reads of the ID registers that
-// Linux emulates for user space. All atomics act on the identity-mapped guest
+// thread's register state: CASP and reads of the ID registers that Linux
+// emulates for user space. (AXRB's Dynarmic translates the other ARMv8.1 LSE
+// atomics, CAS, LD<op> and SWP, and the RCPC loads and stores itself; they
+// remain here for a translator without that, and their memory operations are
+// what the translator calls when its own atomic instruction faulted.) All atomics act on the identity-mapped guest
 // memory with host atomic instructions, so they interoperate with Dynarmic's
 // exclusive-monitor implementation (which also compare-exchanges memory).
 
 #include "cpu.h"
+#include "hle/lse_advertise.h"
 #include "linux.h"
 #include "log.h"
 #include "memory.h"
-
-#include <intrin.h>
-#include <windows.h>
+#include "platform/atomics.h"
+#include "platform/faults.h"
 
 #include <atomic>
 #include <cstring>
@@ -37,44 +39,8 @@ int64_t sign_extend(uint64_t v, int bytes) {
     return static_cast<int64_t>(v << shift) >> shift;
 }
 
-// Atomic compare-exchange of `bytes` at `address`. Returns the old value.
-// Faults propagate as a structured exception to the caller's __try.
-uint64_t cmpxchg(uint64_t address, uint64_t expected, uint64_t desired, int bytes) {
-    switch (bytes) {
-        case 1:
-            return static_cast<uint8_t>(_InterlockedCompareExchange8(reinterpret_cast<volatile char*>(address),
-                                                                     static_cast<char>(desired), static_cast<char>(expected)));
-        case 2:
-            return static_cast<uint16_t>(_InterlockedCompareExchange16(reinterpret_cast<volatile short*>(address),
-                                                                       static_cast<short>(desired), static_cast<short>(expected)));
-        case 4:
-            return static_cast<uint32_t>(_InterlockedCompareExchange(reinterpret_cast<volatile long*>(address),
-                                                                     static_cast<long>(desired), static_cast<long>(expected)));
-        default:
-            return static_cast<uint64_t>(_InterlockedCompareExchange64(reinterpret_cast<volatile long long*>(address),
-                                                                       static_cast<long long>(desired),
-                                                                       static_cast<long long>(expected)));
-    }
-}
-
-uint64_t load(uint64_t address, int bytes) {
-    switch (bytes) {
-        case 1: return *reinterpret_cast<volatile uint8_t*>(address);
-        case 2: return *reinterpret_cast<volatile uint16_t*>(address);
-        case 4: return *reinterpret_cast<volatile uint32_t*>(address);
-        default: return *reinterpret_cast<volatile uint64_t*>(address);
-    }
-}
-
-void store(uint64_t address, uint64_t value, int bytes) {
-    switch (bytes) {
-        case 1: *reinterpret_cast<volatile uint8_t*>(address) = static_cast<uint8_t>(value); break;
-        case 2: *reinterpret_cast<volatile uint16_t*>(address) = static_cast<uint16_t>(value); break;
-        case 4: *reinterpret_cast<volatile uint32_t*>(address) = static_cast<uint32_t>(value); break;
-        default: *reinterpret_cast<volatile uint64_t*>(address) = value; break;
-    }
-    _ReadWriteBarrier();
-}
+using atomics::load;
+using atomics::store;
 
 // LD<op>: returns the old value; `op` 0-7 as in the encoding.
 uint64_t atomic_rmw(uint64_t address, uint64_t operand, int op, int bytes) {
@@ -94,23 +60,15 @@ uint64_t atomic_rmw(uint64_t address, uint64_t operand, int op, int bytes) {
             default: next = old < operand ? old : operand; break;   // UMIN
         }
         next &= m;
-        uint64_t seen = cmpxchg(address, old, next, bytes);
+        uint64_t seen = atomics::compare_exchange(address, old, next, bytes);
         if (seen == old) return old;
         old = seen;
     }
 }
 
-uint64_t swap(uint64_t address, uint64_t value, int bytes) {
-    switch (bytes) {
-        case 1: return static_cast<uint8_t>(_InterlockedExchange8(reinterpret_cast<volatile char*>(address), static_cast<char>(value)));
-        case 2: return static_cast<uint16_t>(_InterlockedExchange16(reinterpret_cast<volatile short*>(address), static_cast<short>(value)));
-        case 4: return static_cast<uint32_t>(_InterlockedExchange(reinterpret_cast<volatile long*>(address), static_cast<long>(value)));
-        default: return static_cast<uint64_t>(_InterlockedExchange64(reinterpret_cast<volatile long long*>(address), static_cast<long long>(value)));
-    }
-}
-
 // The sanitized ID register values Linux reports to EL0 (arch/arm64/kernel/cpufeature.c),
-// for a Cortex-A78C-class core without LSE (matching AT_HWCAP).
+// for a Cortex-A78C-class core, without LSE unless the HLE runtime advertises
+// it (hle/lse_advertise.h), matching AT_HWCAP.
 bool id_register(uint32_t sysreg, uint64_t& value) {
     uint32_t op0 = 2 + ((sysreg >> 14) & 1), op1 = (sysreg >> 11) & 7, crn = (sysreg >> 7) & 15, crm = (sysreg >> 3) & 15,
              op2 = sysreg & 7;
@@ -122,7 +80,7 @@ bool id_register(uint32_t sysreg, uint64_t& value) {
         case (0 << 3) | 6: value = 0; return true;                   // REVIDR_EL1
         case (4 << 3) | 0: value = 0x0000000000000011ull; return true;  // ID_AA64PFR0: EL0/EL1 AArch64, FP, AdvSIMD
         case (6 << 3) | 0:                                           // ID_AA64ISAR0: AES+PMULL, SHA1, SHA2, CRC32
-            value = (2ull << 4) | (1ull << 8) | (1ull << 12) | (1ull << 16);
+            value = hle::lse_isar0((2ull << 4) | (1ull << 8) | (1ull << 12) | (1ull << 16), hle::lse_advertised());
             return true;
         default:
             if (crm >= 1 && crm <= 7) return true;  // other ID registers read as zero
@@ -142,10 +100,9 @@ bool execute(GuestThread& t, uint64_t pc, uint32_t insn) {
         if (o3 == 0) {
             old = atomic_rmw(address, r.x(rs), opc, bytes);
         } else if (opc == 0) {
-            old = swap(address, r.x(rs) & mask_for(bytes), bytes);
+            old = atomics::exchange(address, r.x(rs) & mask_for(bytes), bytes);
         } else if (opc == 4 && rs == 31) {  // LDAPR
             old = load(address, bytes);
-            _ReadWriteBarrier();
         } else {
             return false;
         }
@@ -158,7 +115,7 @@ bool execute(GuestThread& t, uint64_t pc, uint32_t insn) {
         int bytes = 1 << (insn >> 30);
         int rs = (insn >> 16) & 31, rn = (insn >> 5) & 31, rt = insn & 31;
         uint64_t m = mask_for(bytes);
-        uint64_t old = cmpxchg(untag(r.xsp(rn)), r.x(rs) & m, r.x(rt) & m, bytes);
+        uint64_t old = atomics::compare_exchange(untag(r.xsp(rn)), r.x(rs) & m, r.x(rt) & m, bytes);
         r.set(rs, old);
         set_pc(t, pc + 4);
         return true;
@@ -170,15 +127,14 @@ bool execute(GuestThread& t, uint64_t pc, uint32_t insn) {
         if ((rs & 1) || (rt & 1)) return false;
         uint64_t address = untag(r.xsp(rn));
         if (wide) {
-            long long compare[2] = {static_cast<long long>(r.x(rs)), static_cast<long long>(r.x(rs + 1))};
-            _InterlockedCompareExchange128(reinterpret_cast<volatile long long*>(address), static_cast<long long>(r.x(rt + 1)),
-                                           static_cast<long long>(r.x(rt)), compare);
-            r.set(rs, static_cast<uint64_t>(compare[0]));
-            r.set(rs + 1, static_cast<uint64_t>(compare[1]));
+            uint64_t compare[2] = {r.x(rs), r.x(rs + 1)};
+            atomics::compare_exchange_pair(address, compare, r.x(rt), r.x(rt + 1));
+            r.set(rs, compare[0]);
+            r.set(rs + 1, compare[1]);
         } else {
             uint64_t expected = (r.x(rs) & 0xffffffffull) | (r.x(rs + 1) << 32);
             uint64_t desired = (r.x(rt) & 0xffffffffull) | (r.x(rt + 1) << 32);
-            uint64_t old = cmpxchg(address, expected, desired, 8);
+            uint64_t old = atomics::compare_exchange(address, expected, desired, 8);
             r.set(rs, old & 0xffffffffull);
             r.set(rs + 1, old >> 32);
         }
@@ -192,7 +148,6 @@ bool execute(GuestThread& t, uint64_t pc, uint32_t insn) {
         int64_t imm = static_cast<int64_t>(static_cast<int32_t>(insn << 11) >> 23);
         uint64_t address = untag(r.xsp(rn)) + static_cast<uint64_t>(imm);
         if (opc == 0) {
-            _ReadWriteBarrier();
             store(address, r.x(rt), bytes);
         } else {
             uint64_t v = load(address, bytes);
@@ -222,28 +177,24 @@ bool execute(GuestThread& t, uint64_t pc, uint32_t insn) {
     return false;
 }
 
-int access_filter(EXCEPTION_POINTERS* info, uint64_t* address) {
-    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
-    *address = info->ExceptionRecord->ExceptionInformation[1];
-    return EXCEPTION_EXECUTE_HANDLER;
-}
-
-bool execute_guarded(GuestThread& t, uint64_t pc, uint32_t insn, bool& faulted, uint64_t& fault_address) {
-    __try {
-        return execute(t, pc, insn);
-    } __except (access_filter(GetExceptionInformation(), &fault_address)) {
-        faulted = true;
-        return true;
-    }
-}
-
 }  // namespace
 
+bool atomic_compare_swap(uint64_t address, uint64_t expected, uint64_t desired, int bytes, uint64_t& old) {
+    const uint64_t m = mask_for(bytes);
+    return faults::guarded([&] { old = atomics::compare_exchange(address, expected & m, desired & m, bytes); });
+}
+
+bool atomic_fetch_op(uint64_t address, uint64_t operand, int op, int bytes, uint64_t& old) {
+    if (op < 0 || op > 8) return false;
+    return faults::guarded([&] {
+        old = op == 0 ? atomics::exchange(address, operand & mask_for(bytes), bytes) : atomic_rmw(address, operand, op - 1, bytes);
+    });
+}
+
 bool interpret_instruction(GuestThread& thread, uint64_t pc, uint32_t instruction) {
-    bool faulted = false;
     uint64_t fault_address = 0;
-    bool known = execute_guarded(thread, pc, instruction, faulted, fault_address);
-    if (faulted) {
+    bool known = false;
+    if (!faults::guarded([&] { known = execute(thread, pc, instruction); }, &fault_address)) {
         cpu_raise(thread, SIGSEGV_, SEGV_MAPERR_, fault_address, pc);
         return true;
     }

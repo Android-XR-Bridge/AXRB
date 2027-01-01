@@ -1,7 +1,8 @@
 #include "log.h"
 
-#include <windows.h>
+#include "platform/os.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -61,7 +62,7 @@ void log_writev(LogLevel level, const char* tag, const char* format, va_list arg
     std::vsnprintf(body, sizeof body, format, args);
     double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_start).count();
     char line[4300];
-    int n = std::snprintf(line, sizeof line, "%9.3f %5lu %s/%s: %s\n", seconds, GetCurrentThreadId(), level_name(level),
+    int n = std::snprintf(line, sizeof line, "%9.3f %5lu %s/%s: %s\n", seconds, static_cast<unsigned long>(os::thread_id()), level_name(level),
                           tag, body);
     if (n < 0) return;
     if (n > static_cast<int>(sizeof line) - 1) n = sizeof line - 1;
@@ -97,15 +98,22 @@ void log_flush() {
     if (g_file) std::fflush(g_file);
 }
 
+namespace {
+std::atomic<void (*)()> g_crash_hook{nullptr};
+}
+void on_crash(void (*what)()) { g_crash_hook.store(what); }
+void crashing() {
+    if (auto* what = g_crash_hook.load()) what();
+}
+
 void fatal(const char* format, ...) {
+    crashing();
     va_list args;
     va_start(args, format);
     log_writev(LogLevel::Error, "fatal", format, args);
     va_end(args);
     log_flush();
-    TerminateProcess(GetCurrentProcess(), 70);
-    for (;;) {
-    }
+    os::exit_process(70);
 }
 
 }  // namespace axrb

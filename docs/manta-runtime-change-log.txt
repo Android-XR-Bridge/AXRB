@@ -1,0 +1,28 @@
+MANTA / BATMAN DIRECT RUNTIME INVESTIGATION - 2026-10-07
+
+Observed baseline
+- The current imported game contains the external bundles and mounts them under Android/obb/com.camouflaj.manta.
+- The live run loads content and submits GPU-shared eye frames. The user confirmed that the game is playable before the audio changes below. Do not attribute that existing success to this patch.
+- MetaXRAudioWwise reports that OculusEndpointSink cannot get default device info, followed by repeated initialization failures.
+- Direct's AudioSystem.listAudioPorts returned a successful empty list. AudioPortEventHandler also attempted to connect to an absent Android audio-policy service.
+
+General runtime fix (no APK or game-name-specific changes)
+- direct/art/java/com/axrb/runtime/HostAudio.java: expose the Direct default output route through a real AOSP AudioDevicePort. Route ID 2 agrees with AAudioStream_getDeviceId; stereo 48 kHz, PCM16 and float PCM; no input device advertised.
+- direct/art/art_bridge.c: route listAudioPorts to HostAudio. Keep listAudioPatches empty with a matching stable generation. Replace AudioPortEventHandler's native setup/finalize for the fixed virtual route, retaining AOSP's initial device-callback delivery without waiting for an Android audio-policy daemon.
+- direct/art/java/com/axrb/runtime/HostPlatformServices.java: isBluetoothA2dpOn returns false for Direct's non-Bluetooth guest route.
+- This describes the stable virtual output used by the WASAPI backend, not an inventory of Windows hardware or microphone support.
+
+Validation
+- New direct/tests/art/AudioDeviceProbe.java and direct/tools/test_audio_devices.py exercise real AOSP enumeration, PCM capabilities, stereo, route-ID stability, output-only filtering, Bluetooth query and initial device callback/unregistration.
+- The old installed runtime fails the probe with 'one default output route'. The rebuilt runtime passes under both Dynarmic and Digitalis.
+- Native bridge and bootstrap builds pass. Evidence is in out/batman-diagnostics/audio-probe-*.
+- Actual Manta audio after the update still requires a new game session; the running playable session was intentionally left alone.
+
+Deployment
+- Built artifacts staged under out/direct for subsequent launcher packaging. Version remains 1.0.3; no installer rebuilt for this task.
+- Windows locks the active runtime DEX. A local updater waits for the current Manta process to exit, then verifies hashes and replaces the installed bootstrap and bridge. Its status, targets, backups and hashes are in out/batman-diagnostics/audio-deployment.json. Timeout is 24 hours; failures leave an explicit status/error record.
+- Backups are under out/batman-diagnostics/pre-audio-fix. OVRPort checkout and APKs are untouched.
+
+AOSP references (pinned Android 16 framework)
+https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android16-release/media/java/android/media/AudioDevicePort.java
+https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android16-release/media/java/android/media/AudioPortEventHandler.java

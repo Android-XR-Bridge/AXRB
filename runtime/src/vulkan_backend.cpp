@@ -133,7 +133,7 @@ bool VulkanBackend::ensure_buffer(VkDeviceSize bytes) {
 void VulkanBackend::shutdown() {
     drain_publication();
     if (!device_) return;
-    vkQueueWaitIdle(queue_);
+    wait_queue_idle();
     if (mapped_) vkUnmapMemory(device_, bufferMemory_);
     if (buffer_) vkDestroyBuffer(device_, buffer_, nullptr);
     if (bufferMemory_) vkFreeMemory(device_, bufferMemory_, nullptr);
@@ -146,11 +146,13 @@ void VulkanBackend::shutdown() {
     *this = {};
 }
 bool VulkanBackend::allocate_image(VkImage& image, VkDeviceMemory& memory, VkFormat format,
-                                  uint32_t width, uint32_t height, uint32_t layers, VkImageUsageFlags usage, uint32_t mips) {
+                                  uint32_t width, uint32_t height, uint32_t layers, VkImageUsageFlags usage, uint32_t mips,
+                                  VkImageCreateInfo* created) {
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     info.imageType = VK_IMAGE_TYPE_2D; info.format = format; info.extent = {width, height, 1};
     info.mipLevels = mips; info.arrayLayers = layers; info.samples = VK_SAMPLE_COUNT_1_BIT;
     info.tiling = VK_IMAGE_TILING_OPTIMAL; info.usage = usage;
+    if (created) *created = info;
     if (!ok(vkCreateImage(device_, &info, nullptr, &image), "create image")) return false;
     VkMemoryRequirements req{}; vkGetImageMemoryRequirements(device_, image, &req);
     VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -177,12 +179,20 @@ bool VulkanBackend::finish(bool defer) {
     if (!ok(vkEndCommandBuffer(cmd_), "end commands") || !ok(vkResetFences(device_, 1, &fence_), "reset fence")) return false;
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO}; submit.commandBufferCount = 1; submit.pCommandBuffers = &cmd_;
     const auto prepared = trace ? VulkanFinishTrace::Clock::now() : VulkanFinishTrace::Clock::time_point{};
-    if (!ok(vkQueueSubmit(queue_, 1, &submit, fence_), "submit")) return false;
+    if (lockQueue_) lockQueue_(queueLockContext_);
+    const VkResult submitted_result = vkQueueSubmit(queue_, 1, &submit, fence_);
+    if (unlockQueue_) unlockQueue_(queueLockContext_);
+    if (!ok(submitted_result, "submit")) return false;
     const auto submitted = trace ? VulkanFinishTrace::Clock::now() : VulkanFinishTrace::Clock::time_point{};
     if (defer) return true;
     const bool completed = wait_copy();
     if (trace) trace->record(entered, prepared, submitted, VulkanFinishTrace::Clock::now());
     return completed;
+}
+void VulkanBackend::wait_queue_idle() {
+    if (lockQueue_) lockQueue_(queueLockContext_);
+    vkQueueWaitIdle(queue_);
+    if (unlockQueue_) unlockQueue_(queueLockContext_);
 }
 bool VulkanBackend::wait_copy() {
     return ok(vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX), "wait fence");
@@ -234,7 +244,7 @@ XrResult VulkanBackend::create(VulkanSwapchain& sc, const XrSwapchainCreateInfo&
     if (info.usageFlags & XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT) usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     const uint32_t imageCount = (info.createFlags & XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT) ? 1 : 3;
     for (uint32_t i = 0; i < imageCount; ++i) {
-        if (!allocate_image(sc.images[i], sc.memory[i], sc.format, info.width, info.height, sc.layers, usage, info.mipCount)) { destroy(sc); return XR_ERROR_RUNTIME_FAILURE; }
+        if (!allocate_image(sc.images[i], sc.memory[i], sc.format, info.width, info.height, sc.layers, usage, info.mipCount, &sc.createInfo)) { destroy(sc); return XR_ERROR_RUNTIME_FAILURE; }
     }
     // Initialize before handing images to the app; xrWaitSwapchainImage never touches its queue.
     if (!begin()) { destroy(sc); return XR_ERROR_RUNTIME_FAILURE; }
@@ -245,12 +255,43 @@ XrResult VulkanBackend::create(VulkanSwapchain& sc, const XrSwapchainCreateInfo&
         depth ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT :
                 VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, aspect, info.mipCount);
     if (!finish()) { destroy(sc); return XR_ERROR_RUNTIME_FAILURE; }
+    for (auto& image : sc.layouts) image.fill(depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    return XR_SUCCESS;
+}
+XrResult VulkanBackend::create_for_gles(VulkanSwapchain& sc, const XrSwapchainCreateInfo& info, VkFormat format, bool perLayer) {
+    // ANGLE renders into the images and may sample or copy them.
+    XrSwapchainCreateInfo vulkan = info;
+    vulkan.format = format;
+    vulkan.usageFlags |= XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+    if (!perLayer) {
+        const XrResult result = create(sc, vulkan);
+        sc.bottomUp = result == XR_SUCCESS;
+        return result;
+    }
+    if (info.arraySize > sc.layerImages[0].size()) return XR_ERROR_FEATURE_UNSUPPORTED;
+    vulkan.arraySize = 1;
+    vulkan.mipCount = 1;
+    for (uint32_t layer = 0; layer < info.arraySize; ++layer) {
+        VulkanSwapchain part;
+        const XrResult result = create(part, vulkan);
+        if (result != XR_SUCCESS) { destroy(sc); return result; }
+        for (uint32_t i = 0; i < part.images.size(); ++i) {
+            sc.layerImages[i][layer] = part.images[i];
+            sc.layerMemory[i][layer] = part.memory[i];
+        }
+        sc.createInfo = part.createInfo;
+        sc.format = part.format;
+    }
+    sc.perLayer = true;
+    sc.bottomUp = true;
+    sc.layers = info.arraySize;
+    for (auto& image : sc.layouts) image.fill(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     return XR_SUCCESS;
 }
 void VulkanBackend::destroy(VulkanSwapchain& sc) {
     drain_publication();
     if (device_) {
-        vkQueueWaitIdle(queue_);
+        wait_queue_idle();
         if (sc.surfaceImage) vkDestroyImage(device_, sc.surfaceImage, nullptr);
         if (sc.surfaceMemory) vkFreeMemory(device_, sc.surfaceMemory, nullptr);
         if (sc.surfaceMapped) vkUnmapMemory(device_, sc.surfaceBufferMemory);
@@ -258,6 +299,8 @@ void VulkanBackend::destroy(VulkanSwapchain& sc) {
         if (sc.surfaceBufferMemory) vkFreeMemory(device_, sc.surfaceBufferMemory, nullptr);
         for (auto image : sc.images) if (image) vkDestroyImage(device_, image, nullptr);
         for (auto memory : sc.memory) if (memory) vkFreeMemory(device_, memory, nullptr);
+        for (const auto& layers : sc.layerImages) for (auto image : layers) if (image) vkDestroyImage(device_, image, nullptr);
+        for (const auto& layers : sc.layerMemory) for (auto memory : layers) if (memory) vkFreeMemory(device_, memory, nullptr);
     }
     sc = {};
 }
@@ -291,7 +334,8 @@ bool VulkanBackend::export_batch(const std::vector<VulkanExportRequest>& request
         if (!axrb::protocol::valid_render_extent(request.width, request.height)) return false;
         for (uint32_t eye = 0; eye < 2; ++eye) {
             auto* sc = request.swapchains[eye];
-            if (!sc || request.indices[eye] >= sc->images.size() || !sc->images[request.indices[eye]] ||
+            if (!sc || request.indices[eye] >= sc->images.size() || request.subimages[eye].imageArrayIndex >= sc->layerImages[0].size() ||
+                !sc->image(request.indices[eye], request.subimages[eye].imageArrayIndex) ||
                 (sc->format != VK_FORMAT_R8G8B8A8_UNORM && sc->format != VK_FORMAT_R8G8B8A8_SRGB && sc->format != VK_FORMAT_R16G16B16A16_SFLOAT)) return false;
             const auto format = sc->format == VK_FORMAT_R8G8B8A8_SRGB ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
             if ((!request.mono() || eye == 0) && !ensure_scratch(format, eye, request.width, request.height)) return false;
@@ -318,13 +362,14 @@ bool VulkanBackend::export_batch(const std::vector<VulkanExportRequest>& request
         for (uint32_t eye = 0; eye < (request.mono() ? 1u : 2u); ++eye) {
             const auto& sc = *request.swapchains[eye]; const auto& sub = request.subimages[eye];
             auto& scaled = scaled_[formats[eye] == VK_FORMAT_R8G8B8A8_SRGB ? 1 : 0][eye];
-            const auto image = sc.images[request.indices[eye]];
-            barrier(image, sc.layers, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            const auto image = sc.image(request.indices[eye], sub.imageArrayIndex);
+            auto& layout = sc.layout(request.indices[eye], sub.imageArrayIndex);
+            barrier(image, sc.barrier_layers(), layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                     VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
             barrier(scaled.image, 1, scaled.initialized ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, scaled.initialized ? VK_ACCESS_TRANSFER_READ_BIT : 0, VK_ACCESS_TRANSFER_WRITE_BIT);
             VkImageBlit blit{};
-            blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, sub.imageArrayIndex, 1};
+            blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, sc.base_layer(sub.imageArrayIndex), 1};
             blit.srcOffsets[0] = {sub.imageRect.offset.x, sub.imageRect.offset.y, 0};
             blit.srcOffsets[1] = {sub.imageRect.offset.x + sub.imageRect.extent.width, sub.imageRect.offset.y + sub.imageRect.extent.height, 1};
             if (request.verticalFlip[eye]) std::swap(blit.srcOffsets[0].y, blit.srcOffsets[1].y);
@@ -335,8 +380,9 @@ bool VulkanBackend::export_batch(const std::vector<VulkanExportRequest>& request
             barrier(scaled.image, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
             scaled.initialized = true;
-            barrier(image, sc.layers, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            barrier(image, sc.barrier_layers(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                     VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+            layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         }
     }
     VkBufferMemoryBarrier host{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
@@ -422,22 +468,25 @@ bool VulkanBackend::readback(const VulkanSwapchain* const swapchains[2], const u
         const auto& sc = *swapchains[eye]; const auto& sub = *subimages[eye];
         const auto index = indices[eye]; auto& scaled = *scratch[eye];
         const uint32_t w = width, h = height;
-        barrier(sc.images[index], sc.layers, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        const auto image = sc.image(index, sub.imageArrayIndex);
+        auto& layout = sc.layout(index, sub.imageArrayIndex);
+        barrier(image, sc.barrier_layers(), layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
         barrier(scaled.image, 1, scaled.initialized ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, scaled.initialized ? VK_ACCESS_TRANSFER_READ_BIT : 0, VK_ACCESS_TRANSFER_WRITE_BIT);
-        VkImageBlit blit{}; blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, sub.imageArrayIndex, 1};
+        VkImageBlit blit{}; blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, sc.base_layer(sub.imageArrayIndex), 1};
         blit.srcOffsets[0] = {sub.imageRect.offset.x, sub.imageRect.offset.y, 0};
         blit.srcOffsets[1] = {sub.imageRect.offset.x + sub.imageRect.extent.width, sub.imageRect.offset.y + sub.imageRect.extent.height, 1};
         if (verticalFlip && verticalFlip[eye]) std::swap(blit.srcOffsets[0].y, blit.srcOffsets[1].y);
         blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; blit.dstOffsets[1] = {static_cast<int32_t>(w), static_cast<int32_t>(h), 1};
-        vkCmdBlitImage(cmd_, sc.images[index], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, scaled.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+        vkCmdBlitImage(cmd_, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, scaled.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
         barrier(scaled.image, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
         VkBufferImageCopy copy{}; copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; copy.imageExtent = {w, h, 1};
         copy.bufferOffset = eye * eyeBytes;
         if (!gpuExportEnabled_) vkCmdCopyImageToBuffer(cmd_, scaled.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer_, 1, &copy);
-        barrier(sc.images[index], sc.layers, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        barrier(image, sc.barrier_layers(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                 VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+        layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     }
     VkBufferMemoryBarrier host{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
     host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;

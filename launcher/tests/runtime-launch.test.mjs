@@ -26,6 +26,25 @@ Write-Output "TRANSLATOR:$Translator"
   }
 });
 
+test('Direct launches provide OpenGL ES unless the setting or a profile turns it off', { skip: process.platform !== 'win32', timeout: 15000 }, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'axrb-gles-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const script = path.join(root, 'direct.ps1');
+  await fs.writeFile(script, `param($Apk, $Package, $GameName, $Activity, $Translator, $Executable, $DataDirectory, $Sysroot, $FpsHudEventName, [switch]$Gles)
+Write-Output "GLES:$Gles"
+`);
+  const runtime = new Runtime(root, {}, () => {}, { emulatorEnabled: false });
+  const game = { id: 'test', package: 'com.example.game', activity: 'com.example.game/.Main' };
+  for (const [setting, compatibility, expected] of [[undefined, {}, 'True'], [true, {}, 'True'], [false, {}, 'False'], [true, { vulkanOnly: true }, 'False']]) {
+    runtime.settings.directGles = setting;
+    const result = await new Promise(resolve => runtime.launch(game, (code, output) => resolve({ code, output }), compatibility, {
+      direct: { script, apk: 'fixture.apk', executable: 'fixture.exe', data: root, sysroot: root }
+    }));
+    assert.equal(result.code, 0, result.output);
+    assert.match(result.output, new RegExp(`GLES:${expected}`));
+  }
+});
+
 test('status() reports a stopped, unreachable emulator without throwing', { skip: process.platform !== 'win32', timeout: 15000 }, async () => {
   const root = fileURLToPath(new URL('../..', import.meta.url));
   const runtime = new Runtime(root, { avd: 'axrb-managed-api36', port: 5584, sdk: 'C:\\fixture\\does-not-exist', memoryMB: 8192 });

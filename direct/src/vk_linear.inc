@@ -12,7 +12,15 @@ struct LinearImage {
 };
 std::mutex g_linear_lock;
 std::map<VkImage, std::shared_ptr<LinearImage>> g_linear;
+// g_linear.size(), readable without the lock: games rarely have any linear
+// compressed image, and every barrier, bind and destroy of an image asks.
+std::atomic<size_t> g_linear_count{0};
+bool any_linear_image() {
+  return g_linear_count.load(std::memory_order_acquire) != 0;
+}
 std::shared_ptr<LinearImage> linear_image(VkImage image) {
+  if (!any_linear_image())
+    return nullptr;
   std::lock_guard guard(g_linear_lock);
   auto it = g_linear.find(image);
   return it == g_linear.end() ? nullptr : it->second;
@@ -82,6 +90,7 @@ VkResult create_linear(VkDevice device, const VkImageCreateInfo *info,
   images().created_buffer(linear->buffer, size);
   std::lock_guard guard(g_linear_lock);
   g_linear[*out] = std::move(linear);
+  g_linear_count.store(g_linear.size(), std::memory_order_release);
   return VK_SUCCESS;
 }
 uint64_t GetImageMemoryRequirements(const uint64_t *a) {
@@ -201,6 +210,7 @@ void destroy_linear(VkDevice device, VkImage image) {
     calls->freeMemory(device, linear->backing, nullptr);
   std::lock_guard guard(g_linear_lock);
   g_linear.erase(image);
+  g_linear_count.store(g_linear.size(), std::memory_order_release);
 }
 
 bool upload_linear(VkCommandBuffer command, VkImage image,
@@ -244,6 +254,17 @@ bool upload_linear(VkCommandBuffer command, VkImage image,
 uint64_t CmdPipelineBarrier(const uint64_t *a) {
   auto command = a_<VkCommandBuffer>(a[0]);
   auto *input = a_<const VkImageMemoryBarrier *>(a[9]);
+  if (!any_linear_image()) {
+    // No image needs an upload: the guest's barriers as they are.
+    host<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(
+        command, static_cast<VkPipelineStageFlags>(a[1]),
+        static_cast<VkPipelineStageFlags>(a[2]),
+        static_cast<VkDependencyFlags>(a[3]), static_cast<uint32_t>(a[4]),
+        a_<const VkMemoryBarrier *>(a[5]), static_cast<uint32_t>(a[6]),
+        a_<const VkBufferMemoryBarrier *>(a[7]), static_cast<uint32_t>(a[8]),
+        input);
+    return 0;
+  }
   std::vector<VkImageMemoryBarrier> barriers;
   if (a[8])
     barriers.assign(input, input + a[8]);
@@ -265,6 +286,11 @@ uint64_t CmdPipelineBarrier(const uint64_t *a) {
 }
 uint64_t pipeline_barrier2(const uint64_t *a, const char* name) {
   auto command = a_<VkCommandBuffer>(a[0]);
+  if (!any_linear_image()) {
+    host<PFN_vkCmdPipelineBarrier2>(name)(
+        command, a_<const VkDependencyInfo *>(a[1]));
+    return 0;
+  }
   auto info = *a_<const VkDependencyInfo *>(a[1]);
   std::vector<VkImageMemoryBarrier2> barriers;
   if (info.imageMemoryBarrierCount)

@@ -1,0 +1,215 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Copyright 2006, The Android Open Source Project
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+      http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+<!--
+  The public system_* colors with the values of AOSP's core/res/res/values/colors.xml
+  (Android 16), arranged differently: the roles name the tone of the palette they are.
+  A phone replaces them with colors made from the wallpaper; here they always have
+  these values, those of a device without a wallpaper color.
+-->
+<resources>
+  <!-- The palette: from 0 (white) to 1000 (black). -->
+  <color name="system_neutral1_0">#FFFFFF</color>
+  <color name="system_neutral1_10">#FEFBFF</color>
+  <color name="system_neutral1_50">#F1F0F7</color>
+  <color name="system_neutral1_100">#E2E2E9</color>
+  <color name="system_neutral1_200">#C6C6CD</color>
+  <color name="system_neutral1_300">#ABABB1</color>
+  <color name="system_neutral1_400">#909097</color>
+  <color name="system_neutral1_500">#76777D</color>
+  <color name="system_neutral1_600">#5D5E64</color>
+  <color name="system_neutral1_700">#45464C</color>
+  <color name="system_neutral1_800">#2F3036</color>
+  <color name="system_neutral1_900">#1A1B20</color>
+  <color name="system_neutral1_1000">#000000</color>
+  <color name="system_neutral2_0">#FFFFFF</color>
+  <color name="system_neutral2_10">#FEFBFF</color>
+  <color name="system_neutral2_50">#F0F0FA</color>
+  <color name="system_neutral2_100">#E1E2EC</color>
+  <color name="system_neutral2_200">#C5C6D0</color>
+  <color name="system_neutral2_300">#A9ABB4</color>
+  <color name="system_neutral2_400">#8F9099</color>
+  <color name="system_neutral2_500">#757780</color>
+  <color name="system_neutral2_600">#5C5E67</color>
+  <color name="system_neutral2_700">#44464F</color>
+  <color name="system_neutral2_800">#2E3038</color>
+  <color name="system_neutral2_900">#191B23</color>
+  <color name="system_neutral2_1000">#000000</color>
+  <color name="system_accent1_0">#FFFFFF</color>
+  <color name="system_accent1_10">#FEFBFF</color>
+  <color name="system_accent1_50">#EEF0FF</color>
+  <color name="system_accent1_100">#D9E2FF</color>
+  <color name="system_accent1_200">#B0C6FF</color>
+  <color name="system_accent1_300">#94AAE4</color>
+  <color name="system_accent1_400">#7A90C8</color>
+  <color name="system_accent1_500">#6076AC</color>
+  <color name="system_accent1_600">#475D92</color>
+  <color name="system_accent1_700">#2F4578</color>
+  <color name="system_accent1_800">#152E60</color>
+  <color name="system_accent1_900">#001945</color>
+  <color name="system_accent1_1000">#000000</color>
+  <color name="system_accent2_0">#FFFFFF</color>
+  <color name="system_accent2_10">#FEFBFF</color>
+  <color name="system_accent2_50">#EEF0FF</color>
+  <color name="system_accent2_100">#DCE2F9</color>
+  <color name="system_accent2_200">#C0C6DC</color>
+  <color name="system_accent2_300">#A4ABC1</color>
+  <color name="system_accent2_400">#8A90A5</color>
+  <color name="system_accent2_500">#70778B</color>
+  <color name="system_accent2_600">#575E71</color>
+  <color name="system_accent2_700">#404659</color>
+  <color name="system_accent2_800">#2A3042</color>
+  <color name="system_accent2_900">#151B2C</color>
+  <color name="system_accent2_1000">#000000</color>
+  <color name="system_accent3_0">#FFFFFF</color>
+  <color name="system_accent3_10">#FFFBFF</color>
+  <color name="system_accent3_50">#FFEBFA</color>
+  <color name="system_accent3_100">#FDD7FA</color>
+  <color name="system_accent3_200">#E0BBDD</color>
+  <color name="system_accent3_300">#C3A0C1</color>
+  <color name="system_accent3_400">#A886A6</color>
+  <color name="system_accent3_500">#8C6D8C</color>
+  <color name="system_accent3_600">#725572</color>
+  <color name="system_accent3_700">#593D59</color>
+  <color name="system_accent3_800">#412742</color>
+  <color name="system_accent3_900">#2A122C</color>
+  <color name="system_accent3_1000">#000000</color>
+  <color name="system_error_0">#FFFFFF</color>
+  <color name="system_error_10">#FFFBFF</color>
+  <color name="system_error_50">#FFEDEA</color>
+  <color name="system_error_100">#FFDAD6</color>
+  <color name="system_error_200">#FFB4AB</color>
+  <color name="system_error_300">#FF897D</color>
+  <color name="system_error_400">#FF5449</color>
+  <color name="system_error_500">#DE3730</color>
+  <color name="system_error_600">#BA1A1A</color>
+  <color name="system_error_700">#93000A</color>
+  <color name="system_error_800">#690005</color>
+  <color name="system_error_900">#410002</color>
+  <color name="system_error_1000">#000000</color>
+
+  <!-- Roles in a light theme. -->
+  <color name="system_primary_container_light">@color/system_accent1_100</color>
+  <color name="system_on_primary_container_light">@color/system_accent1_700</color>
+  <color name="system_primary_light">@color/system_accent1_600</color>
+  <color name="system_on_primary_light">@color/system_accent1_0</color>
+  <color name="system_secondary_container_light">@color/system_accent2_100</color>
+  <color name="system_on_secondary_container_light">@color/system_accent2_700</color>
+  <color name="system_secondary_light">@color/system_accent2_600</color>
+  <color name="system_on_secondary_light">@color/system_accent2_0</color>
+  <color name="system_tertiary_container_light">@color/system_accent3_100</color>
+  <color name="system_on_tertiary_container_light">@color/system_accent3_700</color>
+  <color name="system_tertiary_light">@color/system_accent3_600</color>
+  <color name="system_on_tertiary_light">@color/system_accent3_0</color>
+  <color name="system_background_light">#FAF8FF</color>
+  <color name="system_on_background_light">@color/system_neutral1_900</color>
+  <color name="system_surface_light">#FAF8FF</color>
+  <color name="system_on_surface_light">@color/system_neutral1_900</color>
+  <color name="system_surface_container_low_light">#F4F3FA</color>
+  <color name="system_surface_container_lowest_light">@color/system_neutral1_0</color>
+  <color name="system_surface_container_light">#EEEDF4</color>
+  <color name="system_surface_container_high_light">#E8E7EF</color>
+  <color name="system_surface_container_highest_light">@color/system_neutral1_100</color>
+  <color name="system_surface_bright_light">#FAF8FF</color>
+  <color name="system_surface_dim_light">#DAD9E0</color>
+  <color name="system_surface_variant_light">@color/system_neutral2_100</color>
+  <color name="system_on_surface_variant_light">@color/system_neutral2_700</color>
+  <color name="system_outline_light">@color/system_neutral2_500</color>
+  <color name="system_error_light">@color/system_error_600</color>
+  <color name="system_on_error_light">@color/system_error_0</color>
+  <color name="system_error_container_light">@color/system_error_100</color>
+  <color name="system_on_error_container_light">@color/system_error_700</color>
+  <color name="system_control_activated_light">@color/system_accent1_100</color>
+  <color name="system_control_normal_light">@color/system_neutral2_700</color>
+  <color name="system_control_highlight_light">@color/system_neutral1_1000</color>
+  <color name="system_text_primary_inverse_light">@color/system_neutral1_100</color>
+  <color name="system_text_secondary_and_tertiary_inverse_light">@color/system_neutral2_200</color>
+  <color name="system_text_primary_inverse_disable_only_light">@color/system_neutral1_100</color>
+  <color name="system_text_secondary_and_tertiary_inverse_disabled_light">@color/system_neutral1_100</color>
+  <color name="system_text_hint_inverse_light">@color/system_neutral1_100</color>
+  <color name="system_palette_key_color_primary_light">@color/system_accent1_500</color>
+  <color name="system_palette_key_color_secondary_light">@color/system_accent2_500</color>
+  <color name="system_palette_key_color_tertiary_light">@color/system_accent3_500</color>
+  <color name="system_palette_key_color_neutral_light">@color/system_neutral1_500</color>
+  <color name="system_palette_key_color_neutral_variant_light">@color/system_neutral2_500</color>
+  <color name="system_outline_variant_light">@color/system_neutral2_200</color>
+
+  <!-- Roles in a dark theme. -->
+  <color name="system_primary_container_dark">@color/system_accent1_700</color>
+  <color name="system_on_primary_container_dark">@color/system_accent1_100</color>
+  <color name="system_primary_dark">@color/system_accent1_200</color>
+  <color name="system_on_primary_dark">@color/system_accent1_800</color>
+  <color name="system_secondary_container_dark">@color/system_accent2_700</color>
+  <color name="system_on_secondary_container_dark">@color/system_accent2_100</color>
+  <color name="system_secondary_dark">@color/system_accent2_200</color>
+  <color name="system_on_secondary_dark">@color/system_accent2_800</color>
+  <color name="system_tertiary_container_dark">@color/system_accent3_700</color>
+  <color name="system_on_tertiary_container_dark">@color/system_accent3_100</color>
+  <color name="system_tertiary_dark">@color/system_accent3_200</color>
+  <color name="system_on_tertiary_dark">@color/system_accent3_800</color>
+  <color name="system_background_dark">#121318</color>
+  <color name="system_on_background_dark">@color/system_neutral1_100</color>
+  <color name="system_surface_dark">#121318</color>
+  <color name="system_on_surface_dark">@color/system_neutral1_100</color>
+  <color name="system_surface_container_low_dark">@color/system_neutral1_900</color>
+  <color name="system_surface_container_lowest_dark">#0C0E13</color>
+  <color name="system_surface_container_dark">#1E1F25</color>
+  <color name="system_surface_container_high_dark">#282A2F</color>
+  <color name="system_surface_container_highest_dark">#33343A</color>
+  <color name="system_surface_bright_dark">#38393F</color>
+  <color name="system_surface_dim_dark">#121318</color>
+  <color name="system_surface_variant_dark">@color/system_neutral2_700</color>
+  <color name="system_on_surface_variant_dark">@color/system_neutral2_200</color>
+  <color name="system_outline_dark">@color/system_neutral2_400</color>
+  <color name="system_error_dark">@color/system_error_200</color>
+  <color name="system_on_error_dark">@color/system_error_800</color>
+  <color name="system_error_container_dark">@color/system_error_700</color>
+  <color name="system_on_error_container_dark">@color/system_error_100</color>
+  <color name="system_control_activated_dark">@color/system_accent1_700</color>
+  <color name="system_control_normal_dark">@color/system_neutral2_200</color>
+  <color name="system_control_highlight_dark">@color/system_neutral1_0</color>
+  <color name="system_text_primary_inverse_dark">@color/system_neutral1_900</color>
+  <color name="system_text_secondary_and_tertiary_inverse_dark">@color/system_neutral2_700</color>
+  <color name="system_text_primary_inverse_disable_only_dark">@color/system_neutral1_900</color>
+  <color name="system_text_secondary_and_tertiary_inverse_disabled_dark">@color/system_neutral1_900</color>
+  <color name="system_text_hint_inverse_dark">@color/system_neutral1_900</color>
+  <color name="system_palette_key_color_primary_dark">@color/system_accent1_500</color>
+  <color name="system_palette_key_color_secondary_dark">@color/system_accent2_500</color>
+  <color name="system_palette_key_color_tertiary_dark">@color/system_accent3_500</color>
+  <color name="system_palette_key_color_neutral_dark">@color/system_neutral1_500</color>
+  <color name="system_palette_key_color_neutral_variant_dark">@color/system_neutral2_500</color>
+  <color name="system_outline_variant_dark">@color/system_neutral2_700</color>
+
+  <!-- Roles that are the same in both. -->
+  <color name="system_notification_accent_color">#00000000</color>
+  <color name="system_primary_fixed">@color/system_accent1_100</color>
+  <color name="system_primary_fixed_dim">@color/system_accent1_200</color>
+  <color name="system_on_primary_fixed">@color/system_accent1_900</color>
+  <color name="system_on_primary_fixed_variant">@color/system_accent1_700</color>
+  <color name="system_secondary_fixed">@color/system_accent2_100</color>
+  <color name="system_secondary_fixed_dim">@color/system_accent2_200</color>
+  <color name="system_on_secondary_fixed">@color/system_accent2_900</color>
+  <color name="system_on_secondary_fixed_variant">@color/system_accent2_700</color>
+  <color name="system_tertiary_fixed">@color/system_accent3_100</color>
+  <color name="system_tertiary_fixed_dim">@color/system_accent3_200</color>
+  <color name="system_on_tertiary_fixed">@color/system_accent3_900</color>
+  <color name="system_on_tertiary_fixed_variant">@color/system_accent3_700</color>
+
+  <!-- What the system_*_disabled colors are made of (values-night has the dark ones). -->
+  <color name="system_surface_now">@color/system_surface_light</color>
+  <color name="system_on_surface_now">@color/system_on_surface_light</color>
+  <color name="system_outline_now">@color/system_outline_light</color>
+</resources>

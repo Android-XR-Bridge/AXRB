@@ -166,6 +166,11 @@ struct Optimized {
     std::unique_ptr<berberis::MachineCode> code;  // null: nothing to install
     std::vector<JumpSite> sites;
 };
+// A region translated ahead of execution by another thread (precompile).
+struct AheadRegion {
+    std::unique_ptr<berberis::MachineCode> code;
+    std::vector<JumpSite> sites;
+};
 // Every installed region, in installation order, for guest_pc_for_host_code.
 // The owner appends; a profiler thread reads up to the published count.
 struct RegionLog {
@@ -235,6 +240,16 @@ struct Engine {
     std::atomic<bool> optimizer_done{false};
     std::chrono::steady_clock::time_point next_report = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     RegionLog regions;
+    // Translation ahead of execution. Other threads translate into `ahead`;
+    // the owner installs a region when it reaches its address, so code that
+    // is never reached costs no arena space. `known` mirrors the addresses of
+    // `blocks` for those threads. Invalidations and resets drop both, and
+    // ahead_epoch tells a translation in progress that its source is stale.
+    std::mutex ahead_lock;
+    std::unordered_set<uint64_t> known;
+    std::unordered_map<uint64_t, std::unique_ptr<AheadRegion>> ahead;
+    std::atomic<uint64_t> ahead_epoch{0};
+    std::atomic<size_t> installed_bytes{0};
 };
 static_assert(offsetof(Engine, loop_budget) - offsetof(Engine, state) == sizeof(berberis::ThreadState));
 using Clock = std::chrono::steady_clock;
@@ -363,7 +378,12 @@ void clear_cache(Engine* engine) {
     engine->final_cache.clear();
     engine->recovery.clear();
     engine->cache_bytes = 0;
+    engine->installed_bytes.store(0, std::memory_order_relaxed);
     engine->regions.reset();
+    std::lock_guard held(engine->ahead_lock);
+    engine->known.clear();
+    engine->ahead.clear();
+    engine->ahead_epoch.fetch_add(1, std::memory_order_release);
 }
 Engine* create(Callbacks callbacks) {
     static std::once_flag installed;
@@ -399,14 +419,19 @@ void invalidate_cache(Engine* engine, uint64_t address, uint64_t size) {
     // covers blocks beginning before a modified instruction without flushing
     // unrelated game code. Retired code stays allocated until the next cache
     // reset; no executing thread shares this engine's code.
+    std::unique_lock ahead_held(engine->ahead_lock);
     auto erase_page = [&](auto page) {
         for (const auto pc : page->second) {
             engine->blocks.erase(pc);
+            engine->known.erase(pc);
             point_all(engine, pc, nullptr);
         }
         erased = true;
         return engine->page_blocks.erase(page);
     };
+    // Regions translated ahead from the changed memory, and any in progress.
+    std::erase_if(engine->ahead, [&](const auto& entry) { return entry.first >= first && entry.first <= last; });
+    engine->ahead_epoch.fetch_add(1, std::memory_order_release);
     const auto last_page = last & ~uint64_t{4095};
     const auto pages = ((last_page - first) >> 12) + 1;
     // Most invalidations are tiny. Index by guest page instead of scanning
@@ -423,6 +448,7 @@ void invalidate_cache(Engine* engine, uint64_t address, uint64_t size) {
             else ++it;
         }
     }
+    ahead_held.unlock();
     if (erased) {
         ++engine->generation;
         engine->dispatch_cache.clear();
@@ -497,6 +523,7 @@ Block install(Engine* engine, berberis::MachineCode& code, uint64_t pc, bool opt
     }
     ++engine->compiled;
     engine->cache_bytes += bytes;
+    engine->installed_bytes.store(engine->cache_bytes, std::memory_order_relaxed);
     engine->regions.add(reinterpret_cast<uint64_t>(memory), uint32_t(bytes), pc, optimized);
     // AXRB_DIGITALIS_DUMP=<directory>: every region's host code, for a disassembler
     // (llvm-objdump -D -b binary -m i386:x86-64), named <guest pc>-<tier>-<host address>.
@@ -705,6 +732,77 @@ void install_optimized(Engine* engine) {
 void forget_optimizations(Engine*) {}
 #endif
 
+// The first-tier translation of the region at pc into `out`, on a thread that
+// does not own the engine: as compile() without installing anything.
+bool translate_ahead(Engine* engine, uint64_t pc, AheadRegion& out) {
+    uint64_t end = std::min((pc & ~uint64_t{4095}) + 4096, pc + 256);
+    uint8_t readable[256];
+    if (!fetch(engine, pc, readable, end - pc)) return false;
+    guest_window = {pc, end, readable, true};
+    for (int attempt = 0; attempt != 2; ++attempt) {
+        out.code = std::make_unique<berberis::MachineCode>();
+        emitted_sites.clear();
+        berberis::LiteTranslateParams params;
+        params.end_pc = end;
+        params.allow_dispatch = engine->chain;
+        auto [ok, next] = berberis::TryLiteTranslateRegion(pc, out.code.get(), params);
+        if (ok) {
+            out.sites = std::move(emitted_sites);
+            emitted_sites.clear();
+            guest_window = {};
+            return true;
+        }
+        if (next == pc) break;
+        end = next;
+        guest_window.end = end;
+    }
+    emitted_sites.clear();
+    guest_window = {};
+    return false;
+}
+struct AheadCall { Engine* engine; uint64_t pc; AheadRegion* out; bool ok; };
+void translate_ahead_unguarded(AheadCall* call) {
+    try { call->ok = translate_ahead(call->engine, call->pc, *call->out); } catch (...) { call->ok = false; }
+}
+bool translate_ahead_guarded(AheadCall* call) {
+    __try { translate_ahead_unguarded(call); return call->ok; }
+    __except(GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+}
+
+size_t code_bytes(const Engine* engine) { return engine->installed_bytes.load(std::memory_order_relaxed); }
+
+Ahead precompile(Engine* engine, uint64_t pc) {
+    if (engine->interpret_only || (pc & 3)) return Ahead::Failed;
+    if (engine->installed_bytes.load(std::memory_order_relaxed) >= cache_limit() / 2) return Ahead::Full;
+    {
+        std::lock_guard held(engine->ahead_lock);
+        if (engine->known.contains(pc) || engine->ahead.contains(pc)) return Ahead::Present;
+        if (engine->ahead.size() >= 65536) return Ahead::Full;
+    }
+    uint32_t word{};
+    if (!fetch(engine, pc, &word, sizeof word)) return Ahead::Failed;
+    if ((word & 0xffe0001f) == 0xd4000001) return Ahead::Present;  // SVC sites are the owner's
+    const uint64_t epoch = engine->ahead_epoch.load(std::memory_order_acquire);
+    // As compile(): no guest rounding or FPSR effects in the translator, the
+    // engine's code generation settings, and faults abandon the region.
+    struct Scope {
+        unsigned mxcsr = _mm_getcsr();
+        Engine* previous = active;
+        bool was_optimizing = optimizing;
+        Scope(Engine* engine) { _mm_setcsr(0x1f80); active = engine; optimizing = true; }
+        ~Scope() { _mm_setcsr(mxcsr); active = previous; optimizing = was_optimizing; }
+    } scope(engine);
+    auto region = std::make_unique<AheadRegion>();
+    AheadCall call{engine, pc, region.get(), false};
+    if (!translate_ahead_guarded(&call)) return Ahead::Failed;
+    std::lock_guard held(engine->ahead_lock);
+    if (engine->ahead_epoch.load(std::memory_order_acquire) != epoch || engine->known.contains(pc)) return Ahead::Present;
+    engine->ahead.emplace(pc, std::move(region));
+    return Ahead::Compiled;
+}
+
 Result run(Engine* engine, Registers* registers, uint32_t budget) {
     const auto run_started = engine->profile ? Clock::now() : Clock::time_point{};
     auto& cpu = engine->state.cpu;
@@ -818,13 +916,35 @@ Result run(Engine* engine, Registers* registers, uint32_t budget) {
             if (found == engine->blocks.end()) {
                 engine->blocks.emplace(pc, Block{nullptr, 0, UINT32_MAX, (word >> 5) & 0xffff});
                 engine->page_blocks[pc & ~uint64_t{4095}].push_back(pc);
+                std::lock_guard held(engine->ahead_lock);
+                engine->known.insert(pc);
             }
             cpu.insn_addr += 4;
             engine->result = {Stop::Svc, (word >> 5) & 0xffff}; break;
         }
         if (found == engine->blocks.end()) {
-            const auto start = engine->profile ? Clock::now() : Clock::time_point{};
-            found = engine->blocks.emplace(pc, compile(engine, pc)).first;
+            const auto start = Clock::now();
+            std::unique_ptr<AheadRegion> ready;
+            {
+                std::lock_guard held(engine->ahead_lock);
+                if (auto it = engine->ahead.find(pc); it != engine->ahead.end()) {
+                    ready = std::move(it->second);
+                    engine->ahead.erase(it);
+                }
+                engine->known.insert(pc);
+            }
+            Block block;
+            if (ready) {
+                // Translated ahead: only placed in the arena and connected now.
+                block = install(engine, *ready->code, pc, false, ready->sites);
+                if (block.code) block.countdown = engine->heavy && !engine->force_heavy ? 512u : UINT32_MAX;
+                if (block.code && engine->callbacks.ran_ahead) engine->callbacks.ran_ahead(engine->callbacks.opaque, pc);
+            }
+            if (!block.code) {
+                block = compile(engine, pc);
+                if (engine->callbacks.compiled) engine->callbacks.compiled(engine->callbacks.opaque, pc, elapsed_ns(start));
+            }
+            found = engine->blocks.emplace(pc, block).first;
             engine->page_blocks[pc & ~uint64_t{4095}].push_back(pc);
             publish(engine, pc, found->second);
             if (engine->profile) engine->compile_ns += elapsed_ns(start);

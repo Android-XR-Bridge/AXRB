@@ -19,6 +19,10 @@ struct Callbacks {
     // Optional: completes a non-blocking Linux syscall (number in x[8]) from
     // translated code without leaving it; false selects the regular SVC exit.
     bool (*syscall)(void*, uint64_t* x){};
+    // Optional, on the owning thread: a region was translated for execution,
+    // taking `nanoseconds`; a region translated ahead (precompile) ran first.
+    void (*compiled)(void*, uint64_t pc, uint64_t nanoseconds){};
+    void (*ran_ahead)(void*, uint64_t pc){};
 };
 enum class Stop : uint32_t { Yield, Svc, MemoryFault, Undefined, Breakpoint };
 struct Result { Stop reason; uint32_t immediate{}; uint64_t address{}; };
@@ -39,4 +43,11 @@ uint64_t optimized_blocks(const Engine* engine);
 // made it. The owner may be running.
 uint64_t guest_pc_for_host_code(Engine* engine, const void* code, bool* optimized = nullptr,
                                 uint64_t* region_start = nullptr, uint32_t* region_bytes = nullptr);
+// Translates the region at pc on the calling thread, which need not own the
+// engine (the owner may be running); the owner installs it when it reaches pc.
+// Never discards the cache: Full once half of it is in use.
+enum class Ahead { Compiled, Present, Full, Failed };
+Ahead precompile(Engine* engine, uint64_t pc);
+// Bytes of translated code installed.
+size_t code_bytes(const Engine* engine);
 }

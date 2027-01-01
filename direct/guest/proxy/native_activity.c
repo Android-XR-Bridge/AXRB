@@ -2,7 +2,9 @@
 // core/jni/android_app_NativeActivity.cpp), as plain guest code in
 // libandroid.so: the framework's NativeActivity loads this library and its
 // natives resolve here. Callbacks run on the activity's main thread, as on
-// Android. There is no input queue: VR input comes from OpenXR.
+// Android. The HLE runtime builds it on its own (libaxrb_nativeactivity.so,
+// AXRB_HLE): its libandroid.so has the functions apps call and the input
+// queue. The other modes never create an input queue.
 #include <dlfcn.h>
 #include <jni.h>
 #include <stdint.h>
@@ -262,6 +264,24 @@ JNIEXPORT void JNICALL Java_android_app_NativeActivity_onSurfaceDestroyedNative(
     if (code) destroy_window(code);
 }
 
+JNIEXPORT void JNICALL Java_android_app_NativeActivity_onInputQueueCreatedNative(JNIEnv* env, jobject clazz,
+                                                                                jlong handle, jlong queue) {
+    (void)env;
+    (void)clazz;
+    NativeCode* code = code_of(handle);
+    if (code && code->callbacks.onInputQueueCreated)
+        code->callbacks.onInputQueueCreated(&code->activity, (AInputQueue*)(intptr_t)queue);
+}
+
+JNIEXPORT void JNICALL Java_android_app_NativeActivity_onInputQueueDestroyedNative(JNIEnv* env, jobject clazz,
+                                                                                  jlong handle, jlong queue) {
+    (void)env;
+    (void)clazz;
+    NativeCode* code = code_of(handle);
+    if (code && code->callbacks.onInputQueueDestroyed)
+        code->callbacks.onInputQueueDestroyed(&code->activity, (AInputQueue*)(intptr_t)queue);
+}
+
 JNIEXPORT void JNICALL Java_android_app_NativeActivity_onContentRectChangedNative(JNIEnv* env, jobject clazz,
                                                                                  jlong handle, jint x, jint y,
                                                                                  jint w, jint h) {
@@ -272,6 +292,8 @@ JNIEXPORT void JNICALL Java_android_app_NativeActivity_onContentRectChangedNativ
     ARect rect = {x, y, x + w, y + h};
     code->callbacks.onContentRectChanged(&code->activity, &rect);
 }
+
+#ifndef AXRB_HLE
 
 // --- ANativeActivity_* : calls back into the Java activity ---------------------------------
 
@@ -352,3 +374,5 @@ float AMotionEvent_getRawY(const AInputEvent* event, size_t pointerIndex) { retu
 float AMotionEvent_getPressure(const AInputEvent* event, size_t pointerIndex) { return 0; }
 float AMotionEvent_getSize(const AInputEvent* event, size_t pointerIndex) { return 0; }
 float AMotionEvent_getAxisValue(const AInputEvent* event, int32_t axis, size_t pointerIndex) { return 0; }
+
+#endif  // AXRB_HLE

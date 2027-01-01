@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Container test</string>
+    <string name="greeting">Hello from an Android app</string>
+    <color name="panel">#ff2060a0</color>
+</resources>

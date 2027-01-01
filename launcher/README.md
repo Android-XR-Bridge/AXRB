@@ -1,26 +1,62 @@
 # AXRB-Emulatorless launcher
 
 This build uses a separate installation, profile, runtime and downloads folder.
-The Android Emulator backend is disabled at build time. See
-[Direct mode build configuration](../docs/direct_mode.md#axrb-emulatorless-build)
-for storage locations, persistence tests, and the single flag that restores the
-legacy backend in future builds. The release version is 2.0.0.
+The release version is 3.0.0.
 
-Direct mode requires Windows x64, a GPU with Vulkan support, and at least 6 GB
-of system RAM. Setup has no GPU-vendor restriction or hypervisor screen.
-The RAM minimum is a system requirement, not a reserved memory allocation.
+On Windows it plays games in AXRB's HLE runtime
+([docs/windows_container.md](../docs/windows_container.md)). There is no emulator
+and no Android image, and APKs need no ovrport patch: a game is installed into a
+container of its own, from the APK the store or a Quest delivers.
+
+It requires Windows x64, a GPU with Vulkan support, and at least 6 GB of system
+RAM (a system requirement, not a reserved memory allocation). VR games also need
+an active OpenXR runtime, such as SteamVR. There is no GPU-vendor restriction or
+hypervisor screen.
 
 The setup installer lets you choose the program folder. On first launch, the
 runtime data and game-download folders are prefilled with recommended locations.
-Each has a Browse button and a Use recommended option. Runtime data includes
-Android libraries and saves; game downloads include imported ZIPs and patched APKs.
+Each has a Browse button and a Use recommended option. Runtime data holds the
+installed games and their saves; game downloads include imported ZIPs. That is all
+most games need. For games and apps on OpenGL ES, setup can also download ANGLE, out
+of Google's Android Emulator package: 420 MB, of which 14 MB stay. This is optional
+and also possible later in Settings.
 
-Settings > ARM64 translator selects Dynarmic (default) or Digitalis
-(experimental) for the next Direct game launch. Digitalis uses its public lite
-JIT and interpreter through a native Windows adapter; its heavy optimizer is
-not included. It may be substantially slower than Dynarmic. Both translators
-are bundled and require no additional installation. This does not guarantee
-compatibility with every game; Batman has not been tested.
+The installed launcher looks for a new release once at each start and asks before
+it downloads anything. The update replaces the program folder and keeps games,
+saves, library and settings, which is why setup refuses folders inside the program
+folder. It waits while a game runs or something is downloaded or installed. The
+portable build, the EXE without setup and the macOS and Linux builds do not update
+themselves.
+
+On Windows the page of an installed game has settings for that game alone: how
+OpenGL ES games keep compressed textures, and whether translated code is kept
+between starts (experimental, up to 512 MB). `axrb-container set` stores them in the
+game's container. The launcher shows only those its runtime knows.
+
+What the installed app does not do:
+
+- Games that come as split APKs cannot be installed.
+- Saves of the older direct mode are not taken over. They stay in `direct/data`
+  and `direct/sdcard` of the runtime data folder; nothing deletes them.
+- The choice of the ARM64 translator, the FPS display in the headset, projection
+  layer precomposition and the performance scan belong to the older backends.
+
+`core/build-profile.mjs` chooses at build time what plays games. Both flags are
+off in a release. `artDirectEnabled` brings back the ART-based
+[direct mode](../docs/direct_mode.md#axrb-emulatorless-build), `emulatorEnabled`
+the Android Emulator as well; the sections below on the emulator, on ovrport and on
+the host bridge describe those builds.
+
+## macOS
+
+On a Mac the launcher plays games in AXRB's HLE runtime: it installs each game
+into a container with `axrb-container` and starts it there, and Quest games
+stream to the headset through RinCast's streamer on the same Mac. There is no
+emulator, no Android image and no ART direct mode, and APKs need no ovrport
+patch. Build the runtime first ([docs/macos_build.md](../docs/macos_build.md)),
+then `npm ci && npm start` here. The code is `core/hle.mjs`; its tests are
+`tests/hle.test.mjs`. A distributable app and DMG are built with
+`scripts/package/macos_dmg.sh` (`docs/macos_dmg.md`).
 
 # AXRB launcher
 
@@ -162,6 +198,22 @@ Add `-Portable` to build `AXRB-Emulatorless-Portable-<version>.zip` instead of t
 `SHA256SUMS-<version>-portable.txt`. `npm run dist:portable --prefix launcher`
 uses the same build wrapper. Neither package includes an existing profile or
 managed Android installation.
+The build makes and packs what `core/build-profile.mjs` names: for a release the
+HLE runtime (`scripts/build/build_hle.ps1`, staged in `out/hle` and packed as
+`resources/hle`). `core/hle-release-files.cjs` lists the files of such a package;
+the build fails when one is missing or when a file of an older backend is in it.
+The runtime is built with the JDK pinned as `TEMURIN_21` in `core/hle-deps.mjs`,
+and the package brings that Java along without the JDK's tools (127 MB unpacked):
+`java-base-patch.jar` replaces classes of Java with changed ones that may not fit
+another update. The build downloads the JDK once into `out/hle-deps`, unless
+`AXRB_JDK` or `JAVA_HOME` names the same version; packaging stops if the package's
+Java is another one. To move to a newer Java, change `TEMURIN_21`. Its source archive
+has to be published beside the setup, as `release.yml` does
+(`node launcher/release-java.mjs --sources DIR`).
+Beside the setup the build writes `latest.yml` and a `.blockmap`. Installed launchers
+read `latest.yml` of the newest release on GitHub, so a release has to contain
+both (`release.yml` uploads them). `verify-update-feed.cjs` checks them against the
+setup. The build itself uploads nothing.
 Each build finalizes the shared source ZIP, then refreshes checksum manifests for
 both package modes present in `out/releases`. Build both packages from the same
 source checkout before publishing; refreshing a manifest does not rebuild its package.
@@ -171,8 +223,9 @@ without a signing certificate, the EXE is unsigned.
 
 Release preparation downloads Khronos's official `OpenXR.Loader.1.1.60.nupkg`
 and verifies its pinned SHA-256 before extracting only the Windows x64 desktop
-loader. `openxr_loader.dll` is bundled beside `axrb-host-bridge.exe` and recorded
-in `distribution.json`. The loader uses the system's active OpenXR runtime;
+loader. `openxr_loader.dll` is bundled beside `axrb-direct.exe`, or beside
+`axrb-host-bridge.exe` in builds with an older backend, and recorded in
+`distribution.json`. The loader uses the system's active OpenXR runtime;
 SteamVR's private loader is neither required nor bundled.
 
 The host tries `AXRB_OPENXR_LOADER` first (a developer/debug override), then an
@@ -187,7 +240,7 @@ runtime for the headset.
 ## Develop
 
 Requires Windows x64, Visual Studio 2022 Build Tools with **Desktop development
-with C++** and a Windows SDK, CMake 3.22+, Node.js 24+, Python, and JDK 17+.
+with C++** and a Windows SDK, CMake 3.24+, Node.js 24+, Python, and JDK 21.
 The installed launcher bundles AXRB's native files; a source checkout must build
 them before first-run Android setup can boot the emulator.
 
@@ -287,7 +340,7 @@ Source components are in `ui/`, with shared shadcn components in `ui/components/
   leaves the APK untouched.
   Use a current CLI with `patches --json` support; profiled patches also require
   `--extra-patches` support. Older CLIs fail visibly instead of silently ignoring
-  a preset. AXRB bundles neither ovrport nor Java.
+  a preset. AXRB does not bundle ovrport, and a JAR needs a Java installed on the PC.
   Patching writes a separate `axrb-patched/<input-name>-axrb.apk`; installation
   remains a separate explicit action. For an already-installed game, choose
   **Update installation** afterward. General patching does not guarantee every

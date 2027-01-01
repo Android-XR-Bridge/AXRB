@@ -139,6 +139,12 @@ extern "C" ANativeWindow* ANativeWindow_fromSurface(JNIEnv* env, jobject surface
     if (chars && strcmp(chars, "com.axrb.runtime.HostSurface") == 0) {
         jfieldID field = env->GetFieldID(type, "mediaHandle", "J");
         if (field) axrb_mediandk(41, 0, reinterpret_cast<long>(window), static_cast<long>(env->GetLongField(surface, field)), 0, 0);
+    } else if (chars) {
+        // A Surface of an application SurfaceTexture (art_video.c shows its frames).
+        using Handle = long (*)(JNIEnv*, jobject);
+        static const Handle handle_for = reinterpret_cast<Handle>(dlsym(dlopen("/system/lib64/libaxrb_art_bridge.so", RTLD_NOW | RTLD_NOLOAD), "axrb_media_handle_for_surface"));
+        const long handle = handle_for ? handle_for(env, surface) : 0;
+        if (handle > 0) axrb_mediandk(41, 0, reinterpret_cast<long>(window), handle, 0, 0);
     }
     if (chars) env->ReleaseStringUTFChars(name, chars);
     if (env->ExceptionCheck()) env->ExceptionClear();

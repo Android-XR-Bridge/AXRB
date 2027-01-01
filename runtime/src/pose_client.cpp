@@ -1,4 +1,5 @@
 #include "pose_client.h"
+#include "bridge_host.h"
 #include "perf_stats.h"
 
 #include <cstdio>
@@ -81,12 +82,7 @@ axrb::protocol::PoseFrame PoseClient::latest_pose_frame()
     // decoder must have one reader, including connection/close operations.
     std::lock_guard lock(mutex_);
 #if defined(__ANDROID__)
-    static const bool emulator = [] {
-        char hardware[PROP_VALUE_MAX]{};
-        __system_property_get("ro.hardware", hardware);
-        return std::strcmp(hardware, "ranchu") == 0 || std::strcmp(hardware, "goldfish") == 0;
-    }();
-    if (emulator) {
+    if (direct_bridge_host()) {
         if (ensure_emulator_connected()) { read_available_frames(); }
         return latest_;
     }
@@ -320,7 +316,7 @@ bool PoseClient::ensure_emulator_connected()
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(kDefaultBridgePort);
-    inet_pton(AF_INET, "10.0.2.2", &address.sin_addr);
+    inet_pton(AF_INET, direct_bridge_host(), &address.sin_addr);
     if (connect(socket_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0) { return true; }
     if (errno == EINPROGRESS) { connecting_ = true; return false; }
     close_socket();

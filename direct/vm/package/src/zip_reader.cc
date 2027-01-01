@@ -1,23 +1,34 @@
 #include "arun/zip_reader.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
+#else
+#include "sha256.h"
+#endif
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <format>
+#include <functional>
+
+#include <zlib.h>
 
 #include "arun/log.h"
-
-#pragma comment(lib, "bcrypt.lib")
 
 namespace arun::pkg {
 
 // Implemented in inflate.cc.
 Status InflateRaw(std::span<const std::uint8_t> input, std::span<std::uint8_t> output);
+// Implemented in inflate_zlib.cc.
+Status InflateZlib(std::span<const std::uint8_t> input, std::span<std::uint8_t> output);
 
 namespace {
+
+std::atomic<bool> g_fast_reading{false};
 
 constexpr std::uint32_t kEocdSignature = 0x06054b50;
 constexpr std::uint32_t kCentralSignature = 0x02014b50;
@@ -65,7 +76,11 @@ std::uint32_t Crc32(std::span<const std::uint8_t> data) {
   return crc ^ 0xFFFFFFFFu;
 }
 
+std::size_t NameHash(std::string_view name) { return std::hash<std::string_view>{}(name); }
+
 }  // namespace
+
+void UseFastZipReading(bool on) { g_fast_reading.store(on); }
 
 bool IsSafeRelativeArchiveName(std::string_view name) {
   if (name.empty() || name.size() > 4096) return false;
@@ -138,6 +153,7 @@ Result<ZipReader> ZipReader::FromBytes(std::span<const std::uint8_t> bytes, std:
 }
 
 Status ZipReader::ParseCentralDirectory() {
+  fast_ = g_fast_reading.load();
   const std::size_t size = bytes_.size();
   if (size < kEocdMinSize) {
     return Err(ReasonCode::kPackageMalformed,
@@ -291,7 +307,7 @@ Status ZipReader::ParseCentralDirectory() {
                  std::format("entry '{}' declares {} uncompressed bytes, above the limit",
                              entry.name, uncomp_size));
     }
-    // Decompression-bomb guard: a huge expansion from a tiny input.
+    // Decompression-bomb guard: sizes that no DEFLATE stream can have.
     if (comp_size > 0 && uncomp_size / comp_size > limits_.max_compression_ratio) {
       return Err(ReasonCode::kResourceExhausted,
                  std::format("entry '{}' has a compression ratio of {}:1, above the {}:1 limit",
@@ -316,9 +332,25 @@ Status ZipReader::ParseCentralDirectory() {
     entry.local_header_offset = local_offset;
     entry.is_directory = !entry.name.empty() && entry.name.back() == '/';
 
-    ARUN_RETURN_IF_ERROR(ResolveDataOffset(entry));
+    if (!fast_) {
+      ARUN_RETURN_IF_ERROR(ResolveDataOffset(entry));
+    } else if (InBounds(bytes_.size(), local_offset + 30, comp_size)) {
+      entry.data_offset = ZipDataOffset(bytes_, local_offset, comp_size);
+    } else {
+      return Err(ReasonCode::kPackageMalformed,
+                 std::format("entry '{}' data [{:#x},+{:#x}) is outside the archive", entry.name,
+                             local_offset + 30, comp_size));
+    }
     entries_.push_back(std::move(entry));
     cursor += header_size;
+  }
+
+  if (fast_) {
+    index_.reserve(entries_.size());
+    for (const ZipEntry& e : entries_) {
+      index_.emplace_back(NameHash(e.name), static_cast<std::uint32_t>(index_.size()));
+    }
+    std::sort(index_.begin(), index_.end());
   }
 
   ARUN_LOG_DEBUG(log::Category::kInstall, "{}: {} entries, {} bytes", name_, entries_.size(),
@@ -347,21 +379,50 @@ Status ZipReader::ResolveDataOffset(ZipEntry& entry) {
   return Status::Ok();
 }
 
+std::uint64_t ZipDataOffset::Read() const {
+  // As in ResolveDataOffset.
+  if (!InBounds(archive_.size(), offset_, 30)) return 0;
+  const std::uint8_t* lh = archive_.data() + offset_;
+  if (Read32(lh) != kLocalSignature) return 0;
+  const std::uint64_t data_offset = offset_ + 30ull + Read16(lh + 26) + Read16(lh + 28);
+  return InBounds(archive_.size(), data_offset, data_size_) ? data_offset : 0;
+}
+
 const ZipEntry* ZipReader::Find(std::string_view entry_name) const {
-  for (const ZipEntry& e : entries_) {
-    if (e.name == entry_name) return &e;
+  if (!fast_) {
+    for (const ZipEntry& e : entries_) {
+      if (e.name == entry_name) return &e;
+    }
+    return nullptr;
+  }
+  const std::size_t hash = NameHash(entry_name);
+  for (auto it = std::lower_bound(index_.begin(), index_.end(), std::pair{hash, std::uint32_t{0}});
+       it != index_.end() && it->first == hash; ++it) {
+    const ZipEntry& e = entries_[it->second];
+    if (e.name != entry_name) continue;
+    if (e.data_offset == 0) {
+      ARUN_LOG_WARN(log::Category::kInstall, "{}: entry '{}' has a damaged local header", name_,
+                    e.name);
+      return nullptr;
+    }
+    return &e;
   }
   return nullptr;
 }
 
 Result<std::span<const std::uint8_t>> ZipReader::RawData(const ZipEntry& entry) const {
-  if (entry.data_offset == 0 && entry.compressed_size != 0) {
+  const std::uint64_t data_offset = entry.data_offset;
+  if (fast_ && data_offset == 0) {
+    return Err(ReasonCode::kPackageMalformed,
+               std::format("entry '{}' has a damaged local header", entry.name));
+  }
+  if (data_offset == 0 && entry.compressed_size != 0) {
     return Err(ReasonCode::kInternal, "entry data offset was not resolved");
   }
-  if (!InBounds(bytes_.size(), entry.data_offset, entry.compressed_size)) {
+  if (!InBounds(bytes_.size(), data_offset, entry.compressed_size)) {
     return Err(ReasonCode::kPackageMalformed, "entry data is outside the archive");
   }
-  return bytes_.subspan(static_cast<std::size_t>(entry.data_offset),
+  return bytes_.subspan(static_cast<std::size_t>(data_offset),
                         static_cast<std::size_t>(entry.compressed_size));
 }
 
@@ -378,15 +439,16 @@ Result<std::vector<std::uint8_t>> ZipReader::Extract(const ZipEntry& entry) cons
     out.assign(raw.begin(), raw.end());
   } else {
     out.assign(static_cast<std::size_t>(entry.uncompressed_size), 0);
-    ARUN_RETURN_IF_ERROR(
-        InflateRaw(raw, out).WithContext(std::format("inflating '{}'", entry.name)));
+    ARUN_RETURN_IF_ERROR((fast_ ? InflateZlib(raw, out) : InflateRaw(raw, out))
+                             .WithContext(std::format("inflating '{}'", entry.name)));
   }
 
   // The archive told us what the bytes should hash to. Checking it turns a silent
   // decompression bug or a tampered entry into a specific, loud failure.
   // Note: this is an INTEGRITY check, not a signature check. Spec 13.2 is explicit
   // that a CRC is not signature verification.
-  const std::uint32_t actual = Crc32(out);
+  const std::uint32_t actual =
+      fast_ ? static_cast<std::uint32_t>(crc32_z(0, out.data(), out.size())) : Crc32(out);
   if (actual != entry.crc32) {
     return Err(ReasonCode::kPackageMalformed,
                std::format("entry '{}' has CRC32 {:#010x} but the directory declared {:#010x}",
@@ -396,6 +458,7 @@ Result<std::vector<std::uint8_t>> ZipReader::Extract(const ZipEntry& entry) cons
 }
 
 Result<std::string> ZipReader::Sha256Hex() const {
+#ifdef _WIN32
   BCRYPT_ALG_HANDLE alg = nullptr;
   if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0))) {
     return Err(ReasonCode::kHostOsError, "BCryptOpenAlgorithmProvider(SHA256) failed");
@@ -408,6 +471,9 @@ Result<std::string> ZipReader::Sha256Hex() const {
   if (!BCRYPT_SUCCESS(st)) {
     return Err(ReasonCode::kHostOsError, "BCryptHash(SHA256) failed");
   }
+#else
+  const auto digest = Sha256(bytes_);
+#endif
 
   static constexpr char kDigits[] = "0123456789abcdef";
   std::string hex;

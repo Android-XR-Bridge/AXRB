@@ -1,13 +1,11 @@
 #include "kernel.h"
 
+#include "code_areas.h"
 #include "cpu.h"
 #include "files.h"
 #include "log.h"
 #include "memory.h"
-
-#include <windows.h>
-#include <bcrypt.h>
-#include <psapi.h>
+#include "platform/faults.h"
 
 #include <algorithm>
 #include <cstring>
@@ -24,21 +22,15 @@ Process& process() {
 // ---------------------------------------------------------------------------
 // First-touch commits.
 
+#ifdef _WIN32
+
 static LONG CALLBACK fault_handler(EXCEPTION_POINTERS* info) {
     const EXCEPTION_RECORD* record = info->ExceptionRecord;
     if (record->ExceptionCode == EXCEPTION_INT_DIVIDE_BY_ZERO) {
         void* frames[32];
         USHORT count = CaptureStackBackTrace(0, 32, frames, nullptr);
         LOGE("host-fault", "integer division by zero at %p", record->ExceptionAddress);
-        for (USHORT i = 0; i < count; ++i) {
-            HMODULE module = nullptr;
-            char path[MAX_PATH]{};
-            GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                              reinterpret_cast<LPCSTR>(frames[i]), &module);
-            if (module) GetModuleFileNameA(module, path, MAX_PATH);
-            LOGE("host-fault", "%s + 0x%llx", path,
-                 static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(frames[i]) - reinterpret_cast<uintptr_t>(module)));
-        }
+        for (USHORT i = 0; i < count; ++i) LOGE("host-fault", "%s", os::describe_host_address(frames[i]).c_str());
     }
     if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record->NumberParameters < 2)
         return EXCEPTION_CONTINUE_SEARCH;
@@ -51,8 +43,17 @@ static LONG CALLBACK fault_handler(EXCEPTION_POINTERS* info) {
 void install_fault_handler() {
     // First in line: Dynarmic's fastmem handler (an SEH function-table
     // handler) must only see accesses that are genuinely bad.
-    AddVectoredExceptionHandler(1, fault_handler);
+    static const void* installed = AddVectoredExceptionHandler(1, fault_handler);
+    (void)installed;
 }
+
+#else
+
+void install_fault_handler() {
+    faults::install([](uint64_t address, bool write) { return address_space().handle_fault(address, write, false); });
+}
+
+#endif
 
 // ---------------------------------------------------------------------------
 // Memory system calls.
@@ -75,6 +76,7 @@ int64_t sys_memory(GuestThread&, uint64_t nr, const uint64_t* a, bool& handled) 
                     return -EACCES_;
             }
             bool fixed = (flags & MAP_FIXED_) != 0;
+            if (fixed) forget_code_area(a[0], a[1]);
             if (fixed && space.any_exec(a[0], a[1])) invalidate_code(a[0], page_up(a[1]));
             int64_t r = space.mmap(a[0], a[1], prot, flags, std::move(file), a[5]);
             TRACE("mmap", "mmap(%llx, %llx, %x, %x, %d, %llx) = %llx", (unsigned long long)a[0],
@@ -83,6 +85,7 @@ int64_t sys_memory(GuestThread&, uint64_t nr, const uint64_t* a, bool& handled) 
             return r;
         }
         case 215: {  // munmap
+            forget_code_area(a[0], a[1]);
             bool exec = space.any_exec(a[0], a[1]);
             int64_t r = space.munmap(a[0], a[1]);
             if (exec && r == 0) invalidate_code(a[0], page_up(a[1]));
@@ -90,23 +93,37 @@ int64_t sys_memory(GuestThread&, uint64_t nr, const uint64_t* a, bool& handled) 
             return r;
         }
         case 226: {  // mprotect
-            bool exec_before = space.any_exec(a[0], a[1]);
-            int64_t r = space.mprotect(a[0], a[1], static_cast<uint32_t>(a[2]));
-            // Code that was writable may have been rewritten (JITs, relocations).
-            if (r == 0 && (exec_before || (a[2] & PROT_EXEC_))) invalidate_code(a[0], page_up(a[1]));
+            int64_t r;
+            if (code_areas_kept()) {
+                r = mprotect_code(a[0], a[1], static_cast<uint32_t>(a[2]));
+            } else {
+                bool exec_before = space.any_exec(a[0], a[1]);
+                r = space.mprotect(a[0], a[1], static_cast<uint32_t>(a[2]));
+                // Code that was writable may have been rewritten (JITs, relocations).
+                if (r == 0 && (exec_before || (a[2] & PROT_EXEC_))) invalidate_code(a[0], page_up(a[1]));
+            }
             TRACE("mmap", "mprotect(%llx, %llx, %llx) = %lld", (unsigned long long)a[0], (unsigned long long)a[1],
                   (unsigned long long)a[2], (long long)r);
             return r;
         }
         case 216: {  // mremap
+            forget_code_area(a[0], a[1]);
+            if (a[3] & MREMAP_FIXED_) forget_code_area(a[4], a[2]);
             bool exec = space.any_exec(a[0], a[1]);
+            // Code it is moved over is gone as well. (Only where a new thread
+            // may have a translator that knows it: the others start with none.)
+            bool over = keeps_translators() && (a[3] & MREMAP_FIXED_) && space.any_exec(a[4], page_up(a[2]));
             int64_t r = space.mremap(a[0], a[1], a[2], static_cast<uint32_t>(a[3]), a[4]);
             if (exec && r >= 0) invalidate_code(a[0], page_up(a[1]));
+            if (over && r >= 0) invalidate_code(a[4], page_up(a[2]));
             return r;
         }
         case 233:  // madvise
             return space.madvise(a[0], a[1], static_cast<int>(a[2]));
         case 214:  // brk
+            if (code_areas_in_use())
+                if (const uint64_t end = static_cast<uint64_t>(space.brk(0)); a[0] && page_up(a[0]) < end)
+                    forget_code_area(page_up(a[0]), end - page_up(a[0]));
             return space.brk(a[0]);
         case 227:  // msync
             return space.msync(a[0], a[1], static_cast<int>(a[2]));
@@ -124,7 +141,7 @@ int64_t sys_memory(GuestThread&, uint64_t nr, const uint64_t* a, bool& handled) 
             return -ENOSYS_;
         case 283:  // membarrier
             if (a[0] == 0) return 1 | 8 | 16;  // QUERY: GLOBAL, PRIVATE_EXPEDITED, REGISTER_PRIVATE_EXPEDITED
-            FlushProcessWriteBuffers();
+            os::barrier_all_threads();
             return 0;
         case 235: case 236: case 237: case 238: case 239:  // mbind, get/set_mempolicy, migrate/move_pages
             return 0;
@@ -137,16 +154,7 @@ int64_t sys_memory(GuestThread&, uint64_t nr, const uint64_t* a, bool& handled) 
 // ---------------------------------------------------------------------------
 // Identity, time, limits and the rest.
 
-static void filetime_to_timeval(const FILETIME& ft, ktimeval& tv) {
-    uint64_t t = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;  // 100ns units
-    tv.tv_sec = static_cast<int64_t>(t / 10000000);
-    tv.tv_usec = static_cast<int64_t>((t % 10000000) / 10);
-}
-
-static int64_t filetime_ns(const FILETIME& ft) {
-    uint64_t t = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
-    return static_cast<int64_t>(t * 100);
-}
+static ktimeval timeval_of(int64_t ns) { return {ns / 1000000000, (ns % 1000000000) / 1000}; }
 
 static int64_t clock_ns(int clock, int64_t& out) {
     switch (clock) {
@@ -162,22 +170,14 @@ static int64_t clock_ns(int clock, int64_t& out) {
         case CLOCK_BOOTTIME_ALARM_:
             out = monotonic_ns();
             return 0;
-        case CLOCK_PROCESS_CPUTIME_ID_: {
-            FILETIME c, e, k, u;
-            GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u);
-            out = filetime_ns(k) + filetime_ns(u);
+        case CLOCK_PROCESS_CPUTIME_ID_:
+            out = os::process_cpu_ns();
             return 0;
-        }
         default:
             // CLOCK_THREAD_CPUTIME_ID and the per-thread cpu clocks bionic
             // builds from a tid (negative ids) both mean "this thread".
             if (clock == CLOCK_THREAD_CPUTIME_ID_ || clock < 0) {
-                FILETIME c, e, k, u;
-                if (GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u)) {
-                    out = filetime_ns(k) + filetime_ns(u);
-                    return 0;
-                }
-                out = monotonic_ns();
+                out = os::thread_cpu_ns();
                 return 0;
             }
             return -EINVAL_;
@@ -209,8 +209,8 @@ bool fast_syscall(uint64_t* x) {
         case 98: {  // futex wakes never block
             const int cmd = static_cast<int>(x[1]) & 127;
             if (!plain(x[0])) return false;
-            if (cmd == FUTEX_WAKE_) result = wake_futex_bitset(x[0], static_cast<int>(x[2]), ~0u);
-            else if (cmd == FUTEX_WAKE_BITSET_ && static_cast<uint32_t>(x[5])) result = wake_futex_bitset(x[0], static_cast<int>(x[2]), static_cast<uint32_t>(x[5]));
+            if (cmd == FUTEX_WAKE_) result = wake_futex_bitset(futex_key(x[0], static_cast<int>(x[1])), static_cast<int>(x[2]), ~0u);
+            else if (cmd == FUTEX_WAKE_BITSET_ && static_cast<uint32_t>(x[5])) result = wake_futex_bitset(futex_key(x[0], static_cast<int>(x[1])), static_cast<int>(x[2]), static_cast<uint32_t>(x[5]));
             else return false;
             if (result < 0) return false;
             break;
@@ -223,18 +223,26 @@ bool fast_syscall(uint64_t* x) {
     return true;
 }
 
-static uint64_t total_memory() {
-    MEMORYSTATUSEX status{sizeof status};
-    GlobalMemoryStatusEx(&status);
-    // A Quest 3 has 8 GiB; reporting far more than that changes engine
-    // quality tiers, far less makes them refuse to start.
-    return std::min<uint64_t>(status.ullTotalPhys, 8ull << 30);
+uint64_t guest_total_memory() {
+    static const uint64_t physical = os::memory_status().total;
+    const uint64_t cap = process().memory_cap;
+    return cap ? std::min(physical, cap) : physical;
 }
 
-static uint64_t free_memory() {
-    MEMORYSTATUSEX status{sizeof status};
-    GlobalMemoryStatusEx(&status);
-    return std::min<uint64_t>(status.ullAvailPhys, total_memory() - std::min(total_memory(), address_space().mapped_bytes() / 8));
+GuestMemory guest_memory() {
+    const os::MemoryStatus status = os::memory_status();
+    const uint64_t total = guest_total_memory();
+    // A quarter is the Android system's own. Beyond that the device has given
+    // what is resident here, and nothing the computer cannot give is available.
+    const uint64_t available =
+        std::min({status.available, total / 4 * 3, total - std::min(total, status.process_resident)});
+    return {total, available, available / 2, status.process_resident};
+}
+
+uint64_t guest_free_memory() {
+    if (process().measured_memory) return guest_memory().available;
+    const uint64_t total = guest_total_memory();
+    return std::min<uint64_t>(os::memory_status().available, total - std::min(total, address_space().mapped_bytes() / 8));
 }
 
 static void init_rlimits() {
@@ -266,8 +274,8 @@ int64_t sys_misc(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) 
         case 179: {  // sysinfo
             ksysinfo s{};
             s.uptime = monotonic_ns() / 1000000000;
-            s.totalram = total_memory();
-            s.freeram = free_memory();
+            s.totalram = guest_total_memory();
+            s.freeram = process().measured_memory ? guest_memory().free : guest_free_memory();
             s.procs = static_cast<uint16_t>(process().threads.size());
             s.mem_unit = 1;
             return guest_write(a[0], &s, sizeof s) ? 0 : -EFAULT_;
@@ -300,7 +308,7 @@ int64_t sys_misc(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) 
                     std::string name;
                     if (!guest_string(a[1], name, 15)) return -EFAULT_;
                     t.name = name;
-                    SetThreadDescription(GetCurrentThread(), widen(name).c_str());
+                    os::set_this_thread_name(name.c_str());
                     TRACE("thread", "tid %d named %s", t.tid, name.c_str());
                     return 0;
                 }
@@ -361,7 +369,7 @@ int64_t sys_misc(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) 
         case 278: {                             // getrandom
             uint64_t len = std::min<uint64_t>(a[1], 1 << 25);
             std::vector<uint8_t> bytes(static_cast<size_t>(len));
-            if (len) BCryptGenRandom(nullptr, bytes.data(), static_cast<ULONG>(len), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+            os::random_bytes(bytes.data(), bytes.size());
             address_space().populate(a[0], len);
             return guest_write(a[0], bytes.data(), bytes.size()) ? static_cast<int64_t>(len) : -EFAULT_;
         }
@@ -393,26 +401,20 @@ int64_t sys_misc(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) 
             return 0;
         }
         case 153: {  // times
-            FILETIME c, e, k, u;
-            GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u);
             if (a[0]) {
-                int64_t tms[4] = {filetime_ns(u) / 10000000, filetime_ns(k) / 10000000, 0, 0};
+                const os::CpuTimes used = os::process_cpu_times();
+                int64_t tms[4] = {used.user_ns / 10000000, used.kernel_ns / 10000000, 0, 0};
                 guest_write(a[0], tms, sizeof tms);
             }
             return monotonic_ns() / 10000000;
         }
         case 165: {  // getrusage(who, usage)
             krusage r{};
-            FILETIME c, e, k, u;
-            if (static_cast<int>(a[0]) == 1)  // RUSAGE_THREAD
-                GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u);
-            else
-                GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u);
-            filetime_to_timeval(u, r.ru_utime);
-            filetime_to_timeval(k, r.ru_stime);
-            PROCESS_MEMORY_COUNTERS counters{};
-            if (GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof counters))
-                r.ru_maxrss = static_cast<int64_t>(counters.PeakWorkingSetSize / 1024);
+            const bool thread_only = static_cast<int>(a[0]) == 1;  // RUSAGE_THREAD
+            const os::CpuTimes used = thread_only ? os::thread_cpu_times() : os::process_cpu_times();
+            r.ru_utime = timeval_of(used.user_ns);
+            r.ru_stime = timeval_of(used.kernel_ns);
+            r.ru_maxrss = static_cast<int64_t>(os::memory_status().process_peak / 1024);
             return guest_write(a[1], &r, sizeof r) ? 0 : -EFAULT_;
         }
         case 260: case 95: return -ECHILD_;  // wait4, waitid: never any children
@@ -426,7 +428,40 @@ int64_t sys_misc(GuestThread& t, uint64_t nr, const uint64_t* a, bool& handled) 
         case 116: return -EPERM_;   // syslog
         case 277: return -EINVAL_;  // seccomp
         case 293: return -ENOSYS_;  // rseq: bionic falls back
-        case 270: case 271: return -ENOSYS_;  // process_vm_readv/writev
+        case 270: case 271: {  // process_vm_readv/writev, of this process (memory probes)
+            if (static_cast<int>(a[0]) != process().pid && static_cast<int>(a[0]) != 0) return -ESRCH_;
+            if (a[5] != 0) return -EINVAL_;
+            const bool reading = nr == 270;
+            struct Iov {
+                uint64_t base, len;
+            };
+            auto vectors = [](uint64_t at, uint64_t count, std::vector<Iov>& out) {
+                if (count > 1024) return false;
+                out.resize(count);
+                return count == 0 || guest_read(at, out.data(), count * sizeof(Iov));
+            };
+            std::vector<Iov> local, remote;
+            if (!vectors(a[1], a[2], local) || !vectors(a[3], a[4], remote)) return -EFAULT_;
+            // Copies in order until either side ends or a page cannot be accessed.
+            int64_t done = 0;
+            size_t li = 0, ri = 0;
+            uint64_t lo = 0, ro = 0;
+            uint8_t chunk[4096];
+            while (li < local.size() && ri < remote.size()) {
+                const uint64_t n = std::min<uint64_t>({local[li].len - lo, remote[ri].len - ro, sizeof chunk});
+                if (n) {
+                    const uint64_t from = reading ? remote[ri].base + ro : local[li].base + lo;
+                    const uint64_t to = reading ? local[li].base + lo : remote[ri].base + ro;
+                    if (!guest_read(from, chunk, n) || !guest_write(to, chunk, n)) break;
+                    done += static_cast<int64_t>(n);
+                    lo += n;
+                    ro += n;
+                }
+                if (lo == local[li].len) ++li, lo = 0;
+                if (ro == remote[ri].len) ++ri, ro = 0;
+            }
+            return done ? done : (local.empty() || remote.empty() ? 0 : -EFAULT_);
+        }
         case 272: return -ENOSYS_;  // kcmp
         case 282: return -ENOSYS_;  // userfaultfd
         case 424: case 434: case 438: return -ENOSYS_;  // pidfd_*

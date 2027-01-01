@@ -66,21 +66,10 @@ struct Session {
 
 Session g_session;
 
-// Session end: one manual-reset event, named when the launcher asked for it
-// (AXRB_DIRECT_STOP_EVENT) so it can be set from outside the process.
-HANDLE stop_event() {
-    static HANDLE event = [] {
-        wchar_t name[256];
-        DWORD n = GetEnvironmentVariableW(L"AXRB_DIRECT_STOP_EVENT", name, static_cast<DWORD>(std::size(name)));
-        return CreateEventW(nullptr, TRUE, FALSE, n && n < std::size(name) ? name : nullptr);
-    }();
-    return event;
-}
-
 // Runs on a Java daemon thread for the whole session; returns once the
 // session should end, and ActivityThread then finishes the activity.
 void ActivityThread_nativeWaitForStopRequest(vm::Thread* self, vm::Frame*, vm::JValue*) {
-    HANDLE event = stop_event();
+    HANDLE event = session_stop_event();
     {
         vm::ScopedBlocking blocking(self);
         if (event) WaitForSingleObject(event, INFINITE);
@@ -350,26 +339,6 @@ int run_app(GuestThread& main_thread) {
 }
 
 }  // namespace
-
-bool session_stop_requested() {
-    HANDLE event = stop_event();
-    return event && WaitForSingleObject(event, 0) == WAIT_OBJECT_0;
-}
-
-void request_session_end(const char* why) {
-    static std::atomic<bool> requested{false};
-    if (HANDLE event = stop_event()) SetEvent(event);
-    if (requested.exchange(true)) return;
-    LOGI("app", "ending the session (%s)", why);
-    // The activity finishes on its main thread and the process exits when
-    // ActivityThread.main returns; a game that hangs on the way is cut off.
-    std::thread([] {
-        Sleep(20000);
-        LOGW("app", "the application did not finish within 20 s; terminating");
-        log_flush();
-        TerminateProcess(GetCurrentProcess(), 0);
-    }).detach();
-}
 
 bool app_prepare(const AppOptions& options, std::string& guest_program, std::vector<std::string>& env) {
     Session& s = g_session;

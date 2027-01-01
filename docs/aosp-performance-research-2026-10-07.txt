@@ -1,0 +1,350 @@
+AXRB Emulatorless: AOSP performance investigation
+2026-10-07 — Windows x64, launcher version 2.0.0
+
+Outcome
+=======
+The current runtime has a demonstrated, fixable source of unnecessary CPU work:
+overflow when converting long Linux futex deadlines into Windows timer ticks.
+The fix is generic, shared by Dynarmic and Digitalis, and needs no game patches,
+hypervisor, SDK installation, or graphics-quality reduction.
+
+Emulator performance parity has NOT been established. Frame delivery, headset
+presentation, startup time and actual gameplay performance are different metrics.
+The measurements below are local diagnostics, not a universal performance claim.
+
+What actually runs today
+=======================
+prepare_art_session.py starts ARM64 AOSP app_process, ART, framework and bionic.
+Dynarmic or Digitalis translates their ARM instructions along with the game's
+ARM64 native libraries. ART currently interprets Java/Dex (-Xint, usejit=false).
+AXRB implements the needed Linux/Android facilities in a Windows process; there
+is no guest Linux kernel. Vulkan and other selected APIs cross into native host
+implementations. GPU texture sharing avoids the expensive CPU-copy display path.
+
+Digitalis already includes its interpreter, lite JIT, optimizing tier, block
+chaining, per-thread caches, CPU-feature selection and adaptive hot-region
+promotion. Adding those again is not a new optimization. See direct/digitalis/
+README.md for the pinned upstream revision and existing Windows adapter.
+
+The old x86 Android Emulator architecture has a different advantage: x86 kernel,
+ART and Android system code can run on x86 hardware, while a NativeBridge translates
+ARM application libraries. The current direct path translates much more system
+code, but avoids a VM kernel and graphics command virtualization overhead.
+
+Measured bug and implemented change
+==================================
+Pinball's HapticsEngine requested an absolute monotonic wait approximately thirty
+years in the future. Multiplication before division overflowed signed 64-bit
+arithmetic. A future deadline became a past deadline; ETIMEDOUT immediately sent
+the library around its retry loop. A second overflow existed in the conversion
+from QPC ticks to the waitable timer's 100 ns units.
+
+Observed example in pinball-waits/direct.err:
+  timeout = 946291174.728494000 seconds
+  current monotonic time = 211174733853600 ns
+  computed QPC deadline = 2111667457450 ticks (already expired)
+
+Changes for the ovrport/AXRB change list:
+* direct/src/time_math.h: full-width multiplication/division and saturating
+  nonnegative duration addition. Long deadlines no longer wrap.
+* direct/src/threads.cpp: use those conversions for futex/sleep deadlines,
+  Windows timer waits and interrupted-sleep remaining time; validate timespecs;
+  clamp the finite Win32 fallback timeout below the INFINITE sentinel.
+* Optional bounded wait tracing reports the first sixteen bitset waits per
+  thread. It is disabled normally and does not flood release logs.
+* direct/tests/art/timeout_selftest.c: wakeable long absolute/relative waits,
+  realtime and monotonic clocks, INT64_MAX deadlines, ordinary timeout, invalid
+  timespec and expired deadline cases. Both CPU translators run the same test.
+* direct/tests/time_math.cpp plus CMake registration: conversion and saturation
+  checks, including several QPC frequencies.
+* direct/tools/test_art.py includes the new guest regression in the normal suite.
+* .github/workflows/direct.yml runs the native time-conversion and translator
+  CTests. The existing two ART jobs also pick up the new timeout regression.
+
+The old runtime fails the long-wait regression with both translators. The fixed
+runtime passes with both. This is a correctness repair that removes busy looping;
+it does not slow down the guest clock, skip frames or disable haptics.
+Scope: the tested fix covers the shared futex/sleep/wait conversion path.
+Separate socket-timeout and timerfd deadline construction still contains direct
+multiply/divide expressions and needs the same overflow audit with its own
+socket/timer regressions. Those paths were not implicated in the measured
+Pinball retry storm and are not claimed fixed by this patch.
+
+Initial 45-second profiles after a 65-second warmup, with fresh isolated data:
+                                Before          After
+Process CPU (core equivalents)   5.08            3.42
+clock_gettime calls/second       7,020,304       76,193
+futex calls/second               3,480,380       5,983
+HapticsEngine sampled share      15.4%           about 0.1%
+Average process RSS              4,943 MiB       5,097 MiB
+
+These windows still include variable loading/texture work, so the CPU numbers
+are supporting evidence, not a controlled estimate of every gameplay benefit.
+The syscall collapse and old-fails/new-passes regression isolate the actual bug.
+RSS did not improve; this is not a memory-saving patch.
+
+The 120-second-warmup / 60-second-measurement pair also reduced process CPU from
+7.36 to 5.02 core equivalents, with RSS 5,289 versus 5,378 MiB. Frame-arrival
+averages did NOT improve across the whole windows: the fixed run still contained
+loading stalls. Quiet five-second intervals reached approximately 88/s before
+and 90/s after. Selecting only those intervals would overstate the evidence;
+there is no reliable sustained FPS improvement claim from this pair.
+
+The additional 180-second-warmup pair did NOT reproduce an overall CPU reduction:
+4.62 core equivalents before versus 5.36 after, with RSS 4,156 versus 5,300 MiB.
+Most image-arrival windows were near 90/s in both. This variation means the early
+32% CPU reduction must not be advertised as a stable gameplay improvement.
+The reliable result is removal of the identified long-timeout retry storm;
+whole-process CPU/FPS still depend strongly on scene/loading/background work.
+
+Combined image-arrival rates computed from the logged windows (approximate):
+  Warmup / sample       Before       Fixed
+  65 s / 45 s, profiled  58.84/s      60.60/s
+  120 s / 60 s          85.49/s      78.20/s
+  180 s / 60 s          87.79/s      88.06/s
+There is no consistent FPS increase across these comparisons. The final pair
+is effectively similar throughput under the 90 Hz request, not evidence of
+Android Emulator parity or a universal speedup.
+
+CPU-count experiment: advertising four guest CPUs (AXRB_DIRECT_CPUS=4) instead
+of the default eight, using the fixed runtime and the same 180/60-second timing,
+measured 4.43 core equivalents, 5,177 MiB RSS and 85.07 image arrivals/s. The
+eight-CPU fixed run measured 5.36 cores and 88.06 arrivals/s. This is not a clear
+speed win, and both still had stalls. No default CPU-count change was made.
+This option changes what Android reports, not host affinity or reserved cores.
+
+All three native CTests and the ARM64 regression suite passed. The latter was run
+with both Dynarmic and Digitalis and covers Linux primitives, long timeouts,
+atomics, mapped code, Binder, real ART/JNI/GC, app_process framework startup,
+OpenSL ES and Vulkan image commands including the KHR aliases.
+
+Game startup regression: Pinball delivers shared GPU frames with Dynarmic;
+Manta and North Star deliver shared GPU frames with Digitalis, matching their
+previous working translator. This verifies frame delivery, not interactive
+gameplay or visual correctness in every scene. An additional Manta/Dynarmic
+attempt stalls before Vulkan in both unchanged and fixed runtimes; it is a
+separate existing compatibility limitation, not a passed test.
+
+Baseline runtime SHA256:
+8723fd50520b588d8f47a9dcabd7ffbffab297c76e1f16e164e0b1da487b1763
+Fixed release runtime SHA256:
+3ddded3692369f725f09605f090dab66fde0f58939e70c738841d26a54bdff9b
+
+Benchmark method and caveats
+============================
+Machine: Ryzen 5 9600X, 12 logical processors, RTX 5070 Ti. The tests used Pinball,
+the same installed APK/assets, Vulkan GPU sharing, a fixed synthetic head pose,
+90 Hz requested game display rate, and separately owned game/host processes.
+The actual idle-headset host presentation loop ran at roughly 10 Hz. Host image
+arrival rate is therefore NOT the FPS actually presented to a worn headset.
+
+Later paired runs copy only the game's existing save/cache directories into
+isolated benchmark data, warm up 120 seconds, and measure for 60 seconds. CPU is
+the process's user+kernel CPU-time delta divided by elapsed time; 1.0 means one
+fully occupied logical processor, not one percent. RSS is Windows working set,
+not committed guest RAM, GPU memory or whole-system RAM. Frame-time percentiles
+are reported in short host-log windows; averaging window percentiles does not
+produce an overall percentile and should not be reported as one.
+
+Raw measurements, profiles and rejected runs are under out/aosp-performance/.
+bench.py is the local reproduction harness. It leaves original saves untouched.
+The requested captures did not produce images on this native-layer path, so the
+same visible scene was not independently confirmed from screenshots. Historical
+emulator measurements have different scenes/resolutions and are not used as a
+matched control. No current emulator/direct speedup ratio can be justified.
+
+Experiments: ART JIT and boot AOT
+===============================
+Enabling ART JIT failed in both Dynarmic and Digitalis before game frames, with
+ART's debugger_interface.cc assertion expecting an invalid JIT entry. Inspection
+of AOSP and local AddressSpace::mmap explains a likely compatibility defect:
+ART uses simultaneously mapped writable and executable/readable views of the
+same memfd. AXRB presently copies file content into private Windows allocations,
+with writeback for shared mappings; the two live views are not coherent aliases.
+Writing through ART's writable view does not necessarily update the other view.
+
+A temporary experiment denied memfd_create to make ART use its single-view JIT
+fallback. It passed the original assertion but later crashed during typeface/
+font initialization, before frames. The switch was removed. Neither experiment
+is enabled in the deliverable. Turning on JIT without repairing memory semantics
+is not a safe performance setting.
+
+Boot AOT can avoid some interpreter work, but images must match the boot class
+path and runtime. Merely selecting a random .art file is not enough. Precompiled
+ARM64 code would still go through the ARM translator; it does not become x64
+native code. Production launch arguments remain conservative pending validation.
+An actual test with the supplied /system/framework/boot.art was rejected by ART:
+"read barrier state mismatch (oat file: false, runtime: true)". It fell back to
+imageless execution, so a successful launch from that run is not an AOT success.
+Matching images must be built for the selected ART configuration; forcing past
+this validation would be incorrect.
+
+The Pinball profile contains very little sampled libart execution compared with
+native Unreal/game work. This does not prove Java is free in every game or during
+startup, but it argues against promising a large steady Pinball gain from JIT.
+Further profiles should separate game logic, translation/compilation, graphics
+marshalling, shader/texture compilation, file I/O and waits. The sampler captures
+instruction pointers after identifying threads with recent CPU activity; samples
+landing in Windows waits must not be treated as exact CPU attribution.
+
+Another concrete follow-up is compressed-texture upload staging. The fixed
+profile records substantial memcmp work on RenderThread during uploads. In
+runtime/vulkan/texture/astc_substitution.h, before_submit compares live mapped
+upload bytes against a snapshot to catch writes between command recording and
+submission. Removing that comparison would be incorrect. A promising redesign
+for eligible GPU-transcoded uploads is a GPU buffer copy into private storage,
+then compute transcoding, preserving queue waits, barriers and source lifetime.
+That could avoid CPU reads/comparisons of driver-mapped memory. It needs tests
+for writes after recording, unmapped sources, command resubmission, secondary
+commands, cross-queue synchronization and GPU-written sources. Current ordering
+inserts separate transcode commands before the game's command buffer, so GPU
+source writes earlier inside that buffer require special care. No unvalidated
+texture shortcut was enabled in this build.
+
+Can a hypervisor help?
+=====================
+Yes, with a different architecture. Intel VT-x/AMD-V do not execute ARM64 code.
+Google explicitly requires host/guest ISA matching for VM acceleration [1].
+Putting an ARM kernel into a VM on an x86 PC would add kernel emulation; it would
+not remove ARM translation. Windows Hypervisor Platform provides partitions,
+memory mappings and virtual CPU execution, not an ARM-to-x86 translator [2].
+
+The useful VM architecture is:
+  Windows launcher + OpenXR host
+    -> WHPX VMM
+      -> x86_64 Linux kernel + x86_64 AOSP/ART/bionic
+        -> NativeBridge + ARM64 translator for game native libraries
+      -> virtual GPU/gfxstream -> Windows Vulkan
+
+NativeBridge is an interface, not the translator itself [3]. Digitalis provides
+an ARM64-to-x86_64 Android integration [4]; our current Windows adapter is not
+that drop-in Android integration. Public AOSP Berberis main currently describes
+RISC-V translation [5], so its public README is not proof of a ready ARM bridge.
+Closed Google translation binaries require separate licensing/distribution and
+compatibility review rather than silently becoming a launcher dependency.
+
+Candidate comparison
+====================
+1. Keep direct Windows runtime; fix semantics and measured hot paths.
+   Best immediate route: preserves no-hypervisor install, host directories and
+   existing GPU sharing. Remaining cost: ARM framework translation and shim
+   completeness. The timing fix is demonstrated work on this route.
+
+2. Native x64 ART/bionic environment on Windows + ARM NativeBridge, no VM.
+   Potentially removes translated framework overhead without a hypervisor.
+   Substantial engineering: Android ELF loader, TLS, signals, exceptions,
+   syscalls, JNI crossing, native libraries and filesystem/permission semantics.
+   ART is not a Windows DLL that can simply replace the current executable.
+
+3. Optional x86_64 AOSP microVM, crosvm/WHPX + gfxstream + Digitalis.
+   Most plausible kernel-based route. crosvm documents Windows WHPX builds [6],
+   but its support matrix lists WHPX as not upstream-tested [7]. gfxstream has
+   a Windows backend build [8]. These are useful building blocks, not evidence
+   of a complete Quest-compatible VR product or better FPS on this workload.
+   OpenVMM is another Windows VMM base [9], not a ready Android graphics stack.
+
+4. WSL2/Waydroid container route.
+   Still needs a Linux VM/kernel on Windows and separate Android services,
+   Binder, graphics and OpenXR integration. WSLg's documented display stack [10]
+   is not proof that the current Vulkan zero-copy VR path can be retained.
+
+5. Full ARM system emulation.
+   Adds kernel/device translation; no same-ISA hardware acceleration on x86.
+   QEMU's TCG and block chaining [11] are valuable reference designs, not a
+   reason to expect an ARM system VM to beat a tuned user-mode translator.
+
+What the optional microVM must preserve (and prove)
+=================================================
+* APK import/launch: guest agent over a private control channel, package install
+  and activity lifecycle behind the existing launcher UI. ADB need not be the
+  launch/control mechanism, but removing it requires implementing that agent.
+* Windows storage: expose imported assets via a filesystem transport. Android
+  private data, Unix permissions, locking, mmap and SELinux semantics may need
+  a guest filesystem. crosvm's filesystem documentation [12] does not establish
+  a ready Windows implementation matching all these semantics.
+* Memory: ballooning/dynamic commitment with an explicit ceiling and reclaim
+  policy; a VM cannot simply promise unlimited use of whatever RAM is free.
+* Graphics: shader/texture support, external memory, fences, synchronization and
+  OpenXR transport validated on AMD, Intel and NVIDIA. Vulkan support alone is
+  not a proof of every required interop capability.
+* Time: real monotonic/realtime clocks, sleep/resume tests, no timer scaling to
+  fake a higher FPS. Transport reconnect and hung-launch recovery need tests.
+* Distribution: reproducible x86 AOSP image, kernel configuration, translator,
+  guest agent, VMM, graphics stack, notices and verified update manifests.
+* Keep this optional: it reintroduces a hypervisor requirement and potentially
+  a reboot. The current emulator-disabled build must not silently choose it.
+
+Priority order and acceptance criteria
+=====================================
+P0 (completed for this patch): Ship the overflow fix with both-translator and framework regressions. Measure
+    matched warmed scenes and startup separately; record hashes and raw logs.
+P1: Repair coherent MAP_SHARED aliases before trying ART JIT again. A Windows
+    section/placeholder design [13,14] needs partial map/unmap/protect/remap,
+    guest 4 KiB versus host allocation granularity, writeback and translated-code
+    invalidation tests. First regression: write through one alias and immediately
+    read through another; then executable alias/JIT visibility, then ART stress.
+P2: Measure native host-call dispatch, guest memory validation, command marshalling
+    and shader/texture/cache work after warmup. Avoid guessing from large wait
+    sample counts. Optimize only paths with attributed time and differential
+    correctness coverage. Shared code caches need per-thread state separation,
+    invalidation and self-modifying-code tests before replacing per-thread caches.
+P3: Evaluate coherent-memory ART JIT and matched boot/app AOT. Require sustained
+    framework/JNI/GC tests, Pinball, North Star and Manta startup and gameplay;
+    retain interpreter fallback if gains do not justify compatibility risk.
+P4: Separate optional x64 microVM prototype. Milestones: boot and clock tests;
+    native x64 ART plus ARM NativeBridge probes; APK launch without adb; Vulkan
+    test scene; OpenXR texture sharing; storage/save/resume tests; same-scene
+    comparisons. Do not merge it as the default based on a synthetic CPU score.
+
+Delivered and installed
+=======================
+out/releases/AXRB-Emulatorless-Setup-2.0.0.exe
+Size: 148,385,424 bytes
+SHA256: 34b0f2bbb63b25edd80def7781b75947b2506ad7e35ac9c370ea916aa8d9c6e2
+Source companion: out/releases/AXRB-Emulatorless-2.0.0-source.zip
+Checksums: out/releases/SHA256SUMS-2.0.0-setup.txt
+
+282 launcher tests passed. Packaged identity, disabled emulator payload, actual
+NSIS extraction byte equality, and SDK/Java/system-Python-free APK inspection
+passed. The tested fixed executable and matching distribution manifest were also
+applied to the installed AXRB-Emulatorless runtime. All other manifest hashes
+matched the previous installation. Installed long-timeout probes pass for both
+translators. No game was left running by the test harness.
+
+Rollback copies: out/aosp-performance/installed-before-timer-fix/ contains the
+installed executable and manifest from before this change; the previous setup
+is out/aosp-performance/AXRB-Emulatorless-Setup-2.0.0-before.exe. Original game
+saves and the user's selected translator/settings were not changed.
+
+Local reproduction, from the repository root:
+  python out/aosp-performance/bench.py NEW_RUN_NAME --seed --warmup 180 --seconds 60 --runner out/direct/axrb-direct.exe
+Use a new run name. The harness requires the local game library, extracted AOSP
+test sysroot, unpacked release runtime and developer Python/psutil. It is not a
+player dependency. Add --translator digitalis for Digitalis; --cpus 4 is the
+advertised-CPU-count experiment. These automated fixed-pose runs do not replace
+a worn-headset, visually matched gameplay benchmark.
+
+Sources (primary documentation/source, reviewed 2026-10-07)
+=========================================================
+[1] https://developer.android.com/studio/run/emulator-acceleration
+[2] https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/hypervisor-platform
+[3] https://android.googlesource.com/platform/art/+/refs/heads/main/libnativebridge/README.md
+[4] https://github.com/DigitalisX64/digitalis/blob/android-latest-release/README.md
+[5] https://android.googlesource.com/platform/frameworks/libs/binary_translation/+/refs/heads/main/README.md
+[6] https://crosvm.dev/book/building_crosvm/windows.html
+[7] https://crosvm.dev/book/hypervisors.html
+[8] https://github.com/google/gfxstream/blob/main/README.md
+[9] https://openvmm.dev/guide/user_guide/openvmm.html
+[10] https://devblogs.microsoft.com/commandline/wslg-architecture/
+[11] https://www.qemu.org/docs/master/devel/tcg.html
+[12] https://crosvm.dev/book/devices/fs.html
+[13] https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualalloc2
+[14] https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-mapviewoffile3
+[15] ART JIT: https://source.android.com/docs/core/runtime/jit-compiler
+[16] ART configuration/AOT: https://source.android.com/docs/core/runtime/configure
+[17] JIT dual mappings: https://android.googlesource.com/platform/art/+/master/runtime/jit/jit_memory_region.cc
+[18] JIT entry assertion: https://android.googlesource.com/platform/art/+/refs/heads/main/runtime/jit/debugger_interface.cc
+[19] Linux futex: https://man7.org/linux/man-pages/man2/futex.2.html
+
+Local code and raw measurements, rather than upstream benchmark marketing,
+are the evidence for the AXRB-specific performance conclusions above.

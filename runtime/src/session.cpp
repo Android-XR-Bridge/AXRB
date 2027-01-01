@@ -26,6 +26,20 @@ XrResult XRAPI_CALL xrCreateSession_impl(
             if (!g_vulkan.initialize(*reinterpret_cast<const XrGraphicsBindingVulkanKHR*>(next))) return XR_ERROR_GRAPHICS_DEVICE_INVALID;
             break;
         }
+        if (next->type == XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR) {
+            // ANGLE (AXRB Direct): its Vulkan device carries the frames.
+            XrGraphicsBindingVulkanKHR vulkan{};
+            if (g_glesVulkan.attach(vulkan)) {
+                if (g_vulkan.initialize(vulkan)) {
+                    g_vulkan.set_queue_lock([](void*) { g_glesVulkan.lock_queue(); },
+                                            [](void*) { g_glesVulkan.unlock_queue(); }, nullptr);
+                } else {
+                    __android_log_print(ANDROID_LOG_WARN, "AXRB.GLES", "ANGLE's Vulkan device is not usable; frames use glReadPixels");
+                    g_glesVulkan.detach();
+                }
+            }
+            break;
+        }
     }
 #endif
     *session = fake_session();
@@ -53,6 +67,7 @@ XrResult XRAPI_CALL xrDestroySession_impl(XrSession session)
     for (auto& tracker : g_handTrackers) tracker.alive = false;
 #if defined(__ANDROID__)
     g_vulkan.shutdown();
+    g_glesVulkan.detach();
 #endif
     return XR_SUCCESS;
 }

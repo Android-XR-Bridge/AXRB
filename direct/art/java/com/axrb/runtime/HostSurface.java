@@ -15,6 +15,7 @@ public final class HostSurface extends Surface {
     private boolean released;
     private static final java.util.concurrent.atomic.AtomicLong nextMediaHandle = new java.util.concurrent.atomic.AtomicLong(1);
     final long mediaHandle = nextMediaHandle.getAndIncrement();
+    static long newMediaHandle() { return nextMediaHandle.getAndIncrement(); }
     private static native ByteBuffer bufferAt(long address, int bytes);
 
     public HostSurface(int width, int height) { this(new SurfaceTexture(false), width, height); }

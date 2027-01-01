@@ -36,6 +36,7 @@ struct Activity {
   bool enabled = true;
   TextValue label;
   std::uint32_t theme = 0;
+  int screen_orientation = -1;  // ActivityInfo.SCREEN_ORIENTATION_*; -1: unspecified
   std::string target_activity;  // for <activity-alias>, fully qualified
   bool is_alias = false;
   std::vector<IntentFilter> intent_filters;
@@ -57,6 +58,8 @@ struct Manifest {
   std::vector<std::string> uses_permissions;
   std::vector<std::string> uses_libraries;
   std::vector<std::string> uses_native_libraries;
+  std::vector<std::string> uses_features;      // <uses-feature> with a name
+  std::vector<std::string> required_features;  // those without android:required="false"
 
   // The activity to start for android.intent.action.MAIN /
   // android.intent.category.LAUNCHER, with aliases resolved to their target.

@@ -871,6 +871,10 @@ int main()
     projectionViews[1].subImage.imageRect.offset.x = 1;
     if (xrEndFrame(session, &endInfo) != XR_ERROR_SWAPCHAIN_RECT_INVALID) { return EXIT_FAILURE; }
     projectionViews[1].subImage.imageRect.offset.x = 0;
+    // Eyes of different sizes (Deadpool VR) are scaled to one transport size.
+    projectionViews[1].subImage.imageRect.extent.width = 700;
+    if (xrEndFrame(session, &endInfo) != XR_SUCCESS) { return EXIT_FAILURE; }
+    projectionViews[1].subImage.imageRect.extent.width = 1000;
     projectionViews[1].fov.angleLeft = projectionViews[1].fov.angleRight;
     if (xrEndFrame(session, &endInfo) != XR_ERROR_LAYER_INVALID) { return EXIT_FAILURE; }
     projectionViews[1].fov = views[1].fov;

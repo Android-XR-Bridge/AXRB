@@ -15,6 +15,8 @@ param(
     [switch]$LegacyOculusDriver,
     [switch]$QuestIdentity,
     [switch]$ControllersOnly,
+    # OpenGL ES through ANGLE on the Vulkan host bridge.
+    [switch]$Gles,
     [ValidatePattern('^Local\\AXRB\.FpsHud\.[a-f0-9]{32}$')][string]$FpsHudEventName,
     [ValidatePattern('^[a-f0-9]{8}$')][string]$SessionId
 )
@@ -51,6 +53,7 @@ if ($AssetList) { $prepare += @('--assets', $AssetList) }
 if ($LegacyOculusDriver) { $prepare += @('--legacy-oculus-driver', (Join-Path $directDirectory 'guest/axrb-systemdriver.apk')) }
 if ($QuestIdentity) { $prepare += '--quest-identity' }
 if ($ControllersOnly) { $prepare += '--controllers-only' }
+if ($Gles) { $prepare += '--gles' }
 $prepared = & $python @prepare
 if ($LASTEXITCODE -ne 0) { throw 'Preparing the AOSP application failed. See the error above.' }
 $arguments = $prepared | ConvertFrom-Json

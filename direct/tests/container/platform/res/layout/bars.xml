@@ -1,0 +1,6 @@
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="100dp" android:layout_height="100dp">
+    <ProgressBar style="@android:style/Widget.ProgressBar.Horizontal" android:layout_width="100dp" android:layout_height="20dp"
+        android:max="50" android:progress="25" android:progressDrawable="@drawable/bar_layers" />
+    <ProgressBar android:layout_width="wrap_content" android:layout_height="wrap_content" android:minWidth="0dp" android:minHeight="0dp"
+        android:indeterminateDrawable="@drawable/bar_frames" />
+</FrameLayout>

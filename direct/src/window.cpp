@@ -93,7 +93,7 @@ DWORD ensure_thread() {
 
 }  // namespace
 
-HWND host_window_for(uint64_t native_window, int32_t width, int32_t height) {
+void* host_window_for(uint64_t native_window, int32_t width, int32_t height) {
     std::lock_guard<std::mutex> lock(g_lock);
     auto it = g_windows.find(native_window);
     if (it != g_windows.end() && IsWindow(it->second)) return it->second;

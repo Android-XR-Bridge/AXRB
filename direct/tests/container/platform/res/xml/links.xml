@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<links xmlns:android="http://schemas.android.com/apk/res/android">
+    <intent android:action="android.intent.action.VIEW" android:data="https://example.com/?a=1" android:mimeType="text/html" android:identifier="id"
+        android:targetPackage="com.example" android:targetClass="com.example.Main">
+        <categories android:name="first" />
+        <other android:name="nothing"><extra android:name="deeper" android:value="1" /></other>
+        <categories android:name="second" />
+        <extra android:name="text" android:value="@string/link_text" />
+        <extra android:name="number" android:value="-7" />
+        <extra android:name="yes" android:value="true" />
+        <extra android:name="half" android:value="0.5" />
+        <extra android:name="colour" android:value="#80102030" />
+    </intent>
+    <intent android:targetPackage="com.example" />
+    <extras>
+        <extra android:name="a" android:value="1" />
+        <extra android:name="b" android:value="4dp" />
+    </extras>
+    <extra android:value="1" />
+    <extra android:name="a" />
+    <extra android:name="a" android:value="@dimen/link_size" />
+</links>
